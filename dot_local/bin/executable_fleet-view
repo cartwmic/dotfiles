@@ -1003,7 +1003,8 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
                         for nid in info.get("pending_notice_ids") or []:
                             pending_notices.add(str(nid))
                         pending_bg_msgs = int(info.get("pending_messages") or 0)
-                        if pending_bg_msgs > 0:
+                        pending_cls = int(info.get("pending_classify") or 0)
+                        if pending_bg_msgs > 0 or pending_cls > 0:
                             _kick_background_turn_sync(thread)
                     except (ValueError, TypeError):
                         sync_error = "unread-results sync returned unreadable output"

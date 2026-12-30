@@ -95,6 +95,8 @@ pub struct Item {
     pub in_backlog: bool = false,
     pub status: str = "unread",
     pub open_work: bool = false,
+    @std.Json(omit_empty: true)
+    pub needs_classify: bool = false,
     pub shown_count: u64 = 0,
     pub kept_until_next: bool = false,
     pub prev_shown_count: u64 = 0,
@@ -387,7 +389,7 @@ pub fn effective_author_thread(it: Item) -> Option<str> {
 }
 
 pub fn is_open_work(item: Item) -> bool {
-    if item.open_work { return true }
+    if item.open_work || item.needs_classify { return true }
     if item.kind == "question" || item.kind == "chore" || item.kind == "unresolved" { return true }
     let low = ascii_lower(flat(item.result))
     if low.is_empty() { return true }
@@ -1113,10 +1115,20 @@ pub fn reply_has_archive_banner_for_url(reply_text: str, curl: str) -> bool {
     false
 }
 
-pub fn reply_carries_item(reply_low: str, reply_raw_low: str, it: Item, num_opt: Option<u64>) -> bool {
+pub fn reply_carries_item(reply_low: str, reply_raw_low: str, it: Item, num_opt: Option<u64>, dup_title: bool = false) -> bool {
     for l in it.links {
         let lu = ascii_lower(std.text.trim(l))
         if !lu.is_empty() && reply_raw_low.contains(lu) { return true }
+    }
+    if dup_title {
+        let has_num = match num_opt {
+            .Some(n) => reply_low.contains("${n}.") || reply_low.contains("#${n}"),
+            _ => false,
+        }
+        let res_low = ascii_lower(flat(it.result))
+        let probe_len = if res_low.len() < 32u64 { res_low.len() } else { 32u64 }
+        let has_res = probe_len >= 12u64 && reply_low.contains(res_low[0u64..probe_len])
+        if !has_num && !has_res { return false }
     }
     let title_low = ascii_lower(flat(it.title))
     if title_low.len() >= 6u64 && reply_low.contains(title_low) { return true }
@@ -1160,13 +1172,13 @@ priv fn line_starts_item(line: str) -> bool {
     i > 0u64 && i < b.len() && (b[i] == 46u8 || b[i] == 41u8)
 }
 
-pub fn reply_item_has_last_call_warning(reply_text: str, it: Item, num_opt: Option<u64>) -> bool {
+pub fn reply_item_has_last_call_warning(reply_text: str, it: Item, num_opt: Option<u64>, dup_title: bool = false) -> bool {
     let lines: Vec<str> = []
     for ln in std.text.split(reply_text, "\n") { lines.push(ln.clone()) }
     for idx in 0u64..lines.len() {
         let ln_low = ascii_lower(flat(lines[idx]))
         if ln_low.is_empty() { continue }
-        if !reply_carries_item(ln_low, ascii_lower(lines[idx]), it, num_opt) { continue }
+        if !reply_carries_item(ln_low, ascii_lower(lines[idx]), it, num_opt, dup_title) { continue }
         let end = if idx + 3u64 < lines.len() { idx + 3u64 } else { lines.len() }
         let win_parts: Vec<str> = [ln_low]
         for j in (idx + 1u64)..end {
@@ -1275,6 +1287,16 @@ pub fn apply_confirm_shown(mut store: Store, thread: str, replies: [str], now_ut
         num_by_id.insert(sid, idx + 1u64)
     }
     for eid in shot.expanded_ids { let _ = shown_set.insert(eid.clone()) }
+    let title_counts = Map.new<str, u64>()
+    for it in store.items {
+        if shown_set.contains(it.id) {
+            let tl = ascii_lower(flat(it.title))
+            if !tl.is_empty() {
+                let cur_c = title_counts.lookup(tl) ?? 0u64
+                title_counts.insert(tl, cur_c + 1u64)
+            }
+        }
+    }
     for i in 0u64..store.items.len() {
         let iid = store.items[i].id.clone()
         if store.items[i].status != "unread" { continue }
@@ -1286,11 +1308,12 @@ pub fn apply_confirm_shown(mut store: Store, thread: str, replies: [str], now_ut
         }
         if std.text.cmp(item_time(store.items[i]), shown_ver) is .Greater { continue }
         let num_opt = num_by_id.lookup(iid)
+        let is_dup_title = (title_counts.lookup(ascii_lower(flat(store.items[i].title))) ?? 0u64) > 1u64
         let need_warning = !store.items[i].kept_until_next && store.items[i].shown_count >= 1u64
         let matched = false
         for ri in 0u64..rep_lows.len() {
-            if !reply_carries_item(rep_lows[ri], rep_raw_lows[ri], store.items[i], num_opt) { continue }
-            if need_warning && !reply_item_has_last_call_warning(rep_origs[ri], store.items[i], num_opt) { continue }
+            if !reply_carries_item(rep_lows[ri], rep_raw_lows[ri], store.items[i], num_opt, is_dup_title) { continue }
+            if need_warning && !reply_item_has_last_call_warning(rep_origs[ri], store.items[i], num_opt, is_dup_title) { continue }
             matched = true
             break
         }
@@ -1542,7 +1565,9 @@ pub fn apply_cutover(
             if is_open_work(store.items[ix]) { open_bad.push(ent.id.clone()) }
             if ent.published_at is .Some(pub_ts) && pub_ts.len() >= 19u64 {
                 let cur_ts = item_time(store.items[ix])
-                if std.text.cmp(cur_ts, pub_ts) is .Greater {
+                let cur_cmp = if cur_ts.ends_with("Z") { cur_ts[0u64..(cur_ts.len() - 1u64)] } else { cur_ts }
+                let pub_cmp = if pub_ts.ends_with("Z") { pub_ts[0u64..(pub_ts.len() - 1u64)] } else { pub_ts }
+                if std.text.cmp(cur_cmp, pub_cmp) is .Greater {
                     stale_bad.push(ent.id.clone())
                 }
             } else {
@@ -1550,15 +1575,15 @@ pub fn apply_cutover(
             }
             let ln_low = ascii_lower(ent.line_text)
             let ln_toks = Set.new<str>()
-            for raw_t in std.text.split(ln_low, " ") {
-                let t = strip_link_punct(raw_t)
-                if !t.is_empty() { let _ = ln_toks.insert(t.clone()) }
+            for raw_t in std.text.split(ent.line_text, " ") {
+                let t = canonical_link_key(strip_link_punct(raw_t), false)
+                if !t.is_empty() { let _ = ln_toks.insert(t) }
             }
             let res_low = ascii_lower(flat(store.items[ix].result))
             let has_res = res_low.is_empty() || ln_low.contains(res_low)
             let has_link = true
             for l in store.items[ix].links {
-                let lu = ascii_lower(std.text.trim(l))
+                let lu = canonical_link_key(l, false)
                 if !lu.is_empty() && !ln_toks.contains(lu) { has_link = false; break }
             }
             if !has_res || !has_link {

@@ -986,14 +986,38 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
             UNREAD_RESULTS_SIGN_IN=str(self.sign_in),
             UNREAD_RESULTS_NOW=NOW,
         )
+        # 1. --notices-only ingests waiting notices with ZERO model calls (fail-model.py must not be called)
+        r_no = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--notices-only", "--notices-file", str(notices_file)],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(r_no.returncode, 0, r_no.stderr)
+        info_no = json.loads(r_no.stdout)
+        self.assertEqual(info_no["cost_usd"], 0.0)
+        self.assertEqual(info_no["chunks"], 0)
+        self.assertEqual(sorted(info_no["ingested_notice_ids"]), ["n-corr-part", "n-dup", "n-only", "n-same-a", "n-same-b"])
+        self.assertGreater(info_no["pending_classify"], 0)
+
+        # 2. Full sync ingests flushed bundles verbatim and runs the existing classification pass without rewriting verbatim text
+        cls_runner = self.tmp / "cls-model.py"
+        cls_runner.write_text(
+            '#!/usr/bin/env python3\nimport json, re, sys\n'
+            'prompt = sys.stdin.read()\n'
+            'ids = re.findall(r"\\[CLASSIFY NOTICE (m-\\d+)\\]", prompt)\n'
+            'out = {"adds": [], "updates": [{"id": i, "kind": "news", "open_work": False} for i in ids]}\n'
+            'print(json.dumps({"result": json.dumps(out), "total_cost_usd": 0.0}))\n',
+            encoding="utf-8",
+        )
+        cls_runner.chmod(0o755)
+        env_cls = dict(env, UNREAD_RESULTS_RUNNER=f"{sys.executable} {cls_runner}")
+        st = self.tmp / "flush-state-full.json"
+        env_cls["UNREAD_RESULTS_STATE"] = str(st)
         r = subprocess.run(
             [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--since", "2026-12-26T06:50:00Z", "--notices-file", str(notices_file)],
-            capture_output=True, text=True, env=env, timeout=30,
+            capture_output=True, text=True, env=env_cls, timeout=30,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         info = json.loads(r.stdout)
-        self.assertEqual(info["cost_usd"], 0.0)
-        self.assertEqual(info["chunks"], 0)
         self.assertEqual(sorted(info["ingested_notice_ids"]), ["n-corr-part", "n-dup", "n-only", "n-same-a", "n-same-b"])
         raw_store_text = st.read_text(encoding="utf-8")
         self.assertNotIn("t3-cli-client-88", raw_store_text, "sign-in client ID must be scrubbed from flushed bundles")
@@ -1007,7 +1031,7 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         self.assertIn("Roof audit v2 ready: https://shartifacts.example.invalid/view/r2.", joined)
 
         st_rev = self.tmp / "flush-state-rev.json"
-        env_rev = dict(env, UNREAD_RESULTS_STATE=str(st_rev))
+        env_rev = dict(env_cls, UNREAD_RESULTS_STATE=str(st_rev))
         r_rev1 = subprocess.run(
             [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--since", "2026-12-26T06:50:00Z"],
             capture_output=True, text=True, env=env_rev, timeout=30,
@@ -1423,7 +1447,7 @@ else:
             {"id": "n-done-1", "from": "Coordinator", "at": 1766740000, "text": "Already ingested notice."},
         ]), encoding="utf-8")
         r_ing = subprocess.run(
-            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--notices-file", str(notices_file)],
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--notices-only", "--notices-file", str(notices_file)],
             capture_output=True, text=True, env=env_fail, timeout=15,
         )
         self.assertEqual(r_ing.returncode, 0, r_ing.stderr)
@@ -1692,13 +1716,31 @@ else:
             good_page = self.tmp / f"good-page-{Path(runner[0]).name}.md"
             good_page.write_text(
                 "# Archive\nProse cross-ref to m-0004 must be ignored.\n"
-                "- [m-0001] (2026-12-30T01:05:00Z) Backup ok — Backup passed.\n"
+                "- [m-0001] (2026-12-30T01:05:00.500Z) Backup ok — Backup passed.\n"
                 "- [m-0002] (2026-12-29T09:00:00Z) Trust audit old — Old audit copy. https://shartifacts.example.invalid/view/ta1 https://shartifacts.example.invalid/view/ta1-extra\n",
                 encoding="utf-8",
             )
+            # --expect-count mismatch is rejected (exit 2), exact count (2) succeeds, millisecond timestamp and exact link case work
+            self.assertEqual(
+                self.run_cli(
+                    runner,
+                    ["cutover", "--id", "cut-cnt", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(good_page), "--expect-count", "3"],
+                    state=st, log=lg,
+                ).returncode,
+                2,
+            )
+
+            # Case-mismatched path in link is rejected (exit 2)
+            bad_case_page = self.tmp / f"bad-case-page-{Path(runner[0]).name}.md"
+            bad_case_page.write_text("- [m-0002] (2026-12-29T09:00:00.123Z) Trust audit old — Old audit copy. https://shartifacts.example.invalid/view/TA1 https://shartifacts.example.invalid/view/ta1-extra\n", encoding="utf-8")
+            self.assertEqual(
+                self.run_cli(runner, ["cutover", "--id", "cut-case", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(bad_case_page)], state=st, log=lg).returncode,
+                2,
+            )
+
             rcut = self.run_cli(
                 runner,
-                ["cutover", "--id", "cut-1", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(good_page)],
+                ["cutover", "--id", "cut-1", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(good_page), "--expect-count", "2"],
                 state=st, log=lg,
             )
             self.assertEqual(rcut.returncode, 0, rcut.stderr)
@@ -1790,20 +1832,77 @@ else:
         self.assertEqual(chore_item["kind"], "chore")
         self.assertTrue(UR.is_open_work(chore_item))
 
-        # Real verbatim Unresolved: notice (notice:unres-1) stays protected as open work, then resolves via update
+        # Real verbatim Unresolved: notice (notice:unres-1) stays protected as open work, then resolves via background classification update
         nid = UR._append_verbatim_notice_item(store, "notice:unres-1", "2026-12-30T02:15:00Z", "mcp:lead-1", "Unresolved: backup failed on node 2.", "2026-12-30T02:15:00Z")
+        nid3 = UR._append_verbatim_notice_item(store, "notice:unres-2", "2026-12-30T02:16:00Z", "mcp:lead-1", "Unresolved: backup failed on node 3.", "2026-12-30T02:16:00Z")
         unres = [it for it in store["items"] if it["id"] == nid][0]
+        unres3 = [it for it in store["items"] if it["id"] == nid3][0]
         self.assertTrue(UR.is_verbatim_notice_item(unres))
         self.assertEqual(unres["kind"], "unresolved")
         self.assertTrue(UR.is_open_work(unres))
+        fix_id = UR._append_verbatim_notice_item(store, "notice:fix-1", "2026-12-30T02:20:00Z", "mcp:lead-1", "Backup on node 2 now succeeded.", "2026-12-30T02:20:00Z")
+        fix_it = [it for it in store["items"] if it["id"] == fix_id][0]
+        # Before background classification runs, fix_it has needs_classify=True and stays protected (never uses up a showing)
+        self.assertTrue(fix_it.get("needs_classify"))
+        self.assertTrue(UR.is_open_work(fix_it))
+        # Classification UPDATE resolves ONLY node 2 (leaving node 3 open!) and attaches both texts so he sees it once as fixed
         UR.apply_ops(
             store,
-            {"updates": [{"id": nid, "kind": "answer", "open_work": False, "result": "Backup on node 2 now succeeded.", "source_message_id": "s4", "updated_at": "2026-12-30T02:20:00Z"}], "adds": []},
+            {"updates": [{"id": fix_id, "kind": "news", "open_work": False, "resolves_id": nid, "source_message_id": f"classify:{fix_id}"}], "adds": []},
             self.db,
             self.sign_in,
         )
+        self.assertFalse(fix_it.get("needs_classify"))
+        self.assertIn("Unresolved: backup failed on node 2.", fix_it["result"])
+        self.assertIn("Backup on node 2 now succeeded.", fix_it["result"])
         self.assertEqual(unres["kind"], "news")
         self.assertFalse(UR.is_open_work(unres))
+        self.assertEqual(unres3["kind"], "unresolved")
+        self.assertTrue(UR.is_open_work(unres3))
+
+        # Plain-English chore "Plug in patch cable": stays protected before classification, promoted to kind='chore' by background sync, never loses a showing on model failure
+        cid = UR._append_verbatim_notice_item(store, "notice:chore-1", "2026-12-30T02:35:00Z", "mcp:lead-2", "Plug in patch cable", "2026-12-30T02:35:00Z")
+        ch_n = [it for it in store["items"] if it["id"] == cid][0]
+        self.assertTrue(ch_n.get("needs_classify"))
+        self.assertTrue(UR.is_open_work(ch_n))
+        # Before classification (or if model call fails), confirm-shown must NOT advance shown_count
+        store["last_shown"]["th-cls"] = {"utc": "2026-12-30T02:36:00Z", "ids": [cid], "versions": {cid: "2026-12-30T02:35:00Z"}}
+        UR.apply_confirm_shown(store, "th-cls", ["1. Plug in patch cable — LAST TIME SHOWN."], "2026-12-30T02:37:00Z")
+        self.assertEqual(int(ch_n.get("shown_count") or 0), 0)
+        self.assertEqual(ch_n["status"], "unread")
+        UR.apply_ops(
+            store,
+            {"updates": [{"id": cid, "kind": "chore", "open_work": True, "source_message_id": f"classify:{cid}"}], "adds": []},
+            self.db,
+            self.sign_in,
+        )
+        self.assertFalse(ch_n.get("needs_classify"))
+        self.assertEqual(ch_n["kind"], "chore")
+        self.assertTrue(UR.is_open_work(ch_n))
+        self.assertEqual(UR.effective_author_thread({"request": "Saved update from mcp:73124055-f673-4d34-b32d-76e7b74320f2"}), "mcp:73124055-f673-4d34-b32d-76e7b74320f2")
+
+        # Sibling items sharing first 3 title words OR identical titles do NOT cross-confirm each other
+        store["items"].extend([
+            {"id": "m-0914", "subject": "Saved news", "kind": "news", "title": "Cluster health check completed on rack", "request": "Saved", "result": "Rack 1 temperatures normal at 32C.", "links": [], "asked_at": "2026-12-30T02:00:00Z", "updated_at": "2026-12-30T02:00:00Z", "status": "unread", "shown_count": 0},
+            {"id": "m-0916", "subject": "Saved news", "kind": "news", "title": "Cluster health check completed on rack", "request": "Saved", "result": "Rack 2 power draw dropped to 180W.", "links": [], "asked_at": "2026-12-30T02:01:00Z", "updated_at": "2026-12-30T02:01:00Z", "status": "unread", "shown_count": 0},
+            {"id": "m-0438", "subject": "Saved news", "kind": "news", "title": "Cluster health check alpha", "request": "Saved", "result": "Alpha ok.", "links": [], "asked_at": "2026-12-30T02:02:00Z", "updated_at": "2026-12-30T02:02:00Z", "status": "unread", "shown_count": 0},
+            {"id": "m-0442", "subject": "Saved news", "kind": "news", "title": "Cluster health check beta", "request": "Saved", "result": "Beta ok.", "links": [], "asked_at": "2026-12-30T02:03:00Z", "updated_at": "2026-12-30T02:03:00Z", "status": "unread", "shown_count": 0},
+        ])
+        store["last_shown"]["th-sib"] = {
+            "utc": "2026-12-30T02:05:00Z",
+            "ids": ["m-0914", "m-0916", "m-0438", "m-0442"],
+            "versions": {"m-0914": "2026-12-30T02:00:00Z", "m-0916": "2026-12-30T02:01:00Z", "m-0438": "2026-12-30T02:02:00Z", "m-0442": "2026-12-30T02:03:00Z"},
+        }
+        UR.apply_confirm_shown(
+            store, "th-sib",
+            ["1. Cluster health check completed on rack — Rack 1 temperatures normal at 32C.\n3. Cluster health check alpha — Alpha ok."],
+            "2026-12-30T02:06:00Z",
+        )
+        by_i = {it["id"]: it for it in store["items"]}
+        self.assertEqual(by_i["m-0914"]["shown_count"], 1)
+        self.assertEqual(by_i["m-0916"]["shown_count"], 0)
+        self.assertEqual(by_i["m-0438"]["shown_count"], 1)
+        self.assertEqual(by_i["m-0442"]["shown_count"], 0)
 
         # Direct question with open_question=True -> update with open_question=False clears open_work
         UR.apply_ops(
@@ -1821,13 +1920,6 @@ else:
             self.sign_in,
         )
         self.assertFalse(UR.is_open_work(q_item))
-
-        # Saved notice with ordinary owner-action phrasing is protected as chore, and Saved update from mcp: yields effective_author_thread
-        cid = UR._append_verbatim_notice_item(store, "notice:chore-1", "2026-12-30T02:35:00Z", "mcp:lead-2", "Only you can reboot the router upstairs.", "2026-12-30T02:35:00Z")
-        ch_n = [it for it in store["items"] if it["id"] == cid][0]
-        self.assertEqual(ch_n["kind"], "chore")
-        self.assertTrue(UR.is_open_work(ch_n))
-        self.assertEqual(UR.effective_author_thread({"request": "Saved update from mcp:73124055-f673-4d34-b32d-76e7b74320f2"}), "mcp:73124055-f673-4d34-b32d-76e7b74320f2")
 
         # keep --subject matches displayed board heading via display_groups
         store["last_shown"]["th-dg"] = {"utc": "2026-12-30T02:36:00Z", "ids": [q_item["id"]], "versions": {q_item["id"]: "2026-12-30T02:30:00Z"}, "display_groups": {"Network Hardware Board Heading": [q_item["id"]]}}

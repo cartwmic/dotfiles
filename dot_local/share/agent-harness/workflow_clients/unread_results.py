@@ -115,19 +115,20 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
   "updates": [
     {
       "id": "existing item id from <state>",
-      "kind": "optional 'doc' when a waiting question now delivers a linked report/page/file/trial, or 'news'/'answer' when resolving an unresolved failure notice",
-      "result": "Updated 1-2 plain sentences with the newer answer, finished report, newer version, or correction",
+      "kind": "optional 'doc' | 'chore' | 'question' | 'unresolved' | 'news' | 'answer'",
+      "result": "Updated 1-2 plain sentences with the newer answer, finished report, newer version, or correction (omit when only classifying a READ-ONLY notice)",
       "links": ["https://..."],
       "source_message_id": "exact message_id supplying the update",
       "board_items": ["optional board item key(s) from <board_items> if clearly about that item"],
       "open_question": false,
-      "open_work": false
+      "open_work": false,
+      "resolves_id": "optional id (e.g. m-0001) of an earlier unresolved failure notice that this notice fixes (only when naming the same item, machine, or service)"
     }
   ]
 }
 
 Rules:
-1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE to rewrite their text — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question; ONLY emit a classification UPDATE for a READ-ONLY entry when (a) a later fix resolves a READ-ONLY `unresolved` failure notice (`"open_work": false, "kind": "news"` plus the fix text) or (b) a READ-ONLY notice asks the owner to do a manual chore (`"kind": "chore", "open_work": true`, omitting `result` so no duplicate is added). If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
+1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER rewrite their text — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question; for any `[CLASSIFY NOTICE m-XXXX]` message, emit a classification-only UPDATE with `"id": "m-XXXX"`, `"kind"` (`chore`, `doc`, `question`, `unresolved`, or `news`), `"open_work"` (`true` for chores/open questions/unresolved failures, `false` for finished news), and `"resolves_id"` ONLY when it fixes an earlier `unresolved` failure naming the exact same item or plainly the same machine or service (omit `result`). In doubt, keep it open: unsure whether it is a chore -> `"kind": "chore", "open_work": true`; unsure whether a failure is fixed -> leave the earlier failure open (omit `"resolves_id"`). If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="chore" with "open_work": true for any step or action that only the owner can do (even in ordinary words without a "Chore:" prefix, e.g. plugging in a cable, rebooting a device, or approving a physical task). Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
 4. NEVER auto-clear items. Clearing happens only through the explicit seen command.
@@ -173,7 +174,7 @@ def is_doc_item(item: dict) -> bool:
 
 
 def is_open_work(item: dict) -> bool:
-    if item.get("open_work"):
+    if item.get("open_work") or item.get("needs_classify"):
         return True
     if str(item.get("kind") or "") in ("question", "chore", "unresolved"):
         return True
@@ -962,11 +963,20 @@ def reply_has_archive_banner_for_url(reply_text: str, curl: str) -> bool:
     return False
 
 
-def reply_carries_item(reply_low: str, reply_raw_low: str, it: dict, num_opt: int | None) -> bool:
+def reply_carries_item(
+    reply_low: str, reply_raw_low: str, it: dict, num_opt: int | None, *, dup_title: bool = False
+) -> bool:
     for l in it.get("links") or []:
         lu = str(l).strip().lower()
         if lu and lu in reply_raw_low:
             return True
+    res_low = flat(it.get("result") or "").lower()
+    if dup_title:
+        has_num = num_opt is not None and (f"{num_opt}." in reply_low or f"#{num_opt}" in reply_low)
+        res_probe = res_low[:32].strip()
+        has_res = len(res_probe) >= 12 and res_probe in reply_low
+        if not (has_num or has_res):
+            return False
     title_low = flat(it.get("title") or "").lower()
     if len(title_low) >= 6 and title_low in reply_low:
         return True
@@ -996,14 +1006,16 @@ def _line_starts_item(line: str) -> bool:
     return i > 0 and i < len(s) and s[i] in (".", ")")
 
 
-def reply_item_has_last_call_warning(reply_text: str, it: dict, num_opt: int | None) -> bool:
+def reply_item_has_last_call_warning(
+    reply_text: str, it: dict, num_opt: int | None, *, dup_title: bool = False
+) -> bool:
     """Require a last-call warning phrase on the matching item's line or continuation lines before the next item."""
     lines = (reply_text or "").splitlines()
     for idx, ln in enumerate(lines):
         ln_low = flat(ln).lower()
         if not ln_low:
             continue
-        if not reply_carries_item(ln_low, ln.lower(), it, num_opt):
+        if not reply_carries_item(ln_low, ln.lower(), it, num_opt, dup_title=dup_title):
             continue
         window_parts = [ln_low]
         for j in range(idx + 1, min(len(lines), idx + 3)):
@@ -1023,7 +1035,7 @@ def extract_page_entries(text: str) -> list[tuple[str, str | None, str]]:
     out: list[tuple[str, str | None, str]] = []
     seen: set[str] = set()
     entry_re = re.compile(
-        r"^\s*(?:[-*+]\s+|#+\s+|\|\s*)\**(?:`?\[)?([mM]-\d{4,})(?:\]`?)?\**(?:\s*\((\d{4}-\d{2}-\d{2}(?:T[0-9:]+Z)?)\))?"
+        r"^\s*(?:[-*+]\s+|#+\s+|\|\s*)\**(?:`?\[)?([mM]-\d{4,})(?:\]`?)?\**(?:\s*\((\d{4}-\d{2}-\d{2}(?:T[0-9:.]+Z)?)\))?"
     )
     for line in (text or "").splitlines():
         m = entry_re.match(line)
@@ -1086,6 +1098,12 @@ def apply_confirm_shown(
     already_confirmed = set(confirmed_list)
     num_by_id = {sid: idx + 1 for idx, sid in enumerate(shot.get("ids") or [])}
     shown_set = set(shot.get("ids") or []) | set(shot.get("expanded_ids") or [])
+    title_counts: dict[str, int] = {}
+    for it in store.get("items") or []:
+        if str(it.get("id") or "") in shown_set:
+            tl = flat(it.get("title") or "").lower()
+            if tl:
+                title_counts[tl] = title_counts.get(tl, 0) + 1
     vers = shot.get("versions") or {}
     for it in store.get("items") or []:
         iid = str(it.get("id") or "")
@@ -1096,12 +1114,13 @@ def apply_confirm_shown(
         shown_ver = str(vers.get(iid) or item_time(it))
         if item_time(it) > shown_ver:
             continue
+        is_dup_title = title_counts.get(flat(it.get("title") or "").lower(), 0) > 1
         need_warning = (not it.get("kept_until_next")) and int(it.get("shown_count") or 0) >= 1
         matched = False
         for raw_r, r_low, r_raw_low in parsed_replies:
-            if not reply_carries_item(r_low, r_raw_low, it, num_by_id.get(iid)):
+            if not reply_carries_item(r_low, r_raw_low, it, num_by_id.get(iid), dup_title=is_dup_title):
                 continue
-            if need_warning and not reply_item_has_last_call_warning(raw_r, it, num_by_id.get(iid)):
+            if need_warning and not reply_item_has_last_call_warning(raw_r, it, num_by_id.get(iid), dup_title=is_dup_title):
                 continue
             matched = True
             break
@@ -1292,12 +1311,12 @@ def apply_cutover(
             undated_bad.append(pid)
             continue
         cur_ts = item_time(it)
-        if cur_ts > pub_ts:
+        if cur_ts.rstrip("Z") > pub_ts.rstrip("Z"):
             stale_bad.append(pid)
         ln_low = line_txt.lower()
-        ln_tokens = {tok.strip(".,;()[]<>\"'") for tok in ln_low.split()}
+        ln_tokens = {canonical_link_key(tok.strip(".,;()[]<>\"'")) for tok in line_txt.split()}
         res_low = flat(it.get("result") or "").lower()
-        links_i = [str(l).strip().lower() for l in (it.get("links") or []) if str(l).strip()]
+        links_i = [canonical_link_key(str(l)) for l in (it.get("links") or []) if canonical_link_key(str(l))]
         has_res = (not res_low) or (res_low in ln_low)
         has_link = (not links_i) or all(lu in ln_tokens for lu in links_i)
         if not (has_res and has_link):
@@ -1489,21 +1508,49 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         cur_at = item_time(it)
         incoming_links = list(u.get("links") or [])
         if is_verbatim_notice_item(it):
-            resolves_unresolved = (
-                (it.get("kind") == "unresolved" or bool(it.get("open_work")))
-                and (u.get("open_work") is False or str(u.get("kind") or "").strip().lower() in ("answer", "news"))
+            u_kind_v = str(u.get("kind") or "").strip().lower()
+            is_classify_upd = (
+                bool(it.get("needs_classify"))
+                or (u_kind_v in ("doc", "chore", "question", "unresolved", "news", "answer"))
+                or ("open_work" in u)
+                or bool(u.get("resolves_id"))
             )
-            promotes_chore = (
-                str(u.get("kind") or "").strip().lower() == "chore"
-                and it.get("kind") != "doc"
-            )
-            if resolves_unresolved:
-                it["open_work"] = False
-                if it.get("kind") == "unresolved":
-                    it["kind"] = "news"
-            elif promotes_chore:
-                it["kind"] = "chore"
-                it["open_work"] = True
+            classified = False
+            if is_classify_upd:
+                if it.get("needs_classify"):
+                    it.pop("needs_classify", None)
+                    classified = True
+                if u_kind_v in ("doc", "chore", "question", "unresolved", "news", "answer"):
+                    if it.get("kind") != "doc" or u_kind_v == "doc":
+                        if it.get("kind") != u_kind_v:
+                            it["kind"] = u_kind_v
+                            classified = True
+                if "open_work" in u:
+                    new_ow = bool(u["open_work"]) or (it.get("kind") in ("chore", "question", "unresolved"))
+                    if bool(it.get("open_work")) != new_ow:
+                        it["open_work"] = new_ow
+                        classified = True
+                elif it.get("kind") in ("chore", "question", "unresolved"):
+                    if not it.get("open_work"):
+                        it["open_work"] = True
+                        classified = True
+                elif u_kind_v in ("news", "answer"):
+                    if it.get("open_work"):
+                        it["open_work"] = False
+                        classified = True
+                res_target_id = str(u.get("resolves_id") or "").strip()
+                if res_target_id and res_target_id in by_id and res_target_id != it["id"]:
+                    prev_it = by_id[res_target_id]
+                    if prev_it.get("kind") == "unresolved" or prev_it.get("open_work"):
+                        prev_it["open_work"] = False
+                        prev_it.pop("needs_classify", None)
+                        if prev_it.get("kind") == "unresolved":
+                            prev_it["kind"] = "news"
+                        prev_it["shown_count"] = max(int(prev_it.get("shown_count") or 0), 1)
+                        prev_res = flat(prev_it.get("result") or "")
+                        if prev_res and prev_res.lower() not in flat(it.get("result") or "").lower():
+                            it["result"] = f"{flat(it.get('result') or '')} (Resolves earlier failure: {prev_res})"
+                        classified = True
             new_res = flat(u.get("result") or "")
             existing_urls = {_norm_url(x) for x in (it.get("links") or []) if x}
             has_new_link = any(_norm_url(x) not in existing_urls for x in incoming_links if x)
@@ -1512,12 +1559,12 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 and not has_new_link
                 and (not new_res or new_res.lower() == flat(it.get("result") or "").lower())
             ):
-                if resolves_unresolved or promotes_chore:
+                if classified:
                     counts["updated"] = int(counts["updated"]) + 1
                     counts["updated_ids"].append(it["id"])
                 continue
             if not new_res and not incoming_links:
-                if resolves_unresolved or promotes_chore:
+                if classified:
                     counts["updated"] = int(counts["updated"]) + 1
                     counts["updated_ids"].append(it["id"])
                 continue
@@ -2437,9 +2484,6 @@ def _append_verbatim_notice_item(
     sender: str,
     clean_body: str,
     now_s: str,
-    *,
-    explicit_kind: str | None = None,
-    resolves_id: str | None = None,
 ) -> str:
     raw_lines = clean_body.splitlines()
     notes = [flat(line) for line in raw_lines if line.startswith("Background: ")]
@@ -2478,61 +2522,9 @@ def _append_verbatim_notice_item(
     title = first_sentence(clean_body)[:80] or f"Update from {sender}"
     author_thread = sender.strip() if _is_thread_id_token(sender) else None
     is_unresolved = any(ln.strip().lower().startswith("unresolved:") for ln in raw_lines)
-    low_body = clean_body.lower()
-    explicit_chore = any(
-        ln.strip().lower().startswith(("chore:", "to-do:", "todo:", "only you can:")) for ln in raw_lines
-    )
-    no_action_disclaimer = "no action needed" in low_body or "nothing needed from you" in low_body
-    is_chore = explicit_chore or (
-        (not no_action_disclaimer)
-        and (
-            any(ln.strip().lower().startswith(("please ", "remember to ", "don't forget to ")) for ln in raw_lines)
-            or any(
-                tok in low_body
-                for tok in (
-                    "only you can",
-                    "action needed from you",
-                    "needs you to ",
-                    "waiting on you to ",
-                    "you need to ",
-                    "you'll need to ",
-                    "when you get ",
-                    "could you ",
-                    "can you ",
-                    "please plug ",
-                    "please reboot ",
-                    "please run ",
-                    "please check ",
-                )
-            )
-        )
-    )
-    if any(ln.strip().lower().startswith(("resolved:", "fixed:")) for ln in raw_lines):
-        fix_keys = set(_extract_board_keys(clean_body))
-        fix_ids = {f"m-{m.group(1)}" for m in re.finditer(r"(?<![A-Za-z0-9_])[mM]-(\d{4,})(?![A-Za-z0-9_])", clean_body)}
-        for prev_it in store.get("items") or []:
-            if prev_it.get("status") != "unread" or prev_it.get("kind") != "unresolved":
-                continue
-            prev_keys = set(_extract_board_keys(f"{prev_it.get('title') or ''} {prev_it.get('result') or ''}"))
-            if (prev_it.get("id") in fix_ids) or (fix_keys and (fix_keys & prev_keys)):
-                prev_it["open_work"] = False
-                prev_it["kind"] = "news"
-    ek = str(explicit_kind or "").strip().lower()
-    if ek in ("doc", "chore", "question", "unresolved", "news", "answer"):
-        kind = ek
-        if ek in ("chore", "question", "unresolved"):
-            is_chore = is_chore or (ek == "chore")
-            is_unresolved = is_unresolved or (ek == "unresolved")
-    elif is_unresolved and kind != "doc":
+    if is_unresolved and kind != "doc":
         kind = "unresolved"
-    elif is_chore and kind != "doc":
-        kind = "chore"
-    if resolves_id:
-        for prev_it in store.get("items") or []:
-            if prev_it.get("id") == resolves_id and (prev_it.get("kind") == "unresolved" or prev_it.get("open_work")):
-                prev_it["open_work"] = False
-                if prev_it.get("kind") == "unresolved":
-                    prev_it["kind"] = "news"
+    needs_cls = kind != "doc"
     store["items"].append({
         "id": new_id,
         "subject": "Saved news",
@@ -2541,7 +2533,8 @@ def _append_verbatim_notice_item(
         "request": f"Saved update from {sender}",
         "result": clean_body,
         **({"background": notes[0]} if len(notes) == 1 else {}),
-        **({"open_work": True} if (is_unresolved or is_chore) else {}),
+        **({"open_work": True} if is_unresolved else {}),
+        **({"needs_classify": True} if needs_cls else {}),
         **({"card_run_id": card_run_id} if card_run_id else {}),
         **({"card_key": card_key} if card_key else {}),
         **({"proof_kind": proof_kind} if proof_kind else {}),
@@ -2608,11 +2601,7 @@ def ingest_saved_notices_deterministic(
         if matched is not None:
             item_id = matched["id"]
         else:
-            item_id = _append_verbatim_notice_item(
-                store, key, ts, sender, clean_body, now_s,
-                explicit_kind=str(entry.get("kind") or "").strip() or None,
-                resolves_id=str(entry.get("resolves") or "").strip() or None,
-            )
+            item_id = _append_verbatim_notice_item(store, key, ts, sender, clean_body, now_s)
             added_ids.append(item_id)
         cursors[key] = {"created_at": ts, "message_id": item_id, "done": True}
         dirty = True
@@ -2913,6 +2902,7 @@ def run_notices_only_sync(
         "ingested_notice_ids": ingested,
         "pending_notice_ids": pending_n,
         "pending_messages": int(pending_info.get("pending_messages") or 0),
+        "pending_classify": sum(1 for it in (store.get("items") or []) if it.get("status") == "unread" and it.get("needs_classify")),
         "last_sync_at": pending_info.get("last_sync_at"),
         "notices_only": True,
     }
@@ -3058,9 +3048,29 @@ def run_sync(
                     save_store(state_path, st_e)
 
         det_added_ids = notice_added_ids + flushed_added_ids
+        with state_lock(state_path):
+            st_cls = load_store(state_path)
+            classify_msgs = [
+                {
+                    "id": f"classify:{it['id']}",
+                    "raw_id": f"classify:{it['id']}",
+                    "thread_id": "",
+                    "speaker": "COORDINATOR",
+                    "at": item_time(it),
+                    "text": f"[CLASSIFY NOTICE {it['id']}] {flat(it.get('result') or '')}",
+                    "part_index": 1,
+                    "part_count": 1,
+                }
+                for it in (st_cls.get("items") or [])
+                if it.get("status") == "unread" and it.get("needs_classify")
+            ]
         msgs = sorted(chat_msgs, key=lambda m: (m["at"], m["id"], m["part_index"]))
         bare_only = bool(msgs) and not since_override and not any(m.get("is_backfill") for m in msgs) and _is_only_bare_checkin(msgs)
-        if not msgs or bare_only:
+        if bare_only:
+            msgs = []
+        if classify_msgs:
+            msgs.extend(classify_msgs)
+        if not msgs:
             with state_lock(state_path):
                 latest = load_store(state_path)
                 if not bare_only:
