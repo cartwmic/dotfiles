@@ -36,7 +36,9 @@ class Claude(Reader):
                 if NOTICE.match(x):
                     yield make(n, when, "injected")
                 else:
-                    yield make(n, when, "user", x, marked=bool(d.get("origin")))
+                    origin = d.get("origin")
+                    non_owner = bool(origin) and not (isinstance(origin, dict) and origin.get("kind") == "human")
+                    yield make(n, when, "user", x, marked=non_owner)
             for b in blocks(content):
                 if b.get("type") != "text":
                     yield other(n, f"claude:{b.get('type')}")
