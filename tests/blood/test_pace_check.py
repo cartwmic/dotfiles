@@ -342,7 +342,12 @@ class PaceCheckCli(unittest.TestCase):
         self.run_cli("mark", "one", "--rank", "1", "--top")
         self.run_cli("unmark", "one")
         self.run_cli("tick", "--json")
-        self.run_cli("release-next", "codex")
+        queue = self.state_dir / "queue.json"
+        state = json.loads(queue.read_text())
+        state["stopped_plans"] = [{"plan": "codex", "stopped_at": "2026-12-28T06:00:00Z", "threads": ["one"]}]
+        queue.write_text(json.dumps(state))
+        self.assertEqual(self.run_cli("release", "one").returncode, 1)
+        self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
         self.assertFalse(self.sends_log.exists())
         release = self.run_cli("release", "one", "--message", "final instruction")
         self.assertEqual(release.returncode, 0, release.stderr)
