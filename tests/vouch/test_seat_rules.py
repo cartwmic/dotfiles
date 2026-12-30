@@ -289,6 +289,17 @@ class SeatRules(unittest.TestCase):
             "- When a wake brings nothing Michael needs to know or decide, end the turn without a message to him.",
         ))
 
+    def test_a_lead_interviews_before_designing_and_keeps_separate_questions_for_risks_and_cuts(self):
+        self.need("lead", (
+            "interview them about their goal before designing any mechanism",
+            "First play back in two sentences what they want in their own words",
+            "usually 2 to 4 plain questions (never more than four; fewer, even zero, when clear)",
+            "build straight from their answers with no second design-approval question to them",
+            "Still open a separate question for the owner whenever you cut or change what they asked for, or for any one-way step, deleting data, security or privacy, money, or anything new or changed on the work computer.",
+            "A gap in approved work is repaired under the original request, without a new card",
+        ))
+        self.assertNotIn("without a cap", rules("lead"))
+
     def test_decision_open_explains_what_the_coordinator_brief_leaves_to_it(self):
         help_text = subprocess.run([sys.executable, "-B", str(REPO / "dot_local/bin/executable_decision-open"), "--help"], capture_output=True, text=True, check=True, timeout=30).stdout
         for words in ('copy its Item: line into "item"', '"urgent":false', "fail closed; stop and tell Main", "--send-with-missing", "inbox off"):
