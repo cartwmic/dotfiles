@@ -189,7 +189,7 @@ def is_relay(thread_id):
     return len(lines) == 2 and all(lines) and lines[0] == thread_id
 
 
-def caller(thread_id):
+def caller(thread_id, conversation=None):
     if is_relay(thread_id):
         return NORMAL
     saved, current = saved_answer(thread_id)
@@ -204,7 +204,7 @@ def caller(thread_id):
             save_answer(thread_id, kind)
         except Exception as err:
             kind = saved or without_record(thread_id)
-            log("saved-answer-kept" if saved else "record-unreadable", thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
+            log("saved-answer-kept" if saved else "record-unreadable", conversation, thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
     return kind
 
 
@@ -402,13 +402,13 @@ def main(argv):
     if harness == "antigravity":
         conversation = adopt_antigravity_thread(raw)
         thread_id = os.environ.get("T3CODE_THREAD_ID", "")
-    unknown = in_t3_antigravity(harness) and not thread_id
+    unknown = conversation if in_t3_antigravity(harness) and not thread_id else None
     kind = NORMAL
     if thread_id or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
-        kind = caller(thread_id)
+        kind = caller(thread_id, unknown)
+    elif unknown is not None:
+        log("record-unreadable", unknown, caller=kind, reason="T3's record does not name this Google chat")
     why = judge(kind, harness, raw) if kind != NORMAL or (thread_id and harness == "antigravity") else None
-    if unknown and kind == NORMAL:  # on the homelab chat's machine caller() has told it, and no tool runs
-        log("record-unreadable", conversation, caller=kind, reason="T3's record does not name this Google chat")
     signal.setitimer(signal.ITIMER_REAL, 0)
     out = answer(harness, kind, why, raw)
     if out:

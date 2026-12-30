@@ -243,7 +243,7 @@ The refusal was hit 868 times in 397 sessions in the week of 2026-11-09 (retro, 
 
 `caller_limits.py` runs before every tool call of Claude Code and Antigravity. It looks up the T3 thread that makes the call and refuses what that kind of thread may not use. Which threads are which, and what happens when T3's record cannot be read, is written at the top of the script.
 
-In Antigravity `antigravity_payload.py` translates tool calls for this check and `vouch_adapter.py`. A crashed or missing check does not look at saved answers: it refuses every thread a workflow started, and on the homelab chat's machine every T3 thread but the notice relay. Every other thread goes on.
+In Antigravity `antigravity_payload.py` translates tool calls for this check and `vouch_adapter.py`. A crashed or missing check does not look at saved answers: it refuses every thread a workflow started, and on the homelab chat's machine every T3 thread but the notice relay. Every other thread goes on, and so does every Google chat, a workflow's too, because T3 gives no thread there ("Hooks and their chat").
 
 | Thread | May use |
 |---|---|

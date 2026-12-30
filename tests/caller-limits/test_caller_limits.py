@@ -499,7 +499,15 @@ class AntigravityCallerLimits(Home):
         self.write(self.homelab, {"projectIds": ["chat"]})
         self.assertEqual(self.run_command(self.in_scratch(command("antigravity")), "", json.dumps({"toolCall": {"name": WRITES[0][2], "args": WRITES[0][3]}, "cwd": "/", "rootConversationId": "nobody"}),
                                           GEMINI_HOME=self.PROFILE, T3CODE_HOME=str(self.home / ".t3")).stdout.count("deny"), 1, "the homelab chat's machine refuses a chat nobody knows")
-        self.assertEqual([r.get("conversation") for r in self.lines("agent-ops/workflows.jsonl")][2:], [None], "and says so once")
+        self.assertEqual([r["conversation"] for r in self.lines("agent-ops/workflows.jsonl")][2:], ["nobody"])
+        homelab = self.lines("agent-ops/workflows.jsonl")[2:]
+        for name, rows in (("pace-first", [google_alerts.UNKNOWN, *homelab]), ("tool-first", [*homelab, google_alerts.UNKNOWN])):
+            watchdog.scenario("the-homelab-chats-machine-" + name, "writeJsonl(wfLog, %s.map((row, i) => ({...row, utc: iso(20000 - i * 1000)})));" % json.dumps(rows) + """
+const seen = await scan();
+oneMessage('one message for both hooks', seen, 'which chat a Google conversation is', "only the homelab chat's machine refuses them every tool");
+if (JSON.stringify(seen).includes('new T3 threads are refused')) fail('a second alert says the opposite');
+await quiet('the same break', 2);
+""")
         self.homelab.unlink()
         (self.home / ".local/state/agent-ops/workflows.jsonl").write_text("")
         self.shared("nobody", *READS[1][2:])
@@ -555,7 +563,7 @@ await quiet('the same crash', 2);
         self.assertEqual(self.ask("t", *READS[0][2:], app="antigravity"), ("", ""))
 
     def test_the_caller_check_out_of_time_is_a_refusal(self):
-        source = (self.home / CHECK).read_text().replace("DEADLINE_S = 15", "DEADLINE_S = 1").replace("def caller(thread_id):\n", "def caller(thread_id):\n    signal.pause()\n")
+        source = (self.home / CHECK).read_text().replace("DEADLINE_S = 15", "DEADLINE_S = 1").replace("def caller(thread_id, conversation=None):\n", "def caller(thread_id, conversation=None):\n    signal.pause()\n")
         self.hook("caller_limits.py", source)
         self.assertEqual(self.ask("t", *READS[0][2:], app="antigravity")[0], "deny")
         self.assertEqual([line["check"] for line in self.lines("agent-harness/guard.jsonl")], ["caller check"])

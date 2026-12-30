@@ -513,16 +513,26 @@ class Starts(Gate):
             self.assertEqual(bool(re.search(r'thought_level\W+medium', run.stdout)), root == "root", "the level of the chat that starts it, at our own setting")
 
     def test_a_google_post_and_message_are_checked_without_the_file_that_finds_the_chat(self):
-        env = dict(os.environ, HOME=str(self.home), T3CODE_HOME=str(self.home / "t3"), GEMINI_HOME="/x/userdata/providers/antigravity/a")
-        env.pop("T3CODE_THREAD_ID", None)
-        calls = [("create_issue", {"title": "A title", "body": "Plain text."}), ("t3_thread_send", {"threadId": "mcp:x", "message": "Plain text."})]
-        def answers():
-            return [self._run_hook_real("antigravity", json.dumps({**payload_of("antigravity", *shell_names("antigravity", tool, args)[0], str(self.work)), "rootConversationId": "root"}), env).stdout for tool, args in calls]
-        whole = answers()
-        self.assertNotIn("did not run", whole[0])
-        for break_it in ((self.hooks / "caller_limits.py").unlink, lambda: (self.hooks / "caller_limits.py").write_text("raise ValueError")):
+        clients = self.hooks.parent / "workflow_clients"
+        clients.mkdir(exist_ok=True)
+        shutil.copy(ROOT / "dot_local/share/agent-harness/workflow_clients/notice_delivery.py", clients)
+        state = self.home / ".local/state/agent-ops"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "notice-minutes").write_text("20")
+        (state / "coordinator-thread-id").write_text("mcp:coord\n")
+        env = {**os.environ, "HOME": str(self.home), "T3CODE_HOME": str(self.home / "t3"), "XDG_STATE_HOME": str(self.home / ".local/state"), "GEMINI_HOME": "/x/userdata/providers/antigravity/a"}
+        for name in ("T3CODE_THREAD_ID", "AGENT_COORDINATOR_THREAD_ID"):
+            env.pop(name, None)
+        def answer(tool, args):
+            return json.loads(self._run_hook_real("antigravity", json.dumps({**payload_of("antigravity", *shell_names("antigravity", tool, args)[0], str(self.work)), "rootConversationId": "root"}), env).stdout)
+        lookup = self.hooks / "caller_limits.py"
+        for number, break_it in enumerate((lambda: None, lookup.unlink, lambda: lookup.write_text("raise ValueError")), 1):
             break_it()
-            self.assertEqual(answers(), whole)
+            self.assertEqual(answer("create_issue", {"title": "A title", "body": "Plain text."}), {})
+            self.assertIn("Saved and delivered together every 20 minutes", answer("t3_thread_send", {"threadId": "mcp:coord", "message": "Routine %d" % number})["reason"])
+            self.assertEqual([row["text"] for row in json.loads((state / "waiting-coordinator.json").read_text())], ["Routine %d" % n for n in range(1, number + 1)])
+            self.assertEqual(answer("t3_thread_send", {"threadId": "mcp:coord", "message": "URGENT: help"}), {})
+            self.assertEqual(answer("t3_thread_send", {"threadId": "mcp:peer", "message": "Hello"}), {})
 
     def test_batch_and_remote_choices(self):
         t3 = self.home / "bin/t3"
