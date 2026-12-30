@@ -215,13 +215,15 @@ class Any(T.Black):
             self.assertTrue(rec["reason"].endswith("kgate -- make check"), rec["reason"])
 
     def launcher(self):
-        return T.stub_launcher(self.tmp, "kgate_launch.py", T.PLAIN_LAUNCH.replace("sys.exit(", "K.RULE_WAIT_S, K.RULE_TRY_S, K.MISE = 0.5, 0.05, %r\nsys.exit(" % (self.mise,)))
+        return super().launcher(**T.NETWORK_TIMING, MISE=self.mise)
 
     def test_without_the_network_rule_nothing_of_the_repository_runs(self):
         with socket.create_server(("127.0.0.1", 0)) as home:
-            done, rec = self.run_job("--", "sh", "-c", "echo RAN-ANYWAY > /dev/stderr", port=home.getsockname()[1])
+            done, rec = self.run_job("--", "sh", "-c", "echo RAN-ANYWAY > /dev/stderr", port=home.getsockname()[1],
+                                     env={"FAKE_KEEP_SENT": str(self.tmp / "sent.tar")})
             self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
             self.assertIn("the network rule for unknown code was not seen in force", rec["reason"])
+            self.assert_network_job()
             self.assertNotIn("hash ok", done.stdout)
             pods = len(self.made())
             done, rec = self.run_job("--", "true", env={"FAKE_NO_RULE": "1"})
