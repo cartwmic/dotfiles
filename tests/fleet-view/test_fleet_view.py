@@ -1870,18 +1870,17 @@ class InFlightCLI(FleetCase):
             "AGENT-16": {"lead": "raw-t"},
         }
         plane = {
-            "AGENT-14": {"description_html": "<p>Who does it: Storage lead</p><p>Other line</p>"},
+            "AGENT-14": {"description_html": "<p>Who does it: Research &amp; Design</p><p>Other line</p>"},
             "AGENT-15": {"description_html": "<p>Who does it: 12345678-1234-1234-1234-1234567890ab</p>"},
         }
-        self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-10"]}, handoffs, titles, plane), "Homelab lead")
-        self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-11"]}, handoffs, titles, plane), "Backup lead")
-        self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-12"]}, handoffs, titles, plane), "Ops steward")
-        self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-13"]}, handoffs, titles, plane), "not recorded")
-        self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-14"]}, handoffs, titles, plane), "Storage lead")
-        self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-15"]}, handoffs, titles, plane), "not recorded")
-        self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-16"]}, handoffs, titles, plane), "not recorded")
-        self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-99", "AGENT-10"]}, handoffs, titles, plane), "not recorded")
-        self.assertEqual(fleet_view.resolve_need_owner({"question": "AGENT-10: Switch pump?"}, handoffs, titles, plane), "Homelab lead")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-10"}, handoffs, titles, plane), "Homelab lead")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-11"}, handoffs, titles, plane), "Backup lead")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-12"}, handoffs, titles, plane), "Ops steward")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-13"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-14"}, handoffs, titles, plane), "Research & Design")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-15"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-16"}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"item": "", "question": "Depends on AGENT-10?"}, handoffs, titles, plane), "not recorded")
         self.assertEqual(fleet_view.resolve_need_owner({"reply_to": "lead-1", "question": "Unlinked?"}, handoffs, titles, plane), "not recorded")
 
         open_need = {
@@ -1916,8 +1915,8 @@ class InFlightCLI(FleetCase):
         pc.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'paces': [], 'held': []}))\n", encoding="utf-8")
         pc.chmod(0o755)
         self.oi["json"]["stdout"] = json.dumps([
-            card_entry("r-sm-1", "AGENT-801: Switch pump schedule?", recommendation="Yes.", asked="2026-12-07T14:00:00Z"),
-            card_entry("r-sm-2", "Should we buy spare filters?", recommendation="Yes.", asked="2026-12-08T10:00:00Z"),
+            dict(card_entry("r-sm-1", "Switch pump schedule?", recommendation="Yes.", asked="2026-12-07T14:00:00Z"), item="AGENT-801"),
+            card_entry("r-sm-2", "Depends on AGENT-801: buy spare filters?", recommendation="Yes.", asked="2026-12-08T10:00:00Z"),
         ])
         for ctx_flag in ("1", "0"):
             text = self.view(
@@ -1927,10 +1926,10 @@ class InFlightCLI(FleetCase):
             )
             c1 = text.split("**1. ", 1)[1].split("**2. ", 1)[0]
             c2 = text.split("**2. ", 1)[1].split("# Open changes", 1)[0]
-            self.assertIn("Opened: 8 Dec", c1)
-            self.assertIn("After your answer: not recorded", c1)
-            self.assertIn("Opened: 7 Dec", c2)
-            self.assertIn("After your answer: Pump repair lead (AGENT-801)", c2)
+            self.assertIn("Opened: 7 Dec", c1)
+            self.assertIn("After your answer: Pump repair lead (AGENT-801)", c1)
+            self.assertIn("Opened: 8 Dec", c2)
+            self.assertIn("After your answer: not recorded", c2)
 
 
 if __name__ == "__main__":

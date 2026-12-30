@@ -326,9 +326,16 @@ def need_of(row, paragraphs=None):
         [str(fid) for fid in (row.get("folds") or []) if str(fid).strip()]
         + [str(c.get("runId") or "") for c in (row.get("folded_cards") or []) if isinstance(c, dict) and str(c.get("runId") or "").strip()]
     ))
+    item_key = flat(row.get("item") or "")
+    if not item_key:
+        for card in (row.get("folded_cards") or []):
+            if isinstance(card, dict) and flat(card.get("item") or ""):
+                item_key = flat(card.get("item") or "")
+                break
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
+        "item": item_key,
         "background": list(dict.fromkeys(
             note for card in [row, *(row.get("folded_cards") or [])] if isinstance(card, dict)
             if isinstance(note := card.get("background") or (paragraphs or {}).get(card.get("runId")), str) and note.strip()
@@ -347,7 +354,7 @@ def undelivered_row(decision):
     asked = decision["asked"]
     return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
             "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
-            "background": asked.get("background"),
+            "background": asked.get("background"), "item": flat(asked.get("item") or ""),
             "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or "",
             **({"card_key": decision["key"]} if decision.get("key") else {}),
             **({"intent": asked["intent"]} if isinstance(asked.get("intent"), dict) else {})}
@@ -484,39 +491,33 @@ def gather_view(data, now, compact=False, results_since=None):
 
 
 _RAW_ID_RE = re.compile(r"^(?:mcp:|thread[:\-]|t3:|[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{16,})", re.I)
-_BOARD_KEY_RE = re.compile(r"\b([A-Z]{2,12}-\d+)\b")
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
-def _plain_plane_description(pe):
+def _plane_description_lines(pe):
     raw_html = str(pe.get("description_html") or "")
     if raw_html:
+        if ic is not None and hasattr(ic, "strip_html_lines"):
+            return ic.strip_html_lines(raw_html)
+        import html as _html
         text = re.sub(r"</?(?:p|br|div|li|tr)[^>]*>", "\n", raw_html, flags=re.I)
-        return _HTML_TAG_RE.sub("", text)
-    return str(pe.get("description") or "")
+        return [flat(ln) for ln in _html.unescape(re.sub(r"<[^>]+>", "", text)).splitlines() if flat(ln)]
+    return [flat(ln) for ln in str(pe.get("description") or "").splitlines() if flat(ln)]
 
 
 def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
-    """Return a plain human-readable follow-up owner for the card's primary board item, or 'not recorded'."""
+    """Return a plain human-readable follow-up owner for the card's own explicit item key, or 'not recorded'."""
     handoffs_map = handoffs_map if isinstance(handoffs_map, dict) else {}
     thread_titles = thread_titles if isinstance(thread_titles, dict) else {}
     plane_items_map = plane_items_map if isinstance(plane_items_map, dict) else {}
-    bks = [str(k).upper() for k in (need.get("board_keys") or []) if str(k).strip()]
-    if not bks:
-        text_parts = [str(need.get("question") or ""), str(need.get("title") or "")]
-        req = need.get("request")
-        if isinstance(req, dict):
-            text_parts.extend(str(x) for x in (req.get("lines") or []))
-        joined = " ".join(text_parts)
-        if ic is not None and hasattr(ic, "extract_plane_keys"):
-            bks = list(ic.extract_plane_keys(joined))
-        else:
-            for k in _BOARD_KEY_RE.findall(joined):
-                if k not in bks:
-                    bks.append(k)
-    if not bks:
+    raw_item = flat(need.get("item") or "")
+    if ic is not None and hasattr(ic, "extract_plane_keys"):
+        keys = ic.extract_plane_keys(raw_item)
+        bk = keys[0] if keys else ""
+    else:
+        m_k = re.search(r"\b([A-Z]{2,12}-\d+)\b", raw_item)
+        bk = m_k.group(1).upper() if m_k else ""
+    if not bk:
         return "not recorded"
-    bk = bks[0]
     h = handoffs_map.get(bk) if isinstance(handoffs_map.get(bk), dict) else {}
     tid = str(h.get("lead") or "").strip()
     if tid and tid in thread_titles and not _RAW_ID_RE.match(thread_titles[tid]):
@@ -529,14 +530,14 @@ def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
         if who and not _RAW_ID_RE.match(who):
             return who
     pe = plane_items_map.get(bk) if isinstance(plane_items_map.get(bk), dict) else {}
-    desc = _plain_plane_description(pe)
-    m_who = re.search(r"(?im)^Who does it:\s*(.+)$", desc)
-    if m_who:
-        who = flat(m_who.group(1))
-        if who in thread_titles and not _RAW_ID_RE.match(thread_titles[who]):
-            return thread_titles[who]
-        if who and not _RAW_ID_RE.match(who):
-            return who
+    for ln in _plane_description_lines(pe):
+        m_who = re.match(r"(?i)^Who does it:\s*(.+)$", ln)
+        if m_who:
+            who = flat(m_who.group(1))
+            if who in thread_titles and not _RAW_ID_RE.match(thread_titles[who]):
+                return thread_titles[who]
+            if who and not _RAW_ID_RE.match(who):
+                return who
     return "not recorded"
 
 
