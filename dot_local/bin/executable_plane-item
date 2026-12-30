@@ -575,6 +575,7 @@ def report_rows(request, file):
         for field, label in (("asked", "words"), ("lines", "line"), ("examples", "example")):
             for row in report.get(field) or []:
                 found = [seen[name] for name in row.get("evidence") or [] if name in seen]
+                found += [{"result": row["proof"]}] if row.get("proof") else []      # a report in the earlier form keeps its result here
                 ends = ["NOT DONE: " + row["not_done"]] if row.get("not_done") else ["SEEN: " + one["result"] if one["result"] else "STILL TO BE SEEN: " + one["action"] for one in found]
                 rows.append("%s -> %s" % (("The owner: " if field == "asked" else "") + str(row.get(label)), " ".join(ends) or "the report names no result"))
         return rows

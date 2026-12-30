@@ -177,6 +177,18 @@ class ClosingTests(unittest.TestCase):
         self.assertEqual(self.close().returncode, 0)
         self.assertIn("not on this computer", self.reviewers.asked()["final_reports"][0])
 
+    def test_a_result_that_only_a_report_in_the_earlier_form_holds_reaches_the_reader_and_the_comment(self):
+        self.request("r1", ["1. Every task is read."])
+        report = Path(self.tmp.name) / ".local/state/coordinator/closeouts/r1.json"
+        report.write_text(json.dumps({"asked": [{"words": "what does it cost?", "proof": "It costs 3 dollars", "not_done": ""}],
+                                      "lines": [{"line": "1. Every task is read.", "proof": "220 were read, the drafts go on in WORK-2", "not_done": ""}], "examples": [{"example": "an example", "test": "t", "proof": "", "not_done": "later"}]}))
+        self.reviewers.answer({**NOTHING, "noted": [{"part": "the price", "result": "3 dollars"}]})
+        self.assertEqual(self.close().returncode, 0)
+        asked = self.reviewers.asked()
+        self.assertEqual(asked["final_reports"], ["The owner: what does it cost? -> SEEN: It costs 3 dollars", "1. Every task is read. -> SEEN: 220 were read, the drafts go on in WORK-2", "an example -> NOT DONE: later"])
+        self.assertEqual(list(asked["other_tasks"]), ["WORK-2"], "a task that only the result names is followed")
+        self.assertTrue(self.closing().endswith("\nAlso delivered: the price: 3 dollars"), self.closing())
+
     def test_the_reader_gets_the_approved_lines_and_what_the_reports_call_not_done(self):
         self.request("r1", ["1. Every task is read."], not_done="55 are kept for WORK-2")
         self.request("r2", ["1. Never approved."], choice="stop")
