@@ -799,6 +799,29 @@ for line in {lines!r}:
         self.assertEqual(th_cl2.returncode, 0, th_cl2.stderr)
         self.assertEqual(json.loads(th_cl2.stdout)["turnsWithoutTokens"], 1)
 
+        # Real Dec 28 pattern: running chat after midnight where only a priced helper has called (00:00:13) before any parent call must report turns == 1 alongside helper dollars (never >$0 beside 0 turns).
+        with sqlite3.connect(self.store) as db:
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("pt-midh", "claudeAgent", "seat-lead", d2 + "T00:05:00Z", "th-midh",
+                        json.dumps({"nativeThreadRef": {"nativeId": "sess-midh"}})))
+            db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
+                       ("turn-midh-1", "th-midh", "pt-midh", d2 + "T00:00:00Z", None,
+                        json.dumps({"turnTokenUsage": {"usageStatus": "unavailable"}})))
+            db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
+                       ("m-midh", "th-midh", "user", d1 + "T23:59:55Z", json.dumps({"text": "Seat: Lead\nmidnight helper"})))
+        scan_cache["sessions"].append("sess-midh")
+        scan_cache["files"]["/tmp/claude/sess-midh/subagents/agent-mid.jsonl"] = {
+            "p": "claude",
+            "r": [[ms(d2 + "T00:00:13Z"), 1, len(scan_cache["sessions"]) - 1, 0, 100, 0, 0, 0, "midh-1", None, 0, None]],
+        }
+        (self.userdata / "usage-scan-cache-v23.json.changes").write_text(json.dumps(scan_cache))
+        self.cost(dict(bucket("claude", "claude-haiku-5-5", 0, 2, 0, 0, day=d2), totals={"uncachedInputTokens": 0, "cachedInputTokens": 100, "cacheCreationTokens": 0, "outputTokens": 0}, t3CostUsd=2))
+        self.tasks(("turn-midh-1", "AGENT-5"), since=d2, until=d2)
+        bd_midh = self.run_it("--since", d2, "--until", d2, "--breakdown", "--thread", "th-midh")
+        self.assertEqual(bd_midh.returncode, 0, bd_midh.stderr)
+        rep_midh = json.loads(bd_midh.stdout)
+        self.assertEqual((rep_midh["totalCents"], rep_midh["turns"]), (200, 1))
+
         # Codex-only scan cache must NOT suppress the missing-models refusal for a Claude SQLite turn!
         (self.userdata / "usage-scan-cache-v23.json.changes").write_text(json.dumps({
             "models": ["gpt-6.3-astra"], "sessions": ["sess-cx"],

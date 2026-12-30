@@ -361,7 +361,7 @@ def load_scan_cache(userdata, t0_ms, t1_ms):
 
 
 def read_turns(since, until, one=None, detail=None, through=None):
-    """{(day, provider): {model or None: {(role, is_nearest): {kind: tokens}}}}, the number of finished turns, and how many of them have no token count.
+    """{(day, provider): {model or None: {(role, is_nearest): {kind: tokens}}}}, the number of counted turns, and how many of them have no token count.
     With `one` (a Counter with a thread and a time) that thread's turns since then have the role "this", every other turn "others", and it counts them and the tokens of their helpers."""
     userdata = os.path.join(os.environ.get("T3CODE_HOME") or os.path.expanduser("~/.t3"), "userdata")
     path = os.path.join(userdata, "statev2.sqlite")
@@ -484,8 +484,7 @@ def read_turns(since, until, one=None, detail=None, through=None):
                 if excluded:
                     role = None
                 else:
-                    if not is_subagent:
-                        included_turns.add(pturn)
+                    included_turns.add(pturn)
                     group = (call_day, detail["jobs"].get(pturn, "unassigned"), roles[th])
                     for kind, amount in counts.items():
                         if amount:
@@ -495,6 +494,7 @@ def read_turns(since, until, one=None, detail=None, through=None):
                 this = (not is_subagent) and (end_ms is not None) and t0_ms <= end_ms < t1_ms and th == one["thread"] and (after_ms is None or end_ms >= after_ms)
                 role = "this" if this else "others"
             else:
+                included_turns.add(pturn)
                 if th not in roles:
                     roles[th], has_message = role_of(db, th, drv, inst)
                     found = found or has_message
