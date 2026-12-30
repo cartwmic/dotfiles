@@ -212,6 +212,16 @@ class ClosingTests(unittest.TestCase):
                 self.assertIn(part, argv)
 
 
+    def test_the_order_of_the_models_follows_the_plans(self):
+        at = lambda hours: (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=hours)).isoformat()  # noqa: E731
+        plan = lambda app, left: {"driver": app, "limits": {"checkedAt": at(0), "windows": [{"kind": "weekly", "label": "Weekly", "remainingPercent": left, "resetsAt": at(50)}]}}  # noqa: E731
+        self.reviewers.answer(None)
+        for plans, order in (([], ["claude", "codex", "agy"]), ([plan("claudeAgent", 0), plan("antigravity", 60)], ["agy", "codex", "claude"])):
+            self.reviewers.limits(plans)
+            self.stays_open(self.close())
+            self.assertEqual([call["app"] for call in self.reviewers.calls()[-3:]], order)
+
+
 class RoomTests(unittest.TestCase):
     NOW = 1_800_000_000.0
 
@@ -234,17 +244,6 @@ class RoomTests(unittest.TestCase):
         for text, account in (("an old reading", self.account("codex", 90, 50, read=-3)), ("another app", self.account("agy", 90, 50)), ("one model only", self.account("codex", 90, 50, label="Large")), ("the week is over", self.account("codex", 90, -1))):
             self.assertEqual(room(account), (1, 0), text)
         self.assertEqual(room({"driver": "codex"}, self.account("codex", 0, 50)), (0, 0), "a damaged reading is passed over")
-
-    def test_the_order_of_the_models_follows_the_plans(self):
-        import tempfile
-        from unittest import mock
-        import reviewer_stub
-        with tempfile.TemporaryDirectory() as home:
-            reviewers = reviewer_stub.Reviewers(home)
-            with mock.patch.dict("os.environ", {**reviewers.env, "HOME": home}):
-                self.assertEqual([s["name"] for s in reviewer_read.by_room(reviewer_read.seats())], ["one", "two", "three"], "without a reading: the order of the seat file")
-                reviewers.limits([self.account("claudeAgent", 0, 50), self.account("antigravity", 60, 100)])
-                self.assertEqual([s["name"] for s in reviewer_read.by_room(reviewer_read.seats(), self.NOW)], ["three", "two", "one"])
 
 
 if __name__ == "__main__":
