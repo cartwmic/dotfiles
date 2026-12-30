@@ -1,0 +1,84 @@
+namespace passages
+
+test "scoped plan and classify tags only target message while linking earlier choice" {
+    let m1 = Message {
+        message_id: "a1",
+        run_id: "r1",
+        role: "assistant",
+        created_at: "2026-12-30T01:00:00Z",
+        text: "1. Run the backup tonight?",
+    }
+    let m2 = Message {
+        message_id: "u1",
+        run_id: "r2",
+        role: "user",
+        created_at: "2026-12-30T01:01:00Z",
+        text: "1 yes",
+    }
+    let r = Reading { thread_id: "t1", messages: [m1, m2], marks: [] }
+    let p = plan_for_message(r, "u1")?
+    assert p.tasks.len() == 9u64
+    let decs: Vec<Decision> = []
+    for t in p.tasks {
+        assert t.id.starts_with("1-")
+        let yes = t.id == "1-decision" || t.id == "1-link-0"
+        decs.push(Decision { id: t.id.clone(), yes: yes })
+    }
+    let rec = classify_for_message(Answers { reading: r, revision: p.revision, decisions: decs }, "u1")?
+    assert rec.tags.len() == 1u64
+    assert rec.tags[0].kind == "decision"
+    assert rec.tags[0].passage.message_id == "u1"
+    assert rec.tags[0].target is .Some(t) && t.message_id == "a1"
+}
+
+test "prompts cover all steps and reject unknown" {
+    for s in ["ask", "state", "number", "cause", "question", "decision", "rule", "correction", "idea", "seen", "immaterial", "advice", "delegation", "promise", "answer", "schedule", "standing", "link"] {
+        let q = question_for(s)?
+        assert !q.is_empty()
+    }
+    let bad = try { let _ = question_for("bogus")?; false } catch { CaptureErr { .. } => true }
+    assert bad
+}
+
+test "endpoint and key validation pins production and guards loopback" {
+    let prod = validate_endpoint("https://openrouter.ai/api/v1/systemone/", false)?
+    assert prod == DEFAULT_ENDPOINT
+    let bad_host = try { let _ = validate_endpoint("https://evil.example/api/v1/systemone", true)?; false } catch { CaptureErr { .. } => true }
+    assert bad_host
+    let no_loop = try { let _ = validate_endpoint("http://127.0.0.1:9999/api/v1/systemone", false)?; false } catch { CaptureErr { .. } => true }
+    assert no_loop
+    let ok_loop = validate_endpoint("http://127.0.0.1:9999/api/v1/systemone", true)?
+    assert ok_loop == "http://127.0.0.1:9999/api/v1/systemone"
+
+    let bad_real_on_loop = try { let _ = validate_api_key("sk-or-v1-real-secret", true)?; false } catch { CaptureErr { .. } => true }
+    assert bad_real_on_loop
+    let ok_test_on_loop = validate_api_key("sk-or-v1-test-abc", true)?
+    assert ok_test_on_loop == "sk-or-v1-test-abc"
+    let bad_nl = try { let _ = validate_api_key("sk-or-v1-test-a\nb", true)?; false } catch { CaptureErr { .. } => true }
+    assert bad_nl
+}
+
+test "systemone request and response parser validate model and bounds" {
+    let task = Task { id: "0-ask", step: "ask", text: "Speaker: user\nTarget passage: check logs" }
+    let req = build_systemone_request(DEFAULT_MODEL, task)?
+    assert req.contains("\"model\":\"liquid/d1.3-ultra-20261130\"")
+    assert req.contains("\"type\":\"noul\"")
+
+    let y = parse_systemone_yes("{\"model\":\"liquid/d1.3-ultra-20261130\",\"answers\":{\"q1\":{\"noul\":0.81}}}", DEFAULT_MODEL)?
+    assert y
+    let n = parse_systemone_yes("{\"model\":\"liquid/d1.3-ultra-20261130\",\"answers\":{\"q1\":{\"noul\":0.12}}}", DEFAULT_MODEL)?
+    assert !n
+    let mismatch = try { let _ = parse_systemone_yes("{\"model\":\"other\",\"answers\":{\"q1\":{\"noul\":0.9}}}", DEFAULT_MODEL)?; false } catch { CaptureErr { .. } => true }
+    assert mismatch
+    let oob = try { let _ = parse_systemone_yes("{\"model\":\"liquid/d1.3-ultra-20261130\",\"answers\":{\"q1\":{\"noul\":1.5}}}", DEFAULT_MODEL)?; false } catch { CaptureErr { .. } => true }
+    assert oob
+}
+
+test "hook payload parses stop and user safely" {
+    let stop = hook_payload_message("stop", "{\"session_id\":\"s1\",\"last_assistant_message\":\"Done.\"}", "2026-12-30T06:00:00Z")
+    assert stop is .Some(m) && m.role == "assistant" && m.text == "Done." && m.message_id.starts_with("hook:stop:")
+    let user = hook_payload_message("user", "{\"session_id\":\"s1\",\"prompt\":\"Check the build\"}", "2026-12-30T06:00:00Z")
+    assert user is .Some(m) && m.role == "user" && m.text == "Check the build" && m.message_id.starts_with("hook:user:")
+    let empty = hook_payload_message("stop", "{\"session_id\":\"s1\",\"last_assistant_message\":\"   \"}", "2026-12-30T06:00:00Z")
+    assert empty.is_none()
+}

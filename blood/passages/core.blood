@@ -1,0 +1,219 @@
+namespace passages
+
+@derive(std.Json)
+pub struct Message {
+    pub message_id: str
+    pub run_id: str
+    pub role: str
+    pub created_at: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct Quote {
+    pub message_id: str
+    pub words: str
+    pub start_byte: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct Mark {
+    pub quote: Quote
+    pub kind: str
+    pub actor: str = ""
+    pub scope: str = ""
+    pub condition: str = ""
+    pub uncertain: bool = false
+    pub target: Option<Quote> = .None
+    pub subject: str = ""
+    pub board_items: Vec<str> = []
+    pub links: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Reading {
+    pub thread_id: str
+    pub messages: Vec<Message>
+    pub marks: Vec<Mark>
+    pub corrections: Vec<Correction> = []
+}
+
+@derive(std.Json)
+pub struct Span {
+    pub message_id: str
+    pub run_id: str
+    pub role: str
+    pub created_at: str
+    pub start_byte: u64
+    pub end_byte: u64
+    pub words: str
+}
+
+@derive(std.Json)
+pub struct Tag {
+    pub tag_id: str
+    pub kind: str
+    pub actor: str
+    pub scope: str
+    pub condition: str
+    pub check_practice: bool
+    pub check_work: bool
+    pub check_proof: bool
+    pub uncertain: bool
+    pub passage: Span
+    pub target: Option<Span>
+    pub target_context: str
+    pub subject: str
+    pub board_items: Vec<str>
+    pub links: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Candidate {
+    pub id: str
+    pub passage: Span
+    pub question: str
+    pub corrections: Vec<Span>
+}
+
+@derive(std.Json)
+pub struct Record {
+    pub replies: Vec<ReplyChecks> = []
+    pub thread_id: str
+    pub tags: Vec<Tag> = []
+    pub candidates: Vec<Candidate> = []
+    pub corrections: Vec<Correction> = []
+}
+
+pub struct Invalid { pub detail: str }
+
+priv fn locate(messages: Map<str,Message>, q: Quote) -> Span fails { Invalid } {
+    let .Some(m) = messages.get_view(q.message_id) else { fail Invalid { detail: "unknown message" } }
+    if q.words.trim().is_empty() { fail Invalid { detail: "empty quote" } }
+    let pos = match q.start_byte {
+        .Some(n) => n
+        .None => {
+            let n = m.text.find(q.words) ?? fail Invalid { detail: "quote missing" }
+            let next = n + 1
+            while next < m.text.len() && !m.text.is_char_boundary(next) { next += 1 }
+            if (m.text.find_from(q.words,next) ?? m.text.len()) < m.text.len() {
+                fail Invalid { detail: "repeated quote needs start_byte" }
+            }
+            n
+        }
+    }
+    if pos > m.text.len() || q.words.len() > m.text.len()-pos || !m.text.is_char_boundary(pos) || !m.text.is_char_boundary(pos+q.words.len()) || m.text[pos..pos+q.words.len()] != q.words {
+        fail Invalid { detail: "quote changed" }
+    }
+    Span { message_id: m.message_id.clone(), run_id: m.run_id.clone(), role: m.role.clone(), created_at: m.created_at.clone(), start_byte: pos, end_byte: pos+q.words.len(), words: q.words.clone() }
+}
+
+priv fn key(thread: str, p: Span, kind: str) -> str {
+    let parts: Vec<str> = [thread.clone(),p.message_id.clone(),"${p.start_byte}",p.words.clone(),kind.clone()]
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(std.json.encode(parts)).view_of()))
+}
+
+// Keep conditions on the same line as a choice, even when a reader quoted
+// just the heading. The precise target still points to the reader's words.
+priv fn surrounding_lines(messages: Map<str,Message>, t: Span) -> str fails { Invalid } {
+    let .Some(m) = messages.get_view(t.message_id) else { fail Invalid { detail: "unknown target" } }
+    let start = t.start_byte
+    while start > 0 && m.text.byte(start - 1) != 10 { start -= 1 }
+    let end = t.end_byte
+    while end < m.text.len() && m.text.byte(end) != 10 { end += 1 }
+    m.text[start..end].trim()
+}
+
+priv fn assertion(kind: str) -> bool {
+    match kind {
+        "state" | "number" | "cause" | "capability" | "attribution" => true
+        _ => false
+    }
+}
+
+priv fn follow_up(role: str, kind: str) -> bool {
+    if role == "assistant" { return kind == "promise" || kind == "delegation" }
+    match kind {
+        "ask" | "decision" | "question" | "correction" | "rule" | "idea" => true
+        _ => false
+    }
+}
+
+priv fn allowed(role: str, kind: str) -> bool {
+    if assertion(kind) { return role == "assistant" }
+    match kind {
+        "answer" | "question" | "correction" | "chatter" => true
+        "ask" | "decision" | "rule" | "idea" | "seen" | "immaterial" | "dismissal" => role == "user"
+        "promise" | "delegation" | "advice" | "doc" | "possibility" | "schedule" => role == "assistant"
+        _ => false
+    }
+}
+
+priv fn time(at: str) -> i64 fails { Invalid } {
+    let t = std.time.parse_rfc3339(at) ?? fail Invalid { detail: "invalid timestamp" }
+    t.ns
+}
+
+pub fn resolve(r: Reading) -> Record fails { Invalid } {
+    if r.thread_id.is_empty() { fail Invalid { detail: "missing thread" } }
+    let messages = Map.new<str,Message>()
+    for m in r.messages {
+        if m.message_id.is_empty() || messages.contains(m.message_id) || (m.role != "user" && m.role != "assistant") {
+            fail Invalid { detail: "invalid source" }
+        }
+        let _ = time(m.created_at)?
+        messages.insert(m.message_id.clone(),m.clone())
+    }
+    let result = Record { thread_id: r.thread_id.clone() }
+    let seen = Set.new<str>()
+    let candidates = Map.new<str,u64>()
+    for m in r.marks {
+        let p = locate(messages,m.quote)?
+        if !allowed(p.role,m.kind) { fail Invalid { detail: "invalid tag for speaker" } }
+        if m.kind == "promise" {
+            if m.scope != "standing" && m.scope != "next" && !(m.uncertain && m.scope.is_empty()) {
+                fail Invalid { detail: "promise needs a scope" }
+            }
+            if !m.condition.is_empty() && (m.condition.trim().is_empty() || !p.words.contains(m.condition)) {
+                fail Invalid { detail: "quote must include the promise condition" }
+            }
+        } else if !m.scope.is_empty() || !m.condition.is_empty() {
+            fail Invalid { detail: "scope and condition require a promise" }
+        }
+        let target: Option<Span> = match m.target {
+            .Some(q) => {
+                let t = locate(messages,q)?
+                if time(t.created_at)? >= time(p.created_at)? { fail Invalid { detail: "target must precede passage" } }
+                if !m.uncertain && p.role == "user" && t.role == "assistant" && (m.kind == "correction" || m.kind == "immaterial") {
+                    for question in ["claim","faithful"] {
+                        let k = key(r.thread_id,t,question)
+                        let i = candidates.lookup(k) ?? result.candidates.len()
+                        if i == result.candidates.len() {
+                            candidates.insert(k.clone(),i)
+                            result.candidates.push(Candidate { id:k,passage: t.clone(),question: question.clone(),corrections: [] })
+                        }
+                        result.candidates[i].corrections.push(p.clone())
+                    }
+                }
+                .Some(t)
+            }
+            .None => .None
+        }
+        let id = key(r.thread_id,p,m.kind)
+        let context = ""
+        if target is .Some(t) {
+            context = surrounding_lines(messages,t)?
+            id.push(key(r.thread_id,t,context))
+        }
+        if !seen.insert(id.clone()) { fail Invalid { detail: "duplicate tag" } }
+        result.tags.push(Tag {
+            tag_id:id,kind:m.kind.clone(),scope:m.scope.clone(),condition:m.condition.clone(),
+            actor:m.actor.clone(),check_work:follow_up(p.role,m.kind),check_proof:assertion(m.kind),
+            check_practice:m.kind == "promise" && m.scope == "standing" && !m.uncertain,
+            uncertain:m.uncertain,passage:p,target,target_context:context,subject:m.subject.clone(),
+            board_items:m.board_items.clone(),links:m.links.clone()
+        })
+    }
+    result.corrections = feedback(r,messages,result.tags)?
+    result
+}

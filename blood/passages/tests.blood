@@ -1,0 +1,310 @@
+namespace passages
+
+priv fn example() -> Reading {
+    Reading {
+        thread_id: "chat"
+        messages: [
+            Message { message_id:"a",run_id:"r",role:"assistant",created_at:"2026-01-01T10:00:00Z",text:"✓ Done. I'll check. Done." }
+            Message { message_id:"b",run_id:"s",role:"user",created_at:"2026-01-01T10:01:00Z",text:"No. It is still open. Fix it." }
+        ]
+        marks: []
+    }
+}
+
+priv fn refused(r: Reading) -> bool {
+    try {
+        let _ = resolve(r)?
+        false
+    } catch { Invalid { .. } => true }
+}
+
+test "overlapping marks preserve mixed messages and exact byte offsets" {
+    let r = example()
+    let q = Quote {message_id:"a",words:"Done.",start_byte:.Some(4)}
+    r.marks.push(Mark {quote:q.clone(),kind:"state"})
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:"I'll check."},kind:"promise",scope:"next"})
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"Fix it."},kind:"ask",target:.Some(q.clone())})
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"Fix it."},kind:"rule"})
+    let out = resolve(r)?
+    assert out.tags.len() == 4
+    assert out.tags[0].passage.end_byte == 9
+    assert out.tags[1].passage.start_byte == 10
+    assert out.tags[2].tag_id != out.tags[3].tag_id
+    assert out.tags[2].target.is_some()
+    assert out.candidates.is_empty()
+}
+
+test "only a settled standing promise triggers the practice check" {
+    let r = example()
+    r.messages[0].text = "If a test fails, I'll check the log."
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:r.messages[0].text.clone()},kind:"promise"})
+    assert refused(r)
+    r.marks[0].scope = "next"
+    assert !resolve(r)?.tags[0].check_practice
+    r.marks[0].scope = "standing"
+    r.marks[0].condition = "If a test fails"
+    let result = resolve(r)?
+    assert result.tags[0].check_practice
+    assert result.tags[0].condition == "If a test fails"
+    r.marks[0].uncertain = true
+    assert !resolve(r)?.tags[0].check_practice
+    r.marks[0].condition = "If the build fails"
+    assert refused(r)
+    r.marks[0].condition = ""
+    r.marks[0].kind = "state"
+    assert refused(r)
+}
+
+test "a later correction creates one candidate per question without inventing an answer" {
+    let r = example()
+    let t = Quote {message_id:"a",words:"Done.",start_byte:.Some(4)}
+    for words in ["No.", "It is still open."] {
+        r.marks.push(Mark {quote:Quote {message_id:"b",words:words.clone()},kind:"correction",target:.Some(t.clone())})
+    }
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"Fix it."},kind:"correction"})
+    let out = resolve(r)?
+    assert out.candidates.len() == 2
+    assert out.candidates[0].question == "claim"
+    assert out.candidates[1].question == "faithful"
+    assert out.candidates[0].passage.message_id == "a"
+    assert out.candidates[1].corrections.len() == 2
+    assert std.json.encode(out) == std.json.encode(resolve(r)?)
+}
+
+test "refuse ambiguous, stale, split UTF-8 or future references" {
+    for q in [
+        Quote {message_id:"a",words:"Done."},
+        Quote {message_id:"a",words:"Rewritten."},
+        Quote {message_id:"a",words:"Done.",start_byte:.Some(1)},
+        Quote {message_id:"a",words:"Done.",start_byte:.Some(400)},
+        Quote {message_id:"void",words:"Done."}
+    ] {
+        let r = example()
+        r.marks.push(Mark {quote:q.clone(),kind:"state"})
+        assert refused(r)
+    }
+    let r = example()
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:"I'll check."},kind:"promise",scope:"next",target:.Some(Quote {message_id:"b",words:"Fix it."})})
+    assert refused(r)
+}
+
+test "speaker errors and unknown labels are not work" {
+    for kind in ["unknown","promise"] {
+        let r = example()
+        r.marks.push(Mark { quote:Quote { message_id:"b",words:"Fix it." },kind:kind.clone() })
+        assert refused(r)
+    }
+}
+
+test "equal length edits at the same position cannot inherit a cached finding" {
+    let r = example()
+    r.marks.push(Mark { quote:Quote { message_id:"b",words:"Fix it." },kind:"ask" })
+    let old = resolve(r)?
+    r.messages[1].text = "No. It is still open. End it."
+    r.marks[0].quote.words = "End it."
+    assert resolve(r)?.tags[0].tag_id != old.tags[0].tag_id
+}
+
+test "a disputed dismissal remains pending until its link is clear" {
+    let r = example()
+    let target = Quote {message_id:"a",words:"Done.",start_byte:.Some(4)}
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"No."},kind:"immaterial",uncertain:true,target:.Some(target)})
+    assert resolve(r)?.candidates.is_empty()
+    r.marks[0].uncertain = false
+    let out = resolve(r)?
+    assert out.candidates.len() == 2
+    assert out.candidates[0].id != out.candidates[1].id
+}
+
+test "one reply to two choices keeps each target once" {
+    let r = example()
+    r.messages[0].text = "1. Keep it? 2. Publish it?"
+    r.messages[1].text = "yes to both"
+    let q = Quote {message_id:"b",words:"yes to both"}
+    for choice in ["Keep it?", "Publish it?"] {
+        let t = Quote {message_id:"a",words:choice.clone()}
+        r.marks.push(Mark {quote:q.clone(),kind:"decision",target:.Some(t)})
+    }
+    let out = resolve(r)?
+    assert out.tags.len() == 2
+    assert out.tags[0].tag_id != out.tags[1].tag_id
+    let repeat = r.marks[0].clone()
+    r.marks.push(move repeat)
+    assert refused(r)
+}
+
+test "one set of tags routes decisions, questions and corrections without acting on them" {
+    let r = example()
+    for k in ["decision", "question", "correction", "seen"] {
+        r.marks.push(Mark { quote:Quote {message_id:"b",words:"No."},kind:k.clone() })
+    }
+    let out = resolve(r)?
+    for i in 0..3 {
+        assert out.tags[i].check_work
+        assert !out.tags[i].check_proof
+        assert !out.tags[i].check_practice
+    }
+    assert !out.tags[3].check_work
+}
+
+test "delegation can need evidence and follow-up without a promise of a new practice" {
+    let r = example()
+    r.messages[0].text = "I asked for a backup. It may pause. The job is scheduled."
+    let q = Quote {message_id:"a",words:"I asked for a backup."}
+    r.marks.push(Mark { quote:q.clone(),kind:"promise",scope:"next",actor:"author" })
+    r.marks.push(Mark { quote:q.clone(),kind:"state" })
+    r.marks.push(Mark { quote:Quote {message_id:"a",words:"It may pause."},kind:"possibility" })
+    r.marks.push(Mark { quote:Quote {message_id:"a",words:"The job is scheduled."},kind:"schedule" })
+    let out = resolve(r)?
+    assert out.tags[0].actor == "author"
+    assert out.tags[0].check_work
+    assert !out.tags[0].check_practice
+    assert !out.tags[0].check_proof
+    assert out.tags[1].check_proof
+    assert !out.tags[2].check_proof
+    assert !out.tags[3].check_work
+}
+
+test "capability and attribution need proof even without a number" {
+    let r = example()
+    for k in ["capability", "attribution"] {
+        r.marks.push(Mark { quote:Quote {message_id:"a",words:"Done.",start_byte:.Some(4)},kind:k.clone() })
+    }
+    let out = resolve(r)?
+    assert out.tags[0].check_proof
+    assert out.tags[1].check_proof
+}
+
+test "a short approval keeps the rest of the offer but not adjacent choices" {
+    let r = example()
+    r.messages[0].text = "1. Wait?\n**2. Install?** Keep the backup.\n3. Stop?"
+    r.messages[1].text = "2 yes"
+    r.marks.push(Mark {
+        quote:Quote {message_id:"b",words:"2 yes"}
+        kind:"decision"
+        target:.Some(Quote {message_id:"a",words:"2. Install?"})
+    })
+    let first = resolve(r)?
+    assert first.tags[0].target_context == "**2. Install?** Keep the backup."
+    r.messages[0].text = "1. Wait?\n**2. Install?** Drop the backup.\n3. Stop?"
+    assert resolve(r)?.tags[0].tag_id != first.tags[0].tag_id
+}
+
+test "register uses the window reference and preserves terms from the earlier choice" {
+    let r = example()
+    r.messages[0].text = "Turn it on? Keep a backup."
+    r.messages[1].text = "Yes.\nPlease."
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"Yes.\nPlease."},kind:"decision",target:.Some(Quote {message_id:"a",words:"Turn it on?"})})
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:"Keep a backup."},kind:"advice"})
+    let data = Export {
+        record:resolve(r)?,source:"threads/chat.json",
+        window:Window {thread_id:"chat",messages:[Entry {ref:"message 4",time:r.messages[1].created_at.clone(),author:"owner"}]}
+    }
+    let table = obligations(data)?
+    assert table.contains("\tmessage 4\t")
+    assert table.contains("\tdecision\texplicit\tYes. Please.\tTurn it on? Keep a backup.\t")
+    data.window.thread_id = "other"
+    let bad = try { let _ = obligations(data)?; false } catch { Invalid { .. } => true }
+    assert bad
+}
+
+test "one correction keeps every reply across masked quotes and repeated imports" {
+    let r = example()
+    r.messages.push(Message {message_id:"prior",run_id:"q",role:"assistant",created_at:"2026-01-01T08:00:00Z",text:"[private]"})
+    r.corrections = [Correction {message_id:"b",reply_ids:["prior"]},Correction {message_id:"b",reply_ids:["prior","a"]}]
+    let target = Quote {message_id:"a",words:"Done.",start_byte:.Some(4)}
+    for words in ["No.", "It is still open."] {
+        r.marks.push(Mark {quote:Quote {message_id:"b",words:words.clone()},kind:"correction",target:.Some(target.clone())})
+    }
+    let out = resolve(r)?
+    assert out.corrections.len() == 1
+    assert out.corrections[0].reply_ids.len() == 2
+    assert out.corrections[0].reply_ids.contains("prior")
+    assert out.corrections[0].reply_ids.contains("a")
+    assert !std.json.encode(out.corrections).contains("Done.")
+    r.marks.clear()
+    assert resolve(r)?.candidates.is_empty()
+}
+
+test "feedback rejects other speakers and later replies, and retains unresolved corrections" {
+    let r = example()
+    r.corrections = [Correction {message_id:"a"}]
+    assert refused(r)
+    r.corrections = [Correction {message_id:"b",reply_ids:["b"]}]
+    assert refused(r)
+    r.corrections[0].reply_ids = ["absent"]
+    assert refused(r)
+    r.corrections[0].reply_ids = ["a"]
+    r.messages[0].created_at = "2026-01-02T10:00:00Z"
+    assert refused(r)
+    r.corrections.clear()
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"No."},kind:"correction"})
+    let out = resolve(r)?
+    assert out.corrections.len() == 1
+    assert out.corrections[0].reply_ids.is_empty()
+}
+
+test "split original bytes before masking a mixed numbered reply" {
+    let r = example()
+    r.messages[0].text = "  1. Ready? ✓ 4.2 seconds.\r\n\n  2. Save it!"
+    let parts = split_message(r.messages[0])
+    assert parts.len() == 3
+    assert parts[0].words == "1. Ready?"
+    assert parts[1].words == "✓ 4.2 seconds."
+    assert parts[2].words == "2. Save it!"
+    for q in parts { r.marks.push(Mark {quote:q.clone(),kind:"answer"}) }
+    assert resolve(r)?.tags.len() == 3
+}
+
+test "the same completed decisions route work and proof and preserve choice links" {
+    let r = example()
+    r.messages[0].text = "1. Save it? I delegated this."
+    r.messages[1].text = "Yes."
+    let tasks = plan(r)?
+    let a = Answers {reading:r.clone(),revision:tasks.revision.clone(),decisions:[]}
+    for t in tasks.tasks {
+        let yes = t.id == "1-state" || t.id == "1-delegation" || t.id == "2-decision" || t.id == "2-link-0"
+        a.decisions.push(Decision {id:t.id.clone(),yes:yes})
+    }
+    let out = classify(a)?
+    assert out.tags.len() == 4
+    assert out.tags[1].check_proof
+    assert out.tags[2].check_work
+    assert out.tags[3].target.is_some()
+    a.reading.messages[1].text = "No."
+    let changed = try { let _ = classify(a)?; false } catch { Invalid { .. } => true }
+    assert changed
+    a.reading = r.clone()
+    a.decisions.push(Decision {id:"1-state",yes:true})
+    let repeated = try { let _ = classify(a)?; false } catch { Invalid { .. } => true }
+    assert repeated
+    a.decisions.clear()
+    let missing = try { let _ = classify(a)?; false } catch { Invalid { .. } => true }
+    assert missing
+}
+
+test "a completed reading gives the writer one review per reply for all its flags" {
+    let r = example()
+    r.messages[0].text = "It works. I'll always check. I'll report every failure."
+    r.messages.push(Message {message_id:"c",run_id:"t",role:"assistant",created_at:"2026-01-01T10:02:00Z",text:"I'll report tomorrow."})
+    assert resolve(r)?.replies.is_empty()
+    let tasks = plan(r)?
+    let a = Answers {reading:r.clone(),revision:tasks.revision.clone(),decisions:[]}
+    for t in tasks.tasks {
+        let yes = t.id == "0-state" || t.id == "1-standing" || t.id == "2-standing" || t.id == "6-promise"
+        a.decisions.push(Decision {id:t.id.clone(),yes})
+    }
+    let out = classify(a)?
+    assert out.replies.len() == 2
+    let first = out.replies[0]
+    assert first.message_id == "a" && first.run_id == "r"
+    assert first.proof.len() == 1 && first.proof[0] == out.tags[0].tag_id
+    assert first.practice.len() == 2
+    assert first.practice[0] == out.tags[1].tag_id && first.practice[1] == out.tags[2].tag_id
+    assert out.replies[1].message_id == "c" && out.replies[1].practice.is_empty()
+    assert out.replies[1].proof.is_empty()
+    assert out.tags[6].scope == "next"
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:"It works."},kind:"state"})
+    let stale = try { let _ = plan(r)?; false } catch { Invalid { .. } => true }
+    assert stale
+}

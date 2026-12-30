@@ -1,0 +1,152 @@
+namespace passages
+
+priv fn arg_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return .Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
+    buf.to_str()?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let args = std.os.args()
+    if args.contains("--help") || args.contains("-h") {
+        try {
+            std.sys.Stdio.write_out("passages: record-only passage tagging for personal Main.\nUsage:\n  passages [--split | --plan | --classify | --obligations]  (JSON on stdin)\n  passages capture [--thread ID] [--db PATH] [--limit N] [--rebuild]\n  passages hook --event user|stop  (personal Main only, record-only, always exits 0)\n  passages read [--thread ID] [--message ID]\n")?
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("passages: help output failed"); return 2 }
+        }
+        return 0
+    }
+
+    let first = if !args.is_empty() { args[0].clone() } else { "" }
+    if first == "hook" {
+        let target_thread = default_thread_id()
+        let active_thread = std.sys.Env.var("T3CODE_THREAD_ID") ?? ""
+        if active_thread != target_thread { return 0 }
+
+        let event = arg_value(args, "--event") ?? "stop"
+        let run = common.start_run("passages")
+        let utc = std.time.format_rfc3339(std.sys.Clock.wall())
+        let count = 0u64
+        let feedback = 0u64
+        let error = try {
+            let stdin_txt = try { read_stdin_text()? } catch {
+                std.sys.IoError { .. } => fail CaptureErr { detail: "cannot read hook stdin" }
+                std.Malformed { .. } => fail CaptureErr { detail: "invalid UTF-8 on hook stdin" }
+            }
+            let extra = hook_payload_message(event, stdin_txt, utc)
+            let db = arg_value(args, "--db") ?? default_db_path()
+            let limit = match arg_value(args, "--limit") {
+                .Some(s) => std.num.parse_u64(s) ?? 20u64
+                .None => 20u64
+            }
+            let summary = provide { sqlite.SqlShim } { capture_thread(db, target_thread, limit, false, extra, run.action_id)? }
+            count = summary.total_tags
+            feedback = summary.total_candidates
+            ""
+        } catch {
+            CaptureErr { detail } => detail
+        }
+        let outcome = if error.is_empty() { "ok" } else { "failed" }
+        let line = "{\"action\":\"hook-${event}\",\"action_id\":${std.json.encode(run.action_id)},\"utc\":${std.json.encode(utc)},\"outcome\":${std.json.encode(outcome)},\"duration_ms\":${run.timer.elapsed_ms()},\"tags\":${count},\"candidates\":${feedback},\"error\":${std.json.encode(error)}}\n"
+        let _ = common.append_state_jsonl("passages", "runs.jsonl", line)
+        // Record-only hook: never blocks, never refuses, never emits authority.
+        return 0
+    }
+
+    if first == "capture" {
+        let run = common.start_run("passages")
+        let utc = std.time.format_rfc3339(std.sys.Clock.wall())
+        let count = 0u64
+        let feedback = 0u64
+        let error = try {
+            let thread_id = arg_value(args, "--thread") ?? default_thread_id()
+            let db = arg_value(args, "--db") ?? default_db_path()
+            let limit = match arg_value(args, "--limit") {
+                .Some(s) => std.num.parse_u64(s) ?? fail CaptureErr { detail: "invalid --limit" }
+                .None => 20u64
+            }
+            let rebuild = args.contains("--rebuild")
+            let summary = provide { sqlite.SqlShim } { capture_thread(db, thread_id, limit, rebuild, .None, run.action_id)? }
+            count = summary.total_tags
+            feedback = summary.total_candidates
+            try { std.sys.Stdio.write_out("${std.json.encode(summary)}\n")? } catch {
+                std.sys.IoError { kind, .. } => fail CaptureErr { detail: kind.message().clone() }
+            }
+            ""
+        } catch {
+            CaptureErr { detail } => detail
+        }
+        let outcome = if error.is_empty() { "ok" } else { "failed" }
+        let line = "{\"action\":\"capture\",\"action_id\":${std.json.encode(run.action_id)},\"utc\":${std.json.encode(utc)},\"outcome\":${std.json.encode(outcome)},\"duration_ms\":${run.timer.elapsed_ms()},\"tags\":${count},\"candidates\":${feedback},\"error\":${std.json.encode(error)}}\n"
+        if !common.append_state_jsonl("passages", "runs.jsonl", line) { std.sys.Stdio.eprintln("passages: log unavailable") }
+        if !error.is_empty() { std.sys.Stdio.eprintln("passages: ${error}"); return 2 }
+        return 0
+    }
+
+    if first == "read" {
+        let thread_id = arg_value(args, "--thread") ?? default_thread_id()
+        let msg_id = arg_value(args, "--message")
+        let err = try {
+            let recs = read_saved_records(thread_id, msg_id)?
+            try { std.sys.Stdio.write_out("${std.json.encode(recs)}\n")? } catch {
+                std.sys.IoError { kind, .. } => fail CaptureErr { detail: kind.message().clone() }
+            }
+            ""
+        } catch {
+            CaptureErr { detail } => detail
+        }
+        if !err.is_empty() { std.sys.Stdio.eprintln("passages: ${err}"); return 2 }
+        return 0
+    }
+
+    let export_rows = args.contains("--obligations")
+    let split = args.contains("--split")
+    let make_plan = args.contains("--plan")
+    let apply = args.contains("--classify")
+    let action = if make_plan { "plan" } else if apply { "classify" } else if split { "split" } else if export_rows { "obligations" } else { "resolve" }
+    let run = common.start_run("passages")
+    let utc = std.time.format_rfc3339(std.sys.Clock.wall())
+    let count = 0u64
+    let feedback = 0u64
+    let error = try {
+        let text = read_stdin_text()?
+        if make_plan {
+            let tasks = plan(std.json.decode<Reading>(text)?)?
+            count = tasks.tasks.len()
+            std.sys.Stdio.write_out("${std.json.encode(tasks)}\n")?
+        } else if split {
+            let parts = split_message(std.json.decode<Message>(text)?)
+            count = parts.len()
+            std.sys.Stdio.write_out("${std.json.encode(parts)}\n")?
+        } else if export_rows {
+            let input = std.json.decode<Export>(text)?
+            count = input.record.tags.len()
+            std.sys.Stdio.write_out(obligations(input)?)?
+        } else {
+            let record = if apply { classify(std.json.decode<Answers>(text)?)? } else { resolve(std.json.decode<Reading>(text)?)? }
+            count = record.tags.len()
+            feedback = record.candidates.len()
+            std.sys.Stdio.write_out("${std.json.encode(record)}\n")?
+        }
+        ""
+    } catch {
+        Invalid { detail } => detail
+        std.json.Bad { .. } => "invalid reading"
+        std.Malformed { .. } => "invalid UTF-8"
+        std.sys.IoError { kind, .. } => kind.message().clone()
+    }
+    let outcome = if error.is_empty() { "ok" } else { "failed" }
+    let line = "{\"action\":\"${action}\",\"action_id\":${std.json.encode(run.action_id)},\"utc\":${std.json.encode(utc)},\"outcome\":${std.json.encode(outcome)},\"duration_ms\":${run.timer.elapsed_ms()},\"tags\":${count},\"candidates\":${feedback},\"error\":${std.json.encode(error)}}\n"
+    if !common.append_state_jsonl("passages", "runs.jsonl", line) { std.sys.Stdio.eprintln("passages: log unavailable") }
+    if !error.is_empty() { std.sys.Stdio.eprintln("passages: ${error}"); return 2 }
+    0
+}

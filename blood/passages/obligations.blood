@@ -1,0 +1,102 @@
+namespace passages
+
+// Only the hourly register's index is needed. Never classify the chat again.
+@derive(std.Json)
+pub struct Entry {
+    pub ref: str
+    pub time: str
+    pub author: str
+}
+
+@derive(std.Json)
+pub struct Window {
+    pub thread_id: str
+    pub messages: Vec<Entry>
+}
+
+@derive(std.Json)
+pub struct Export {
+    pub source: str
+    pub window: Window
+    pub record: Record
+}
+
+priv fn cell(value: str) -> str {
+    value.replace("\t"," ").replace("\r"," ").replace("\n"," ")
+}
+
+priv fn work_type(kind: str) -> str {
+    match kind {
+        "rule" => "expectation"
+        "delegation" => "promise"
+        "decision" | "promise" | "idea" => kind.clone()
+        _ => "ask"
+    }
+}
+
+priv fn subject(t: Tag) -> str {
+    let focus = t.subject.trim()
+    if !t.target_context.is_empty() {
+        if !focus.is_empty() { focus.push(" — ") }
+        focus.push(t.target_context)
+    }
+    if focus.is_empty() { return t.passage.words.clone() }
+    focus
+}
+
+priv fn probe(t: Tag) -> str {
+    let check = if t.uncertain { "Resolve the uncertain reading first. " } else { "" }
+    if t.kind == "question" {
+        check.push("Find the later answer to this question.")
+    } else {
+        check.push("Check the task requirements and later results against the quoted words.")
+    }
+    if !t.condition.is_empty() { check.push(" Condition: ${t.condition}") }
+    if !t.actor.is_empty() { check.push(" Actor: ${t.actor}") }
+    for item in t.board_items { check.push(" $item") }
+    for link in t.links { check.push(" $link") }
+    check
+}
+
+pub fn obligations(x: Export) -> str fails { Invalid } {
+    if x.record.thread_id.is_empty() || x.record.thread_id != x.window.thread_id {
+        fail Invalid { detail:"window belongs to another thread" }
+    }
+    if x.source.trim().is_empty() || cell(x.source) != x.source {
+        fail Invalid { detail:"invalid register source" }
+    }
+    let refs = Map.new<str,str>()
+    for entry in x.window.messages {
+        let role = match entry.author {
+            "owner" => "user"
+            "answer to the owner" => "assistant"
+            _ => fail Invalid { detail:"unknown register author" }
+        }
+        let key = "$role ${time(entry.time)?}"
+        if entry.ref.trim().is_empty() || cell(entry.ref) != entry.ref || refs.contains(key) {
+            fail Invalid { detail:"ambiguous register reference" }
+        }
+        refs.insert(key,entry.ref.clone())
+    }
+    let out = "id\tsource\tref\ttime\ttype\tkind\twords\ttarget\tcheck\n"
+    let used = Set.new<str>()
+    let owners = Map.new<str,str>()
+    for t in x.record.tags {
+        if !t.check_work { continue }
+        let p = t.passage
+        let key = "${p.role} ${time(p.created_at)?}"
+        let .Some(reference) = refs.lookup(key) else { continue }
+        if owners.lookup(key) is .Some(previous) {
+            if previous != p.message_id {
+                fail Invalid { detail:"two messages match one register reference" }
+            }
+        } else { owners.insert(key,p.message_id.clone()) }
+        if !used.insert(t.tag_id.clone()) { fail Invalid { detail:"duplicate register tag" } }
+        let kind = if t.uncertain { "implicit" } else { "explicit" }
+        let columns: Vec<str> = ["T${t.tag_id}",x.source.clone(),reference,p.created_at.clone(),
+            work_type(t.kind),kind,cell(p.words),cell(subject(t)),cell(probe(t))]
+        out.push(std.text.join(columns,"\t"))
+        out.push("\n")
+    }
+    out
+}

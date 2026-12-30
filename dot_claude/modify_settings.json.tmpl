@@ -117,6 +117,12 @@ AGENT_CHECK_STOP_WANT=false
 AGENT_CHECK_STOP_COMMAND='c="$HOME/.local/bin/agent-check"; [ -x "$c" ] || exit 0; "$c" stop; [ $? -eq 2 ] && exit 2; exit 0'
 AGENT_CHECK_STOP_MARKER='bin/agent-check'
 
+# Personal-only record-only passage tagging (AGENT-741 lines 1-2): never blocks, never refuses, no authority.
+{{- if eq .profile "personal" }}
+PASSAGES_USER_COMMAND='c="$HOME/.local/bin/passages"; [ -x "$c" ] || exit 0; "$c" hook --event user >/dev/null 2>&1 || true; exit 0'
+PASSAGES_STOP_COMMAND='c="$HOME/.local/bin/passages"; [ -x "$c" ] || exit 0; "$c" hook --event stop >/dev/null 2>&1 || true; exit 0'
+{{- end }}
+
 {{- if eq .profile "personal" }}
 VOUCH_WANT=true
 {{- else }}
@@ -216,7 +222,7 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   --argjson acwant "$AGENT_CHECK_STOP_WANT" --arg accmd "$AGENT_CHECK_STOP_COMMAND" --arg acmarker "$AGENT_CHECK_STOP_MARKER" \
   --argjson svwant "$VOUCH_WANT" --argjson personal {{ eq .profile "personal" }} --argjson limits "$CALLER_LIMITS" --arg denytools "$DENY_TOOLS" \
   --arg callercmd "$CALLER_COMMAND" --arg callermarker "$CALLER_MARKER" --arg remindcmd "$REMIND_COMMAND" \
-  --arg svmcpcmd "$SHARTIFACT_VOUCH_MCP_COMMAND" --arg svbashcmd "$SHARTIFACT_VOUCH_BASH_COMMAND" --arg svmarker "$SHARTIFACT_VOUCH_MARKER" {{ if eq .profile "personal" }}--arg t3textcmd "$T3_TEXT_COMMAND" --arg pacecmd "$PACE_CHECK_COMMAND" {{ end }}'
+  --arg svmcpcmd "$SHARTIFACT_VOUCH_MCP_COMMAND" --arg svbashcmd "$SHARTIFACT_VOUCH_BASH_COMMAND" --arg svmarker "$SHARTIFACT_VOUCH_MARKER" {{ if eq .profile "personal" }}--arg t3textcmd "$T3_TEXT_COMMAND" --arg pacecmd "$PACE_CHECK_COMMAND" --arg passagesusercmd "$PASSAGES_USER_COMMAND" --arg passagesstopcmd "$PASSAGES_STOP_COMMAND" {{ end }}'
   def ours: (.command? // "") | contains($marker);
   def count_ours: [.hooks.SessionStart[]?.hooks[]? | select(ours)] | length;
   def strip_ours:
@@ -289,12 +295,12 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   def ensure_guard:
     strip("PreToolUse"; (.command? // "") | startswith($guardmarker)) | check("Bash|Monitor|Glob|Grep"; $guardcmd; 30);
   def ensure_lead_stop:
-    strip("Stop"; holds($leadmarker) or holds($acmarker) or holds("hooks/stop_running_jobs.py"))  # the last one is retired
+    strip("Stop"; holds($leadmarker) or holds($acmarker) or holds("bin/passages") or holds("hooks/stop_running_jobs.py"))  # the last one is retired
     | (if $leadwant then on_stop($leadcmd) else . end)
     | (if $acwant then on_stop($accmd) else . end);
   # First in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it.
   def strip_first:
-    def ours: holds($svmarker) or holds($callermarker) or holds("blood/bin/pace-check"){{ if eq .profile "personal" }} or holds("hooks/t3_text_gate.py"){{ end }} or holds("hooks/browse_only_hook.py") or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
+    def ours: holds($svmarker) or holds($callermarker) or holds("blood/bin/pace-check") or holds("bin/passages"){{ if eq .profile "personal" }} or holds("hooks/t3_text_gate.py"){{ end }} or holds("hooks/browse_only_hook.py") or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
     strip("PreToolUse"; ours) | strip("UserPromptSubmit"; ours) | strip("SessionStart"; ours);
   def ensure_vouch:
     if $svwant then
@@ -305,6 +311,9 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
     check("^(Agent|mcp__t3[-_]code__({{ includeTemplate "t3_text_tools" . }}))$"; $t3textcmd; 60);
   def ensure_pace:
     add("UserPromptSubmit"; {hooks: [{type: "command", command: $pacecmd, timeout: 15}]});
+  def ensure_passages:
+    add("UserPromptSubmit"; {hooks: [{type: "command", command: $passagesusercmd, timeout: 25}]})
+    | add("Stop"; {hooks: [{type: "command", command: $passagesstopcmd, timeout: 25}]});
 {{- end }}
   def ensure_caller:
     ($denytools | split("\n") | map(select(. != ""))) as $tools
@@ -360,6 +369,7 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
 {{- if eq .profile "personal" }}
   | ensure_t3_text
   | ensure_pace
+  | ensure_passages
 {{- end }}
   | ensure_caller
 '

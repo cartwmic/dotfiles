@@ -1,0 +1,47 @@
+namespace passages
+
+// The durable record holds references only. A later reading of either
+// message can supply several passages without changing this identity.
+@derive(std.Json)
+pub struct Correction {
+    pub message_id: str
+    pub reply_ids: Vec<str> = []
+}
+
+priv fn remember(mut rows: Vec<Correction>, mut index: Map<str,u64>, source: str, target: str) {
+    let i = index.lookup(source) ?? rows.len()
+    if i == rows.len() {
+        index.insert(source.clone(),i)
+        rows.push(Correction {message_id:source.clone()})
+    }
+    if !target.is_empty() && !rows[i].reply_ids.contains(target) {
+        rows[i].reply_ids.push(target.clone())
+    }
+}
+
+// An empty reply list keeps a correction available for later linking.
+priv fn feedback(r: Reading, messages: Map<str,Message>, tags: Vec<Tag>) -> Vec<Correction> fails { Invalid } {
+    let rows: Vec<Correction> = []
+    let index = Map.new<str,u64>()
+    for c in r.corrections {
+        let .Some(m) = messages.get_view(c.message_id) else { fail Invalid {detail:"unknown correction"} }
+        if m.role != "user" { fail Invalid {detail:"correction requires owner"} }
+        remember(mut rows,mut index,c.message_id,"")
+        for id in c.reply_ids {
+            let .Some(t) = messages.get_view(id) else { fail Invalid {detail:"unknown corrected reply"} }
+            if t.role != "assistant" || time(t.created_at)? >= time(m.created_at)? {
+                fail Invalid {detail:"correction requires an earlier reply"}
+            }
+            remember(mut rows,mut index,c.message_id,id)
+        }
+    }
+    for tag in tags {
+        if tag.passage.role != "user" || (tag.kind != "correction" && tag.kind != "immaterial") { continue }
+        let id = tag.passage.message_id
+        remember(mut rows,mut index,id,"")
+        if tag.target is .Some(t) {
+            if t.role == "assistant" && !tag.uncertain { remember(mut rows,mut index,id,t.message_id) }
+        }
+    }
+    rows
+}

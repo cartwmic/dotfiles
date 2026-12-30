@@ -1,0 +1,287 @@
+namespace passages
+
+@derive(std.Json)
+pub struct CaptureSummary {
+    pub thread_id: str
+    pub tagged_messages: u64
+    pub skipped_messages: u64
+    pub total_tags: u64
+    pub total_candidates: u64
+}
+
+priv fn default_db_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("PASSAGES_T3_DB") is .Some(v) && !v.is_empty() { return v }
+    "${std.sys.Env.var("HOME") ?? ""}/.t3/userdata/statev2.sqlite"
+}
+
+priv fn default_thread_id() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("PASSAGES_THREAD_ID") is .Some(v) && !v.is_empty() { return v }
+    PERSONAL_MAIN_THREAD_ID
+}
+
+priv fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { CaptureErr } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists { return }
+    try {
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+    } catch {
+        std.sys.IoError { .. } => {
+            try { std.sys.Fs.make_dir_all(path)? } catch {
+                std.sys.IoError { .. } => fail CaptureErr { detail: "cannot create private passages directory" }
+            }
+        }
+    }
+}
+
+priv fn thread_messages_dir(thread_id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { CaptureErr } {
+    let root = "${common.state_dir()}/passages"
+    ensure_private_dir(root)?
+    let threads = "${root}/threads"
+    ensure_private_dir(threads)?
+    let tdir = "${threads}/${thread_dir_name(thread_id)}"
+    ensure_private_dir(tdir)?
+    let mdir = "${tdir}/messages"
+    ensure_private_dir(mdir)?
+    mdir
+}
+
+/// Load recent completed authenticated messages from T3's SQLite DB (read-only, WAL-safe).
+pub fn load_thread_messages(db_path: str, thread_id: str, limit: u64) -> Vec<Message> needs { sqlite.SqlShim } fails { CaptureErr } {
+    let sql = "SELECT message_id, COALESCE(run_id, ''), role, created_at, json_extract(payload_json, '$.text') FROM (SELECT message_id, run_id, role, created_at, payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND streaming = 0 AND json_valid(payload_json) AND length(trim(COALESCE(json_extract(payload_json, '$.text'), ''))) > 0 AND (role = 'assistant' OR (role = 'user' AND COALESCE(json_extract(payload_json, '$.createdBy'), 'user') = 'user' AND json_extract(payload_json, '$.scheduledTaskId') IS NULL)) ORDER BY created_at DESC, message_id DESC LIMIT CAST(?2 AS INTEGER)) ORDER BY created_at ASC, message_id ASC"
+    let fields = try {
+        sqlite.query(db_path, sql, thread_id, "${limit}", 2, 5)?
+    } catch {
+        sqlite.DbErr { detail, .. } => fail CaptureErr { detail: detail }
+    }
+    let out: Vec<Message> = []
+    let i = 0u64
+    while i + 4u64 < fields.len() {
+        out.push(Message {
+            message_id: fields[i].clone(),
+            run_id: fields[i + 1u64].clone(),
+            role: fields[i + 2u64].clone(),
+            created_at: fields[i + 3u64].clone(),
+            text: fields[i + 4u64].clone(),
+        })
+        i += 5u64
+    }
+    out
+}
+
+priv fn resolve_api_key(loopback: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CaptureErr } {
+    if std.sys.Env.var("PASSAGES_API_KEY") is .Some(v) && !v.trim().is_empty() {
+        return validate_api_key(v, loopback)?
+    }
+    if std.sys.Env.var("OPENROUTER_API_KEY") is .Some(v) && !v.trim().is_empty() {
+        return validate_api_key(v, loopback)?
+    }
+    if (std.sys.Env.var("PASSAGES_DISABLE_OP") ?? "") == "1" {
+        fail CaptureErr { detail: "missing OpenRouter API key" }
+    }
+    let explicit_helper = std.sys.Env.var("PASSAGES_OP_HELPER") ?? ""
+    if loopback && explicit_helper.is_empty() {
+        fail CaptureErr { detail: "loopback endpoint requires PASSAGES_API_KEY or OPENROUTER_API_KEY" }
+    }
+    let helper = if !explicit_helper.is_empty() {
+        explicit_helper
+    } else {
+        "${std.sys.Env.var("HOME") ?? ""}/.local/user_scripts/op_read_cached.sh"
+    }
+    if !common.is_regular_file(helper) {
+        fail CaptureErr { detail: "OpenRouter API key helper not found" }
+    }
+    let op_ref = std.sys.Env.var("PASSAGES_OP_REF") ?? DEFAULT_OP_REF
+    let cmd = std.sys.command(helper)
+    std.sys.arg(mut cmd, op_ref)
+    let res = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail CaptureErr { detail: "OpenRouter API key lookup failed" }
+    }
+    match res.status {
+        .Code { code } if code == 0 => validate_api_key(res.stdout, loopback)?
+        _ => fail CaptureErr { detail: "OpenRouter API key lookup returned nonzero" }
+    }
+}
+
+priv fn classify_tasks_live(tasks: Vec<Task>, action_id: str) -> Vec<Decision> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CaptureErr } {
+    if tasks.is_empty() { return [] }
+    let allow_loopback = (std.sys.Env.var("PASSAGES_ALLOW_TEST_LOOPBACK") ?? "") == "1"
+    let raw_url = std.sys.Env.var("PASSAGES_API_BASE") ?? (std.sys.Env.var("OPENROUTER_API_BASE") ?? DEFAULT_ENDPOINT)
+    let endpoint = validate_endpoint(raw_url, allow_loopback)?
+    let loopback = is_loopback_endpoint(endpoint)
+    let api_key = resolve_api_key(loopback)?
+    let model = DEFAULT_MODEL
+
+    let tmp_root = "${common.state_dir()}/passages/tmp"
+    ensure_private_dir(tmp_root)?
+    let work_dir = "${tmp_root}/${action_id}"
+    ensure_private_dir(work_dir)?
+    defer {
+        try { std.sys.Fs.remove_tree(work_dir)? } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("passages: temp cleanup failed")
+        }
+    }
+
+    let cfg_path = "${work_dir}/auth.cfg"
+    let cfg_body = "header = \"Authorization: Bearer ${api_key}\"\n"
+    try { std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_body))? } catch {
+        std.sys.IoError { .. } => fail CaptureErr { detail: "cannot write curl auth config" }
+    }
+
+    let proto = if loopback { "=http" } else { "=https" }
+    let cmds: Vec<std.sys.Command> = []
+    for i in 0u64..tasks.len() {
+        let body = build_systemone_request(model, tasks[i])?
+        let body_path = "${work_dir}/req_${i}.json"
+        try { std.sys.Fs.write(body_path, std.bytes.of_str(body))? } catch {
+            std.sys.IoError { .. } => fail CaptureErr { detail: "cannot write System One request body" }
+        }
+        let cmd = std.sys.command("curl")
+        for arg in [
+            "-q", "--globoff", "--proto", proto.clone(), "--silent",
+            "--max-redirs", "0", "--max-time", "15",
+            "--write-out", "%{http_code}",
+            "-H", "Content-Type: application/json",
+            "-K", cfg_path.clone(),
+            "--data-binary", "@${body_path}",
+            "--url", endpoint.clone(),
+        ] {
+            std.sys.arg(mut cmd, arg)
+        }
+        cmds.push(cmd)
+    }
+
+    let replies = try { std.sys.run_batch(cmds, 8u64)? } catch {
+        std.sys.IoError { .. } => fail CaptureErr { detail: "curl batch failed" }
+    }
+    if replies.len() != tasks.len() {
+        fail CaptureErr { detail: "incomplete System One batch response" }
+    }
+
+    let out: Vec<Decision> = []
+    for i in 0u64..replies.len() {
+        let r = replies[i]
+        match r.status {
+            .Code { code } if code == 0 => {}
+            .Code { code } => fail CaptureErr { detail: "System One curl exit ${code}" }
+            _ => fail CaptureErr { detail: "System One curl interrupted" }
+        }
+        let n = r.stdout.len()
+        if n < 3u64 || !r.stdout.is_char_boundary(n - 3u64) {
+            fail CaptureErr { detail: "System One missing HTTP status" }
+        }
+        let status = r.stdout[(n - 3u64)..n]
+        if !status.starts_with("2") {
+            fail CaptureErr { detail: "System One HTTP ${status}" }
+        }
+        let yes = parse_systemone_yes(r.stdout[0u64..(n - 3u64)], model)?
+        out.push(Decision { id: tasks[i].id.clone(), yes: yes })
+    }
+    out
+}
+
+priv fn save_message_record(mdir: str, message_id: str, record: Record) needs { std.sys.Fs } fails { CaptureErr } {
+    let path = "${mdir}/${message_record_name(message_id)}"
+    let json = "${std.json.encode(record)}\n"
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(json))?
+    } catch {
+        std.sys.IoError { .. } => fail CaptureErr { detail: "cannot save passage record" }
+    }
+}
+
+priv fn tag_single_message(thread_id: str, context_msgs: Vec<Message>, target_id: str, action_id: str) -> Record needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CaptureErr } {
+    let reading = Reading { thread_id: thread_id.clone(), messages: context_msgs.clone(), marks: [] }
+    let p = try { plan_for_message(reading, target_id)? } catch {
+        Invalid { detail } => fail CaptureErr { detail: detail }
+    }
+    let decisions = classify_tasks_live(p.tasks, "${action_id}-${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(target_id).view_of()))[0u64..8u64]}")?
+    try {
+        classify_for_message(Answers { reading: reading, revision: p.revision, decisions: decisions }, target_id)?
+    } catch {
+        Invalid { detail } => fail CaptureErr { detail: detail }
+    }
+}
+
+/// Tag untagged messages (or all in window with `rebuild=true`) in a thread and save private records.
+pub fn capture_thread(db_path: str, thread_id: str, limit: u64, rebuild: bool, extra_msg: Option<Message>, action_id: str) -> CaptureSummary needs { sqlite.SqlShim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CaptureErr } {
+    let mdir = thread_messages_dir(thread_id)?
+    let messages = load_thread_messages(db_path, thread_id, limit)?
+    if extra_msg is .Some(em) {
+        let already_present = false
+        if !messages.is_empty() {
+            let last = messages[messages.len() - 1u64]
+            if last.role == em.role && last.text.trim() == em.text.trim() {
+                already_present = true
+            }
+        }
+        if !already_present {
+            messages.push(em.clone())
+        }
+    }
+
+    let summary = CaptureSummary {
+        thread_id: thread_id.clone(),
+        tagged_messages: 0u64,
+        skipped_messages: 0u64,
+        total_tags: 0u64,
+        total_candidates: 0u64,
+    }
+    for idx in 0u64..messages.len() {
+        let m = messages[idx]
+        let rec_path = "${mdir}/${message_record_name(m.message_id)}"
+        let exists = try { std.sys.Fs.exists(rec_path)? } catch { std.sys.IoError { .. } => false }
+        if exists && !rebuild {
+            summary.skipped_messages += 1u64
+            continue
+        }
+        let prefix: Vec<Message> = []
+        for k in 0u64..=idx {
+            prefix.push(messages[k].clone())
+        }
+        let rec = tag_single_message(thread_id, prefix, m.message_id, action_id)?
+        save_message_record(mdir, m.message_id, rec)?
+        summary.tagged_messages += 1u64
+        summary.total_tags += rec.tags.len()
+        summary.total_candidates += rec.candidates.len()
+    }
+    summary
+}
+
+/// Read saved record JSON(s) for a thread (optionally filtered to one message_id).
+pub fn read_saved_records(thread_id: str, message_id: Option<str>) -> Vec<Record> needs { std.sys.Env, std.sys.Fs } fails { CaptureErr } {
+    let mdir = "${common.state_dir()}/passages/threads/${thread_dir_name(thread_id)}/messages"
+    let exists = try { std.sys.Fs.exists(mdir)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let out: Vec<Record> = []
+    match message_id {
+        .Some(mid) => {
+            let p = "${mdir}/${message_record_name(mid)}"
+            let ok = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+            if !ok { return out }
+            let txt = try { std.sys.Fs.read_text(p)? } catch {
+                _ => fail CaptureErr { detail: "cannot read saved passage record" }
+            }
+            let rec = try { std.json.decode<Record>(txt)? } catch {
+                std.json.Bad { .. } => fail CaptureErr { detail: "corrupt saved passage record" }
+            }
+            out.push(rec)
+        }
+        .None => {
+            let entries = try { std.sys.Fs.list(mdir)? } catch {
+                std.sys.IoError { .. } => fail CaptureErr { detail: "cannot list saved passage records" }
+            }
+            for e in entries {
+                if !e.name.ends_with(".json") { continue }
+                let p = "${mdir}/${e.name}"
+                let txt = try { std.sys.Fs.read_text(p)? } catch {
+                    _ => fail CaptureErr { detail: "cannot read saved passage record" }
+                }
+                let rec = try { std.json.decode<Record>(txt)? } catch {
+                    std.json.Bad { .. } => fail CaptureErr { detail: "corrupt saved passage record" }
+                }
+                out.push(rec)
+            }
+        }
+    }
+    out
+}

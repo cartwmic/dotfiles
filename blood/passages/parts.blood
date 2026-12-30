@@ -1,0 +1,40 @@
+namespace passages
+
+// Split the original bytes before cleaning text for a reader. Keep a list
+// number with its choice and a decimal point with its digits.
+priv fn list_number(text: str, start: u64, stop: u64) -> bool {
+    let n = 0u64
+    for i in start..stop {
+        let c = text.byte(i)
+        if c >= 48 && c <= 57 { n += 1 }
+        else if c != 32 && c != 9 && c != 42 && c != 45 { return false }
+    }
+    n > 0
+}
+
+priv fn whitespace(c: u8) -> bool {
+    c == 32 || c == 9 || c == 13 || c == 10
+}
+
+pub fn split_message(m: Message) -> Vec<Quote> {
+    let text = m.text
+    let start = 0u64
+    let parts: Vec<Quote> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let last = i + 1 == text.len()
+        if !last && c != 10 {
+            if !whitespace(text.byte(i+1)) { continue }
+            if c != 46 && c != 63 && c != 33 { continue }
+            if c == 46 && list_number(text,start,i) { continue }
+        }
+        let end = i + 1
+        while start < end && whitespace(text.byte(start)) { start += 1 }
+        while end > start && whitespace(text.byte(end-1)) { end -= 1 }
+        if end > start {
+            parts.push(Quote {message_id:m.message_id.clone(),start_byte:.Some(start),words:text[start..end].trim()})
+        }
+        start = i + 1
+    }
+    parts
+}
