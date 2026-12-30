@@ -333,7 +333,7 @@ class CheckIn(FleetCase):
         card = {"kind": "card", "runId": "r-1", "question": "Where does the pump go?", "askedAt": hours_ago(2), "links": [{"label": "The pump plan", "url": "https://example.org/plan"}],
                 "choices": [{"value": "a", "description": "Move it to the pond"}, "b", {"value": "other", "description": "None of these", "requireReason": True}]}
         need = {**fleet_view.need_of(card), "n": 1}
-        self.assertEqual(fleet_view.need_lines(need, THEN)[-6:], ["The pump plan: https://example.org/plan", "", "Answers:", "- a: Move it to the pond", "- b",
+        self.assertEqual(fleet_view.need_lines(need, THEN)[-7:], ["The pump plan: https://example.org/plan", "Asked: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
                                                                   "- other: None of these (needs a reason)"])
 
     def test_a_request_in_full_names_its_repository_what_it_reserves_and_an_old_plan_record(self):
@@ -1859,6 +1859,96 @@ class InFlightCLI(FleetCase):
         self.assertTrue(ch_end["Held subject"][0].startswith("Ending: next step (AGENT-715): held by allowance check (codex over pace"), ch_end)
         self.assertEqual(ch_end["Card notice"], ["Ending: decision for him — card #2 (ae598838)"], ch_end)
         self.assertEqual(ch_end["Plain answer"], ["Ending: no board item"], ch_end)
+
+    def test_reader_gaps_first_asked_owner_and_proof_status(self):
+        # 1. Open decision shows calendar Asked date and Next step owner from handoffs/db.
+        workflows = Path(self.dir / "home") / ".t3/workflows"
+        workflows.mkdir(parents=True, exist_ok=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";', encoding="utf-8")
+        pc = self.dir / "ok-pace-check-gaps.py"
+        pc.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'paces': [], 'held': []}))\n", encoding="utf-8")
+        pc.chmod(0o755)
+        self.db.unlink()
+        con = make_db(self.db)
+        add_thread(con, "lead-pump", "p-dot", "Pump repair lead (AGENT-801)", "codex", "2026-12-08T19:30:00Z", run_status="completed")
+        con.commit()
+        con.close()
+        handoffs = self.state / "watchdog-alerted.json"
+        handoffs.write_text(json.dumps({"handoffs": {"AGENT-801": {"lead": "lead-pump"}}}), encoding="utf-8")
+        card = card_entry(
+            "r-gap-1",
+            "AGENT-801: Switch pump schedule?",
+            recommendation="Yes: saves power.",
+            asked="2026-12-07T14:00:00Z",
+        )
+        self.oi["json"]["stdout"] = json.dumps([card])
+
+        # 2. Coordinator intents + closeouts provide structured proof for AGENT-801 (installed)
+        #    and AGENT-802 (use only), while AGENT-803 has empty installation result -> no proof recorded.
+        coord_dir = self.state.parent / "coordinator"
+        (coord_dir / "intents").mkdir(parents=True, exist_ok=True)
+        (coord_dir / "closeouts").mkdir(parents=True, exist_ok=True)
+        (coord_dir / "intents" / "sha1.json").write_text(json.dumps({"plane": "Plane: AGENT-801", "sha256": "sha1"}), encoding="utf-8")
+        (coord_dir / "closeouts" / "sha1.json").write_text(json.dumps({
+            "observations": {"inst": {"kind": "installation", "result": "Verified live on personal Linux."}}
+        }), encoding="utf-8")
+        (coord_dir / "intents" / "sha2.json").write_text(json.dumps({"plane": "AGENT-802", "sha256": "sha2"}), encoding="utf-8")
+        (coord_dir / "closeouts" / "sha2.json").write_text(json.dumps({
+            "observations": {"use1": {"kind": "use", "result": "Ran on live copy with 0 errors."}}
+        }), encoding="utf-8")
+        (coord_dir / "intents" / "sha3.json").write_text(json.dumps({"plane": "AGENT-803", "sha256": "sha3"}), encoding="utf-8")
+        (coord_dir / "closeouts" / "sha3.json").write_text(json.dumps({
+            "observations": {"inst": {"kind": "installation", "result": ""}}
+        }), encoding="utf-8")
+
+        unread_store = self.state / "unread-results.json"
+        unread_store.write_text(json.dumps({
+            "version": 1,
+            "seq": 3,
+            "items": [
+                {
+                    "id": "m-0001", "subject": "Pump", "kind": "answer", "title": "Pump live [AGENT-801]",
+                    "request": "Is pump live?", "result": "Installed and running. [AGENT-801]",
+                    "links": [], "asked_at": "2026-12-05T10:00:00Z", "updated_at": "2026-12-08T19:00:00Z",
+                    "in_backlog": False, "status": "unread",
+                },
+                {
+                    "id": "m-0002", "subject": "Valve", "kind": "answer", "title": "Valve check [AGENT-802]",
+                    "request": "Check valve", "result": "Checked on live copy. [AGENT-802]",
+                    "links": [], "asked_at": "2026-12-06T10:00:00Z", "updated_at": "2026-12-08T19:00:00Z",
+                    "in_backlog": False, "status": "unread",
+                },
+                {
+                    "id": "m-0003", "subject": "Filter", "kind": "answer", "title": "Filter draft [AGENT-803]",
+                    "request": "Draft filter", "result": "Draft ready. [AGENT-803]",
+                    "links": [], "asked_at": "2026-12-07T10:00:00Z", "updated_at": "2026-12-08T19:00:00Z",
+                    "in_backlog": False, "status": "unread",
+                },
+            ],
+            "cursors": {}, "last_shown": {}, "backlog": None,
+        }), encoding="utf-8")
+        plane_cache = self.state / "plane-context-cache.json"
+        plane_cache.write_text(json.dumps({
+            "version": 1,
+            "items": {
+                "AGENT-801": {"key": "AGENT-801", "name": "Pump repair", "state_name": "In Progress", "description": ""},
+                "AGENT-802": {"key": "AGENT-802", "name": "Valve check", "state_name": "In Progress", "description": ""},
+                "AGENT-803": {"key": "AGENT-803", "name": "Filter draft", "state_name": "In Progress", "description": ""},
+            },
+        }), encoding="utf-8")
+
+        text = self.view(
+            HOME=str(self.dir / "home"),
+            FLEET_VIEW_PACE_CHECK_BIN=str(pc),
+            FLEET_VIEW_PLANE_CACHE=str(plane_cache),
+            FLEET_VIEW_WATCHDOG_ALERTED=str(handoffs),
+        )
+        self.assertIn("Asked: 7 Dec", text)
+        self.assertIn("Next step owner: Pump repair lead (AGENT-801)", text)
+        self.assertIn("First asked: 5 Dec", text)
+        self.assertIn("Proof: seen in real use (installed)", text)
+        self.assertIn("Proof: seen in real use\n", text)
+        self.assertIn("Proof: no proof recorded", text)
 
 
 if __name__ == "__main__":

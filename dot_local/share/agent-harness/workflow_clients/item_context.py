@@ -3285,6 +3285,8 @@ def build_need_memo_key_and_hash(
         "choices": need.get("choices") or [],
         "links": list(need.get("links") or []),
         "mover": str(need.get("mover") or ""),
+        "owner": str(need.get("owner") or ""),
+        "askedAt": str(need.get("askedAt") or "")[:10],
         "plane_error": scoped_plane_err,
         "related_state": related_state or {},
         "contexts": _canonical_context_facts(contexts),
@@ -3422,6 +3424,70 @@ def _unread_result(item: dict) -> str:
     return f"{note} {result}" if note and note not in result else result
 
 
+def read_proof_by_board_key(coordinator_state_dir: Path | None = None) -> dict[str, str]:
+    """Read structured proof status per Plane board key from coordinator intents + closeouts.
+
+    Returns 'seen in real use (installed)' when a linked closeout has a non-empty installation
+    observation result, or 'seen in real use' when a linked closeout has a non-empty use
+    observation result. Never guesses from prose; absent keys mean 'no proof recorded'.
+    """
+    base = coordinator_state_dir
+    if base is None:
+        xdg = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        base = xdg / "coordinator"
+    intents_dir = base / "intents"
+    closeouts_dir = base / "closeouts"
+    if not intents_dir.is_dir() or not closeouts_dir.is_dir():
+        return {}
+    rank = {"seen in real use": 1, "seen in real use (installed)": 2}
+    out: dict[str, str] = {}
+    try:
+        intent_files = list(intents_dir.glob("*.json"))
+    except OSError:
+        return {}
+    for p in intent_files:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        planes = extract_plane_keys(str(doc.get("plane") or ""))
+        sha = str(doc.get("sha256") or p.stem).strip()
+        if not planes or not sha:
+            continue
+        cp = closeouts_dir / f"{sha}.json"
+        if not cp.is_file():
+            continue
+        try:
+            cd = json.loads(cp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        obs = cd.get("observations") if isinstance(cd, dict) else None
+        if not isinstance(obs, dict):
+            continue
+        best = ""
+        for rec in obs.values():
+            if not isinstance(rec, dict):
+                continue
+            kind = str(rec.get("kind") or "").strip().lower()
+            res = str(rec.get("result") or "").strip()
+            if not res:
+                continue
+            cand = ""
+            if kind == "installation":
+                cand = "seen in real use (installed)"
+            elif kind == "use":
+                cand = "seen in real use"
+            if cand and rank.get(cand, 0) > rank.get(best, 0):
+                best = cand
+        if best:
+            for plane in planes:
+                if rank.get(best, 0) > rank.get(out.get(plane, ""), 0):
+                    out[plane] = best
+    return out
+
+
 def consolidate_unread_lines(
     unread_lines: list[str],
     ctx_bundle: dict,
@@ -3430,6 +3496,7 @@ def consolidate_unread_lines(
     memo_store: dict | None = None,
     use_memo: bool = True,
     ending_for=None,
+    proof_by_key: dict[str, str] | None = None,
 ) -> tuple[list[str], set[tuple[str, str, int]], set[str], dict]:
     """Consolidate `# Unread results and answers` into one entry per subject with newest state, links, Q&A,
     and item-level memoization. Never drops or hides any unacknowledged item or merge receipt!
@@ -3654,6 +3721,20 @@ def consolidate_unread_lines(
                 "ending": it_end_fp,
             })
         newest_ending_display = item_endings.get(str(newest.get("id") or ""), ("", ""))[0]
+        first_asked_ts = min((str(x.get("asked_at") or "") for x in kept_items if x.get("asked_at")), default="")
+        first_asked_date = fmt_date(first_asked_ts) if first_asked_ts else ""
+        proof_label = "no proof recorded"
+        if proof_by_key and g_board_keys:
+            best_p = ""
+            for bk in g_board_keys:
+                cand = str(proof_by_key.get(str(bk).upper()) or "")
+                if cand == "seen in real use (installed)":
+                    best_p = cand
+                    break
+                if cand and not best_p:
+                    best_p = cand
+            if best_p:
+                proof_label = best_p
         fp_payload = {
             "kind": "unread_subject",
             "id": memo_id,
@@ -3662,6 +3743,8 @@ def consolidate_unread_lines(
             "related_state": rel_state,
             "contexts": _canonical_context_facts(ctxs),
             "unlinked_context": unlinked_ctx_text,
+            "first_asked": first_asked_date,
+            "proof": proof_label,
             "items": fp_items,
         }
         fp_hash = compute_subject_fingerprint(fp_payload)
@@ -3697,6 +3780,9 @@ def consolidate_unread_lines(
         # A saved notice often uses the opening words of its own body as the title.
         prefix = "" if newest_res.startswith(newest_title) and not req_bit else f"{newest_title}{req_bit} — "
         out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
+        if first_asked_date:
+            out.append(f"First asked: {first_asked_date}")
+        out.append(f"Proof: {proof_label}")
         if newest_ending_display:
             out.append(f"Ending: {newest_ending_display}")
         links = _extra_links(newest, newest_res)
