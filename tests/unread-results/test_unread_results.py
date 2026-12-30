@@ -38,10 +38,12 @@ def load_module(name: str, path: Path):
 UR = load_module("unread_results_mod", PY_SCRIPT)
 
 
-def add_msg(t3_home: Path, mid: str, tid: str, role: str, created_at: str, text: str, created_by: str | None = None) -> None:
+def add_msg(t3_home: Path, mid: str, tid: str, role: str, created_at: str, text: str, created_by: str | None = None, streaming: bool | None = None) -> None:
     payload: dict[str, object] = {"text": text}
     if created_by is not None:
         payload["createdBy"] = created_by
+    if streaming is not None:
+        payload["streaming"] = streaming
     t3_store.add(
         t3_home,
         MSG_TABLE,
@@ -1557,20 +1559,11 @@ else:
             st.write_text(json.dumps({"version": 1, "seq": 10, "cursors": {}, "backlog": None, "last_shown": {}, "items": items}), encoding="utf-8")
             links_sidecar.write_text(json.dumps({"items": {"m-0004": {"open_question": True}}}), encoding="utf-8")
 
-            db_lc = self.tmp / f"seen-lc-{Path(runner[0]).name}.sqlite"
-            con = sqlite3.connect(db_lc)
-            con.execute(
-                "CREATE TABLE orchestration_v2_projection_messages "
-                "(message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT)"
-            )
-            con.commit()
+            th_lc = self.tmp / f"seen-lc-t3-{Path(runner[0]).name}"
+            db_lc = t3_store.init(th_lc)
 
             def post_reply(mid, ts_iso, text, streaming=False):
-                con.execute(
-                    "INSERT INTO orchestration_v2_projection_messages VALUES (?, 'thread-main', 'assistant', ?, ?)",
-                    (mid, ts_iso, json.dumps({"id": mid, "role": "assistant", "text": text, "streaming": streaming})),
-                )
-                con.commit()
+                add_msg(th_lc, mid, "thread-main", "assistant", ts_iso, text, streaming=streaming)
 
             # 1. Catch-up 1 saved; interrupted before reply + two runs in a row -> nothing advances
             r1 = self.run_cli(runner, ["render", "--thread", "thread-main", "--db", str(db_lc), "--check-in-id", "ci-1", "--save-shown"], state=st, log=lg, now="2026-12-30T01:10:00Z")
@@ -1688,7 +1681,6 @@ else:
             self.assertEqual(after_res["m-0001"].get("background"), "Background: 2026-12-30 Backup check history.")
             self.assertNotIn("https://shartifacts.example.invalid/view/ta1-extra", after_res["m-0003"]["links"])
             self.assertIsNone(after_res["m-0003"].get("author_thread"))
-            con.close()
 
     def test_apply_ops_update_reset_reopen_chore_and_unresolved_notice(self):
         store = {
