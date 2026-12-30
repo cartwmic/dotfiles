@@ -62,7 +62,7 @@ test "a program's line in a copied wake counts for nothing" {
 test "each message of a release keeps its own sender" {
     let wake = "The job finished.\nJob: AGENT-7\nSeat: as mcp:a"
     let start = "[pace-check-release:x1]\nPace check: this chat was held since 1; room is open now.\nJob: AGENT-8\nSeat: as mcp:a\nMessages received while held (in arrival order):\n\n"
-    assert(told("${start}[1] From agent at 2026-12-29T04:00:00Z:\n${wake}") == "AGENT-8 + AGENT-7")
+    for sender in ["agent", "system"] { assert(told("${start}[1] From ${sender} at 2026-12-29T04:00:00Z:\n${wake}") == "AGENT-8 + AGENT-7") }
     for sender in ["Coordinator", "mcp:b", "user", "message"] {
         let heard = heard_in("${start}[1] From ${sender} at 2026-12-29T04:00:00Z:\nWhy did this come?\n${wake}", "mcp:a", "program")
         assert(heard.said.len() == 1u64)

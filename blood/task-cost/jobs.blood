@@ -159,7 +159,7 @@ priv fn hear(mut heard: Heard, lines: [str], chat: str, sender: str) {
     for job in jobs.view_of() { heard.said.push(job.clone()) }
 }
 
-/// The sender and time of the line "[n] From SENDER at TIME:" that begins the n-th message of a release. The queue names a program "agent" and the owner "user".
+/// The sender and time of the line "[n] From SENDER at TIME:" that begins the n-th message of a release. The queue writes a chat's name, else what T3 has: "user" for the owner, "agent" or "system" for a program.
 priv fn entry(line: str, n: u64) -> Option<(str, i64)> {
     let head = "[${n}] From "
     if !line.starts_with(head) || !line.ends_with(":") { return .None }
@@ -168,7 +168,7 @@ priv fn entry(line: str, n: u64) -> Option<(str, i64)> {
     if words.len() != 2u64 { return .None }
     let at = parse_iso_ms(words[1u64])
     if at < 0 { return .None }
-    let sender: str = if words[0u64] == "agent" { "program" } else if words[0u64] == "user" { "owner" } else { "chat" }
+    let sender: str = if words[0u64] == "agent" || words[0u64] == "system" { "program" } else if words[0u64] == "user" { "owner" } else { "chat" }
     .Some((sender, at))
 }
 

@@ -306,16 +306,18 @@ class TaskCostCli(unittest.TestCase):
         self.message("paused", "2026-01-02T01", "Seat: Lead\nJob: AGENT-1", starts="2026-01-02T01", senderThreadId="lead")
         self.message("paused", "2026-01-02T02", "Job: AGENT-2\nNext.", starts="2026-01-02T02", senderThreadId="lead")
         wake = "The job finished.\nJob: as paused at 2026-01-02T01:15:00Z\nSeat: as paused"
-        for hour, sender, text in (("03", "lead", "Why did this come?\n" + wake), ("05", "user", "How far?"), ("07", "agent", wake)):
+        for hour, sender, text in (("03", "lead", "Why did this come?\n" + wake), ("05", "user", "How far?"), ("07", "agent", wake), ("09", "system", wake)):
             self.message("paused", f"2026-01-02T{hour}", "[pace-check-release:1-1]\nPace check: this chat was held since 2026-01-02T02:30:00Z; room is open now.\n"
                          "Job: as paused at 2026-01-02T02:30:00Z\nSeat: as paused\nMessages received while held (in arrival order):\n\n"
                          f"[1] From {sender} at 2026-01-02T02:40:00Z:\n{text}\n", starts=f"2026-01-02T{hour}", createdBy="agent")
         self.message("paused", "2026-01-02T04", "Go on.", starts="2026-01-02T04", senderThreadId="lead")
         self.message("paused", "2026-01-02T06", "Go on.", starts="2026-01-02T06", senderThreadId="lead")
-        for hour in range(1, 8):
+        self.message("paused", "2026-01-02T08", "Job: AGENT-2\nGo on.", starts="2026-01-02T08", senderThreadId="lead")
+        for hour in range(1, 10):
             self.turn("paused", f"2026-01-02T0{hour}", 1)
         self.assertEqual(self.placed("paused", "2026-01-02"), [("AGENT-1", "written"), ("AGENT-2", "written"), ("AGENT-2", "written"), ("AGENT-2", "inherited"),
-                                                              ("several jobs", "several jobs"), ("AGENT-2", "inherited"), ("several jobs", "several jobs")])
+                                                              ("several jobs", "several jobs"), ("AGENT-2", "inherited"), ("several jobs", "several jobs"),
+                                                              ("AGENT-2", "written"), ("several jobs", "several jobs")])
 
     def test_a_helpers_report_that_quotes_a_job_line_gives_no_job(self) -> None:
         self.message("lead", "2026-01-02T01", "Delegated task [completed]:\nThe brief is\nJob: AGENT-7", starts="2026-01-02T01", delegatedCompletion={"taskId": "x"})
