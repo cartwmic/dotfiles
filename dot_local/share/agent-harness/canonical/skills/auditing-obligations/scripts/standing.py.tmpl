@@ -250,6 +250,22 @@ def standalone_sessions(start, stats, positions):
                     if path != full and (full.exists() or path.name != "transcript.jsonl"):
                         continue
                     native = path.parents[2].name
+                if kind == "claude":
+                    skip_claude = False
+                    with path.open("rb") as source:
+                        for _ in range(6):
+                            raw = source.readline()
+                            if not raw:
+                                break
+                            try:
+                                row = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if isinstance(row, dict) and row.get("entrypoint") in ("t3-code", "sdk-cli"):
+                                skip_claude = True
+                                break
+                    if skip_claude:
+                        continue
                 if kind in ("codex", "pi"):
                     with path.open("rb") as source:
                         try:
@@ -261,6 +277,8 @@ def standalone_sessions(start, stats, positions):
                         note_unread(positions, path, 1, stats)
                         continue
                     origin = meta.get("source")
+                    if kind == "codex" and (meta.get("originator") == "T3 Code" or origin == "exec"):
+                        continue
                     if isinstance(origin, dict) and "subagent" in origin:
                         continue
                     native = meta["id"]

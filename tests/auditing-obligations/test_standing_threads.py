@@ -78,6 +78,27 @@ class OwnerSide(unittest.TestCase):
         ]
         codex_path.write_text("".join(json.dumps(e) + "\n" for e in codex_events))
         os.utime(codex_path, (world.N0.timestamp(), world.N0.timestamp()))
+        for name, meta in (
+            ("t3-replaced", {"id": "codex-old-t3", "source": "vscode", "originator": "T3 Code"}),
+            ("oneshot-exec", {"id": "codex-exec", "source": "exec"}),
+        ):
+            p = codex_dir / f"rollout-{name}.jsonl"
+            p.write_text("".join(json.dumps(e) + "\n" for e in [
+                {"timestamp": self.at(1), "type": "session_meta", "payload": meta},
+                {"timestamp": self.at(2), "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": f"Skip {name}", "text_elements": []}]}}},
+            ]))
+            os.utime(p, (world.N0.timestamp(), world.N0.timestamp()))
+
+        claude_dir = root / ".claude/projects/proj"
+        claude_dir.mkdir(parents=True)
+        for name, ep, text in (
+            ("sdk", "sdk-cli", "Skip sdk"),
+            ("t3", "t3-code", "Skip t3 claude"),
+            ("cli", "cli", "Standalone Claude ask"),
+        ):
+            p = claude_dir / f"{name}.jsonl"
+            p.write_text(json.dumps({"type": "user", "entrypoint": ep, "timestamp": self.at(2), "message": {"role": "user", "content": text}}) + "\n")
+            os.utime(p, (world.N0.timestamp(), world.N0.timestamp()))
 
         pi_dir = root / ".pi/agent/sessions/--work--"
         pi_dir.mkdir(parents=True)
@@ -103,6 +124,7 @@ class OwnerSide(unittest.TestCase):
         self.assertEqual(got, sorted([
             [("cannot tell", "Please check backups"), ("answer to possible owner", "I will check backups today.")],
             [("cannot tell", "Standalone Pi ask"), ("answer to possible owner", "I will follow up on Pi.")],
+            [("cannot tell", "Standalone Claude ask")],
         ]))
 
     def test_only_new_unread_lines_are_reported_after_settlement(self):

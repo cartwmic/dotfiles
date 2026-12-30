@@ -873,7 +873,7 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
         "- UNVERIFIED: Cannot tell from the record whether a material part is covered.",
         "",
         f"Write {len(to_check)} JSON lines (one per ID in order: {', '.join(ids)}) to {judged_path}:",
-        '{"id":"<exact id>","verdict":"RULE|DONE|GATED|INCOMPLETE|DROPPED|UNVERIFIED","item":"PROJ-NNN or empty string","place_path":"optional live rule file path for RULE","reply_at":"for a delivered promise, exact reply time","reply_line":"integer transcript line when shown, or empty string","live_result":"or observed result with source","evidence":"at most 45 words naming exact item/card/file/timestamp"}',
+        '{"id":"<exact id>","verdict":"RULE|DONE|GATED|INCOMPLETE|DROPPED|UNVERIFIED","item":"PROJ-NNN or empty string","place_path":"optional live rule file path for RULE","reply_at":"for a delivered promise, reply timestamp shown (use file time when untimed)","reply_line":"integer transcript line when shown, or empty string","live_result":"or observed result with source","evidence":"at most 45 words naming exact item/card/file/timestamp"}',
         "",
     ])
     return {"request_files": request_files, "task_md": task_md, "board_files": board_files, "ids": ids}
