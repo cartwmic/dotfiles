@@ -276,6 +276,29 @@ def strip_card_key(question, card_key=None):
     return CARD_KEY.sub("", question)
 
 
+def _board_key_from(val):
+    raw = flat(val or "").upper()
+    if not raw:
+        return ""
+    if ic is not None and hasattr(ic, "extract_plane_keys"):
+        ks = ic.extract_plane_keys(raw)
+        return ks[0] if ks else ""
+    m_k = re.search(r"\b([A-Z]{2,12})-(\d+)\b", raw)
+    return ("%s-%d" % (m_k.group(1), int(m_k.group(2)))) if (m_k and int(m_k.group(2)) > 0) else ""
+
+
+def _item_key_from_card(card):
+    if not isinstance(card, dict):
+        return ""
+    k = _board_key_from(card.get("item"))
+    if k:
+        return k
+    intent = card.get("intent")
+    if isinstance(intent, dict):
+        return _board_key_from(intent.get("plane"))
+    return ""
+
+
 def need_of(row, paragraphs=None):
     question, recommendation = str(row.get("question") or "").strip(), str(row.get("recommendation") or "").strip()
     missing = flat(row.get("missing")) if isinstance(row.get("missing"), str) and row.get("missing").strip() else ""
@@ -326,24 +349,13 @@ def need_of(row, paragraphs=None):
         [str(fid) for fid in (row.get("folds") or []) if str(fid).strip()]
         + [str(c.get("runId") or "") for c in (row.get("folded_cards") or []) if isinstance(c, dict) and str(c.get("runId") or "").strip()]
     ))
-    def _board_key_from(val):
-        raw = flat(val or "").upper()
-        if not raw:
-            return ""
-        if ic is not None and hasattr(ic, "extract_plane_keys"):
-            ks = ic.extract_plane_keys(raw)
-            return ks[0] if ks else ""
-        m_k = re.search(r"\b([A-Z]{2,12})-(\d+)\b", raw)
-        return ("%s-%d" % (m_k.group(1), int(m_k.group(2)))) if (m_k and int(m_k.group(2)) > 0) else ""
-
-    item_key = _board_key_from(row.get("item"))
+    item_key = _item_key_from_card(row)
     if not item_key:
         for card in (row.get("folded_cards") or []):
-            if isinstance(card, dict):
-                cand = _board_key_from(card.get("item"))
-                if cand:
-                    item_key = cand
-                    break
+            cand = _item_key_from_card(card)
+            if cand:
+                item_key = cand
+                break
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
@@ -521,13 +533,7 @@ def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
     handoffs_map = handoffs_map if isinstance(handoffs_map, dict) else {}
     thread_titles = thread_titles if isinstance(thread_titles, dict) else {}
     plane_items_map = plane_items_map if isinstance(plane_items_map, dict) else {}
-    raw_item = flat(need.get("item") or "").upper()
-    if ic is not None and hasattr(ic, "extract_plane_keys"):
-        keys = ic.extract_plane_keys(raw_item)
-        bk = keys[0] if keys else ""
-    else:
-        m_k = re.search(r"\b([A-Z]{2,12})-(\d+)\b", raw_item)
-        bk = ("%s-%d" % (m_k.group(1), int(m_k.group(2)))) if (m_k and int(m_k.group(2)) > 0) else ""
+    bk = _item_key_from_card(need)
     if not bk:
         return "not recorded"
     h = handoffs_map.get(bk) if isinstance(handoffs_map.get(bk), dict) else {}

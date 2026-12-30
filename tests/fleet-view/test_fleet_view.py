@@ -1880,6 +1880,11 @@ class InFlightCLI(FleetCase):
             "question": "Approve?", "askedAt": "2026-12-07T14:00:00Z",
             "folded_cards": [{"runId": "c-1", "item": "Plane: agent-10", "question": "Approve?"}],
         })
+        req_need = fleet_view.need_of({
+            "kind": "card", "runId": "r-req", "name": "decision", "question": "Approve?",
+            "askedAt": "2026-12-07T14:00:00Z", "intent": {"plane": "Plane: agent-10", "lines": ["Do X."]},
+        })
+        self.assertEqual(fleet_view.resolve_need_owner(req_need, handoffs, titles, plane), "Homelab lead")
         self.assertEqual(fleet_view.resolve_need_owner(gate_need, handoffs, titles, plane), "Homelab lead")
         self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-11"}, handoffs, titles, plane), "Backup lead")
         self.assertEqual(fleet_view.resolve_need_owner({"item": "AGENT-12"}, handoffs, titles, plane), "Ops steward")
