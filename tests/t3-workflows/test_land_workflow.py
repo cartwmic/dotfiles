@@ -548,7 +548,7 @@ fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 await reject('',/Await owner decision/);
 const ask=JSON.parse(fs.readFileSync(file('decision')));
-assert.match(ask.decision,/spend/); assert(ask.key.includes(head)); assert(ask.decision.includes(head.slice(0,8)));
+assert.match(ask.decision,/spend/); assert(ask.key.includes(head)); assert(!ask.decision.includes(head.slice(0,8)));
 decision('reserved',ask,'approve','approve');
 const approved=await land();
 assert.equal(approved.outcome,'merged',JSON.stringify(approved));
@@ -1240,10 +1240,10 @@ for(const extra of [{},{notifyThreadId:'not a thread'}]){
  assert(!('replyThreadId' in asked()),JSON.stringify(extra));
 }
 reviewed(7,withFinding({serious:true}));
-const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior on PR #7.','--today','PR #7 is waiting for owner decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
+const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--question','Keep this behavior as it is?','--approve','Merge now with this behavior','--reject','Hold the merge and change it','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior.','--today','Waiting for your decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
-assert.match(asked().background,/Order search keeps spaces.*2026-01-02 Reviewer flagged keeping line 2 behavior on PR #7/);
+assert.match(asked().background,/Order search keeps spaces.*2026-01-02 Reviewer flagged keeping line 2 behavior/);
 settle({});
 assert.match(asked().key,/^land-finding-/); assert(!('replyThreadId' in asked()));
 const request=(source,env)=>{ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source,examples:['You type a price and its spaces stay.']}));
@@ -1751,10 +1751,10 @@ const prot=await land(); noCard();
 assert.equal(prot.outcome,'merged',JSON.stringify(prot));
 approve('both',['work-machine','protected-paths','spend']);
 await reject('',/Await owner decision reserved/);
-assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Approve spend for /);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Allow spend for /);
 approve('door',['one-way-door']);
 await reject('',/Await owner decision reserved/);
-assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Approve one-way-door for /);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Allow one-way-door for /);
 """)
 
     def test_two_reviewers_who_doubt_ask_the_owner_once(self):
@@ -1774,7 +1774,7 @@ settle('declined',doubt(first)); cli('settle','7',doubt(second),'wrong','The pag
 await reject('',/reviewers said it does not fit what the owner approved\. Await owner decision fits,/,[7],'',{change:null});
 const ask=asked();
 assert.equal(ask.recommendation,'The lead would merge it. The reason: Line 2 is in. The page was asked for.');
-assert.match(ask.decision,new RegExp('reviewer '+first.name+' says: It drops line 2\\. And reviewer '+second.name+' says: It adds a page\\. A yes allows'));
+assert.match(ask.decision,new RegExp('Reviewer '+first.name+' says: It drops line 2\\. Reviewer '+second.name+' says: It adds a page\\.'));
 // The card may have another wording, but the owner has to have read each open doubt on it.
 decision('fits',{...ask,decision:'2 reviewers have said it does not fit. '+first.name+': It drops line 2.'},'approve','yes');
 await reject('',/Owner decision fits does not match this request/,[7],'',{change:null});
@@ -2001,7 +2001,7 @@ fs.mkdirSync(path.dirname(stateFile),{recursive:true});
 fs.writeFileSync(stateFile,'SHARED LIST OF QUESTIONS AND CUTS (live): TASK-8;');
 const id='1-'+first.name+'-1', other='1-'+second.name+'-1';
 const sitting=()=>JSON.parse(cli('settle','7').split('Review answers and sitting: ')[1].split('\n')[0]);
-const cut=(who,impact='small',loss='Later')=>cli('settle','7',who,'cut',impact,loss,'Waiting','Accept','--happened','2026-01-02 Reviewer raised a cut on PR #7.','--today','PR #7 waits for your decision on this cut.');
+const cut=(who,impact='small',loss='Later')=>cli('settle','7',who,'cut',impact,loss,'Waiting','Accept','--question','Accept this cut for now?','--approve','Merge now with this cut','--reject','Hold the merge and finish it first','--happened','2026-01-02 Reviewer raised a cut.','--today','Waits for your decision on this cut.');
 const entries=()=>JSON.parse(fs.readFileSync(file('shared-list')));
 const questionAsked=()=>JSON.parse(fs.readFileSync(file('decision')));
 """ + code)
@@ -2177,10 +2177,10 @@ assert.equal(readRecord(repo,7).marks[id],undefined);
 assert.match(cli('settle','7',id,'declined','It is meant to.'),/must name what you checked: a code line, a test or a run\.[^]*is complete/);
 assert(!fs.existsSync(file('decision')));
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
-assert.match(cli('settle','7',id,'declined','It is meant to.','--owner','--happened','2026-01-02 Reviewer flagged this.','--today','PR #7 awaits your decision.'),/Asked the owner: card risk/);
+assert.match(cli('settle','7',id,'declined','It is meant to.','--owner','--question','Keep this risk left as it is?','--approve','Merge now with this behavior','--reject','Hold and fix','--happened','2026-01-02 Reviewer flagged this.','--today','Awaits your decision.'),/Asked the owner: card risk/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left as it is/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
-assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner','--happened','2026-01-02 Reviewer flagged follow-up.','--today','PR #7 awaits your decision.'),/Asked the owner: card risk/);
+assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner','--question','Leave this risk left for a follow-up?','--approve','Merge now and fix next week','--reject','Hold until fixed','--happened','2026-01-02 Reviewer flagged follow-up.','--today','Awaits your decision.'),/Asked the owner: card risk/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left for a follow-up/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
 assert.throws(publishCheck,/Await owner decision risk/);
@@ -2293,7 +2293,7 @@ const fix=(name,text)=>{
 };
 const tried=()=>{ fs.rmSync(file('decision'),{force:true}); return land('',[7],'',{change:null}); };
 says=()=>({findings:[note({breaks:why,serious:true})]});
-await review(); cli('settle','7',id,'follow-up','Later.','--owner','--happened','2026-01-02 Reviewer flagged follow-up.','--today','PR #7 awaits your decision.');
+await review(); cli('settle','7',id,'follow-up','Later.','--owner','--question','Defer this fix?','--approve','Merge now and fix later','--reject','Hold until fixed','--happened','2026-01-02 Reviewer flagged follow-up.','--today','Awaits your decision.');
 const asked=ask();
 cli('settle','7',id,'fixed'); fix('try-1',"print('a  b')\n");
 says=()=>({findings:[note({key:id,breaks:'It still charges twice.',serious:true})]});
@@ -2303,7 +2303,7 @@ const refused=async as=>{ const out=await tried(); assert.equal(out.outcome,'ref
 assert.equal((await tried()).outcome,'merged'); Object.assign(data[7],{state:'open',merged:false});
 decision('risk',asked,'reject','no'); await refused(later+' is '+id+' again');
 // The lead cannot ask him again under the new number, whatever mark it has.
-for(const kind of ['declined','follow-up']) assert.throws(()=>cli('settle','7',later,kind,'It is rare.','--owner','--happened','2026-01-02 Reviewer flagged this again.','--today','PR #7 awaits your decision.'),new RegExp(later+' is '+id+' again, and the owner said no to this fault\\. Fix it'));
+for(const kind of ['declined','follow-up']) assert.throws(()=>cli('settle','7',later,kind,'It is rare.','--owner','--question','Accept this risk?','--approve','Merge now','--reject','Hold and fix','--happened','2026-01-02 Reviewer flagged this again.','--today','Awaits your decision.'),new RegExp(later+' is '+id+' again, and the owner said no to this fault\\. Fix it'));
 assert(!fs.existsSync(file('decision')));
 // A third number, and one that nobody has to mark because the fault is older than the change.
 cli('settle','7',later,'fixed'); fix('try-2',"print('a   b')\n");
@@ -2699,7 +2699,7 @@ for (const {brief} of seen.agents) {
 reviewed(7,doubted([first,'declined']));
 await reject('',/Await owner decision fits,/,[7],'',{change:null});
 const ask=JSON.parse(fs.readFileSync(file('decision')));
-assert.match(ask.decision,/^Merge change 7 although a reviewer objects\? You were not asked before, because the lead called it a small repair\./);
+assert.match(ask.decision,/^Merge this repair although a reviewer objects\? You were not asked before, because the lead called it a small repair\./);
 decision('fits',ask,'reject','no');
 await reject('',/answered owner card/,[7],'',{change:null});
 sql("DELETE FROM transcript WHERE event->>'$.id'='fits'");
@@ -3141,7 +3141,7 @@ const refused=async match=>{
  assert.equal(again.outcome,'refused'); assert.match(again.summary,match); assert.equal(again.agents.length,0);
  await reject('',match,[7],'',{change:null}); nothing();
  fs.rmSync(file('decision'),{force:true});
- assert.throws(()=>cli('settle','7',id,'declined','It is meant to.','--owner','--happened','2026-01-02 Reviewer flagged this.','--today','PR #7 awaits your decision.'),match);
+ assert.throws(()=>cli('settle','7',id,'declined','It is meant to.','--owner','--question','Keep this behavior?','--approve','Merge now','--reject','Hold and fix','--happened','2026-01-02 Reviewer flagged this.','--today','Awaits your decision.'),match);
  assert(!fs.existsSync(file('decision')),'no card for a mark that is not saved');
  assert.equal(fs.readdirSync(recordDir(7)).length,before,'nothing was saved');
 };
@@ -3172,7 +3172,7 @@ const lock=path.join(recordDir(7),fs.readdirSync(recordDir(7)).length+1+'.json')
 fs.mkdirSync(path.join(bin,'t3-aside')); fs.renameSync(path.join(bin,'t3'),path.join(bin,'t3-aside','t3'));
 fs.writeFileSync(path.join(bin,'t3'),'#!/bin/sh\n[ "$3" = decision ] && echo \'{"type":"lock","run":"other"}\' >'+lock+'\nexec '+path.join(bin,'t3-aside/t3')+' "$@"\n',{mode:0o755});
 t3Runs({other:{status:'running'}});
-assert.throws(()=>cli('settle','7',id,'declined','It is right.','--owner','--happened','2026-01-02 Reviewer flagged this.','--today','PR #7 awaits your decision.'),/Run other has #7/);
+assert.throws(()=>cli('settle','7',id,'declined','It is right.','--owner','--question','Keep this behavior?','--approve','Merge now','--reject','Hold and fix','--happened','2026-01-02 Reviewer flagged this.','--today','Awaits your decision.'),/Run other has #7/);
 assert.equal(readRecord(repo,7).marks[id].reason,'It is meant to.');
 fs.renameSync(path.join(bin,'t3-aside','t3'),path.join(bin,'t3')); t3Runs({});
 // A merge has it, from before it reads the review.
@@ -4721,12 +4721,12 @@ let record=R.addReview(R.newRound(empty,at('a')),1,done(a,{fits:false,fitsReason
 record=R.addReview(record,1,done(b,{fits:false,fitsReason:'It adds a page.'}),[]);
 const ask=R.markQuestion(record,'1-astra-1',mark('declined'));
 assert.match(ask.key,/^land-finding-cartwmic\/scratch#7-1-astra-1-2026/);
-assert.match(ask.decision,/It loses a space\. The lead says: because/);
+assert.match(ask.decision,/It loses a space\. Why: because/);
 assert.notEqual(ask.key,R.markQuestion(record,'1-astra-1',{...mark('declined'),at:'2026-12-22T00:00:01Z'}).key,'asking again is a new card');
 const fits=R.fitsQuestion(record);
 assert.equal(fits.key,R.fitsKey(record)+'1-astra-fits-1-nova-fits');
-assert.equal(fits.decision,'Merge change 7 although a reviewer says it does not fit what you approved? In cartwmic/scratch, '+
- 'reviewer astra says: It drops line 2. And reviewer nova says: It adds a page. A yes allows the merge as it is. A no stops it until this is solved.');
+assert.equal(fits.decision,'Merge this change although a reviewer says it does not fit what you approved? '+
+ 'Reviewer astra says: It drops line 2. Reviewer nova says: It adds a page.');
 // A round later one reviewer took its doubt back and the other gave a new one. The owner reads that one and the lead's reason.
 record=R.newRound(record,at('b'));
 record=R.addReview(record,2,done(a,{fits:false,fitsReason:'It drops line 3.'}),[]);
@@ -4734,8 +4734,8 @@ record=R.addReview(record,2,done(b),[]);
 record=R.addMark(record,'2-astra-fits',mark('declined','Line 3 is in the next change.'));
 const later=R.fitsQuestion(record);
 assert.equal(later.key,R.fitsKey(record)+'1-astra-fits-1-nova-fits-2-astra-fits');
-assert.equal(later.decision,'Merge change 7 although a reviewer says it does not fit what you approved? In cartwmic/scratch, '+
- 'reviewer astra says: It drops line 3. Other doubts, solved, no longer raised or asked on their own card: 2. A yes allows the merge as it is. A no stops it until this is solved.');
+assert.equal(later.decision,'Merge this change although a reviewer says it does not fit what you approved? '+
+ 'Reviewer astra says: It drops line 3. Other doubts, solved, no longer raised or asked on their own card: 2.');
 assert.equal(later.recommendation,'The lead would merge it. The reason: Line 3 is in the next change.');
 """)
 

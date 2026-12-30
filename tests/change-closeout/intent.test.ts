@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, planeLine, question, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
 import { overrideTarget } from "../../dot_local/share/agent-harness/change/override.ts";
-import { addReview, fitsQuestion, newRound } from "../../dot_local/share/agent-harness/change/review.ts";
+import { addReview, fitsQuestion, markQuestion, newRound, ownerQuestionProblem } from "../../dot_local/share/agent-harness/change/review.ts";
 import type { Card, Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
@@ -49,9 +49,48 @@ test("one reviewer who objects is enough for a question about a small repair, an
   const none = newRound({ repo: "cartwmic/scratch", pr: 7, rounds: [], findings: [], marks: {} } as any, { head: "a".repeat(40), fork: "b".repeat(40), intent: "c".repeat(64), run: "r" } as any);
   const one = objects(none, "first"), two = objects(one, "second");
   assert.equal(fitsQuestion(none, true), undefined);
-  assert.match(fitsQuestion(one, true)!.decision, /^Merge change 7 although a reviewer objects\? You were not asked before/);
+  assert.match(fitsQuestion(one, true)!.decision, /^Merge this repair although a reviewer objects\? You were not asked before/);
   assert.equal(fitsQuestion(one), undefined);
-  assert.match(fitsQuestion(two)!.decision, /^Merge change 7 although a reviewer says it does not fit what you approved\?/);
+  assert.match(fitsQuestion(two)!.decision, /^Merge this change although a reviewer says it does not fit what you approved\?/);
+  assert.deepEqual(fitsQuestion(two)!.choices.map((c: any) => c.value), ["approve", "reject"]);
+  assert.ok(fitsQuestion(two)!.choices.every((c: any) => typeof c.description === "string" && c.description.length > 10));
+});
+
+test("ownerQuestionProblem and markQuestion enforce plain-English question, you-voice, and choice descriptions", () => {
+  const story = { what: "Plane sync keeps your priorities.", happened: "2026-12-30 Review found a gap.", today: "Older priorities are not covered." };
+  assert.match(ownerQuestionProblem("", "Merge now", "Hold it", story)!, /missing --question/);
+  assert.match(ownerQuestionProblem("Accept cut in cartwmic/dotfiles#3395?", "Merge now", "Hold it", story)!, /repository name or PR number/);
+  assert.match(ownerQuestionProblem("Accept cut for the owner?", "Merge now", "Hold it", story)!, /address the owner as 'you'/);
+  assert.match(ownerQuestionProblem("Start protection from your next change?", "", "Hold it", story)!, /missing --approve/);
+  assert.match(ownerQuestionProblem("Start protection from your next change?", "Merge now", "", story)!, /missing --reject/);
+  assert.match(ownerQuestionProblem("Start protection from your next change?", "Merge now", "Hold it", { ...story, what: "The owner uses Plane." })!, /story\.what/);
+  assert.equal(ownerQuestionProblem("Start protection from your next change?", "Merge now; protection starts on your next change", "Hold the merge until older priorities are protected", story), null);
+
+  const rec = newRound({ repo: "cartwmic/dotfiles", pr: 3395, rounds: [], findings: [], marks: {} } as any, { head: "a".repeat(40), fork: "b".repeat(40), intent: "c".repeat(64), run: "r" } as any);
+  const withFinding = addReview(rec, 1, { name: "astra", model: "m", executedModel: "m", kind: "full", covered: [], skipped: [], fits: true, fitsReason: "" } as any,
+    [{ key: "line-1", where: "sync.py", breaks: "Older priorities are not protected.", serious: true }]);
+  const ask = markQuestion(withFinding, "1-astra-1", {
+    mark: "follow-up", reason: "No history before account split.", at: "2026-12-30T19:00:00Z",
+    cut: { impact: "small", loss: "Old priorities", recommendation: "Approve: starts with your next change.", list: "AGENT-840", comment: "c1" },
+    question: "Can priority protection start from your next change?",
+    approveText: "Merge now; protection starts with your next change",
+    rejectText: "Hold the merge until older priorities are also protected",
+  });
+  assert.equal(ask.decision, "Can priority protection start from your next change?");
+  assert.equal(ask.decision.includes("cartwmic/dotfiles"), false);
+  assert.equal(ask.decision.includes("#3395"), false);
+  assert.deepEqual(ask.choices, [
+    { value: "approve", description: "Merge now; protection starts with your next change" },
+    { value: "reject", description: "Hold the merge until older priorities are also protected" },
+  ]);
+  // Legacy fallback without lead-written question still avoids repo#pr and double periods
+  const fallback = markQuestion(withFinding, "1-astra-1", {
+    mark: "follow-up", reason: "No history.", at: "2026-12-30T19:00:00Z",
+    cut: { impact: "small", loss: "Old priorities.", recommendation: "Approve.", list: "AGENT-840", comment: "c1" },
+  });
+  assert.equal(fallback.decision.includes("cartwmic/dotfiles"), false);
+  assert.equal(fallback.decision.includes(".."), false);
+  assert.ok(fallback.choices.every((c: any) => typeof c.description === "string" && c.description.length > 10));
 });
 
 test("a Plane item is its key, its line or its link, and anything else is left for a person to say", () => {
@@ -110,12 +149,17 @@ test("reservedQuestion skips work-machine and protected-paths while keeping spen
   assert.equal(reservedQuestion(withExceptions(["work-machine", "protected-paths"]), 7, head), undefined);
   const spendRec = withExceptions(["spend"]);
   const spendAsk = reservedQuestion(spendRec, 7, head)!;
-  assert.match(spendAsk.decision, /^Approve spend for cartwmic\/scratch#7 \(commit aaaaaaaa, intent [0-9a-f]{8}\)\?$/);
+  assert.equal(spendAsk.decision, "Allow spend for this change?");
   assert.equal(spendAsk.decision.includes(head), false);
   assert.equal(spendAsk.decision.includes(spendRec.sha256), false);
-  assert.match(spendAsk.recommendation, /^Check spend on cartwmic\/scratch#7 before approving;/);
-  assert.match(reservedQuestion(withExceptions(["one-way-door"]), 7, head)!.decision, /^Approve one-way-door for /);
-  assert.match(reservedQuestion(withExceptions(["protected-paths", "spend"]), 7, head)!.decision, /^Approve spend for /);
+  assert.equal(spendAsk.decision.includes("cartwmic/scratch"), false);
+  assert.match(spendAsk.recommendation, /^Check spend before approving;/);
+  assert.equal(reservedQuestion(withExceptions(["one-way-door"]), 7, head)!.decision, "Allow one-way-door for this change?");
+  assert.equal(reservedQuestion(withExceptions(["protected-paths", "spend"]), 7, head)!.decision, "Allow spend for this change?");
+  assert.deepEqual(spendAsk.choices, [
+    { value: "approve", description: "Allow spend and continue" },
+    { value: "reject", description: "Block spend and hold this change" },
+  ]);
 });
 
 test("a request to the owner needs a recommendation and a first sentence of at most 120 characters", () => {

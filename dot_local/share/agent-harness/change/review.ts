@@ -5,7 +5,19 @@ import type { Intent } from "./intent.ts";
 export type Marking = "fixed" | "declined" | "follow-up";
 // `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
 export type Cut = { impact: "small" | "noticeable" | "safety" | "proof" | "cost"; loss: string; recommendation: string; list: string; comment: string; replaces?: string };
-export type Mark = { proof?: string; cut?: Cut; mark: Marking; reason: string; at: string; round: number; card: string; withdrawn?: { card: string; reason: string } };
+export type Mark = {
+  proof?: string;
+  cut?: Cut;
+  mark: Marking;
+  reason: string;
+  at: string;
+  round: number;
+  card: string;
+  question?: string;
+  approveText?: string;
+  rejectText?: string;
+  withdrawn?: { card: string; reason: string };
+};
 export type Finding = {
   id: string; round: number; reviewer: string; approved?: boolean; key: string; where: string; breaks: string; serious: boolean;
   // What somebody does in normal use so that it occurs. Findings from before this field, and those the tool adds, have none.
@@ -328,8 +340,49 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
   return reasons;
 }
 
-function ownerQuestion(key: string, decision: string, recommendation: string) {
-  return { key, decision: decision.replace(/\s+/g, " "), recommendation, choices: ["approve", "reject"] };
+const REPO_OR_PR_RE = /(?:[a-z0-9_.-]+\/[a-z0-9_.-]+(?:#\d+)?|#\d+\b)/i;
+const THIRD_PERSON_OWNER_RE = /\b(?:the owner(?:'s)?|he asked|his priority|his changes|under his name)\b/i;
+
+export function ownerQuestionProblem(
+  questionText: string | undefined,
+  approveText: string | undefined,
+  rejectText: string | undefined,
+  story?: { what?: string; happened?: string; today?: string },
+): string | null {
+  const q = (questionText ?? "").replace(/\s+/g, " ").trim();
+  const a = (approveText ?? "").replace(/\s+/g, " ").trim();
+  const r = (rejectText ?? "").replace(/\s+/g, " ").trim();
+  if (!q) return "missing --question (a plain-English question addressed to 'you', with no repo name or PR number).";
+  if (REPO_OR_PR_RE.test(q)) return "--question must not contain a repository name or PR number (write plain words for you).";
+  if (THIRD_PERSON_OWNER_RE.test(q)) return "--question must address the owner as 'you', not 'the owner' or 'he'.";
+  if (!a) return "missing --approve (one plain sentence saying what approving does for you).";
+  if (!r) return "missing --reject (one plain sentence saying what rejecting does for you).";
+  if (THIRD_PERSON_OWNER_RE.test(a) || THIRD_PERSON_OWNER_RE.test(r)) {
+    return "--approve and --reject must address the owner as 'you', not 'the owner' or 'he'.";
+  }
+  for (const field of ["what", "happened", "today"] as const) {
+    const val = story?.[field] ?? "";
+    if (val && THIRD_PERSON_OWNER_RE.test(val)) {
+      return `story.${field} must address the owner as 'you', not 'the owner' or 'he'.`;
+    }
+  }
+  return null;
+}
+
+function trimPeriod(text: string): string {
+  return text.replace(/\s+/g, " ").trim().replace(/\.+$/, "");
+}
+
+function ownerQuestion(key: string, decision: string, recommendation: string, approveText: string, rejectText: string) {
+  return {
+    key,
+    decision: decision.replace(/\s+/g, " ").trim(),
+    recommendation,
+    choices: [
+      { value: "approve", description: approveText.replace(/\s+/g, " ").trim() },
+      { value: "reject", description: rejectText.replace(/\s+/g, " ").trim() },
+    ],
+  };
 }
 
 // What the key of every question about this finding starts with, whenever the lead marked it. Without the time it finds the newest answer.
@@ -337,15 +390,26 @@ export function markKey(record: ReviewRecord, id: string): string {
   return ["land-finding", record.repo + "#" + record.pr, id, ""].join("-");
 }
 
-export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, "mark" | "reason" | "at" | "cut">) {
+export function markQuestion(
+  record: ReviewRecord,
+  id: string,
+  mark: Pick<Mark, "mark" | "reason" | "at" | "cut" | "question" | "approveText" | "rejectText">,
+) {
   const finding = record.findings.find(item => item.id === id)!;
-  if (mark.cut) return ownerQuestion(markKey(record, id) + mark.at,
-    "Accept this " + mark.cut.impact + " cut in " + record.repo + "#" + record.pr + "? " + finding.breaks +
-    " You lose " + mark.cut.loss + ". Reason: " + mark.reason, mark.cut.recommendation);
-  return ownerQuestion(markKey(record, id) + mark.at,
-    "Merge " + record.repo + "#" + record.pr + " with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
-      "? The reviewer says: " + finding.breaks + " The lead says: " + mark.reason,
-    "Approve only if you accept this risk.");
+  if (mark.cut) {
+    const decision = mark.question?.trim()
+      || ("Accept this " + mark.cut.impact + " cut? " + trimPeriod(finding.breaks) +
+        ". What you lose: " + trimPeriod(mark.cut.loss) + ". Why: " + trimPeriod(mark.reason) + ".");
+    const approveText = mark.approveText?.trim() || "Accept this cut and merge the change as it is";
+    const rejectText = mark.rejectText?.trim() || "Hold the merge and fix this gap first";
+    return ownerQuestion(markKey(record, id) + mark.at, decision, mark.cut.recommendation, approveText, rejectText);
+  }
+  const decision = mark.question?.trim()
+    || ("Go ahead with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
+      "? " + trimPeriod(finding.breaks) + ". Why: " + trimPeriod(mark.reason) + ".");
+  const approveText = mark.approveText?.trim() || "Accept this risk and merge the change";
+  const rejectText = mark.rejectText?.trim() || "Hold the merge until this is fixed";
+  return ownerQuestion(markKey(record, id) + mark.at, decision, "Approve only if you accept this risk.", approveText, rejectText);
 }
 
 // Every finding that repeats earlier ones with an owner card: its reviewer names the ID, for a misfit in the reason, or says the same again.
@@ -400,13 +464,17 @@ export function fitsQuestion(record: ReviewRecord, small = false) {
   const { raised } = doubts(record), last = shownDoubts(record);
   if (!last.length || new Set(raised.map(item => item.reviewer)).size < (small ? 1 : 2)) return;
   const others = raised.length - last.length;
-  return ownerQuestion(fitsKey(record) + raised.map(item => item.id).join("-"),
-    "Merge change " + record.pr + (small ? " although a reviewer objects? You were not asked before, because the lead called it a small repair. In "
-      : " although a reviewer says it does not fit what you approved? In ") + record.repo + ", " +
-      last.map(item => "reviewer " + item.reviewer + " says: " + item.breaks).join(" And ") +
-      (others ? " Other doubts, solved, no longer raised or asked on their own card: " + others + "." : "") +
-      " A yes allows the merge as it is. A no stops it until this is solved.",
-    "The lead would merge it. The reason: " + last.map(item => record.marks[item.id]?.reason).join(" "));
+  return ownerQuestion(
+    fitsKey(record) + raised.map(item => item.id).join("-"),
+    (small
+      ? "Merge this repair although a reviewer objects? You were not asked before, because the lead called it a small repair. "
+      : "Merge this change although a reviewer says it does not fit what you approved? ") +
+      last.map(item => "Reviewer " + item.reviewer + " says: " + trimPeriod(item.breaks) + ".").join(" ") +
+      (others ? " Other doubts, solved, no longer raised or asked on their own card: " + others + "." : ""),
+    "The lead would merge it. The reason: " + last.map(item => record.marks[item.id]?.reason).join(" "),
+    "Allow this change to merge as it is",
+    "Hold the merge until the reviewer's objection is resolved",
+  );
 }
 
 // The findings the lead gave this mark, with the reason. Without a mark, the ones nobody marked.

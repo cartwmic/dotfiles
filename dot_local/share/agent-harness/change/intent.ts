@@ -133,13 +133,16 @@ export type Intent = {
   happened?: string;
   his_words?: string;
   today?: string;
+  /** Plain-English descriptions of what approve and reject do for the owner (outside the approved hash). */
+  approve?: string;
+  reject?: string;
 };
 export type RecordFile = Intent & { sha256: string; card: string };
 export type Card = {
   id: string;
   key: string;
   decision: string;
-  choices: string[];
+  choices: Array<string | { value: string; description?: string }>;
   choice: string;
   answeredBy: string;
   reason?: string;
@@ -254,7 +257,10 @@ export function question(intent: Intent) {
     recommendation: intent.recommendation,
     ...(hasStory ? { story } : {}),
     ...(background ? { background } : {}),
-    choices: ["approve", "reject"],
+    choices: [
+      { value: "approve", description: intent.approve?.trim() || "Start building this as described above" },
+      { value: "reject", description: intent.reject?.trim() || "Do not start; say what should change" },
+    ],
   };
 }
 
@@ -271,16 +277,19 @@ export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
   const actions = reserved.join(", ");
   return {
     key: "land-intent-reserved-" + intent.sha256 + "-" + pr + "-" + head,
-    decision: "Approve " + actions + " for " + intent.repo + "#" + pr +
-      " (commit " + head.slice(0, 8) + ", intent " + intent.sha256.slice(0, 8) + ")?",
-    recommendation: "Check " + actions + " on " + intent.repo + "#" + pr + " before approving; independent review still applies.",
-    choices: ["approve", "reject"],
+    decision: "Allow " + actions + " for this change?",
+    recommendation: "Check " + actions + " before approving; independent review still applies.",
+    choices: [
+      { value: "approve", description: "Allow " + actions + " and continue" },
+      { value: "reject", description: "Block " + actions + " and hold this change" },
+    ],
   };
 }
 
 export function answered(card: Card, id: string, key: string, choice: string): void {
   requireText(id, "answered card ID");
-  if (card.id !== id || card.key !== key || card.choice !== choice || !card.choices.includes(choice)) {
+  const hasChoice = card.choices.some(c => (typeof c === "string" ? c : c?.value) === choice);
+  if (card.id !== id || card.key !== key || card.choice !== choice || !hasChoice) {
     throw Error("An answered owner card for this exact request is required");
   }
   if (card.answeredBy === "Main") {

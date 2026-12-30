@@ -337,7 +337,7 @@ function cutReport(record, open) {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { activeComments, approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, noted, openReasons, refusedBefore, repairList } = require(root + "/change/review.ts");
+  const { activeComments, approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, noted, openReasons, ownerQuestionProblem, refusedBefore, repairList } = require(root + "/change/review.ts");
   const { landIo, readRecord, requiredReviewers } = require(root + "/workflow_clients/land-io.ts");
   const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
@@ -355,7 +355,7 @@ async function settle() {
       Object.assign(storyFlags, JSON.parse(fs.readFileSync(rest[++i], "utf8")));
       continue;
     }
-    if ((w === "--what" || w === "--happened" || w === "--his-words" || w === "--today") && i + 1 < rest.length) {
+    if ((w === "--what" || w === "--happened" || w === "--his-words" || w === "--today" || w === "--question" || w === "--approve" || w === "--reject") && i + 1 < rest.length) {
       storyFlags[w.slice(2).replace("-", "_")] = rest[++i];
       continue;
     }
@@ -393,6 +393,13 @@ async function settle() {
       if (problem) {
         throw Error("Cannot ask the owner for " + id + ": " + problem + " Pass --what, --happened, --his-words, --today (or --story-file <json>).");
       }
+      const qProblem = ownerQuestionProblem(storyFlags.question, storyFlags.approve, storyFlags.reject, merged);
+      if (qProblem) {
+        throw Error("Cannot ask the owner for " + id + ": " + qProblem + " Pass --question, --approve, --reject (or set them in --story-file <json>).");
+      }
+      given.question = storyFlags.question.trim();
+      given.approveText = storyFlags.approve.trim();
+      given.rejectText = storyFlags.reject.trim();
       settleStory = merged;
     }
     given.card = owner ? "asking" : "";
@@ -560,7 +567,7 @@ change brief <file>                                print what building it needs
 change verify-intent <file>                        check that an approved request is unchanged
 change closeout <file>                             account for every line of a request
 change review <pr>                                 start the review of a pull request
-change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation" [--happened "YYYY-MM-DD ..." --today "..."]]
+change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation" [--question "..." --approve "..." --reject "..." --happened "YYYY-MM-DD ..." --today "..."]]
 change circles-grade <pr> <round> right|wrong "<reason>" [--repo owner/repo]
 change circles-counts [--json]                     count review-circle alerts, right and wrong, per source
 change replay <id>                                 print what the log holds about one change
