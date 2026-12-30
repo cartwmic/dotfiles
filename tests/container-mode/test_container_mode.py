@@ -447,13 +447,7 @@ import os, sys, tomllib
 from pathlib import Path
 wanted = {t for f in Path.home().glob(".config/mise/conf.d/*.toml") for t in tomllib.loads(f.read_text()).get("tools", {})}
 installed = Path.home() / "installed"
-disabled = os.environ.get("MISE_DISABLE_TOOLS")
-wanted.discard(disabled)
-if sys.argv[1:] == ["reshim"] and "RESHIM_FAILS" in os.environ:
-    sys.exit(1)
-if sys.argv[1:] in (["install"], ["reshim"]):
-    earlier = Path.home() / "installed-earlier"
-    (Path.home() / "commands").write_text(" ".join(t for t in (earlier.read_text().split() if earlier.exists() else []) if t != disabled))
+wanted.discard(os.environ.get("MISE_DISABLE_TOOLS"))
 if sys.argv[1:] == ["install"]:
     installed.write_text(" ".join(sorted(wanted - {os.environ.get("NOT_INSTALLED")})))
 elif sys.argv[1:] == ["ls", "--missing"]:
@@ -488,45 +482,47 @@ class SetupScriptOnTheAgentHost(SetupScript):
     """The same script where Codex belongs: the same tools and no complaint, because script 96 installs Codex."""
     STEWARD, MORE = "agent-host", FOLLOWS
 
-    def test_the_codex_command_from_an_earlier_start_is_still_there_after_the_setup(self):
-        (self.home / "installed-earlier").write_text("codex gh")
-        done = self.setup_script()
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual((self.home / "commands").read_text().split(), ["codex", "gh"])
-
-    def test_a_codex_command_that_did_not_come_back_is_tried_again_at_the_next_apply_and_the_host_still_starts(self):
-        def codex_step():
-            text = self.chezmoi("execute-template", (ROOT / "run_onchange_after_96_container_codex.sh.tmpl").read_text())
-            self.assertEqual(text.returncode, 0, text.stderr)
-            return text.stdout
-        before = codex_step()
-        done = self.setup_script(RESHIM_FAILS="1")
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("mise reshim failed", done.stdout)
-        self.assertNotEqual(codex_step(), before)
-
-    @unittest.skipUnless(shutil.which("mise"), "mise is not installed")
+    @unittest.skipUnless(shutil.which("mise") and shutil.which("codex"), "needs installed mise and Codex")
     def test_with_the_real_mise_codex_runs_by_name_after_the_setup_ran_again(self):
-        home, real = self.tmp / "realmise", os.path.dirname(shutil.which("mise"))
-        def program(path, text):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("#!/bin/sh\n" + text)
-            path.chmod(0o755)
-        for tool in ("codex", "jq"):
-            for place in ("", "bin/"):
-                program(home / ".local/share/mise/installs" / tool / "1.0.0" / (place + tool), "echo %s 1.0.0\n" % tool)
-        program(home / ".local/bin/claude", "exit 0\n")
-        program(home / ".local/user_scripts/install_t3.sh", "exit 0\n")
+        home = self.tmp / "realmise"
+        source = self.tmp / "tool-source"
+        source.mkdir()
+        step = source / "run_onchange_after_05_container_tools.sh"
+        rendered = self.chezmoi("execute-template", (ROOT / (step.name + ".tmpl")).read_text())
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        binary = subprocess.check_output(["mise", "which", "codex"], text=True).strip()
+        version = subprocess.check_output([binary, "--version"], text=True)
+        tools = home / ".config/mise/conf.d"
+        tools.mkdir(parents=True)
+        shutil.copy(self.home / ".config/mise/conf.d/agent-host-codex.toml", tools)
         task = tomllib.loads((self.home / ".config/mise/conf.d/container.toml").read_text())["tasks"]["install-claude"]["run"]
-        (home / ".config/mise/conf.d").mkdir(parents=True)
-        (home / ".config/mise/conf.d/tools.toml").write_text('[tools]\ncodex = "1.0.0"\njq = "1.0.0"\n[tasks.install-claude]\nrun = %s\n' % json.dumps(task))
-        env = {"HOME": str(home), "PATH": "%s:/usr/bin:/bin" % real, "MISE_OFFLINE": "1", "MISE_SYSTEM_CONFIG_DIR": str(home / "sys")}
-        script = self.chezmoi("execute-template", (ROOT / "run_onchange_after_05_container_tools.sh.tmpl").read_text()).stdout
-        for text in (script, script):
-            done = subprocess.run(["sh", "-c", text], capture_output=True, text=True, env=env, cwd=home, timeout=60)
-            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            codex = subprocess.run(["codex", "--version"], capture_output=True, text=True, env={**env, "PATH": "%s:%s" % (home / ".local/share/mise/shims", env["PATH"])}, cwd=home, timeout=60)
-            self.assertEqual((codex.returncode, codex.stdout), (0, "codex 1.0.0\n"), codex.stderr)
+        (tools / "container.toml").write_text('[tools]\njq = "1.0.0"\n[tasks.install-claude]\nrun = %s\n' % json.dumps(task))
+        mise = home / ".local/share/mise"
+        for name, path, release in (("codex", binary, version.split()[1]), ("jq", shutil.which("jq"), "1.0.0")):
+            folder = mise / "installs" / name / release / "bin"
+            folder.mkdir(parents=True)
+            (folder / name).symlink_to(path)
+        def program(name, body):
+            path = home / ".local" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\n" + body)
+            path.chmod(0o755)
+        program("bin/claude", "exit 0")
+        program("user_scripts/install_t3.sh", "exit 0")
+        env = {"HOME": str(home), "PATH": f"{home}/.local/bin:{mise}/shims:/usr/bin:/bin", "MISE_OFFLINE": "1", "MISE_SYSTEM_CONFIG_DIR": str(home / "sys")}
+        def run(*args):
+            result = subprocess.run(args, capture_output=True, text=True, env=env, cwd=home, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+        run(shutil.which("mise"), "reshim")
+        self.assertEqual(run("codex", "--version"), version)
+        for fail in (False, True, False):
+            script = rendered.stdout.replace("mise reshim ||", "false ||") if fail else rendered.stdout
+            step.write_text(script + f"\necho changed-{fail}\n")
+            result = run(shutil.which("chezmoi"), "--source", str(source), "--destination", str(home), "apply")
+            self.assertIn(f"changed-{fail}", result)
+            self.assertEqual("mise reshim failed" in result, fail)
+            self.assertEqual(run("codex", "--version"), version)
 
 
 class OffAndWrong(unittest.TestCase):
