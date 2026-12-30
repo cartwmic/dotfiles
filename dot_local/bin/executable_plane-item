@@ -1113,14 +1113,10 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
                     external[dependency] = plane.group(*plane.lookup(dependency)) == "completed"
                 row["dependency_done"] = external[dependency]
     elif prior is None:
-        owner_rows = [
-            (r, {"card": handoff_fields(by_key[r["key"]].get("description_html"), [])["card"]})
-            for r in rows if r.get("waits_for_owner") and r["key"] in by_key
-        ]
+        owner_rows = [r for r in rows if r.get("waits_for_owner") and r["key"] in by_key]
         if owner_rows:
-            release_answers([info for _, info in owner_rows])
-            for row, info in owner_rows:
-                if info.get("owner_released"):
+            for row, info in zip(owner_rows, read_handoffs(plane, project_id, owner_rows, {}, by_key), strict=True):
+                if info.get("owner_released") and not wait_kind(info["handoff"]):
                     row["waits_for_owner"] = False
     if snapshot:
         return snapshot_items(rows, entries)

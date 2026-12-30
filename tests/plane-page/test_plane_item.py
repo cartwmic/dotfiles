@@ -1240,12 +1240,11 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(len(rows), 7)
         summary = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--include-backlog", "--json")
         self.assertEqual(json.loads(summary.stdout)[-1]["group"], "backlog")
-        # Plain list without --leads (e.g. player launch) also clears delivered description waits.
         plain = self.run_script("list", "WORK", "--state", "Todo", "--json")
         self.assertEqual(plain.returncode, 0, plain.stderr)
         plain_by_key = {r["key"]: r for r in json.loads(plain.stdout)}
         self.assertFalse(plain_by_key["WORK-6"]["waits_for_owner"])
-        # An assigned Todo item with only a description card becomes started once that card is delivered.
+        self.assertTrue(plain_by_key["WORK-7"]["waits_for_owner"])
         self.state["comments"]["item-6"] = [dict(id="6", created_at="1", comment_html="Given to: mcp:desc-lead")]
         desc_assigned = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--json")
         desc_by_key = {r["key"]: r for r in json.loads(desc_assigned.stdout)}
