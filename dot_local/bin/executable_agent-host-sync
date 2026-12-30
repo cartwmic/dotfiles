@@ -437,7 +437,7 @@ def pace(raw):
         if answer["holds"] != snapshot or answer["environmentId"] != target:
             raise ValueError
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, NotNow, subprocess.SubprocessError) as error:
-        log(began, "pace", outcome="unconfirmed", reason=type(error).__name__)
+        log(began, "pace", outcome="unconfirmed", revision=revision if type(revision) is int else None, reason=type(error).__name__)
         return 1
     log(began, "pace", outcome="confirmed", revision=revision)
     print(json.dumps(answer))
@@ -457,13 +457,21 @@ def main(argv):
     if len(argv) == 2 and argv[0] == "pace":
         return pace(argv[1])
     if len(argv) == 3 and argv[0] == "choose-release":
+        began = time.time()
+        revision = None
         try:
-            if linked_agent_host() != argv[1]:
-                return 1
+            offer = json.loads(argv[2])
+            revision = offer["revision"]
+            if type(revision) is not int or revision < 1 or linked_agent_host() != argv[1]:
+                raise ValueError
             answer = on_agent_host(30, "there-choose-release", *argv[1:])
-            if answer["environmentId"] != argv[1] or answer["choice"]["offer"] != json.loads(argv[2]):
-                return 1
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError, NotNow, subprocess.SubprocessError):
+            choice = answer["choice"]
+            if answer["environmentId"] != argv[1] or choice["offer"] != offer or choice["confirmed"] is not True:
+                raise ValueError
+            log(began, "choose-release", outcome="confirmed", revision=revision, thread=choice["remote"])
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, NotNow, subprocess.SubprocessError) as error:
+            log(began, "choose-release", outcome="unconfirmed", revision=revision if type(revision) is int else None,
+                reason=type(error).__name__)
             return 1
         print(json.dumps(answer))
         return 0

@@ -42,13 +42,16 @@ At each turn start, `pace-check` compares the plan's short-window (2-hour) agent
 
 ## Stopping work on the linked agent host
 
-An explicit stop still blocks new turns when ordinary pacing is off. The desktop saves its stopped plans under the existing queue lock. After releasing the lock, it sends only a revision number and the plan names over the settings connection. The agent host saves these separately from its own stops. A repeat of the same revision must agree exactly. An older revision cannot reinstate a released stop or cancel a newer one.
+Run `pace-check stop PLAN` on the desktop. Use `codex`, `claude`, `gemini` or `"antigravity/Claude and GPT"`. The desktop saves the stop before sending its revision and plan names to the linked agent host. The host checks its identity before applying a stop. On both machines the stop blocks new turns even with pacing off and includes nested helpers using another plan. The agent host keeps its own stops separate.
 
-The reply names the receiving environment and repeats the saved revision and plans. The settings connection targets only the dedicated agent host. If delivery or interruption fails, the stop reports partial completion. Treat work on that machine as possibly running. The existing desktop tick retries an unconfirmed snapshot, including an empty list after a release. The host confirms only after checking its running and queued turns, including nested helpers. A missing reply leaves the stop unconfirmed.
+Run `pace-check list` on the desktop. If it says `agent-host: holds unconfirmed`, work may still be running there. The next tick retries the latest stop. Check the connection and the next confirmation before relying on it. An older request cannot undo a newer one.
 
-For a release, the desktop offers its highest eligible rank to the confirmed agent host. The host saves the choice before sending a message. A tie goes to the desktop. An identical retry returns the saved result without sending again. If the reply is missing, check both queues and chat histories before requesting another release. A later tick can synchronize holds but does not repeat the choice.
+Run `pace-check release-next PLAN` on the desktop to resume one eligible chat. The highest priority across the two machines wins. A tie goes to the desktop. Other queued chats on that plan wait for another explicit release. A separate local stop on the host stays in force.
 
-Use `pace-check list --json` to see the active stops. Release a desktop stop on the desktop with `pace-check release-next PLAN`. A separate local stop on the host survives that release. For delivery failures compare the `sync-holds` entry in the desktop's `~/.local/state/pace-check/log.jsonl` with the `pace` entry in `~/.local/state/agent-ops/agent-host-sync.jsonl` and the host's `receive-holds` entry. Confirm outstanding releases before reverting the software.
+If the desktop shows `release unconfirmed`, do not send the message yourself. The next tick checks the same request. The host records its choice before sending and returns the saved answer on a retry. If confirmation still fails, compare the same revision in these records and check the chosen chat's history before another release.
+
+- On the desktop, `pace-check list --json` gives `agent_host`, `revision` and `confirmed_revision`. The last number covers hold delivery only. Check `release-next` and `sync-holds` in `~/.local/state/pace-check/log.jsonl` and `pace` and `choose-release` in `~/.local/state/agent-ops/agent-host-sync.jsonl`.
+- On the host, check `receive-holds` and `choose-release` in `~/.local/state/pace-check/log.jsonl`. A nonempty thread on the choice names the remote winner. An empty thread on a confirmed choice leaves selection to the desktop. Check the desktop release record for its choice. Confirm outstanding releases before reverting the software.
 
 ## Reviewer picker
 

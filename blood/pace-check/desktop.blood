@@ -6,7 +6,7 @@ pub fn accepts_holds(previous: Option<DesktopHolds>, incoming: DesktopHolds) -> 
     for name in incoming.plans {
         if seen.contains(name) { return false }
         seen.push(name.clone())
-        if name != "codex" && name != "claudeAgent" && name != "antigravity" && name != "antigravity/Claude and GPT" { return false }
+        if !valid_plan(name) { return false }
     }
     let .Some(old) = previous else { return true }
     incoming.revision > old.revision || (incoming.revision == old.revision && std.json.encode(incoming.plans) == std.json.encode(old.plans))
@@ -15,6 +15,9 @@ pub fn accepts_holds(previous: Option<DesktopHolds>, incoming: DesktopHolds) -> 
 pub fn effective_stops(q: HoldQueue) -> Vec<StoppedPlan> {
     let all = q.stopped_plans.clone()
     for sp in q.desktop_stops { all.push(sp.clone()) }
+    if q.pending_choice is .Some(request) {
+        all.push(StoppedPlan { plan: request.offer.plan.clone(), stopped_at: request.since.clone(), reason: "release unconfirmed" })
+    }
     all
 }
 
@@ -51,6 +54,10 @@ priv fn apply_holds(paths: Paths, raw: str, now: std.time.Timestamp, timer: std.
                 let hold = StoppedPlan { plan: name.clone(), stopped_at: std.time.format_rfc3339(now), reason: "stopped on desktop" }
                 for prior in q.desktop_stops { if prior.plan == name { hold = prior.clone() } }
                 stops.push(hold)
+            }
+            let previous = q.desktop_stops.clone()
+            for sp in previous {
+                if !incoming.plans.contains(sp.plan) { reserve_waiters(mut q, sp.plan) }
             }
             q.desktop_stops = stops
             q.desktop_revision = incoming.revision
@@ -115,9 +122,20 @@ priv fn sync_holds(paths: Paths, timer: std.time.Timer) -> bool needs { std.sys.
     if !follows_desktop() { return true }
     let home = env_or("HOME", "")
     let .Ok(q) = read_queue_strict(paths) else { return false }
+    if q.revision == 0 && !q.stopped_plans.is_empty() {
+        let .Some(lock) = acquire_lock(paths) else { return false }
+        let migrated = false
+        if read_queue_strict(paths) is .Ok(latest) {
+            if latest.revision == 0 { latest.revision = 1 }
+            migrated = write_queue(paths, latest)
+            q = latest
+        }
+        std.sys.Fs.Lock.release(move lock)
+        if !migrated { return false }
+    }
     if q.revision == q.confirmed_revision { return true }
     let plans: Vec<str> = []
-    for sp in q.stopped_plans { plans.push(sp.plan.clone()) }
+    for sp in q.stopped_plans { if valid_plan(sp.plan) && !plans.contains(sp.plan) { plans.push(sp.plan.clone()) } }
     let snapshot = DesktopHolds { revision: q.revision, plans }
     let confirmed = false
     if send_holds(std.path.join(home, ".local/bin/agent-host-sync"), snapshot) is .Some(environment) && acquire_lock(paths) is .Some(lock) {
@@ -147,17 +165,45 @@ priv fn helper_plans(paths: Paths, id: str) -> Result<Vec<str>, str> needs { sql
     .Ok(plans)
 }
 
-priv fn inherit_desktop_stop(paths: Paths, mut q: HoldQueue, id: str) -> bool needs { sqlite.SqlShim } {
-    if q.desktop_stops.is_empty() || id.is_empty() { return true }
-    let .Ok(plans) = helper_plans(paths, id) else { return false }
+priv fn inherit_members(original: [StoppedPlan], plans: [str], id: str) -> Vec<StoppedPlan> {
     let stops: Vec<StoppedPlan> = []
-    for sp in q.desktop_stops {
+    for sp in original {
         let next = sp.clone()
-        if plans.contains(next.plan) && !next.threads.contains(id) { next.threads.push(id.clone()) }
+        if str_in(plans, next.plan) && !next.threads.contains(id) { next.threads.push(id.clone()) }
         stops.push(next)
     }
-    q.desktop_stops = stops
+    stops
+}
+
+priv fn inherit_stop(paths: Paths, mut q: HoldQueue, id: str) -> bool needs { sqlite.SqlShim } {
+    if (q.desktop_stops.is_empty() && q.stopped_plans.is_empty()) || id.is_empty() { return true }
+    let .Ok(plans) = helper_plans(paths, id) else { return false }
+    if !plans.is_empty() {
+        q.desktop_stops = inherit_members(q.desktop_stops.view_of(), plans.view_of(), id)
+        q.stopped_plans = inherit_members(q.stopped_plans.view_of(), plans.view_of(), id)
+    }
     true
+}
+
+priv fn reserve_waiters(mut q: HoldQueue, plan: str) {
+    for chat in q.held {
+        if chat.plan == plan && chat.pending_nonce.is_empty() && !q.ranked_waiters.contains(chat.thread) {
+            q.ranked_waiters.push(chat.thread.clone())
+        }
+    }
+}
+
+priv fn ranked_candidate(q: HoldQueue, ranks: RankStore, plan: str) -> Option<str> {
+    let eligible = q.clone()
+    eligible.ranked_waiters = []
+    pick_highest_ranked_held(eligible, ranks.entries.view_of(), plan)
+}
+
+@derive(std.Json)
+pub struct ReleaseRequest {
+    pub offer: ReleaseOffer
+    pub local: Option<str>
+    pub since: str
 }
 
 @derive(std.Json)
@@ -182,8 +228,7 @@ priv struct ReleaseReceipt {
 
 priv fn candidate_rank(ranks: RankStore, tid: Option<str>) -> u64 {
     let .Some(id) = tid else { return 18_446_744_073_709_551_615 }
-    let .Some(entry) = find_rank(ranks.entries.view_of(), id) else { return 999_999 }
-    entry.rank
+    held_rank(ranks.entries.view_of(), id)
 }
 
 priv fn select_release(paths: Paths, mut q: HoldQueue, offer: ReleaseOffer, now: std.time.Timestamp) -> Option<ReleaseChoice> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sqlite.SqlShim } {
@@ -194,12 +239,13 @@ priv fn select_release(paths: Paths, mut q: HoldQueue, offer: ReleaseOffer, now:
     }
     if !reconcile_held_locked(paths, mut q, ts_ms(now)) || plan_has_pending_release(q, offer.plan) { return .None }
     let ranks = read_ranks(paths)
-    let best = pick_highest_ranked_held(q, ranks.entries.view_of(), offer.plan)
+    let best = ranked_candidate(q, ranks, offer.plan)
     let remote = ""
     if is_plan_stopped(q, offer.plan).is_none() && candidate_rank(ranks, best) < offer.rank {
         remote = best ?? ""
     }
     let choice = ReleaseChoice { offer: offer.clone(), remote: remote.clone(), confirmed: remote.is_empty() }
+    reserve_waiters(mut q, offer.plan)
     q.release_choice = .Some(choice.clone())
     if !write_queue(paths, q) { return .None }
     .Some(choice)
@@ -214,7 +260,7 @@ priv fn choose_release(paths: Paths, offer: ReleaseOffer, now: std.time.Timestam
     std.sys.Fs.Lock.release(move lock)
     let .Some(choice) = selected else { return .None }
     if choice.confirmed { return .Some(choice) }
-    let (sent, _) = release_one_chat(paths, choice.remote, .None, std.time.format_rfc3339(now), ts_ms(now), true, .Some(offer.plan.clone()))
+    let (sent, _) = release_one_chat(paths, choice.remote, .None, std.time.format_rfc3339(now), ts_ms(now), true, .Some(offer.plan.clone()), offer.revision)
     if !sent { return .None }
     let .Some(done) = acquire_lock(paths) else { return .None }
     let saved = false
@@ -239,4 +285,42 @@ priv fn remote_choice(paths: Paths, offer: ReleaseOffer) -> Option<str> needs { 
     let receipt = try { std.json.decode<ReleaseReceipt>(res.stdout)? } catch { std.json.Bad { .. } => return .None }
     if receipt.environmentId != q.confirmed_environment || !receipt.choice.confirmed || std.json.encode(receipt.choice.offer) != std.json.encode(offer) { return .None }
     .Some(receipt.choice.remote)
+}
+
+
+priv fn finish_choice(paths: Paths, request: ReleaseRequest, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, sqlite.SqlShim } {
+    let offer = request.offer
+    let utc = std.time.format_rfc3339(now)
+    let row = simple_log(utc, "release-next", "unconfirmed", timer.elapsed_ms())
+    row.plan = .Some(offer.plan.clone())
+    row.detail = .Some("revision=${offer.revision}")
+    let .Some(remote) = remote_choice(paths, offer) else {
+        append_log(paths, row)
+        std.sys.Stdio.eprintln("Agent host release unconfirmed. The next tick checks the same choice.")
+        return 1
+    }
+    let .Some(lock) = acquire_lock(paths) else { return 1 }
+    let claimed = false
+    if read_queue_strict(paths) is .Ok(q) && q.revision == offer.revision && q.pending_choice.is_some() {
+        q.pending_choice = .None
+        reserve_waiters(mut q, offer.plan)
+        claimed = write_queue(paths, q)
+    }
+    std.sys.Fs.Lock.release(move lock)
+    if !claimed { return 1 }
+    row.outcome = if remote.is_empty() { "local" } else { "remote" }
+    let winner = if remote.is_empty() { request.local.clone() ?? "" } else { remote.clone() }
+    row.thread = .Some(winner.clone())
+    if remote.is_empty() && !winner.is_empty() {
+        let (ok, err) = release_one_chat(paths, winner, .None, utc, ts_ms(now), true, .Some(offer.plan.clone()), offer.revision)
+        if !ok {
+            row.outcome = "send-failed"
+            row.error = .Some(err.clone())
+            append_log(paths, row)
+            std.sys.Stdio.eprintln(err)
+            return 1
+        }
+    }
+    append_log(paths, row)
+    0
 }
