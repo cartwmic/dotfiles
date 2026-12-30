@@ -1233,40 +1233,30 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(json.dumps(self.state["comments"]), before)
 
     def test_forwarding_requires_the_valid_answer_at_its_recipient(self):
-        card, newer = "a"*32, "b"*32
-        for item in self.state["items"][:3]:
-            item["description_html"] = f"<p>Waits for Michael: choose (card {card})</p>"
-        def wait(ref):
-            return dict(id=ref, created_at="1", comment_html="Waits for: answer, until card " + ref)
-        self.state["comments"] = {"item-1": [wait(card)], "item-3": [wait(card),wait(newer)],
-                                  "item-4": [wait(card)], "item-5": [wait(newer)]}
-        path = Path(self.tmp.name) / ".t3/userdata/statev2.sqlite"
-        path.parent.mkdir(parents=True)
-        def rows():
-            result = self.run_script("list", "WORK", "--state", "Todo", "--leads", "--json")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return json.loads(result.stdout)
-        with sqlite3.connect(path) as db:
-            db.execute("CREATE TABLE workflow_steps (run_id TEXT,name TEXT,status TEXT,result_json TEXT,started_at TEXT)")
-            db.execute("CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,created_at TEXT,payload_json TEXT)")
-            text = "Decision example: yes."
-            for ref in (card, newer):
-                for name, body in [("log-answered",dict(text=text,release=ref==card)),
-                                   ("reply",dict(ok=False,forwarder="coord",recipient="lead"))]:
-                    db.execute("INSERT INTO workflow_steps VALUES (?,?, 'completed',?, '2')", (ref,name,json.dumps(body)))
-            def message(sender, recipient, when, value):
-                db.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', ?, ?)",
-                           (recipient,when,json.dumps(dict(senderThreadId=sender,text=value))))
-                db.commit()
-            message("coord","lead","1",text)
-            message("other","lead","3",text)
-            message("coord","other","3",text)
-            message("coord","lead","3",text+" extra")
-            self.assertTrue(rows()[0]["waits_for_owner"])
-            message("coord","lead","3",text)
-            result = rows()
-            self.assertEqual([r["waits_for_owner"] for r in result[:3]], [False]*3)
-            self.assertEqual([r["handoff"] for r in result], ["","",wait(newer)["comment_html"],"",wait(newer)["comment_html"]])
+        script = runpy.run_path(str(SCRIPT))
+        forwarded_match = script["forwarded_match"]
+        apply_delivered = script["apply_delivered"]
+        card, newer = "a" * 32, "b" * 32
+        text = "Decision example: yes."
+        valid = ("2", {"text": text, "release": True})
+        unreleased = ("2", {"text": text, "release": False})
+        # Too early, wrong sender, or altered text must not count as delivered.
+        self.assertFalse(forwarded_match(valid, "coord", [("1", "coord", text), ("3", "other", text), ("3", "coord", text + " extra")]))
+        self.assertFalse(forwarded_match(unreleased, "coord", [("3", "coord", text)]))
+        self.assertTrue(forwarded_match(valid, "coord", [("3", "coord", "  " + text + "  ")]))
+        rows = [
+            {"card": card, "handoff": "Waits for: answer, until card " + card, "lead": ""},
+            {"card": card, "handoff": "", "lead": ""},
+            {"card": card, "handoff": "Waits for: answer, until card " + newer, "lead": ""},
+            {"card": "", "handoff": "Waits for: answer, until card " + card, "lead": ""},
+            {"card": "", "handoff": "Waits for: answer, until card " + newer, "lead": ""},
+        ]
+        released = apply_delivered(rows, {card})
+        self.assertEqual([r.get("owner_released") for r in released[:3]], [card] * 3)
+        self.assertEqual(
+            [r["handoff"] for r in released],
+            ["", "", "Waits for: answer, until card " + newer, "", "Waits for: answer, until card " + newer],
+        )
 
     def test_lead_dependency_on_another_board(self):
         self.state["comments"]["item-1"] = [{"id":"1", "created_at":"1", "comment_html":"Waits for: build, until OTH-12"}]

@@ -861,17 +861,47 @@ def handoff_fields(description, comments):
     return {"request": request, "handoff": last_handoff(written), "card": card, "words": words, "lead": lead, "wake_id": wake_id}
 
 
+def forwarded_match(answer, forwarder, messages):
+    if not answer or not forwarder:
+        return False
+    started_at, body = answer
+    if not isinstance(body, dict) or body.get("release") is not True:
+        return False
+    want = (body.get("text") or "").strip()
+    return any(
+        created_at >= started_at and sender == forwarder and (text or "").strip() == want
+        for created_at, sender, text in messages
+    )
+
+
 def forwarded_answer(conn, card, receipt):
     # A request to forward is not delivery. Look for the exact validated reply
     # from the selected relay in the destination after this answer was given.
-    return conn.execute("""
-        SELECT 1 FROM workflow_steps a JOIN orchestration_v2_projection_messages m
-          ON m.thread_id = ? AND m.role = 'user' AND m.created_at >= a.started_at
-        WHERE a.run_id = ? AND a.name = 'log-answered' AND a.status = 'completed'
-          AND json_extract(a.result_json, '$.release') = 1
-          AND json_extract(m.payload_json, '$.senderThreadId') = ?
-          AND trim(json_extract(m.payload_json, '$.text')) = trim(json_extract(a.result_json, '$.text'))
-        LIMIT 1""", (receipt["recipient"], card, receipt["forwarder"])).fetchone() is not None
+    row = conn.execute(
+        "SELECT started_at, result_json FROM workflow_steps WHERE run_id = ? AND name = 'log-answered' AND status = 'completed' LIMIT 1",
+        (card,),
+    ).fetchone()
+    if not row:
+        return False
+    answer = (row[0], json.loads(row[1] or "null"))
+    messages = conn.execute("""
+        SELECT created_at, json_extract(payload_json, '$.senderThreadId'), json_extract(payload_json, '$.text')
+        FROM orchestration_v2_projection_messages
+        WHERE thread_id = ? AND role = 'user'""", (receipt["recipient"],)).fetchall()
+    return forwarded_match(answer, receipt["forwarder"], messages)
+
+
+def apply_delivered(rows, delivered):
+    for row in rows:
+        if row.get("card") in delivered:
+            row["owner_released"] = row["card"]
+    for row in rows:
+        if wait_kind(row["handoff"]) == "card":
+            card = row["handoff"].rsplit(" ", 1)[-1]
+            if card in delivered:
+                row["handoff"] = "Given to: " + row["lead"] if row["lead"] else ""
+                row["released"] = card
+    return rows
 
 
 def release_answers(rows):
@@ -898,14 +928,7 @@ def release_answers(rows):
             conn.close()
     except (sqlite3.Error, ValueError) as exc:
         raise Failure(f"cannot read decision deliveries: {exc}") from exc
-    for row in rows:
-        if row.get("card") in delivered:
-            row["owner_released"] = row["card"]
-    for row, card in waits:
-        if card in delivered:
-            row["handoff"] = "Given to: " + row["lead"] if row["lead"] else ""
-            row["released"] = card
-    return rows
+    return apply_delivered(rows, delivered)
 
 
 def read_handoffs(plane, project_id, rows, prior, entries=None):
