@@ -373,6 +373,7 @@ class PlaneItemTests(unittest.TestCase):
             item = self.state["items"][index - 1]
             self.assertEqual(item["name"], "Nightly Linux failure in " + name)
             self.assertIn("waiting for full-ci", item["description_html"])
+            self.assertEqual(item["priority"], "low")
             self.assertIn("b" * 40, self.state["comments"][f"item-{index}"][0]["comment_html"])
 
     def test_one_direct_read_and_legacy_fallback(self):

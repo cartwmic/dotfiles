@@ -294,6 +294,7 @@ class Plane:
         return sorted(self.pages(project_id, "issues/%s/comments" % quote(item_id)), key=lambda c: (str(c.get("created_at") or ""), str(c.get("id") or "")))
 
     def add_item(self, project_id, fields):
+        fields = {**fields, "priority": fields.get("priority") or "low"}  # an item without one would stand behind all others unseen
         return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/" % (quote(self.workspace), quote(project_id)), fields)
 
     def add_comment(self, project_id, item_id, comment_html):
@@ -898,7 +899,7 @@ def add(plane, args, extra):
             if state.get("group") in ("completed", "cancelled"):
                 raise Usage("a new item cannot be %s: finish or cancel it with transition" % state["name"])
             fields["state"] = state["id"]
-        fields["priority"] = args.priority if args.priority not in (None, "none") else "low"  # an item without one would stand behind all others unseen
+        fields["priority"] = None if args.priority == "none" else args.priority
     check_handoff(plane, args.item, "\n".join(filter(None, [args.finished_when, args.who])), extra)
     elsewhere, told = places(plane, args.elsewhere, parse_message_pointers(args.said), item["id"] if old else None)
     words, answering, source = owner_words(args)
