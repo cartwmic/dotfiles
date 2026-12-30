@@ -333,7 +333,7 @@ class CheckIn(FleetCase):
         card = {"kind": "card", "runId": "r-1", "question": "Where does the pump go?", "askedAt": hours_ago(2), "links": [{"label": "The pump plan", "url": "https://example.org/plan"}],
                 "choices": [{"value": "a", "description": "Move it to the pond"}, "b", {"value": "other", "description": "None of these", "requireReason": True}]}
         need = {**fleet_view.need_of(card), "n": 1}
-        self.assertEqual(fleet_view.need_lines(need, THEN)[-7:], ["The pump plan: https://example.org/plan", "Card opened: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
+        self.assertEqual(fleet_view.need_lines(need, THEN)[-7:], ["The pump plan: https://example.org/plan", "Opened: 8 Dec", "", "Answers:", "- a: Move it to the pond", "- b",
                                                                   "- other: None of these (needs a reason)"])
 
     def test_a_request_in_full_names_its_repository_what_it_reserves_and_an_old_plan_record(self):
@@ -1861,16 +1861,17 @@ class InFlightCLI(FleetCase):
         self.assertEqual(ch_end["Plain answer"], ["Ending: no board item"], ch_end)
 
     def test_pure_resolve_need_owner_card_opened_and_memo_invalidation(self):
-        titles = {"lead-1": "Homelab lead", "lead-2": "Backup lead"}
+        titles = {"lead-1": "Homelab lead", "lead-2": "Backup lead", "raw-t": "mcp:unsettled-raw"}
         handoffs = {
             "AGENT-10": {"lead": "lead-1"},
             "AGENT-11": {"handoff": "Given to: lead-2."},
             "AGENT-12": {"handoff": "Given to: Ops steward."},
-            "AGENT-13": {"handoff": "Given to: mcp:raw-unknown-id"},
+            "AGENT-13": {"handoff": "Given to: thread:abc123"},
+            "AGENT-16": {"lead": "raw-t"},
         }
         plane = {
-            "AGENT-14": {"description": "Who does it: Storage lead\nOther line"},
-            "AGENT-15": {"description": "Who does it: 12345678-1234-1234-1234-1234567890ab"},
+            "AGENT-14": {"description_html": "<p>Who does it: Storage lead</p><p>Other line</p>"},
+            "AGENT-15": {"description_html": "<p>Who does it: 12345678-1234-1234-1234-1234567890ab</p>"},
         }
         self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-10"]}, handoffs, titles, plane), "Homelab lead")
         self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-11"]}, handoffs, titles, plane), "Backup lead")
@@ -1878,6 +1879,8 @@ class InFlightCLI(FleetCase):
         self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-13"]}, handoffs, titles, plane), "not recorded")
         self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-14"]}, handoffs, titles, plane), "Storage lead")
         self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-15"]}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-16"]}, handoffs, titles, plane), "not recorded")
+        self.assertEqual(fleet_view.resolve_need_owner({"board_keys": ["AGENT-99", "AGENT-10"]}, handoffs, titles, plane), "not recorded")
         self.assertEqual(fleet_view.resolve_need_owner({"question": "AGENT-10: Switch pump?"}, handoffs, titles, plane), "Homelab lead")
         self.assertEqual(fleet_view.resolve_need_owner({"reply_to": "lead-1", "question": "Unlinked?"}, handoffs, titles, plane), "not recorded")
 
@@ -1887,12 +1890,12 @@ class InFlightCLI(FleetCase):
             "links": [], "choices": [], "owner": "Homelab lead",
         }
         open_lines = fleet_view.need_lines(open_need, THEN)
-        self.assertIn("Card opened: 7 Dec", open_lines)
+        self.assertIn("Opened: 7 Dec", open_lines)
         self.assertIn("After your answer: Homelab lead", open_lines)
 
         undelivered_need = dict(open_need, reply_to="lead-1", owner="not recorded")
         undel_lines = fleet_view.need_lines(undelivered_need, THEN)
-        self.assertFalse(any(l.startswith("Card opened:") for l in undel_lines), undel_lines)
+        self.assertFalse(any(l.startswith("Opened:") for l in undel_lines), undel_lines)
         self.assertIn("After your answer: not recorded", undel_lines)
 
         _, h1 = fleet_view.ic.build_need_memo_key_and_hash(open_need, [])
@@ -1924,9 +1927,9 @@ class InFlightCLI(FleetCase):
             )
             c1 = text.split("**1. ", 1)[1].split("**2. ", 1)[0]
             c2 = text.split("**2. ", 1)[1].split("# Open changes", 1)[0]
-            self.assertIn("Card opened: 8 Dec", c1)
+            self.assertIn("Opened: 8 Dec", c1)
             self.assertIn("After your answer: not recorded", c1)
-            self.assertIn("Card opened: 7 Dec", c2)
+            self.assertIn("Opened: 7 Dec", c2)
             self.assertIn("After your answer: Pump repair lead (AGENT-801)", c2)
 
 
