@@ -1,6 +1,117 @@
 // Pure approval contract. Storage, the decision inbox and Main are adapters.
 import { createHash } from "node:crypto";
 
+export type CardStory = {
+  what: string;
+  happened: string;
+  his_words: string;
+  today: string;
+};
+
+const STORY_FIELDS = ["what", "happened", "his_words", "today"] as const;
+export { STORY_FIELDS };
+const NO_SAID_LOOKED_RE = /^he has not said anything on this\b.*?\blooked in\s+(.+)$/i;
+const MSG_LINK_RE = /(?:t3-citation|t3-thread):\/\/\S+/i;
+const ISO_DATE_RE = /\b(\d{4})-(\d{2})-(\d{2})\b/g;
+const ORIGIN_NOT_FOUND_RE = /^origin not found in the records,\s*looked in\s+(.+)$/i;
+const FILLER_PATTERNS = [
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?(?:the\s+)?review(?:\s+of\s+change\s+\d+(?:\s+in\s+\S+)?)?\s+left\s+(?:one|\d+)\s+issues?\s+unresolved\.?(?:\s+the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?)?$/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?$/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+release\s+check\s+for\s+change\s+\d+\s+needs\s+your\s+decision\.?$/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?check\s+the\s+numbered\s+lines(?:\s+and\s+exclusions)?(?:\s+against\s+the\s+original\s+request)?\.?$/i,
+  /^(?:tbd|todo|n\/?a|none|see above|as before|same as before|unknown)\.?$/i,
+];
+
+function cleanStory(value: unknown): string {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+
+export function extractStory(input: Record<string, unknown> | undefined | null): CardStory {
+  const src = input && typeof input === "object" ? input : {};
+  const nested = src.story && typeof src.story === "object" ? (src.story as Record<string, unknown>) : {};
+  return {
+    what: cleanStory("what" in nested ? nested.what : src.what),
+    happened: cleanStory("happened" in nested ? nested.happened : src.happened),
+    his_words: cleanStory("his_words" in nested ? nested.his_words : src.his_words),
+    today: cleanStory("today" in nested ? nested.today : src.today),
+  };
+}
+
+export function isFiller(text: string): boolean {
+  const s = cleanStory(text);
+  return !s || FILLER_PATTERNS.some(pat => pat.test(s));
+}
+
+function invalidCalendarDate(text: string): string | null {
+  for (const m of text.matchAll(ISO_DATE_RE)) {
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== mo || dt.getUTCDate() !== d) return m[0];
+  }
+  return null;
+}
+
+export function hisWordsOk(text: string): boolean {
+  const s = cleanStory(text);
+  if (!s) return false;
+  for (const pat of [NO_SAID_LOOKED_RE, ORIGIN_NOT_FOUND_RE]) {
+    const m = pat.exec(s);
+    if (m) {
+      const tail = m[1].replace(/^[ .…)]+|[ .…)]+$/g, "");
+      return Boolean(tail) && !isFiller(tail);
+    }
+  }
+  if (MSG_LINK_RE.test(s)) {
+    const words = s.replace(new RegExp(MSG_LINK_RE.source, "gi"), " ").replace(/[\[\]()\"'.,;:!?-]+/g, " ").trim();
+    return Boolean(words) && !isFiller(words);
+  }
+  return false;
+}
+
+export function storyProblem(input: Record<string, unknown> | undefined | null, requireChoices = true): string | null {
+  const story = extractStory(input);
+  const missing: string[] = STORY_FIELDS.filter(f => !story[f]);
+  if (requireChoices) {
+    const choices = input && typeof input === "object" ? input.choices : undefined;
+    if (!Array.isArray(choices) || choices.length === 0) missing.push("choices");
+  }
+  if (missing.length) {
+    return (
+      "missing required story field(s): " + missing.join(", ") +
+      '. Supply what (what it is and does), happened (what happened and when), ' +
+      'his_words (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this"), ' +
+      "today (what is true today), and top-level choices."
+    );
+  }
+  for (const field of ["what", "happened", "today"] as const) {
+    if (isFiller(story[field])) {
+      return `story field "${field}" is generic filler and does not tell the story: "${story[field].slice(0, 120)}". Write the real plain-English facts for this item.`;
+    }
+  }
+  if (!/\b\d{4}-\d{2}-\d{2}\b/.test(story.happened)) return 'story field "happened" must include a real YYYY-MM-DD date saying when it happened.';
+  const badDate = invalidCalendarDate(story.happened);
+  if (badDate) return `story field "happened" has an invalid calendar date "${badDate}". Use a real YYYY-MM-DD date.`;
+  const eventBody = cleanStory(story.happened.replace(ISO_DATE_RE, " ")).replace(/^[ .:\-—–]+|[ .:\-—–]+$/g, "");
+  if (!eventBody || isFiller(eventBody)) return 'story field "happened" must describe what happened in addition to the YYYY-MM-DD date.';
+  if (!hisWordsOk(story.his_words)) {
+    return 'story field "his_words" must include the owner\'s words with a message link (t3-citation:// or t3-thread://), or say "he has not said anything on this" / "Origin not found in the records, looked in <places>" after checking.';
+  }
+  return null;
+}
+
+function ensureSentence(text: string): string {
+  const s = cleanStory(text);
+  if (!s) return "";
+  return /[.?!\"'”’)]$/.test(s) ? s : s + ".";
+}
+
+export function formatStory(input: Record<string, unknown> | CardStory, decision = ""): string {
+  const story = extractStory(input as Record<string, unknown>);
+  const body = STORY_FIELDS.map(f => ensureSentence(story[f])).filter(Boolean).join(" ");
+  const q = cleanStory(decision || (typeof (input as Record<string, unknown>)?.decision === "string" ? (input as Record<string, unknown>).decision : ""));
+  return q && body ? `${q}\n\n${body}` : body || q;
+}
+
 export type Intent = {
   repo: string;
   source: string;
@@ -16,6 +127,12 @@ export type Intent = {
   recommendation?: string;
   /** Writer context, outside the approved terms. Historical records may omit it. */
   background?: string;
+  /** Structured story fields (what, happened, his_words, today), outside the approved hash. */
+  story?: Partial<CardStory>;
+  what?: string;
+  happened?: string;
+  his_words?: string;
+  today?: string;
 };
 export type RecordFile = Intent & { sha256: string; card: string };
 export type Card = {
@@ -110,13 +227,8 @@ export function checkAsk(intent: Intent): void {
     throw Error("The first sentence of line 1 is " + length + " characters and the limit is " + LONGEST + ". Put a short sentence in front of it that says what " +
       'is asked and ends with a full stop, and start the next sentence with a capital letter. Sample:\n  "lines": ["1. Make the shop page fit one screen. It now takes three."]');
   }
-  const background = intent.background;
-  if (typeof background !== "string" || /[\r\n]/.test(background)) throw Error("Give background as one short paragraph.");
-  const dated = /^(\d{4}-\d{2}-\d{2}) +\S/.exec(background);
-  if (!/^origin not found in the records, looked in [\p{L}\p{N}_]/iu.test(background) &&
-      (!dated || !Number.isFinite(Date.parse(dated[1])) || new Date(dated[1]).toISOString().slice(0, 10) !== dated[1])) {
-    throw Error("Start background with YYYY-MM-DD and what happened, or 'Origin not found in the records, looked in …' naming the records checked");
-  }
+  const problem = storyProblem(intent as Record<string, unknown>, false);
+  if (problem) throw Error(problem);
 }
 
 function intentSummary(intent: Intent): string {
@@ -132,12 +244,16 @@ function intentSummary(intent: Intent): string {
 export function question(intent: Intent) {
   const body = intentBody(intent);
   const key = "land-intent-" + createHash("sha256").update(body).digest("hex");
+  const story = extractStory(intent as Record<string, unknown>);
+  const hasStory = Boolean(story.what || story.happened || story.his_words || story.today);
+  const background = hasStory ? formatStory(story) : intent.background;
   return {
     key,
     decision: intentSummary(intent),
     intent: JSON.parse(body),
     recommendation: intent.recommendation,
-    ...(intent.background ? { background: intent.background } : {}),
+    ...(hasStory ? { story } : {}),
+    ...(background ? { background } : {}),
     choices: ["approve", "reject"],
   };
 }

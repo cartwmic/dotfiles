@@ -51,6 +51,7 @@ from pathlib import Path
 WORKFLOW_CLIENTS = Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"
 sys.path.insert(0, str(WORKFLOW_CLIENTS))
 from plain_sentence import LONGEST, first_sentence   # the one first-sentence rule, shared with fleet-view and tests/fleet-view/test_plain_sentence.py
+import card_story   # noqa: E402
 import words_check   # noqa: E402
 
 GENERIC_RECOMMENDATION = "Check the numbered lines and exclusions"   # the default change intent.ts wrote before it asked for a recommendation
@@ -249,17 +250,7 @@ def question_problem(payload):
     if length > LONGEST:
         return ('the first sentence of "decision" is %d characters; the limit is %d. Ask the question in a short first sentence that ends with "?" or "." '
                 'and start the next one with a capital letter, for example "decision": "Merge PR 12 into main? It adds the search page."' % (length, LONGEST))
-    background = payload.get("background")
-    if not isinstance(background, str) or not background.strip() or "\n" in background or "\r" in background:
-        return "give background as one short paragraph"
-    if not re.fullmatch(r"Origin not found in the records, looked in \w.*", background, re.I):
-        date, _, event = background.partition(" ")
-        try:
-            if datetime.date.fromisoformat(date).isoformat() != date or not event.strip():
-                raise ValueError
-        except ValueError:
-            return "start background with YYYY-MM-DD and what happened, or 'Origin not found in the records, looked in …' naming the records checked"
-    return None
+    return card_story.story_problem(payload, require_choices=True)
 
 
 def check_words(call, item, urls, send_with_missing, key):
@@ -361,7 +352,7 @@ def do_open(call, separate=False, send_with_missing=False):
     question = question_problem(payload)
     if question is not None:
         print("%s: refused: %s. Run `decision-open --help` for the input format." % (PROG, question), file=sys.stderr)
-        if "background" in question:
+        if "story" in question or "background" in question:
             # The input came from stdin. Keep it for the author, outside shared logs.
             folder = Path(state_dir()) / "decision-drafts"
             try:
@@ -372,6 +363,8 @@ def do_open(call, separate=False, send_with_missing=False):
             except OSError as error:
                 print(f"Could not save the draft. Keep your original input. {error}", file=sys.stderr)
         return call.finish(EXIT_USAGE, "refused-question")
+    story_obj = card_story.extract_story(payload)
+    payload["story"] = story_obj
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
     if not separate:
@@ -413,6 +406,11 @@ def do_open(call, separate=False, send_with_missing=False):
         append_row({"workflow": "decision-open", "run": call.rec["run_id"], "stage": "decision-open", "outcome": "dup-override",
                     "card": call.rec["run_id"], "item": item})
     if outcome == "ok":
+        if call.rec["run_id"] and card_story.numbers_path(state_dir()).exists():
+            try:
+                card_story.assign_card_numbers(state_dir(), [call.rec["run_id"]], prune=False)
+            except (OSError, ValueError) as error:
+                print("%s: could not update card number (%s); card is still open" % (PROG, error), file=sys.stderr)
         print("Card open: run %s." % call.rec["run_id"])
     elif outcome == "off":
         print("The decision inbox is off: decision sent the question to Main.")
@@ -426,7 +424,7 @@ def do_open(call, separate=False, send_with_missing=False):
 HELP_EPILOG = """\
 stdin JSON (quoted heredoc):
   decision-open <<'DECISION_INPUT_END'
-  {"key":"<short-name>-<yyyymmdd>-<n>","background":"YYYY-MM-DD <what it is, why you have it, what happened with a number, what remains unproved, and the source>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
+  {"key":"<short-name>-<yyyymmdd>-<n>","what":"<what it is and does for the owner>","happened":"YYYY-MM-DD <what happened and when>","his_words":"<his words with t3-citation:// or t3-thread:// link, or 'he has not said anything on this, looked in Main chat and Plane'>","today":"<what is true today>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
   DECISION_INPUT_END
 
 Notes:
@@ -434,7 +432,7 @@ Notes:
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
   - Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
-  - Write background once as one short paragraph on one line. It is repeated unchanged in catch-ups. If the origin is unknown, write "Origin not found in the records, looked in …" and name the records checked.
+  - Required story fields (either top-level or under "story"): "what" (what it is and does), "happened" (what happened and when, with real YYYY-MM-DD dates), "his_words" (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this, looked in <places>" / "Origin not found in the records, looked in <places>"), and "today" (what is true today); plus top-level "choices". Generic filler is refused.
   - Required: "decision" (first sentence at most 120 characters) and "recommendation" (advice and why).
   - Both appear as written. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
   - Use "urgent":false only for routine cards. For a correction set "correction":true and include the earlier text in "original".
@@ -451,6 +449,68 @@ Exit codes:
 """
 
 
+def do_import_stories(call, md_path):
+    call.rec.update(action="import-stories")
+    try:
+        md_text = Path(md_path).read_text(encoding="utf-8")
+    except OSError as error:
+        return usage(call, "cannot read stories file %s: %s" % (md_path, error))
+    code, out, err = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
+    call.rec["t3_exit"] = code
+    if code != 0:
+        print((err.strip() or "t3 workflow questions failed with exit %s." % code), file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
+    qs = parse_object(out)
+    if not isinstance(qs, list):
+        print("decision-open: t3 workflow questions did not return a JSON list.", file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
+    run_ids = [str(q.get("runId") or "").strip() for q in qs if isinstance(q, dict) and q.get("runId")]
+    mapping, errors = card_story.resolve_story_imports(md_text, run_ids)
+    if errors:
+        call.rec.update(error="; ".join(errors)[:300])
+        for msg in errors:
+            print("%s: %s" % (PROG, msg), file=sys.stderr)
+        return call.finish(EXIT_USAGE, "refused-import")
+    try:
+        existing = card_story.load_card_stories(state_dir())
+        for rid, text in mapping.items():
+            card_story.save_card_story(state_dir(), rid, text)
+        backfilled = 0
+        backfilled_ids = []
+        for q in qs:
+            if not isinstance(q, dict):
+                continue
+            rid = str(q.get("runId") or "").strip()
+            if not rid or rid in mapping or (rid in existing and existing[rid].strip()):
+                continue
+            data = (q.get("request") or {}).get("data") or {}
+            if not isinstance(data, dict):
+                continue
+            if isinstance(data.get("story"), dict) and any(str(data["story"].get(f) or "").strip() for f in card_story.STORY_FIELDS):
+                fallback = card_story.format_story(data["story"])
+            else:
+                dec = str(data.get("decision") or q.get("title") or "").strip()
+                bg = str(data.get("background") or "").strip()
+                fallback = f"{dec}\n\n{bg}" if (dec and bg and bg not in dec) else (dec or bg)
+            if fallback.strip():
+                card_story.save_card_story(state_dir(), rid, fallback.strip())
+                backfilled += 1
+                backfilled_ids.append(rid)
+        card_story.assign_card_numbers(state_dir(), run_ids, prune=False)
+    except (OSError, ValueError) as error:
+        call.rec.update(error=str(error)[:300])
+        print("%s: import store error: %s" % (PROG, error), file=sys.stderr)
+        return call.finish(EXIT_ERROR, "store-error")
+    call.rec.update(
+        imported_count=len(mapping),
+        backfilled_count=backfilled,
+        imported_ids=sorted(mapping.keys()),
+        backfilled_ids=backfilled_ids,
+    )
+    print("Imported %d card stories (%d additional open cards backfilled) into %s." % (len(mapping), backfilled, card_story.stories_path(state_dir())))
+    return call.finish(EXIT_OK, "imported")
+
+
 def main(argv=None):
     call = Call(PROG)
     parser = Parser(prog=PROG, description="Start one decision card from a JSON object on stdin.",
@@ -459,10 +519,14 @@ def main(argv=None):
                         help="open the card even when its item or link is an open owner gate (a different question)")
     parser.add_argument("--send-with-missing", action="store_true",
                         help="after seeing a fresh-reader refusal on this exact text, open the card with one short Missing line if still missing")
+    parser.add_argument("--import-stories", metavar="FILE",
+                        help="import finished stories from a markdown file ('### Title <!-- 8hex -->') into card-paragraphs.json by open run ID")
     try:
         args = parser.parse_args(argv)
     except Usage as error:
         return usage(call, str(error))
+    if args.import_stories:
+        return do_import_stories(call, args.import_stories)
     return do_open(call, separate=args.separate, send_with_missing=args.send_with_missing)
 
 
