@@ -228,6 +228,43 @@ class ClassifyTest(Base):
                 mr.call_claude("p", "m")
         self.assertEqual(str(cm.exception), "claude did not answer within 600 seconds")
 
+    def test_failed_page_keeps_known_repair(self):
+        import contextlib
+        import io
+        from urllib.error import HTTPError
+        root = Path(self.tmp.name)
+        (root / "settings.json").write_text('{"board":"W-1"}')
+        tool = root / "plane-item"
+        tool.write_text("""#!/bin/sh
+echo '{"children":[{"title":"repair exports","key":"W-7","group":"started"}],"comments":[]}'
+""")
+        tool.chmod(0o755)
+        self.addCleanup(setattr, mr, "HERE", mr.HERE)
+        self.addCleanup(os.environ.__setitem__, "PATH", os.environ["PATH"])
+        mr.HERE = root
+        os.environ["PATH"] = str(root) + os.pathsep + os.environ["PATH"]
+        args = self.args("--classes", str(REPO / "dot_local/share/mistakes-report/classes.json"),
+                         "--shartifacts", self.url + "/unavailable")
+        page = self.state / "page.html"
+        page.mkdir(parents=True)
+        for failure in (IsADirectoryError, HTTPError):
+            output = io.StringIO()
+            with self.subTest(failure=failure), contextlib.redirect_stdout(output), self.assertRaises(failure) as caught:
+                mr.run(args, model_fn=fake_model, now=NOW)
+            if failure == HTTPError:
+                caught.exception.close()
+                self.assertEqual(caught.exception.code, 503)
+            else:
+                page.rmdir()
+            self.assertEqual(output.getvalue().count("todo: "), 1)
+            self.assertIn("W-7", output.getvalue())
+            self.assertEqual(output.getvalue().count("state: "), 1)
+        args.no_publish = True
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            mr.run(args, model_fn=fake_model, now=NOW)
+        self.assertEqual(output.getvalue(), "")
+
     def test_main_prints_a_failure_as_one_line_and_exits_1(self):
         import contextlib
         import io
@@ -298,9 +335,11 @@ class WeeklyTest(Base):
         self.assertEqual(len(Shartifacts.log), 1)
 
     def test_a_run_that_paid_and_made_no_page_leaves_its_cost(self):
+        from urllib.error import HTTPError
         for hour in (0, 1):
-            with self.assertRaises(OSError):
+            with self.assertRaises(HTTPError) as failure:
                 self.run_at(NOW + timedelta(hours=hour), fake_model, "--shartifacts", self.url + "/unavailable", "--others", json.dumps([{"name": "b", "notRead": "it is off"}] * hour))
+            failure.exception.close()
         self.run_at(NOW + timedelta(hours=2), fake_model, "--others", json.dumps([{"name": "a", "notRead": "it is off"}]))
         rows = [json.loads(l) for l in (self.state / "runs.jsonl").read_text().splitlines()]
         self.assertEqual([(r["published"], r["calls"], r["input_tokens"]) for r in rows], [(False, 1, 400), (False, 0, 0), (True, 0, 0)])
