@@ -1,0 +1,60 @@
+namespace planeorder
+
+priv fn job(key: str, priority: str, lead: str) -> Job {
+    Job { key: key.clone(), group: "started", title: "Title $key", priority: priority.clone(), lead: lead.clone() }
+}
+
+priv fn place(entries: [RankEntry], thread: str) -> u64 {
+    for i in 0..entries.len() { if entries[i].thread == thread { return i } }
+    99
+}
+
+test "a job the owner raises goes in front and the others keep their dates" {
+    let first = order([job("A-1", "medium", "one"), job("A-2", "high", "two")], [], [], "t1")
+    assert place(first, "two") == 0 && place(first, "one") == 1
+    let raised = order([job("A-1", "urgent", "one"), job("A-2", "high", "two")], [], first, "t2")
+    assert place(raised, "one") == 0 && raised[0].since == "t2"
+    assert place(raised, "two") == 1 && raised[1].since == "t1"
+}
+
+test "a chat with several jobs takes the highest priority and finished jobs do not count" {
+    let done = job("A-3", "urgent", "one")
+    done.group = "completed"
+    let out = order([job("A-1", "low", "one"), job("A-2", "high", "one"), done], [], [], "t")
+    assert out.len() == 1 && out[0].rank == priority_rank("high")
+}
+
+test "a chat without a job goes last and a start under way keeps its place" {
+    let old = [RankEntry { thread: "item:A-9", rank: 20, since: "t0" }, RankEntry { thread: "closed", rank: 10, since: "t0" }]
+    let out = order([job("A-1", "low", "one")], ["loose", "one"], old, "t")
+    assert out.len() == 3 && place(out, "item:A-9") == 0 && place(out, "one") == 1 && place(out, "loose") == 2
+}
+
+test "the pass counts only while the job is open" {
+    let a = job("A-1", "urgent", "one")
+    a.labels = [PASS_LABEL.clone()]
+    assert order([a.clone()], [], [], "t")[0].top
+    a.group = "completed"
+    assert order([a, job("A-2", "low", "one")], [], [], "t")[0].top == false
+}
+
+test "only a chat with several jobs is told, once, and never on the first read" {
+    let jobs = [job("A-1", "urgent", "one"), job("A-2", "high", "one"), job("A-3", "urgent", "two")]
+    assert notices(jobs, Map.new()).is_empty()
+    let before = priorities([job("A-1", "low", "one"), job("A-2", "low", "one"), job("A-3", "low", "two")])
+    let out = notices(jobs, before)
+    assert out.len() == 1 && out[0].thread == "one" && out[0].text.contains("A-1 changed in Plane from low to urgent")
+    assert notices(jobs, priorities(jobs)).is_empty()
+}
+
+test "reads fully on a change or after ten minutes, and reports once after thirty minutes without Plane" {
+    let s = State { newest: "n1", full_at_ms: 1_000, read_at_ms: 1_000 }
+    assert !needs_full_read(s, "n1", 60_000) && needs_full_read(s, "n2", 60_000) && needs_full_read(s, "n1", 601_000)
+    assert !should_tell_stale(s, 1_800_999) && should_tell_stale(s, 1_801_000)
+    s.told_stale = true
+    assert !should_tell_stale(s, 9_000_000)
+}
+
+test "a comma after the chat in a note is not part of its id" {
+    assert chat_id("mcp:abc,") == "mcp:abc" && chat_id("mcp:abc") == "mcp:abc" && chat_id("") == ""
+}

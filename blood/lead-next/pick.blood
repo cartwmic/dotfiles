@@ -162,21 +162,21 @@ pub fn row_reading_ns(row: AllowanceRow, scan_ns: i64) -> i64 {
     scan_ns - pre_ns
 }
 
-priv fn cmp_items(a: QueueItem, b: QueueItem, today: str) -> Ordering {
-    let due_a = a.target_date is .Some(ad) && std.text.cmp(ad, today) != .Greater
-    let due_b = b.target_date is .Some(bd) && std.text.cmp(bd, today) != .Greater
-    if due_a != due_b { return if due_a { .Less } else { .Greater } }
-    if !due_a || a.target_date == b.target_date {
-        let x = a.sort_order ?? 1e30
-        let y = b.sort_order ?? 1e30
-        if x != y { return if x < y { .Less } else { .Greater } }
+priv fn priority_level(priority: str) -> u64 {
+    match priority {
+        "urgent" => 1
+        "high" => 2
+        "medium" => 3
+        "low" => 4
+        _ => 5
     }
-    if a.target_date.is_some() != b.target_date.is_some() { return if a.target_date.is_some() { .Less } else { .Greater } }
-    if a.target_date is .Some(ta) && b.target_date is .Some(tb) {
-        let c = std.text.cmp(ta, tb)
-        if c != .Equal { return c }
-    }
-    if (a.priority == "urgent") != (b.priority == "urgent") { return if a.priority == "urgent" { .Less } else { .Greater } }
+}
+
+/// Priority in Plane is the only order. Among equals the job that waits longest goes first.
+priv fn cmp_items(a: QueueItem, b: QueueItem) -> Ordering {
+    let level_a = priority_level(a.priority)
+    let level_b = priority_level(b.priority)
+    if level_a != level_b { return if level_a < level_b { .Less } else { .Greater } }
     if a.created_at.is_empty() != b.created_at.is_empty() { return if a.created_at.is_empty() { .Greater } else { .Less } }
     let c_ts = std.text.cmp(a.created_at, b.created_at)
     if c_ts != .Equal { return c_ts }
@@ -237,7 +237,7 @@ pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: st
         if item.start_date is .Some(sd) && !sd.is_empty() && std.text.cmp(sd, today_date) == .Greater { continue }
         out.push(item.clone())
     }
-    out.sort_by { a, b => cmp_items(a, b, today_date) }
+    out.sort_by { a, b => cmp_items(a, b) }
     held.sort_by { a, b => std.text.cmp(a, b) }
     (out, held)
 }
@@ -436,7 +436,7 @@ priv fn model_pool(m: ModelStatus) -> str {
     budget_id(m.instance_id, allowance_scope(m.instance_id, m.model))
 }
 
-pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<str, str>, owners: Set<str>, today: str) {
+pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<str, str>, owners: Set<str>) {
     let work: Vec<QueueItem> = []
     let first = if report.waiting.is_empty() { "" } else { report.waiting[0].key.clone() }
     for item in items {
@@ -444,7 +444,7 @@ pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<st
         if item.waits_for_owner || owners.contains(item.key) { continue }
         if item.group == "started" || item.key == first { work.push(item.clone()) }
     }
-    work.sort_by { a, b => cmp_items(a, b, today) }
+    work.sort_by { a, b => cmp_items(a, b) }
     let ready: Map<str, str> = Map.new()
     let best: Option<ModelStatus> = .None
     for m in report.models {

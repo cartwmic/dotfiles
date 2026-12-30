@@ -1,0 +1,12 @@
+{{- $home := .chezmoi.homeDir | replace "%" "%%" -}}
+# plane-order: the priority in Plane is the one order of all agent jobs (docs/plane-order.md). Deterministic, no model. One JSON line per run in ~/.local/state/plane-order/log.jsonl.
+# A run that cannot read Plane ends with 1 and leaves the last order in force; the timer tries again a minute later.
+[Unit]
+Description=plane-order (the priority in Plane orders the agent jobs)
+
+[Service]
+Type=oneshot
+Nice=10
+TimeoutStartSec=120
+Environment=PATH={{ $home }}/.local/share/op-shim:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/share/blood/bin/plane-order run

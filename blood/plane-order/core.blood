@@ -1,0 +1,160 @@
+/// Pure rules: which chat goes first, given the jobs on the board.
+namespace planeorder
+
+/// The label on a job the owner let past the pace in their own words. It counts only while the job is open.
+pub const PASS_LABEL: str = "May pass the pace"
+/// Ranks are spaced so that a job's step can order jobs of the same priority.
+pub const RANK_SPACING: u64 = 10
+
+@derive(std.Json)
+pub struct Job {
+    pub key: str
+    pub group: str = ""
+    pub title: str = ""
+    pub priority: str = "none"
+    pub labels: Vec<str> = []
+    pub lead: str = ""
+}
+
+/// The format `pace-check` reads.
+@derive(std.Json)
+pub struct RankEntry {
+    pub thread: str
+    pub rank: u64
+    pub top: bool = false
+    pub since: str = ""
+}
+
+@derive(std.Json)
+pub struct RankStore {
+    pub entries: Vec<RankEntry> = []
+}
+
+@derive(std.Json)
+pub struct State {
+    pub newest: str = ""
+    pub full_at_ms: i64 = 0
+    pub read_at_ms: i64 = 0
+    pub told_stale: bool = false
+    pub priorities: Map<str, str> = Map.new()
+}
+
+pub struct Notice {
+    pub thread: str
+    pub text: str
+}
+
+pub fn priority_rank(priority: str) -> u64 {
+    let level: u64 = match priority {
+        "urgent" => 1
+        "high" => 2
+        "medium" => 3
+        "low" => 4
+        _ => 5
+    }
+    level * RANK_SPACING
+}
+
+/// A note such as "Given to: mcp:abc, for part B" leaves its comma on the chat's id.
+pub fn chat_id(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 {
+        let last = raw.byte(end - 1)
+        if last != 44u8 && last != 46u8 && last != 59u8 && last != 41u8 { break }
+        end -= 1
+    }
+    raw[0..end].clone()
+}
+
+priv fn is_open(job: Job) -> bool { job.group != "completed" && job.group != "cancelled" }
+
+priv fn find(entries: [RankEntry], thread: str) -> Option<RankEntry> {
+    for e in entries { if e.thread == thread { return .Some(e.clone()) } }
+    .None
+}
+
+/// One entry per chat. A chat with several jobs takes the highest priority among them, and an open lead without a job goes last.
+/// `old` gives each unchanged entry its date and keeps the places saved for a start that is under way ("item:KEY").
+pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str) -> Vec<RankEntry> {
+    let best: Map<str, RankEntry> = Map.new()
+    for job in jobs {
+        if !is_open(job) || job.lead.is_empty() { continue }
+        let rank = priority_rank(job.priority)
+        let top = job.labels.contains(PASS_LABEL)
+        let known = best.lookup(job.lead)
+        let entry = match known {
+            .Some(e) => RankEntry { thread: job.lead.clone(), rank: std.num.min(e.rank, rank), top: e.top || top }
+            .None => RankEntry { thread: job.lead.clone(), rank, top }
+        }
+        best.insert(job.lead.clone(), entry)
+    }
+    for thread in unranked {
+        if !best.contains(thread) {
+            best.insert(thread.clone(), RankEntry { thread: thread.clone(), rank: priority_rank("none") })
+        }
+    }
+    for e in old {
+        if e.thread.starts_with("item:") { best.insert(e.thread.clone(), e.clone()) }
+    }
+    let out: Vec<RankEntry> = []
+    for thread in best.keys_view() {
+        let .Some(e) = best.lookup(thread) else { continue }
+        e.since = match find(old, thread) {
+            .Some(was) if was.rank == e.rank && was.top == e.top => was.since.clone()
+            _ => utc.clone()
+        }
+        out.push(e)
+    }
+    out.sort_by { a, b =>
+        if a.rank < b.rank { std.Ordering.Less }
+        else if a.rank > b.rank { std.Ordering.Greater }
+        else { std.text.cmp(a.thread, b.thread) }
+    }
+    out
+}
+
+pub fn priorities(jobs: [Job]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for job in jobs { if is_open(job) { out.insert(job.key.clone(), job.priority.clone()) } }
+    out
+}
+
+/// A chat with several jobs cannot see from its place in the queue which of them moved, so it is told.
+pub fn notices(jobs: [Job], before: Map<str, str>) -> Vec<Notice> {
+    let out: Vec<Notice> = []
+    let told: Set<str> = Set.new()
+    for moved in jobs {
+        if !is_open(moved) || moved.lead.is_empty() || told.contains(moved.lead) { continue }
+        let .Some(was) = before.lookup(moved.key) else { continue }
+        if was == moved.priority { continue }
+        let mine: Vec<Job> = []
+        for j in jobs { if j.lead == moved.lead && is_open(j) { mine.push(j.clone()) } }
+        if mine.len() < 2u64 { continue }
+        mine.sort_by { a, b =>
+            let x = priority_rank(a.priority)
+            let y = priority_rank(b.priority)
+            if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal }
+        }
+        let lines: Vec<str> = []
+        for j in mine { lines.push("- ${j.key} (${j.priority}): ${j.title}") }
+        let _ = told.insert(moved.lead.clone())
+        out.push(Notice {
+            thread: moved.lead.clone(),
+            text: "Job: ${moved.key}\nThe priority of ${moved.key} changed in Plane from $was to ${moved.priority}. Work on your jobs in this order, from your next safe stop:\n${std.text.join(lines, "\n")}\nNo answer is needed.",
+        })
+    }
+    out
+}
+
+pub const FULL_READ_MS: i64 = 600_000
+pub const STALE_MS: i64 = 1_800_000
+
+/// The full list is read when something on the board changed, and at least every ten minutes.
+pub fn needs_full_read(state: State, newest: str, now_ms: i64) -> bool {
+    newest != state.newest || now_ms - state.full_at_ms >= FULL_READ_MS
+}
+
+/// The Coordinator is told once when Plane could not be read for 30 minutes.
+pub fn should_tell_stale(state: State, now_ms: i64) -> bool {
+    !state.told_stale && state.read_at_ms > 0 && now_ms - state.read_at_ms >= STALE_MS
+}

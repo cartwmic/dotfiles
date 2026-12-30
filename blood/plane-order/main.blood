@@ -1,0 +1,245 @@
+/// plane-order: reads the jobs from Plane and writes the one order that `pace-check` uses. No model.
+namespace planeorder
+
+priv const HELP: str = "usage: plane-order run | show | off | on\n\n  run    read Plane once and write the order (the timer does this every minute)\n  show   print the order in force and when Plane was last read\n  off    stop: the last order stays in force, and `pace-check mark` gives ranks by hand again\n  on     go on\n"
+priv const BOARD: str = "AGENT"
+priv const QUICK_NS: u64 = 20_000_000_000
+priv const FULL_NS: u64 = 50_000_000_000
+priv const LOCK_NS: i64 = 5_000_000_000
+
+@derive(std.Json)
+priv struct LogRow {
+    pub utc: str
+    pub action_id: str
+    pub action: str
+    pub outcome: str
+    pub newest: str = ""
+    pub chats: u64 = 0
+    pub moved: Vec<str> = []
+    pub told: u64 = 0
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None
+    pub duration_ms: u64 = 0
+}
+
+@derive(std.Json)
+priv struct OpenLead { pub thread: str = "" }
+@derive(std.Json)
+priv struct PaceList { pub unranked: Vec<OpenLead> = [] }
+
+priv struct Paths {
+    pub ranks: str
+    pub lock: str
+    pub state: str
+    pub log: str
+    pub off: str
+    pub plane_item: str
+    pub pace_check: str
+    pub t3: str
+    pub notice: str
+}
+
+priv struct Bad { pub detail: str }
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.trim().is_empty() => v
+        _ => fallback.clone()
+    }
+}
+
+priv fn paths() -> Paths needs { std.sys.Env } {
+    let home = env_or("HOME", "/")
+    let pace = env_or("PACE_CHECK_STATE_DIR", std.path.join(common.state_dir(), "pace-check"))
+    let own = std.path.join(common.state_dir(), "plane-order")
+    let config = env_or("XDG_CONFIG_HOME", std.path.join(home, ".config"))
+    Paths {
+        ranks: std.path.join(pace, "ranks.json"),
+        lock: std.path.join(pace, "queue.lock"),
+        state: std.path.join(own, "state.json"),
+        log: std.path.join(own, "log.jsonl"),
+        off: std.path.join(config, "agent-harness/plane-order.off"),
+        plane_item: env_or("PLANE_ORDER_PLANE_ITEM", std.path.join(home, ".local/bin/plane-item")),
+        pace_check: env_or("PACE_CHECK_BIN", std.path.join(home, ".local/share/blood/bin/pace-check")),
+        t3: env_or("T3_BIN", std.path.join(home, ".local/bin/t3")),
+        notice: std.path.join(home, ".local/share/agent-harness/workflow_clients/notice_delivery.py"),
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => fallback.clone(), std.Malformed { .. } => fallback.clone() }
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { Bad } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    } catch {
+        NotFound { .. } => fail Bad { detail: "no folder for $path" }
+        std.sys.IoError { .. } => fail Bad { detail: "cannot write $path" }
+    }
+}
+
+priv fn succeeded(out: std.sys.Output) -> bool {
+    match out.status { .Code { code } if code == 0 => true, _ => false }
+}
+
+priv fn command(program: str, args: [str], limit_ns: u64) -> str needs { std.sys.Process } fails { Bad } {
+    let out = try { common.run_command(program, args, limit_ns)? } catch {
+        std.sys.IoError { .. } => fail Bad { detail: "cannot start $program" }
+    }
+    if out.timed_out { fail Bad { detail: "$program took too long" } }
+    if !succeeded(out) { fail Bad { detail: "$program failed" } }
+    out.stdout.clone()
+}
+
+priv fn read_jobs(p: Paths) -> Vec<Job> needs { std.sys.Process } fails { Bad } {
+    let text = command(p.plane_item, ["list", BOARD, "--leads", "--include-backlog", "--state", "Todo", "--json"], FULL_NS)?
+    let jobs = try { std.json.decode<Vec<Job>>(text)? } catch { std.json.Bad { .. } => fail Bad { detail: "the board list is not readable" } }
+    if jobs.is_empty() { fail Bad { detail: "the board list is empty" } }
+    for i in 0..jobs.len() { jobs[i].lead = chat_id(jobs[i].lead) }
+    jobs
+}
+
+/// Open leads `pace-check` finds without a place. Without that list the order is still right for every job on the board.
+priv fn open_leads(p: Paths, old: [RankEntry]) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    let text = try { command(p.pace_check, ["list", "--json"], QUICK_NS)? } catch { Bad { .. } => return out }
+    let list = try { std.json.decode<PaceList>(text)? } catch { std.json.Bad { .. } => return out }
+    for lead in list.unranked { out.push(lead.thread.clone()) }
+    // A chat already placed last for want of a job is no longer in that list.
+    for e in old { if e.rank == priority_rank("none") && !e.top && !e.thread.starts_with("item:") { out.push(e.thread.clone()) } }
+    out
+}
+
+/// Under the lock of `pace-check`, so that a place it saves for a starting job is not lost.
+priv fn write_order(p: Paths, jobs: [Job], utc: str) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
+    let before = try { std.json.decode<RankStore>(read_or(p.ranks, "{}"))? } catch { std.json.Bad { .. } => RankStore {} }
+    let leads = open_leads(p, before.entries)
+    let lock = try { std.sys.Fs.lock_path_within(p.lock, std.time.Duration { ns: LOCK_NS }, std.sys.Fs.Lock.Kind.Exclusive)? } catch {
+        std.sys.IoError { .. } => fail Bad { detail: "the order is in use" }
+    }
+    let now = try { std.json.decode<RankStore>(read_or(p.ranks, "{}"))? } catch { std.json.Bad { .. } => RankStore {} }
+    let next = order(jobs, leads, now.entries, utc)
+    let count = next.len()
+    let wrote = try { write_private(p.ranks, "${std.json.encode(RankStore { entries: next })}\n")?; true } catch { Bad { .. } => false }
+    std.sys.Fs.Lock.release(move lock)
+    if !wrote { fail Bad { detail: "cannot write the order" } }
+    count
+}
+
+priv fn send(program: str, args: [str], text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, QUICK_NS)
+    let started: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(child) = started else { return false }
+    let wrote = try { child.write_all(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    let ended: Option<std.sys.Output> = try { .Some(std.sys.PipeChild.close(move child)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(out) = ended else { return false }
+    wrote && !out.timed_out && succeeded(out)
+}
+
+priv fn append(path: str, row: LogRow) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        let wrote = try { std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(row)}\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move fd)?
+        wrote
+    } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
+}
+
+priv fn save(p: Paths, state: State) needs { std.sys.Fs } fails { Bad } {
+    write_private(p.state, "${std.json.encode(state)}\n")?
+}
+
+priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
+    let newest = command(p.plane_item, ["list", BOARD, "--newest"], QUICK_NS)?.trim().clone()
+    if newest.is_empty() { fail Bad { detail: "Plane named no newest change" } }
+    row.newest = newest.clone()
+    if needs_full_read(state, newest, now_ms) {
+        let jobs = read_jobs(p)?
+        row.chats = write_order(p, jobs, row.utc)?
+        let after = priorities(jobs)
+        for key in after.keys_view() {
+            if state.priorities.lookup(key) is .Some(was) && after.lookup(key) is .Some(is_now) && was != is_now { row.moved.push("$key $was>$is_now") }
+        }
+        let messages = notices(jobs, state.priorities)
+        state.newest = newest
+        state.full_at_ms = now_ms
+        state.priorities = after
+        // Saved before sending, so a chat is never told the same twice.
+        save(p, state)?
+        for n in messages { if send(p.t3, ["thread", "send", n.thread.clone(), "-"], n.text) { row.told += 1 } }
+        row.outcome = "written"
+    }
+    state.read_at_ms = now_ms
+    state.told_stale = false
+    save(p, state)?
+}
+
+priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if exists(p.off) { return 0 }
+    let started = common.start_run("plane-order")
+    let now = std.sys.Clock.wall()
+    let now_ms = now.ns / 1_000_000
+    let state = try { std.json.decode<State>(read_or(p.state, "{}"))? } catch { std.json.Bad { .. } => State {} }
+    let row = LogRow { utc: std.time.format_rfc3339(now), action_id: started.action_id.clone(), action: "run", outcome: "unchanged" }
+    let failed: Option<str> = try { read_board(p, mut state, mut row, now_ms)?; .None } catch { Bad { detail } => .Some(detail.clone()) }
+    if failed is .Some(why) {
+        row.outcome = "kept"
+        row.error = .Some(why.clone())
+        if should_tell_stale(state, now_ms) {
+            let text = "URGENT: Plane could not be read for 30 minutes ($why). The last order of the jobs stays in force; a priority changed since then has no effect yet.\nJob: AGENT-840"
+            if send("python3", ["-IB", p.notice.clone(), "coordinator", "now"], text) {
+                state.told_stale = true
+                row.told = 1
+                let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
+            }
+        }
+        std.sys.Stdio.eprintln("plane-order: the last order stays in force: $why")
+    }
+    row.duration_ms = started.timer.elapsed_ms()
+    append(p.log, row)
+    if failed.is_some() { 1 } else { 0 }
+}
+
+priv fn show(p: Paths) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = try { std.json.decode<RankStore>(read_or(p.ranks, "{}"))? } catch { std.json.Bad { .. } => RankStore {} }
+    let state = try { std.json.decode<State>(read_or(p.state, "{}"))? } catch { std.json.Bad { .. } => State {} }
+    let read = if state.read_at_ms == 0 { "never" } else { std.time.format_rfc3339(std.time.Timestamp { ns: state.read_at_ms * 1_000_000 }) }
+    let out = "Plane last read: $read${if exists(p.off) { " (switched off)" } else { "" }}\n"
+    for e in store.entries { out.push("${e.rank} ${e.thread}${if e.top { " [may pass the pace]" } else { "" }}\n") }
+    if common.write_help(out) { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let p = paths()
+        let word = if args.len() == 1 { args[0].clone() } else { "" }
+        match word {
+            "run" => run(p)
+            "show" => show(p)
+            "off" => {
+                let ok = try { write_private(p.off, "off\n")?; true } catch { Bad { .. } => false }
+                if ok && common.write_help("Switched off. The last order stays in force.\n") { 0 } else { 1 }
+            }
+            "on" => {
+                let ok = !exists(p.off) || try { std.sys.Fs.remove(p.off)?; true } catch { std.sys.IoError { .. } => false }
+                if ok && common.write_help("Switched on.\n") { 0 } else { 1 }
+            }
+            "--help" => if common.write_help(HELP) { 0 } else { 1 }
+            _ => {
+                std.sys.Stdio.eprintln(HELP)
+                2
+            }
+        }
+    }
+}

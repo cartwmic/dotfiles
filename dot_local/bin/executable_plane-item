@@ -1224,6 +1224,15 @@ def with_comments(plane, project_id, rows, entries, since):
     return [row for _, _, row in done]
 
 
+def newest_change(plane, project):
+    """When anything in `project` last changed: one small read, for a program that asks every minute."""
+    page = plane.call("GET", "/api/v1/workspaces/%s/projects/%s/issues/?per_page=1&order_by=-updated_at&fields=id,updated_at" % (quote(plane.workspace), quote(plane.project(project))))
+    found = plane.results(page)
+    if not found or not found[0].get("updated_at"):
+        raise Failure("Plane named no newest change in %s" % project)
+    return str(found[0]["updated_at"])
+
+
 def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
@@ -1491,6 +1500,7 @@ def parser():
     p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
     p.add_argument("--include-backlog", action="store_true", help="include backlog rows for the lead summary")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
+    p.add_argument("--newest", action="store_true", help="print only when anything in the project last changed")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
     p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
     p = sub.add_parser("comment", help="add one comment to the item")
@@ -1554,6 +1564,10 @@ def main(argv=None):
                 if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
                     raise Usage("expected previous handoffs by key")
                 args.json = True
+            if args.newest:
+                print(newest_change(plane, args.item))
+                log(args, started, "listed", None)
+                return 0
             if args.snapshot or args.comments_since:
                 args.json = True
             rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since)

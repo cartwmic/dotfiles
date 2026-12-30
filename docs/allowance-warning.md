@@ -29,7 +29,7 @@ echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/
 At each turn start, `pace-check` compares the plan's short-window (2-hour) agent-hour rate against the sustainable rate `(effective_left * 0.90) / hours_to_reset` (reserving 10% for reviews, recomputed at every turn so resets and fast hours self-correct).
 
 - Never held: Main, the Coordinator, Homelab and `Homelab Lead:*`, scheduled jobs (`workflow:*` and scheduled task continuations), subagents (`thread:subagent:*`), one-shot `claude -p` helpers, and any answer from the owner on a card.
-- Every lead gets its rank from the Coordinator (`pace-check mark <thread> --rank <N> [--top]`, or at start via `lead-next --start ITEM BRIEF_FILE --rank N [--top]`). Unranked leads pass and are listed to the Coordinator once.
+- Every lead gets its rank from the priority of its job in Plane ([plane-order.md](plane-order.md)). Ranks by hand (`pace-check mark`) hold only while `plane-order` is off.
 - When a plan is over pace, the lowest-ranked active chat on that plan is held before its next turn; nothing running is cut and queued messages are saved atomically in arrival order (failing open if the queue cannot be read or written). If only top-ranked work remains active over pace, nothing is held and the Coordinator gets one line.
 - On the 10-minute watchdog scan, `pace-check tick` releases held chats in reverse order (highest rank first) once held at least 30 minutes and under pace, coalescing held messages with sender and `held_since` over `t3 thread send <thread> -` stdin.
 - Not covered: standalone hook-less Claude runs (`agent-cases` and `cluster-builder`, ~0.5 agent-hours/day).
