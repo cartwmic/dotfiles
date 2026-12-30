@@ -152,6 +152,22 @@ class DotfilesUpdate(unittest.TestCase):
         self.assertEqual(saved["release"][:12], release)
         self.assertEqual(Path(saved["saved"]).read_text(), "restored\n")
 
+    def test_former_child_is_not_a_release_of_its_parent(self):
+        folder = self.src / "dot_dd"
+        folder.mkdir()
+        self.write("dot_dd/f", "child\n")
+        self.commit("directory")
+        shutil.rmtree(folder)
+        self.write("dot_dd", "parent\n")
+        self.commit("replace directory with file")
+        self.assertEqual(self.chezmoi("apply").returncode, 0)
+        (self.home / ".dd").write_text("child\n")
+        self.write("dot_dd", "new parent\n")
+        self.commit("update parent")
+        result = self.update()
+        self.assertEqual(result.returncode, 3, result.stdout)
+        self.assertEqual(self.read(".dd"), "child\n")
+
     def test_match_before_deletion_and_reintroduction(self):
         release = self.restore_release()
         (self.src / "dot_a").unlink()
