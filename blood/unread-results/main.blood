@@ -231,7 +231,7 @@ priv fn read_finished_assistant_replies(
             2,
             1,
         )?
-    } catch { e => fail DomainErr { detail: "cannot read assistant replies from ${db_path}: ${e}", code: 1u8 } }
+    } catch { e => fail DomainErr { detail: "cannot read assistant replies from ${db_path}: ${e.detail}", code: 1u8 } }
     for raw in rows {
         let p_opt: Option<MsgPayload> = try { .Some(std.json.decode<MsgPayload>(raw)?) } catch { _ => .None }
         if p_opt is .Some(p) {

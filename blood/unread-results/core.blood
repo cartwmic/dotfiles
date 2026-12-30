@@ -1174,7 +1174,7 @@ pub fn extract_page_entries(text: str) -> Vec<PageEntry> {
             let p_end = k + 1u64
             while p_end < n && b[p_end] != 41u8 { p_end = p_end + 1u64 }
             if p_end < n && (p_end - (k + 1u64)) >= 10u64 {
-                let cand = line[k + 1u64..p_end]
+                let cand = line[k + 1u64..p_end].clone()
                 if cand.len() >= 10u64 && std.bytes.of_str(cand)[4u64] == 45u8 && std.bytes.of_str(cand)[7u64] == 45u8 {
                     .Some(cand)
                 } else {
@@ -1377,7 +1377,7 @@ pub fn apply_keep(
                 }
             }
             if !exact_hits.is_empty() {
-                for hid in exact_hits { let _ = want_ids.insert(hid) }
+                for hid in exact_hits { let _ = want_ids.insert(hid.clone()) }
             } else if sub_hits.len() == 1u64 {
                 let _ = want_ids.insert(sub_hits[0u64].clone())
             } else if sub_hits.len() > 1u64 {
