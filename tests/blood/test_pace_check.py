@@ -1515,7 +1515,7 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(json.loads(res.stdout).get("terminationBehavior") == "terminate", bool(outcome), res.stdout)
                 rows = [json.loads(line) for line in log.read_text().splitlines()]
-                self.assertEqual([(r["outcome"], r["thread"]) for r in rows], [(outcome, "shared-a" if root == "chat-a" else None)] if outcome else [])
+                self.assertEqual([(r["outcome"], r.get("thread")) for r in rows], [(outcome, "shared-a" if root == "chat-a" else None)] if outcome else [])
 
     def test_manual_reset_overrides_beacon(self) -> None:
         self._write_history([
