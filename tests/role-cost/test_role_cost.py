@@ -65,7 +65,6 @@ class RoleCost(unittest.TestCase):
         self.count = 0
         with sqlite3.connect(self.make_store()) as db:
             db.executescript("""
-                create table %(t)sthreads (thread_id, title, payload_json);
                 create table %(t)sprovider_threads (provider_thread_id, thread_id, driver, provider_instance_id, updated_at, payload_json);
                 create table %(t)sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json);
                 create table %(t)smessages (message_id, thread_id, role, created_at, payload_json);
@@ -81,11 +80,10 @@ class RoleCost(unittest.TestCase):
         db.executescript(script)
         db.close()
 
-    def turn(self, first_line, driver, record, at=DAY + "T12:00:00.000Z", role="user", field="text", title="", parent=None, instance=None):
+    def turn(self, first_line, driver, record, at=DAY + "T12:00:00.000Z", role="user", field="text", instance=None):
         """A thread whose first user message is `first_line` (None: no message), with one turn. A later message names another role and must not count."""
         self.count += 1
         n, home = str(self.count), self.userdata.parent
-        t3_store.add(home, TABLES + "threads", thread_id="t" + n, title=title, payload_json=json.dumps({"lineage": {"parentThreadId": parent}}))
         t3_store.add(home, TABLES + "provider_threads", provider_thread_id="p" + n, thread_id="t" + n, driver=driver, provider_instance_id=instance or driver, updated_at=at)
         t3_store.add(home, TABLES + "provider_turns", provider_turn_id="u" + n, thread_id="t" + n, provider_thread_id="p" + n, completed_at=at,
                      payload_json=json.dumps({"turnTokenUsage": record} if record else {}))
@@ -158,6 +156,16 @@ for line in {lines!r}:
         self.assertEqual(amounts[payer, "input"], 8)
         self.assertEqual(amounts[(DAY, "unassigned", "outside T3", "outside T3"), "input"], 2)
         self.assertEqual(rules["breakdown_cents"]({(DAY, "JOB-2", "lead", "input"): .016}, False), {(DAY, "JOB-2", "lead", "input"): 2})
+
+    def test_what_placed_the_cost_agrees_with_the_rows_to_the_cent(self):
+        self.tasks(("u2", "checks", "shared"), ("u3", "JOB-1", "inherited"), ("u4", "JOB-1", "written"))
+        for _ in range(3):
+            self.turn("Seat: Lead", "codex", usage(1, 1, 1, 1, "a"))
+        self.cost(bucket("codex", "a", .11, .22, .05, .13))
+        report = json.loads(self.run_it("--since", DAY, "--until", DAY, "--breakdown").stdout)
+        checks = sum(r["cents"] for r in report["rows"] if r["job"] == "checks")
+        self.assertEqual(round(report["placedUSD"][DAY]["shared"] * 100), checks)
+        self.assertEqual((sum(r["cents"] for r in report["rows"]), round(sum(report["placedUSD"][DAY].values()) * 100)), (51, 51))
 
     def test_rounding_reconciles_each_day_only_for_complete_reports(self):
         cents = runpy.run_path(str(COMMAND))["breakdown_cents"]
@@ -446,21 +454,13 @@ for line in {lines!r}:
         self.cost(bucket("claude", "claude-a", 8, 0, 0, 0))
         self.assertEqual(self.table(), {"builder": 5, "reviewer": 2, "lead": 1})
 
-    def test_without_a_seat_line_the_instance_main_and_the_parent_name_the_role(self):
+    def test_without_a_seat_line_the_instance_names_the_role(self):
         quoted = "hello\n" + "line\n" * 20 + "Seat: Quoted"
-        self.turn("Seat: Lead", "claudeAgent", usage(1, 0, 0, 0, "claude-a"))   # t2
-        self.turn("hello", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), title="Main")   # t3
-        self.turn("read this", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), parent="t2")   # t4
-        self.turn("read that", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), parent="t4")
-        self.turn("look it up", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), parent="t3")
-        self.turn("Seat: Scout", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), parent="t3")
-        self.turn(quoted, "claudeAgent", usage(1, 0, 0, 0, "claude-a"))   # t8
-        self.turn(None, "claudeAgent", usage(1, 0, 0, 0, "claude-a"), parent="t8")
-        self.turn("itself", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), parent="t10")
-        self.turn("hello", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), instance="seat-scout", parent="t2")
-        self.turn("hello", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), instance="coordinator")
-        self.cost(bucket("claude", "claude-a", 11, 0, 0, 0))
-        self.assertEqual(self.table(), {"lead": 1, "main": 1, "coordinator": 1, "lead helper": 2, "main helper": 1, "scout": 2, "no role named": 3})
+        self.turn("Seat: Lead", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), instance="seat-scout")
+        for line, instance in (("hello", "seat-lead"), ("hello", "coordinator"), ("hello", None), (quoted, None), (None, None)):
+            self.turn(line, "claudeAgent", usage(1, 0, 0, 0, "claude-a"), instance=instance)
+        self.cost(bucket("claude", "claude-a", 6, 0, 0, 0))
+        self.assertEqual(self.table(), {"lead": 2, "coordinator": 1, "no role named": 3})
         self.assertNotIn("hello", self.text)
 
     # What it says beside the table.

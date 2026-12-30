@@ -37,18 +37,22 @@ test "a whole Job line gives the job, and a line with anything else on it does n
     }
 }
 
-test "all Job lines of a held bundle count, and of a header above pasted text" {
+test "every message of a held bundle counts, and a quoted Job line does not" {
     let bundle = "Messages received while held (in arrival order):\n\n[1] From agent at 2026-12-29T04:00:00Z:\nchecks are green\nJob: AGENT-7\n\n[2] From agent at 2026-12-29T05:00:00Z:\nreview is in\nJob: AGENT-8\n"
     assert(told(bundle) == "AGENT-7 + AGENT-8")
-    assert(told("Seat: Lead\nJob: AGENT-7\nThe old brief said:\nJob: AGENT-8") == "AGENT-7 + AGENT-8")
+    assert(told("Done.\nJob: as mcp:a at 1970-01-01T00:00:05Z\nSeat: as mcp:a\nSecond update\nJob: AGENT-8") == "mcp:a 5000 + AGENT-8")
+    assert(told("Seat: Lead\nJob: AGENT-7\nThe old brief said:\nJob: AGENT-8\nand more") == "AGENT-7")
+    assert(told("Is this brief right?\nSeat: Lead\nJob: AGENT-7\nBuild it") == "nothing")
+    assert(told("Act as the review sub-agent for this task.\n\nSeat: Scout\nRead\nJob: AGENT-7\nBuild it") == "AGENT-7")
+    assert(told("Agent update from mcp:a:\nJob: AGENT-7\nIt is done") == "AGENT-7")
 }
 
-test "an older brief's item line counts near its top and with one key only" {
+test "an older brief's item line counts anywhere under its header and with one key only" {
     assert(told("Seat: Lead\nBoard item: AGENT-7 (see AGENT-7)\nafter AGENT-9") == "AGENT-7")
     assert(told("Item: AGENT-7\nJob: AGENT-8") == "AGENT-8")
     assert(told("Item: AGENT-7/8") == "nothing")
     assert(told("Item: AGENT-7\nItem: AGENT-8") == "nothing")
-    assert(told("Seat: Lead\n1\n2\n3\n4\n5\n6\n7\nItem: AGENT-7") == "nothing")
+    assert(told("Seat: Lead\n1\n2\n3\n4\n5\n6\n7\n8\n9\nItem: AGENT-7") == "AGENT-7")
     assert(told("Is this brief right?\nSeat: Lead\nItem: AGENT-7") == "nothing")
 }
 
@@ -81,7 +85,8 @@ priv fn book() -> Map<str, Chat> {
         "two", "two-1", "2026-12-29T10:00:00.000Z", "0", "Job: as one at 2026-12-29T10:00:00.000Z",
     ])
     take_messages(mut b, ["lead", "typed-1", "2026-12-29T10:15:00.000Z", "1", "Is it done?", "lead", "typed-2", "2026-12-29T13:30:00.000Z", "1", "Is it done?",
-        "lead", "asked-2", "2026-12-29T13:40:00.000Z", "0", "Is it done?", "lead", "typed-3", "2026-12-29T13:50:00.000Z", "1", "Do it.\nJob: AGENT-3"])
+        "lead", "asked-2", "2026-12-29T13:40:00.000Z", "0", "Is it done?", "helper", "helper-2", "2026-12-29T13:00:00.000Z", "0", "Job: AGENT-6", "helper", "typed-4", "2026-12-29T13:30:00.000Z", "1", "Is it done?",
+        "main-helper", "typed-5", "2026-12-29T13:30:00.000Z", "1", "Is it done?", "lead", "typed-3", "2026-12-29T13:50:00.000Z", "1", "Do it.\nJob: AGENT-3"])
     take_given(mut b, ["AGENT-2", "2026-12-29T11:00:00.123456Z", "Given to: lead. Now this"])
     in_order(mut b)
     b
@@ -106,10 +111,12 @@ test "what the owner types without a line stays apart once a chat has had severa
     assert(put("lead", "typed-2", "13:30") == "several jobs, several jobs")
     assert(put("lead", "asked-2", "13:40") == "AGENT-3, inherited")
     assert(put("lead", "typed-3", "13:50") == "AGENT-3, written")
+    assert(put("helper", "typed-4", "13:30") == "several jobs, several jobs")
+    assert(put("main-helper", "typed-5", "13:30") == "all tasks, shared")
 }
 
 test "a helper stays with what its parent worked on when it was made" {
-    assert(put("helper", "h", "14:00") == "AGENT-1, from parent")
+    assert(put("helper", "h", "12:00") == "AGENT-1, from parent")
 }
 
 test "Main serves all tasks whatever a message to it says, and its helper goes by its own line first" {

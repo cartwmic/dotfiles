@@ -120,20 +120,38 @@ priv fn jobs_on(line: str) -> Vec<Said> {
 
 priv fn is_item_line(line: str) -> bool { line.starts_with("Item:") || line.starts_with("Board item:") }
 
-/// The jobs a message names: all its whole `Job:` lines, because a held bundle holds several messages and one reply answers them all. An older brief, which
-/// begins with its seat or its item, has an "Item:" or "Board item:" line instead. That counts in the first 8 lines and only when they name one key.
+/// Whether a message begins with its header. T3 puts a line above a helper's brief, and the queue one above an update.
+priv fn has_header(lines: [str]) -> bool {
+    let i = 0u64
+    if lines.len() > 0u64 && (lines[0u64].starts_with("Act as the ") || lines[0u64].starts_with("Agent update from ")) { i = 1u64 }
+    while i < lines.len() && lines[i].trim().is_empty() { i = i + 1u64 }
+    i < lines.len() && (lines[i].lower().starts_with("seat:") || lines[i].starts_with("Job:") || is_item_line(lines[i]))
+}
+
+/// Whether a message ends after a line: nothing follows, or the seat that the programs write, or the next message of a bundle.
+priv fn ends_after(lines: [str], at: u64) -> bool {
+    let i = at + 1u64
+    while i < lines.len() && lines[i].trim().is_empty() { i = i + 1u64 }
+    i == lines.len() || lines[i].starts_with("Seat: as ") || lines[i].starts_with("[")
+}
+
+/// The jobs a message names: the first `Job:` line under its header, and each one that ends a message, as a bundle holds several. One inside other text is quoted.
+/// An older brief, with a header and no such line, names its job by an item line when all of them name one key.
 pub fn said_in(text: str) -> Vec<Said> {
     let lines = text.lines()
+    let header = has_header(lines.view_of())
+    let open = header
     let jobs: Vec<Said> = []
-    for line in lines.view_of() { for job in jobs_on(line) { jobs.push(job.clone()) } }
-    if !jobs.is_empty() || lines.is_empty() { return jobs }
-    if !lines[0u64].lower().starts_with("seat:") && !is_item_line(lines[0u64]) { return [] }
     let keys: Vec<str> = []
-    for k in 0u64..std.num.min(8u64, lines.len()) {
-        if !is_item_line(lines[k]) { continue }
-        for key in item_keys(lines[k]) { if !keys.contains(key) { keys.push(key.clone()) } }
+    for k in 0u64..lines.len() {
+        let here = jobs_on(lines[k])
+        if !here.is_empty() && (open || ends_after(lines.view_of(), k)) {
+            for job in here.view_of() { jobs.push(job.clone()) }
+            open = false
+        }
+        if is_item_line(lines[k]) { for key in item_keys(lines[k]) { if !keys.contains(key) { keys.push(key.clone()) } } }
     }
-    if keys.len() == 1u64 { [.Item(keys[0u64].clone())] } else { [] }
+    if jobs.is_empty() && header && keys.len() == 1u64 { [.Item(keys[0u64].clone())] } else { jobs }
 }
 
 priv fn placed(job: str, how: str) -> Placed {
@@ -182,9 +200,11 @@ priv fn found(chat: Chat, at: i64, book: Map<str, Chat>, mut asked: Set<str>) ->
     if chat.workflow { placed(CHECKS, "") } else { placed(NO_RECORD, "") }
 }
 
-/// Whether a chat's records up to a time come to more than one job.
+/// Whether a chat had more than one job up to a time, by its records and what it began with from its parent.
 priv fn had_several(chat: Chat, at: i64, book: Map<str, Chat>, mut asked: Set<str>) -> bool {
-    let first = ""
+    let began = if chat.parent.is_empty() { NO_RECORD } else { worked_on(chat.parent, chat.created, book, mut asked).job }
+    if began == SEVERAL { return true }
+    let first = if began == NO_RECORD { "" } else { began }
     for r in chat.records.view_of() {
         if r.at > at || r.said.is_empty() { continue }
         let job = meaning(r, INHERITED, book, mut asked).job

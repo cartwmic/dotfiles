@@ -7,8 +7,8 @@ Every dollar is T3's own figure from `t3 usage cost` (API-equivalent, UTC days).
 model) goes to the turns whose calls used that model that day (from local usage caches when present, else finished turns), each for its part of the tokens T3 counted.
 A turn's job is read from what was written down, never guessed. The first of these that is there counts:
   written       the message that started the turn has a line "Job: AGENT-7", "Job: checks" or "Job: as CHAT at TIME"
-                (whatever that chat worked on then). An older brief, which begins with its seat or item, may have an
-                "Item:" or "Board item:" line with one key in its first 8 lines instead
+                (whatever that chat worked on then), under the header it begins with or at its end; one inside other text
+                is quoted and does not count. An older brief has an "Item:" or "Board item:" line instead
   several jobs  its lines name more than one ("Job: AGENT-7, AGENT-8", or a bundle of messages) and they are not the same, or the
                 owner typed a message without a line in a chat that has had more than one; the cost is not split
   inherited     the chat's last such line, or board comment "Given to: CHAT", before the turn began
