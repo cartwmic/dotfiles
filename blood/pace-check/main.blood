@@ -324,7 +324,8 @@ priv fn cmd_repair(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer)
 }
 
 priv fn queue_fault(paths: Paths, utc: str, harness: str, id: str, coord: str, err: str, timer: std.time.Timer) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
-    let body = "Held. Cannot read ${paths.queue_file} ($err). Message not saved. Run pace-check repair."
+    let recovery = if err == "queue lock timeout" { "Wait for the queue to unlock." } else { "Run pace-check repair." }
+    let body = "Held. Cannot read ${paths.queue_file} ($err). $recovery Check pace-check list --json and the chat. Do not resend saved or pending work. Resend only a new message confirmed missing."
     let row = simple_log(utc, "hook", "held-unreadable", timer.elapsed_ms())
     row.thread = .Some(id.clone())
     row.error = .Some(body.clone())
@@ -1359,13 +1360,23 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     }
     let blocked = start_blocked(q_stop, plan, thread_id)
     let release = strip_t3_wrapper(prompt).starts_with("[pace-check-release:")
-    if !release && harness == "antigravity" {
+    if harness == "antigravity" {
         if !payload.transcript_path.is_empty() {
             let (last_step, step_id) = last_transcript_step_info(payload.transcript_path)
             if last_step == "USER_INPUT" { ag_step_id = step_id }
             let matching = !latest_msg.message_id.is_empty() && strip_t3_wrapper(latest_msg.text) == strip_t3_wrapper(prompt)
             let incoming = matching && latest_msg.active
-            if blocked && !last_step.is_empty() && last_step != "USER_INPUT" && !incoming && previous_gemini_input(payload.transcript_path, payload.prompt) {
+            // Gemini repeats the last input on a background invocation. A pending
+            // release still requires receipt even when the transcript is behind.
+            let repeated = (blocked || release) && !last_step.is_empty() && last_step != "USER_INPUT"
+                && !incoming && previous_gemini_input(payload.transcript_path, payload.prompt)
+            let pending = false
+            if release && repeated {
+                if find_held(q_stop.held.view_of(), thread_id) is .Some(chat) {
+                    pending = is_pending_resume(chat, prompt)
+                }
+            }
+            if blocked && repeated && !pending {
                 std.sys.Fs.Lock.release(move lk_stop)
                 let row = simple_log(utc, "hook", "blocked-reactive-wakeup", timer.elapsed_ms())
                 row.thread = .Some(thread_id.clone())
@@ -1375,7 +1386,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
                 return 0
             }
-            if last_step != "USER_INPUT" && !blocked {
+            if last_step != "USER_INPUT" && !blocked && (!release || (repeated && !pending)) {
                 let env_tid = env_or("T3CODE_THREAD_ID", "")
                 let step_label = if last_step.is_empty() { "unreadable" } else { last_step.clone() }
                 append_log(paths, LogRow {
@@ -2635,9 +2646,9 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
     }
     let row = simple_log(utc, "release-next", "ok", timer.elapsed_ms())
     row.plan = .Some(plan.clone())
-    row.detail = .Some("no held chats on plan")
+    row.detail = .Some("no eligible chat for automatic release")
     append_log(paths, row)
-    let _ = try { std.sys.Stdio.write_out("Unheld $plan (no held chats waiting).\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Stdio.write_out("Unheld $plan (no eligible chat for automatic release). Check pace-check list --json for remaining holds.\n")?; true } catch { std.sys.IoError { .. } => false }
     0
 }
 

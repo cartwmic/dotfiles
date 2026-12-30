@@ -448,9 +448,45 @@ class PaceCheckCli(unittest.TestCase):
                 self.assertNotIn("already answered", body)
                 self.assertEqual(hook(body), {})
                 self.assertEqual(hook(body)["terminationBehavior"], "terminate")
+                # A new delivery of the same body was refused. A subsequent internal wake
+                # carries the previous input, but the transcript has advanced to a reply.
+                transcript.write_text(json.dumps({"type": "USER_INPUT", "content": body}) + "\n"
+                                      + json.dumps({"type": "PLANNER_RESPONSE", "content": "done"}) + "\n")
+                self.assertEqual(hook(body), {})
+                self.assertEqual(json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"],
+                                 "pass-reactive-wakeup")
                 final = json.loads(queue.read_text())
                 self.assertEqual(final["held_threads"], [])
                 self.assertEqual(final["held"], [])
+
+    def test_unreadable_release_warning_for_each_provider(self):
+        for provider, driver in (("codex", "codex"), ("claude", "claudeAgent"), ("antigravity", "antigravity")):
+            with self.subTest(provider=provider):
+                self.state_dir = self.dir / provider
+                self.sends_log.unlink(missing_ok=True)
+                tid = "held-" + provider
+                self._add_thread(tid, driver, "model", tid)
+                self.assertEqual(self.run_cli("hold", tid).returncode, 0)
+
+                def submit(prompt):
+                    field = "lastUserInput" if provider == "antigravity" else "prompt"
+                    return self.run_cli("hook", provider, stdin=json.dumps({field: prompt, "invocationNum": 0}),
+                                        extra_env={"T3CODE_THREAD_ID": tid}).stdout
+
+                submit("saved order")
+                self.assertEqual(self.run_cli("release", tid).returncode, 0)
+                body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+                queue = self.state_dir / "queue.json"
+                queue.write_text("{")
+                blocked = submit(body)
+                alert = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+                self.assertEqual(self.run_cli("repair").returncode, 0)
+                orders = json.loads(queue.read_text())["held"][0]["messages"]
+                self.assertEqual([m["prompt"] for m in orders], ["saved order"])
+                for text in (blocked, alert):
+                    self.assertNotIn("Message not saved", text)
+                    self.assertIn("Do not resend", text)
+                    self.assertIn("pace-check list --json", text)
 
     def test_backup_failure_does_not_reverse_primary_commit(self):
         self.assertEqual(self.run_cli("hold", "fixture").returncode, 0)
@@ -562,7 +598,10 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual([(r["action"], r["thread"]) for r in log[-2:] if r["outcome"] == "refused"],
                          [("release", "one"), ("hold", "coord-thread-1")])
         self.assertTrue(any(r.get("detail") == "manual hold" for r in log))
-        self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
+        cleared = self.run_cli("release-next", "codex")
+        self.assertEqual(cleared.returncode, 0)
+        self.assertIn("no eligible chat", cleared.stdout)
+        self.assertIn("no eligible chat", json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["detail"])
         self.assertFalse(self.sends_log.exists())
         self.assertEqual(self.run_cli("release", "one", "--message", "final instruction").returncode, 1)
         release = self.run_cli("release", "one")
