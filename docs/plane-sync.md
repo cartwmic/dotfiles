@@ -31,7 +31,7 @@ Each mirrored item stores `external_source` and `external_id` (a GitHub key `own
 
 **Sync overwrites the description whenever upstream changes.** A note or edit you make to a mirrored description lasts until the upstream title, body, state, labels, due date or list next moves; then the whole description is rewritten from upstream. Keep your own notes in a comment, not in the description. An item whose marker you deleted is not reopened: if it is Done and upstream is open, the sync writes the marker back (description only, state kept).
 
-Labels the sync owns: `src:github`, `src:github-draft`, `src:ticktick`, `gh:<label>`, `tt:<tag>`, `list:<name>`, `upstream-vanished`, `upstream-out-of-scope`, `project-archived`. `ticktick-filed` marks an item whose TickTick task plane-sync completed (see "Completing TickTick tasks"). Any other label on an item is the owner's and is never touched.
+Labels the sync owns: `src:github`, `src:github-draft`, `src:ticktick`, `gh:<label>`, `tt:<tag>`, `list:<name>`, `upstream-vanished`, `upstream-out-of-scope`, `project-archived`. A label that Plane does not let this account create (only an admin of the project may) is left out of the item, named in the run log under `labels_left_out`, and the rest goes through; it joins the item when it exists and the upstream item changes again. `ticktick-filed` marks an item whose TickTick task plane-sync completed (see "Completing TickTick tasks"). Any other label on an item is the owner's and is never touched.
 
 ## The state table
 

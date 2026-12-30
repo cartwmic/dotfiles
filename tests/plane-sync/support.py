@@ -92,6 +92,7 @@ class FakePlane:
         # fault hooks: fail_create (set of external ids answered 500 on create), readback (None | "404" | "500" | "marker" | "dict-wrong-id" | "dict-wrong-source" |
         # "results-wrong-id" | "results-wrong-source" | "archive": how the lookup by external id lies), fail_label_patch (a PATCH holding only `labels` answers 500)
         self.fail_create, self.readback, self.fail_label_patch = set(), None, False
+        self.no_new_labels = False   # an ordinary member of the project: creating a label answers 403
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -157,6 +158,8 @@ class FakePlane:
             return 200, {"results": project.states}
         if tail == ["labels"]:
             if method == "POST":
+                if self.no_new_labels:
+                    return 403, {"detail": "You do not have permission to perform this action."}
                 label = {"id": "lb-%d" % (len(project.labels) + 1), "name": body["name"]}
                 project.labels.append(label)
                 return 201, label

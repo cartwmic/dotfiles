@@ -256,6 +256,9 @@ def execute(plane, project, acts, counts, hidden_keys, dry_run, today, made_item
                 continue
             counts["vanished" if flag == "upstream-vanished" else "out_of_scope"] += 1
             if not dry_run:
+                if not project.ensure_labels({flag}):
+                    counts["warnings"] += 1   # without its label the next run could not tell that the comment is there, and would post it again
+                    continue
                 names = {n for n in label_names(project, item) if is_owned_label(n)} | {flag}
                 plane.patch_issue(project.id, item["id"], {"labels": merged_label_ids(project, item, names, True)})
                 what = ("upstream item not found on %s; left open until you say" if flag == "upstream-vanished"

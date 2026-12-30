@@ -272,6 +272,33 @@ class GithubSyncTest(Base):
         self.sync()
         self.assertEqual(len(self.plane.projects["GH"].comments), 5, "one comment each, not repeated")
 
+    def test_a_label_this_account_may_not_create_is_left_out_and_named_in_the_log_and_the_rest_goes_through(self):
+        self.world(("o/r", [gh_issue(1, "One", labels=("known",))]))
+        self.sync()
+        self.plane.no_new_labels = True
+        self.world(("o/r", [gh_issue(1, "One changed", labels=("known", "fresh")), gh_issue(2, "Two", labels=("fresh",))]))
+        self.plane.requests.clear()
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(self.plane.by_key("GH", "o/r#1")["name"], "One changed")
+        self.assertIn("gh:known", self.plane.label_names("GH", "o/r#1"))
+        self.assertEqual(self.plane.label_names("GH", "o/r#2"), {"src:github"})
+        self.assertEqual(self.e.last()["labels_left_out"], ["gh:fresh"])
+        self.assertEqual(sum(1 for q in self.plane.requests if q[0] == "POST" and "/labels/" in q[1]), 1, "asked once per run, not once per item")
+        self.plane.requests.clear()
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual([q for q in self.plane.requests if q[0] != "GET"], [], "a left-out label does not make the item look changed")
+
+    def test_without_its_label_a_flag_posts_no_comment_that_would_come_again_each_run(self):
+        self.world(("o/gone", [gh_issue(1, "One", repo="o/gone")]), ("o/r", []))
+        self.sync()
+        self.plane.no_new_labels = True
+        self.world(("o/r", []))
+        for _ in range(2):
+            self.assertEqual(self.sync()[0], 0)
+            row = self.e.last()
+            self.assertEqual((row["labels_left_out"], row["counts"]["warnings"]), (["upstream-vanished"], 1))
+        self.assertEqual(self.plane.projects["GH"].comments, [])
+
     def test_flagging_an_item_never_duplicates_the_owners_own_label_ids(self):
         self.world(("o/gone", [gh_issue(1, "One", repo="o/gone")]))
         self.sync()

@@ -277,6 +277,7 @@ class Project:
         labels = plane.paged(self.id, "labels/")
         self.label_id = {l["name"]: l["id"] for l in labels}
         self.label_name = {l["id"]: l["name"] for l in labels}
+        self.labels_left_out = set()   # names Plane refused to create for this account (403: only an admin of the project may)
 
     def group(self, state_id):
         return self.group_by_state.get(state_id, "backlog")
@@ -291,11 +292,18 @@ class Project:
         return None
 
     def ensure_labels(self, names, create=True):
-        """Label ids for the names, creating the missing ones (one POST each) unless create is False (dry run: the missing ones are left out)."""
+        """Label ids for the names, creating the missing ones (one POST each) unless create is False (dry run: the missing ones are left out).
+        A name this account may not create (403) is left out, asked for once per run, and kept in `labels_left_out` for the run log."""
         ids = []
         for name in sorted(names):
-            if name not in self.label_id and create:
-                made = self.plane.request("POST", self.plane.project_path(self.id, "labels/"), {"name": name, "color": LABEL_COLOUR})
+            if name not in self.label_id and name not in self.labels_left_out and create:
+                try:
+                    made = self.plane.request("POST", self.plane.project_path(self.id, "labels/"), {"name": name, "color": LABEL_COLOUR})
+                except Failure as exc:
+                    if exc.status != 403:
+                        raise
+                    self.labels_left_out.add(name)
+                    continue
                 self.label_id[name] = made["id"]
                 self.label_name[made["id"]] = name
             if name in self.label_id:

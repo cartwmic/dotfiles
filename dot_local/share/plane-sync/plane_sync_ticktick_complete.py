@@ -165,7 +165,10 @@ def file_and_complete(plane, project, adapter, rec, item):
     before = list(item.get("labels") or [])
     added = False
     try:
-        wanted = project.ensure_labels({FILED_LABEL})[0]
+        filed = project.ensure_labels({FILED_LABEL})
+        if not filed:
+            return "complete_failed:label"
+        wanted = filed[0]
         if wanted not in before:   # if it is already there, an earlier run's take-off failed: this run takes it off too on a failure
             plane.patch_issue(project.id, item["id"], {"labels": before + [wanted]})
             added = True

@@ -305,6 +305,13 @@ class CompleteTest(Base):
         code, _, _ = self.run_sync()
         self.assertEqual((code, self.results(), posts(self.tick)), (0, {"a": "complete_failed:label"}, []))
 
+    def test_a_filed_label_this_account_may_not_create_makes_no_ticktick_call_and_no_failed_sync(self):
+        self.tasks([task("a", "A", "p1")])
+        self.plane.no_new_labels = True
+        code, _, _ = self.run_sync()
+        self.assertEqual((code, self.results(), posts(self.tick)), (0, {"a": "complete_failed:label"}, []))
+        self.assertIn("ticktick-filed", self.e.last()["labels_left_out"])
+
     def test_a_bad_path_id_is_a_logged_failure_not_a_failed_sync(self):
         self.tasks([task("..", "Odd", "p1")])
         code, _, _ = self.run_sync()

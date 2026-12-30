@@ -145,7 +145,7 @@ def stop_outcome(exc, writes):
 
 def sync_source(run, name, ident, adapter):
     part = Part(counts=blank_counts())
-    plane = None
+    plane = project = None
     writes_before = 0
     try:
         if hasattr(adapter, "configured"):
@@ -180,6 +180,8 @@ def sync_source(run, name, ident, adapter):
     except GhError as exc:
         part.outcome, part.error_class = "partial-fetch", exc.error_class
     part.writes = plane.writes - writes_before if plane else 0
+    if project and project.labels_left_out:
+        part.extra["labels_left_out"] = sorted(project.labels_left_out)
     run.partial[name] = part.counts
     return part
 
@@ -363,7 +365,7 @@ def command_source(args, started, run_id):
         part = run_source(run, args.command, args)
         entry = part.entry(args.command)
         record.update({"counts": part.counts, "consecutive_failures": entry["consecutive_failures"]})
-        for key in ("skipped",):
+        for key in ("skipped", "labels_left_out"):
             if key in part.extra:
                 record[key] = part.extra[key]
         finish(record, started, part.outcome, part.error_class)
