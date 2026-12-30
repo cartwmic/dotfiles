@@ -95,10 +95,10 @@ class TaskCostCli(unittest.TestCase):
         self.message("lead", "2026-01-01T10", "Seat: Lead\nBoard item: AGENT-1 (see AGENT-1)", starts="2026-01-01T10")
         self.turn("lead", "2026-01-01T10", 100)  # 100/200 of $8 = $4, written
         self.chat("helper", "Read files", parent="lead", created_at="2026-01-01T10:30:00.000Z")
-        self.message("lead", "2026-01-01T13", "AGENT-1 is done, now the next.\nJob: AGENT-3", starts="2026-01-01T13")
+        self.message("lead", "2026-01-01T13", "Job: AGENT-3\nAGENT-1 is done, now the next.", starts="2026-01-01T13")
         self.turn("helper", "2026-01-01T15", 50)  # $2 -> AGENT-1: its parent was on that when it was made
         self.chat("main", "Main")
-        self.message("main", "2026-01-01T12", "A card is answered.\nJob: AGENT-3", starts="2026-01-01T12")
+        self.message("main", "2026-01-01T12", "Job: AGENT-3\nA card is answered.", starts="2026-01-01T12")
         self.turn("main", "2026-01-01T12", 25)  # $1 -> all tasks, whatever the message says
         self.chat("late", "Late chat")
         self.message("late", "2026-01-01T09", "Start on AGENT-486", starts="2026-01-01T11")
@@ -114,7 +114,7 @@ class TaskCostCli(unittest.TestCase):
         self.chat("old_asker", "Old lead", updated_at="2025-12-30T10:00:00.000Z", created_at="2025-12-30T09:00:00.000Z")
         self.message("old_asker", "2025-12-30T10", "Job: AGENT-9.", starts="2025-12-30T10")
         self.chat("wake", "Woken chat")
-        self.message("wake", "2026-01-02T10", "[run-and-wake k:1] job finished: exit 0\nJob: as old_asker at 2025-12-30T11:00:00Z", starts="2026-01-02T10")
+        self.message("wake", "2026-01-02T10", "[run-and-wake k:1] job finished: exit 0\nJob: as old_asker at 2025-12-30T11:00:00Z\nSeat: as wake", starts="2026-01-02T10")
         self.turn("wake", "2026-01-02T10", 20)  # $2 -> AGENT-9
         self.chat("typed", "AGENT-77 by hand")
         self.message("typed", "2026-01-02T12", "AGENT-77: look at this. Is this brief right?\n1\n2\n3\n4\n5\n6\n7\nItem: AGENT-78", starts="2026-01-02T12")
@@ -260,7 +260,7 @@ class TaskCostCli(unittest.TestCase):
     def test_a_message_that_waited_counts_from_its_own_run(self) -> None:
         self.chat("queue", "Queue")
         self.message("queue", "2026-01-02T01", "Job: AGENT-1", starts="2026-01-02T01")
-        self.message("queue", "2026-01-02T02", "Next.\nJob: AGENT-2", starts="2026-01-02T05")
+        self.message("queue", "2026-01-02T02", "Job: AGENT-2\nNext.", starts="2026-01-02T05")
         self.message("queue", "2026-01-02T03", "Any news?", starts="2026-01-02T04")
         for hour in ("01", "04", "05"):
             self.turn("queue", f"2026-01-02T{hour}", 1)
@@ -268,9 +268,9 @@ class TaskCostCli(unittest.TestCase):
 
     def test_a_held_bundle_for_two_jobs_is_not_given_to_one_and_a_message_into_a_running_turn_counts_after_it(self) -> None:
         self.chat("held", "Held")
-        self.message("held", "2026-01-02T01", "Messages received while held:\n\n[1] From agent:\ngreen\nJob: AGENT-1\n\n[2] From agent:\nread\nJob: AGENT-2\n",
+        self.message("held", "2026-01-02T01", "Messages received while held (in arrival order):\n\n[1] From agent at 2026-01-02T00:10:00Z:\nJob: AGENT-1\ngreen\n\n[2] From agent at 2026-01-02T00:20:00Z:\nSeat: Lead\nJob: AGENT-2\nread\n",
                      starts="2026-01-02T01")
-        self.message("held", "2026-01-02T02", "Stop, take this.\nJob: AGENT-3")
+        self.message("held", "2026-01-02T02", "Job: AGENT-3\nStop, take this.")
         for hour in ("01", "03"):
             self.turn("held", f"2026-01-02T{hour}", 1)
         self.assertEqual(self.placed("held", "2026-01-02"), [("several jobs", "several jobs"), ("AGENT-3", "inherited")])
@@ -279,7 +279,7 @@ class TaskCostCli(unittest.TestCase):
         self.chat("two", "Two")
         self.message("two", "2026-01-02T01", "Seat: Lead\nJob: AGENT-1", starts="2026-01-02T01")
         self.message("two", "2026-01-02T02", "How far?", starts="2026-01-02T02", createdBy="user")
-        self.message("two", "2026-01-02T03", "Next.\nJob: AGENT-2", starts="2026-01-02T03", createdBy="agent")
+        self.message("two", "2026-01-02T03", "Job: AGENT-2\nNext.", starts="2026-01-02T03", createdBy="agent")
         self.message("two", "2026-01-02T04", "How far?", starts="2026-01-02T04", createdBy="user")
         self.message("two", "2026-01-02T05", "Checks are green", starts="2026-01-02T05", createdBy="agent")
         for hour in range(1, 6):

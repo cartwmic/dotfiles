@@ -7,8 +7,8 @@ Every dollar is T3's own figure from `t3 usage cost` (API-equivalent, UTC days).
 model) goes to the turns whose calls used that model that day (from local usage caches when present, else finished turns), each for its part of the tokens T3 counted.
 A turn's job is read from what was written down, never guessed. The first of these that is there counts:
   written       the message that started the turn has a line "Job: AGENT-7", "Job: checks" or "Job: as CHAT at TIME"
-                (whatever that chat worked on then), under the header it begins with or at its end; one inside other text
-                is quoted and does not count. An older brief has an "Item:" or "Board item:" line instead
+                (whatever that chat worked on then), in the header it begins with or above a line "Seat: as CHAT"; one
+                in other text is quoted and does not count. An older brief has an "Item:" or "Board item:" line instead
   several jobs  its lines name more than one ("Job: AGENT-7, AGENT-8", or a bundle of messages) and they are not the same, or the
                 owner typed a message without a line in a chat that has had more than one; the cost is not split
   inherited     the chat's last such line, or board comment "Given to: CHAT", before the turn began
@@ -55,7 +55,7 @@ priv const COST_ROWS: str = "select json_extract(value,'$.day'), json_extract(va
 priv const TURNS_EXT: str = "with x as (select t.provider_turn_id id, t.provider_thread_id pth, t.thread_id th, coalesce(substr(t.completed_at,1,10), substr(t.started_at,1,10), '') d, coalesce(t.started_at,t.completed_at,'') st, coalesce(t.completed_at,'') en, p.driver dr, coalesce(a.run_id,'') run, json_extract(t.payload_json,'$.turnTokenUsage') u, coalesce(json_extract(t.payload_json,'$.nativeTurnRef.nativeId'),'') nat from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id left join orchestration_v2_projection_run_attempts a on a.attempt_id = t.run_attempt_id where p.updated_at >= ?1 and (t.completed_at >= ?1 or t.completed_at is null) and coalesce(t.started_at,t.completed_at) < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end, st, en, x.id, x.pth, x.nat, x.run from x left join json_each(json_extract(x.u,'$.models')) m"
 priv const PROVIDER_THREADS: str = "select provider_thread_id, driver, coalesce(json_extract(payload_json,'$.nativeThreadRef.nativeId'),'') from orchestration_v2_projection_provider_threads where updated_at >= ?1"
 /// The chats of a JSON list of ids.
-priv const CHATS: str = "select t.thread_id, coalesce(json_extract(t.payload_json,'$.lineage.parentThreadId'),''), t.title, t.created_at, coalesce(json_extract(t.payload_json,'$.lineage.workflowStep'),0) from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value"
+priv const CHATS: str = "select t.thread_id, coalesce(json_extract(t.payload_json,'$.lineage.parentThreadId'),''), t.title, t.created_at, coalesce(json_extract(t.payload_json,'$.lineage.workflowStep'),0), coalesce((select m.run_id from orchestration_v2_projection_messages m where m.thread_id = t.thread_id and m.role = 'user' order by m.created_at limit 1),'') from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value"
 /// The messages of those chats that may name a job. A message that started a run counts from the run's start, because it may have waited; one into a running
 /// turn counts from when it came. A helper's report back is not an order, whatever lines it quotes. Main and the Coordinator need none.
 priv const RECORDS: str = "select th, run, at, typed, tx from (select m.thread_id th, coalesce(r.run_id,'') run, case when r.run_id is null then m.created_at else json_extract(r.payload_json,'$.startedAt') end at, coalesce(json_extract(m.payload_json,'$.createdBy') = 'user', 0) typed, json_extract(m.payload_json,'$.text') tx from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_runs r on r.run_id = m.run_id and json_extract(r.payload_json,'$.userMessageId') = m.message_id where t.title not in ('Coordinator','Main') and m.role = 'user' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Job:') or instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Item:') or instr(char(10) || json_extract(m.payload_json,'$.text'), char(10) || 'Board item:') or json_extract(m.payload_json,'$.createdBy') = 'user')) where at is not null"
@@ -76,7 +76,7 @@ priv fn read_book(db: str, spans: Map<str, Span>) -> Map<str, Chat> needs { std.
     while !ids.is_empty() {
         for id in ids { book.insert(id.clone(), Chat { records: [] }) }
         let list = quoted(ids.view_of())
-        take_chats(mut book, q(db, CHATS, list, "", 1, 5)?)
+        take_chats(mut book, q(db, CHATS, list, "", 1, 6)?)
         take_messages(mut book, q(db, RECORDS, list, "", 1, 5)?)
         ids = unread(book)
     }

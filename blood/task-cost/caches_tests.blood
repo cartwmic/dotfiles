@@ -50,7 +50,7 @@ test "unmapped turns stay in no turn under cap, nearest-reply dollars are report
     let spans: Map<str, Span> = Map.new()
     spans.insert("t1", Span { thread: "lead", run: "r1", start: "2026-12-27T10:00:00Z" })
     let book: Map<str, Chat> = Map.new()
-    take_chats(mut book, ["lead", "", "Work", "2026-12-27T09:00:00Z", "0"])
+    take_chats(mut book, ["lead", "", "Work", "2026-12-27T09:00:00Z", "0", ""])
     take_messages(mut book, ["lead", "r1", "2026-12-27T10:00:00Z", "0", "Job: AGENT-1"])
     let w = written("2026-12-27", "2026-12-27", false, 10.0, "0", costs, Read { turns: [call.clone(), call, near, unmapped], spans: spans, no_count: 0u64 }, book)
     assert(!w.off)
