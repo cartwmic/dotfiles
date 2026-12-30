@@ -864,8 +864,9 @@ function newsOf(r: PrecheckResult, finding: string, notRead: string[], before: T
   const state = r.state ? Object.fromEntries(Object.entries(r.state).map(([key, now]) => [key, now === "?" ? before.state[key] : now]).filter(([, now]) => now !== undefined)) : before.state;
   const same = Object.keys({ ...state, ...before.state }).every((key) => state[key] === before.state[key]);
   const untried = r.wrong ?? "";
+  const reportNew = r.state ? !same : (r.status === "failed" && !!r.text);
   return {
-    text: [!same && r.text, untried !== before.untried && untried, finding && notRead.some((name) => !before.notRead.includes(name)) && `${finding}\n${OWN_FINDING_NEEDS}`].filter(Boolean).join("\n"),
+    text: [reportNew && r.text, untried !== before.untried && untried, finding && notRead.some((name) => !before.notRead.includes(name)) && `${finding}\n${OWN_FINDING_NEEDS}`].filter(Boolean).join("\n"),
     told: { state, untried, notRead },
   };
 }
