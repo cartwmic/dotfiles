@@ -74,13 +74,14 @@ STOP_WORDS = frozenset({
 USAGE_TEXT = """unread-results: keep reports, pages, chores, and open questions until done or answered, and show finished work once more with a loud last call before archiving.
 
 Usage:
-  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]
+  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--db PATH] [--state PATH] [--log PATH]
   unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]
-  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]
+  unread-results confirm-shown --thread ID [--db PATH] [--check-in-id ID] [--state PATH] [--log PATH]
+  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--db PATH] [--state PATH] [--log PATH]
   unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
   unread-results keep (<N>... | --id ID | --subject NAME | --archive) [--thread ID] [--state PATH] [--log PATH]
   unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]
-  unread-results cutover --id ID --url URL [--label TEXT] [--keep-doc-since ISO] [--before ISO] [--state PATH] [--log PATH]
+  unread-results cutover --id ID --url URL [--page-file PATH] [--label TEXT] [--keep-doc-since ISO] [--before ISO] [--state PATH] [--log PATH]
   unread-results restore-cutover --id ID [--state PATH] [--log PATH]
   unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]
   unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
@@ -181,6 +182,8 @@ def is_open_work(item: dict) -> bool:
         or low.startswith("waiting - no answer")
         or low.startswith("no answer yet")
         or low.startswith("still waiting")
+        or low.startswith("unanswered")
+        or low.startswith("not answered yet")
     )
 
 
@@ -858,24 +861,110 @@ def apply_unseen(store: dict, item_id: str | None, subject: str | None, match_te
     return restored_ids, restored_versions
 
 
-def apply_save_shown(store: dict, thread: str, shot: dict, now_utc: str) -> tuple[list[str], dict[str, str], list[str]]:
-    cid = str(shot.get("check_in_id") or "")
-    prev_shot = (store.get("last_shown") or {}).get(thread)
-    if cid and isinstance(prev_shot, dict) and str(prev_shot.get("check_in_id") or "") == cid:
-        return [], {}, []
+def _significant_words(text: str) -> list[str]:
+    out: list[str] = []
+    for w in re.findall(r"[a-z0-9]{4,}", flat(text).lower()):
+        if w not in out:
+            out.append(w)
+    return out
+
+
+def reply_carries_item(reply_low: str, reply_raw_low: str, it: dict, num_opt: int | None) -> bool:
+    for l in it.get("links") or []:
+        lu = str(l).strip().lower()
+        if lu and lu in reply_raw_low:
+            return True
+    title_low = flat(it.get("title") or "").lower()
+    if len(title_low) >= 6 and title_low in reply_low:
+        return True
+    twords = _significant_words(it.get("title") or "")
+    if len(twords) >= 2:
+        need = min(3, len(twords))
+        if all(w in reply_low for w in twords[:need]):
+            return True
+    if num_opt is not None:
+        if f"{num_opt}." in reply_low or f"#{num_opt}" in reply_low:
+            for w in twords:
+                if w in reply_low:
+                    return True
+            for w in _significant_words(it.get("subject") or ""):
+                if w in reply_low:
+                    return True
+    return False
+
+
+def extract_page_item_ids(text: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"(?<![A-Za-z0-9_])[mM]-(\d{4,})(?![A-Za-z0-9_])", text or ""):
+        iid = f"m-{m.group(1)}"
+        if iid not in seen:
+            seen.add(iid)
+            out.append(iid)
+    return out
+
+
+def read_finished_assistant_replies(db_path: Path, thread: str, since_utc: str) -> list[str]:
+    if not thread or not since_utc or not db_path.is_file():
+        return []
+    out: list[str] = []
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            rows = con.execute(
+                "SELECT coalesce(payload_json, '') FROM orchestration_v2_projection_messages "
+                "WHERE thread_id = ? AND role = 'assistant' AND created_at > ? ORDER BY created_at ASC",
+                (thread, since_utc),
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    for (raw,) in rows:
+        try:
+            p = json.loads(raw or "{}")
+        except ValueError:
+            continue
+        if p.get("streaming") is True:
+            continue
+        txt = str(p.get("text") or "").strip()
+        if txt:
+            out.append(txt)
+    return out
+
+
+def apply_confirm_shown(store: dict, thread: str, replies: list[str], now_utc: str) -> tuple[list[str], dict[str, str], list[str]]:
     auto_cleared_ids: list[str] = []
     auto_cleared_versions: dict[str, str] = {}
     auto_cleared_titles: list[str] = []
+    if not replies:
+        return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles
+    shot = (store.get("last_shown") or {}).get(thread)
+    if not isinstance(shot, dict):
+        return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles
+    combined = "\n".join(replies)
+    reply_raw_low = combined.lower()
+    reply_low = flat(combined).lower()
+    if not reply_low:
+        return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles
+    confirmed_list = list(shot.get("confirmed_ids") or [])
+    already_confirmed = set(confirmed_list)
+    num_by_id = {sid: idx + 1 for idx, sid in enumerate(shot.get("ids") or [])}
     shown_set = set(shot.get("ids") or []) | set(shot.get("expanded_ids") or [])
     vers = shot.get("versions") or {}
     for it in store.get("items") or []:
-        if it.get("status") != "unread" or it.get("id") not in shown_set:
+        iid = str(it.get("id") or "")
+        if it.get("status") != "unread" or iid not in shown_set or iid in already_confirmed:
             continue
         if not is_finished_work(it):
             continue
-        shown_ver = str(vers.get(it["id"]) or item_time(it))
+        shown_ver = str(vers.get(iid) or item_time(it))
         if item_time(it) > shown_ver:
             continue
+        if not reply_carries_item(reply_low, reply_raw_low, it, num_by_id.get(iid)):
+            continue
+        already_confirmed.add(iid)
+        confirmed_list.append(iid)
         if it.get("kept_until_next"):
             it["kept_until_next"] = False
             it["shown_count"] = 1
@@ -886,19 +975,35 @@ def apply_save_shown(store: dict, thread: str, shot: dict, now_utc: str) -> tupl
             it["auto_cleared_at"] = now_utc
             it["auto_cleared_version_at"] = shown_ver
             it["cleared_how"] = "last_call"
-            auto_cleared_ids.append(it["id"])
+            auto_cleared_ids.append(iid)
             auto_cleared_titles.append(flat(it.get("title") or ""))
-            auto_cleared_versions[it["id"]] = shown_ver
-    if "__cutover__" in vers and isinstance(store.get("cutover"), dict) and store["cutover"].get("status") == "active":
-        c = store["cutover"]
-        if c.get("kept_until_next"):
-            c["kept_until_next"] = False
-            c["shown_count"] = 1
-        else:
-            c["shown_count"] = int(c.get("shown_count") or 0) + 1
-            c["status"] = "auto_cleared"
+            auto_cleared_versions[iid] = shown_ver
+    if "__cutover__" in vers and "__cutover__" not in already_confirmed:
+        c = store.get("cutover")
+        if isinstance(c, dict) and c.get("status") == "active":
+            curl = str(c.get("url") or "").strip().lower()
+            if curl and curl in reply_raw_low:
+                if c.get("kept_until_next"):
+                    c["kept_until_next"] = False
+                    c["shown_count"] = 1
+                else:
+                    c["shown_count"] = int(c.get("shown_count") or 0) + 1
+                    c["status"] = "auto_cleared"
+                confirmed_list.append("__cutover__")
+    if confirmed_list:
+        shot["confirmed_ids"] = confirmed_list
     store.setdefault("last_shown", {})[thread] = shot
     return auto_cleared_ids, auto_cleared_versions, auto_cleared_titles
+
+
+def apply_save_shown(store: dict, thread: str, shot: dict, now_utc: str) -> tuple[list[str], dict[str, str], list[str]]:
+    _ = now_utc
+    cid = str(shot.get("check_in_id") or "")
+    prev_shot = (store.get("last_shown") or {}).get(thread)
+    if cid and isinstance(prev_shot, dict) and str(prev_shot.get("check_in_id") or "") == cid:
+        return [], {}, []
+    store.setdefault("last_shown", {})[thread] = shot
+    return [], {}, []
 
 
 def apply_keep(
@@ -963,6 +1068,28 @@ def apply_keep(
     return kept_ids, kept_versions, kept_titles
 
 
+def _merge_repeat_into_kept(kept: dict, dup: dict, cutover_id: str) -> None:
+    existing = {str(l).strip().split("#", 1)[0].split("?", 1)[0].lower() for l in (kept.get("links") or []) if str(l).strip()}
+    add_links = []
+    for l in dup.get("links") or []:
+        p = str(l).strip().split("#", 1)[0].split("?", 1)[0].lower()
+        if p and p not in existing:
+            existing.add(p)
+            add_links.append(l)
+    dup_author = flat(dup.get("author_thread") or "")
+    need_author = (not flat(kept.get("author_thread") or "")) and bool(dup_author)
+    if add_links or need_author:
+        if not kept.get("cutover_merged_id"):
+            kept["prev_links"] = list(kept.get("links") or [])
+            if kept.get("author_thread"):
+                kept["prev_author_thread"] = kept["author_thread"]
+            kept["cutover_merged_id"] = cutover_id
+        if add_links:
+            kept["links"] = list(kept.get("links") or []) + add_links
+        if need_author:
+            kept["author_thread"] = dup["author_thread"]
+
+
 def apply_cutover(
     store: dict,
     cutover_id: str,
@@ -971,45 +1098,89 @@ def apply_cutover(
     keep_doc_since: str | None,
     before: str | None,
     now_utc: str,
+    page_ids: list[str] | None = None,
 ) -> tuple[list[str], dict[str, str], list[str]]:
     if not cutover_id.strip() or not url.strip():
         raise Failure("cutover requires --id and --url", 2)
     archived_ids, archived_titles, archived_versions = [], [], {}
-    seen_kept_urls: set[str] = set()
     ordered_items = sorted(
         store.get("items") or [],
         key=lambda x: (item_time(x), str(x.get("id") or "")),
         reverse=True,
     )
-    for it in ordered_items:
-        if it.get("status") != "unread" or it.get("in_backlog"):
-            continue
-        if is_open_work(it):
-            continue
-        ts = item_time(it)
-        if before and ts > before:
-            continue
-        keep_page = False
-        links = it.get("links") or []
-        if is_doc_item(it) and links:
-            recent_enough = (not keep_doc_since) or (ts >= keep_doc_since)
-            if recent_enough:
+    if page_ids is not None:
+        if not page_ids:
+            raise Failure("cutover page contains no item ids", 2)
+        by_id = {str(it.get("id") or ""): it for it in (store.get("items") or [])}
+        missing = [pid for pid in page_ids if pid not in by_id]
+        if missing:
+            raise Failure(f"cutover page lists unknown item id(s): {', '.join(missing)}", 2)
+        open_bad = [pid for pid in page_ids if is_open_work(by_id[pid])]
+        if open_bad:
+            raise Failure(f"cutover page lists open-work item(s): {', '.join(open_bad)}", 2)
+        want_archive = set(page_ids)
+        kept_by_primary: dict[str, dict] = {}
+        for it in ordered_items:
+            if it.get("status") != "unread" or it.get("in_backlog") or it.get("id") in want_archive:
+                continue
+            links = it.get("links") or []
+            if is_doc_item(it) and links:
                 primary = str(links[0]).strip().split("#", 1)[0].split("?", 1)[0].lower()
-                if primary and primary not in seen_kept_urls:
-                    seen_kept_urls.add(primary)
-                    keep_page = True
-        if keep_page:
-            continue
-        it["prev_shown_count"] = int(it.get("shown_count") or 0)
-        it["prev_kept_until_next"] = bool(it.get("kept_until_next"))
-        it["status"] = "auto_cleared"
-        it["auto_cleared_at"] = now_utc
-        it["auto_cleared_version_at"] = ts
-        it["cleared_how"] = "cutover_archive"
-        it["cutover_id"] = cutover_id
-        archived_ids.append(it["id"])
-        archived_titles.append(flat(it.get("title") or ""))
-        archived_versions[it["id"]] = ts
+                if primary and primary not in kept_by_primary:
+                    kept_by_primary[primary] = it
+        for it in ordered_items:
+            if it.get("status") != "unread" or it.get("in_backlog") or it.get("id") not in want_archive:
+                continue
+            links = it.get("links") or []
+            if is_doc_item(it) and links:
+                primary = str(links[0]).strip().split("#", 1)[0].split("?", 1)[0].lower()
+                if primary and primary in kept_by_primary:
+                    _merge_repeat_into_kept(kept_by_primary[primary], it, cutover_id)
+            ts = item_time(it)
+            it["prev_shown_count"] = int(it.get("shown_count") or 0)
+            it["prev_kept_until_next"] = bool(it.get("kept_until_next"))
+            it["status"] = "auto_cleared"
+            it["auto_cleared_at"] = now_utc
+            it["auto_cleared_version_at"] = ts
+            it["cleared_how"] = "cutover_archive"
+            it["cutover_id"] = cutover_id
+            archived_ids.append(it["id"])
+            archived_titles.append(flat(it.get("title") or ""))
+            archived_versions[it["id"]] = ts
+    else:
+        kept_by_primary = {}
+        for it in ordered_items:
+            if it.get("status") != "unread" or it.get("in_backlog"):
+                continue
+            if is_open_work(it):
+                continue
+            ts = item_time(it)
+            if before and ts > before:
+                continue
+            keep_page = False
+            links = it.get("links") or []
+            if is_doc_item(it) and links:
+                recent_enough = (not keep_doc_since) or (ts >= keep_doc_since)
+                if recent_enough:
+                    primary = str(links[0]).strip().split("#", 1)[0].split("?", 1)[0].lower()
+                    if primary:
+                        if primary in kept_by_primary:
+                            _merge_repeat_into_kept(kept_by_primary[primary], it, cutover_id)
+                        else:
+                            kept_by_primary[primary] = it
+                            keep_page = True
+            if keep_page:
+                continue
+            it["prev_shown_count"] = int(it.get("shown_count") or 0)
+            it["prev_kept_until_next"] = bool(it.get("kept_until_next"))
+            it["status"] = "auto_cleared"
+            it["auto_cleared_at"] = now_utc
+            it["auto_cleared_version_at"] = ts
+            it["cleared_how"] = "cutover_archive"
+            it["cutover_id"] = cutover_id
+            archived_ids.append(it["id"])
+            archived_titles.append(flat(it.get("title") or ""))
+            archived_versions[it["id"]] = ts
     store["cutover"] = {
         "id": cutover_id,
         "label": flat(label) or "Older finished work archive",
@@ -1027,6 +1198,14 @@ def apply_restore_cutover(store: dict, cutover_id: str, now_utc: str) -> tuple[l
         raise Failure("restore-cutover requires --id", 2)
     restored_ids, restored_titles, restored_versions = [], [], {}
     for it in store.get("items") or []:
+        if it.get("cutover_merged_id") == cutover_id:
+            if "prev_links" in it:
+                it["links"] = it.pop("prev_links")
+            if "prev_author_thread" in it:
+                it["author_thread"] = it.pop("prev_author_thread")
+            else:
+                it.pop("author_thread", None)
+            it.pop("cutover_merged_id", None)
         if it.get("status") != "auto_cleared" or it.get("cutover_id") != cutover_id:
             continue
         it["status"] = "unread"
@@ -1129,6 +1308,8 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                         by_id[item_id]["open_work"] = True
                     elif "open_work" not in op and not by_id[item_id].get("open_work"):
                         by_id[item_id]["open_work"] = False
+                    if not oq and by_id[item_id].get("kind") == "question" and "kind" not in op:
+                        by_id[item_id]["kind"] = "answer"
             elif "open_question" in prev:
                 rec["open_question"] = prev["open_question"]
             counts["board_links"][item_id] = rec
@@ -2091,7 +2272,7 @@ def _append_verbatim_notice_item(
     new_id = f"m-{store['seq']:04d}"
     kind = "doc" if any(is_doc_url(u) for u in body_links) else "news"
     title = first_sentence(clean_body)[:80] or f"Update from {sender}"
-    author_thread = sender.strip() if sender and (sender.startswith("mcp:") or sender.startswith("t3-thread://")) else None
+    author_thread = sender.strip() if sender and sender.startswith(("mcp:", "t3-thread://", "http://", "https://")) else None
     is_unresolved = any(ln.strip().lower().startswith("unresolved:") for ln in raw_lines)
     if is_unresolved and kind != "doc":
         kind = "unresolved"
@@ -2894,6 +3075,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("--save-shown", action="store_true")
             ap.add_argument("--snapshot-out")
             ap.add_argument("--check-in-id")
+            ap.add_argument("--db", default=str(DEFAULT_DB))
             ap.add_argument("--state")
             ap.add_argument("--log")
             ns = ap.parse_args(rest)
@@ -2906,13 +3088,17 @@ def main(argv: list[str] | None = None) -> int:
             if ns.save_shown:
                 with state_lock(sp):
                     store = load_store(sp)
+                    prev_s = (store.get("last_shown") or {}).get(ns.thread)
+                    if isinstance(prev_s, dict) and prev_s.get("utc"):
+                        reps = read_finished_assistant_replies(Path(ns.db), ns.thread, str(prev_s["utc"]))
+                        ac_ids, _, _ = apply_confirm_shown(store, ns.thread, reps, utc)
                     lines, shown_ids, versions = render_catchup(store, ns.since, ns.thread)
                     shot = {"utc": utc, "ids": shown_ids, "versions": versions}
                     if ns.check_in_id:
                         shot["check_in_id"] = ns.check_in_id
                     if ns.snapshot_out:
                         write_private_json(Path(ns.snapshot_out), shot)
-                    ac_ids, _, _ = apply_save_shown(store, ns.thread, shot, utc)
+                    apply_save_shown(store, ns.thread, shot, utc)
                     save_store(sp, store)
                     sys.stdout.write("\n".join(lines) + "\n")
                     sys.stdout.flush()
@@ -2981,11 +3167,40 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.flush()
             return finish(0, "ok", shown=len(shown_ids), item_ids=shown_ids, item_versions=versions)
 
+        if cmd == "confirm-shown":
+            ap = argparse.ArgumentParser(prog="unread-results confirm-shown", add_help=False)
+            ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "cli")
+            ap.add_argument("--db", default=str(DEFAULT_DB))
+            ap.add_argument("--check-in-id")
+            ap.add_argument("--state")
+            ap.add_argument("--log")
+            ns = ap.parse_args(rest)
+            log_path_ref[0] = resolve_log_path(ns.log)
+            thread_ref[0] = ns.thread
+            check_in_ref[0] = ns.check_in_id
+            sp = resolve_state_path(ns.state)
+            ac_ids, ac_vers = [], {}
+            with state_lock(sp):
+                store = load_store(sp)
+                prev_s = (store.get("last_shown") or {}).get(ns.thread)
+                if isinstance(prev_s, dict) and prev_s.get("utc"):
+                    reps = read_finished_assistant_replies(Path(ns.db), ns.thread, str(prev_s["utc"]))
+                    ac_ids, ac_vers, _ = apply_confirm_shown(store, ns.thread, reps, now_utc_str())
+                save_store(sp, store)
+            return finish(
+                0, "ok",
+                cleared=len(ac_ids) if ac_ids else None,
+                auto_cleared_ids=ac_ids if ac_ids else None,
+                item_ids=ac_ids,
+                item_versions=ac_vers,
+            )
+
         if cmd == "save-shown":
             ap = argparse.ArgumentParser(prog="unread-results save-shown", add_help=False)
             ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "cli")
             ap.add_argument("--snapshot", required=True)
             ap.add_argument("--check-in-id")
+            ap.add_argument("--db", default=str(DEFAULT_DB))
             ap.add_argument("--state")
             ap.add_argument("--log")
             ns = ap.parse_args(rest)
@@ -3043,6 +3258,7 @@ def main(argv: list[str] | None = None) -> int:
             ap = argparse.ArgumentParser(prog="unread-results cutover", add_help=False)
             ap.add_argument("--id", required=True)
             ap.add_argument("--url", required=True)
+            ap.add_argument("--page-file")
             ap.add_argument("--label", default="Older finished work archive")
             ap.add_argument("--keep-doc-since")
             ap.add_argument("--before")
@@ -3052,11 +3268,18 @@ def main(argv: list[str] | None = None) -> int:
             ns = ap.parse_args(rest)
             log_path_ref[0] = resolve_log_path(ns.log)
             check_in_ref[0] = ns.check_in_id
+            page_ids = None
+            if ns.page_file:
+                try:
+                    page_ids = extract_page_item_ids(Path(ns.page_file).read_text(encoding="utf-8"))
+                except OSError as exc:
+                    raise Failure(f"cannot read cutover page {ns.page_file}: {exc}", 1) from exc
             sp = resolve_state_path(ns.state)
             with state_lock(sp):
                 store = load_store(sp)
                 archived_ids, archived_versions, _ = apply_cutover(
                     store, ns.id, ns.url, ns.label, ns.keep_doc_since, ns.before, now_utc_str(),
+                    page_ids=page_ids,
                 )
                 save_store(sp, store)
             archived = len(archived_ids)

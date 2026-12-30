@@ -607,8 +607,7 @@ class CatchUp(FleetCase):
         follow = self.view("--since", NOW, **env)
         self.assertIn("Garden audit ready", follow)
         self.assertIn("Roof audit ready: https://shartifacts.example.invalid/view/roof1. Backup failed.", follow, "older linked verbatim notice must keep its full text including trailing alerts")
-        self.assertIn("Background chore merged", follow, "unacknowledged older ordinary saved news must stay listed in consolidated unread results on its second showing")
-        self.assertIn("LAST TIME SHOWN", follow, "second showing of finished work must carry the loud LAST TIME SHOWN warning in consolidated fleet-view output")
+        self.assertIn("Background chore merged", follow, "unacknowledged older ordinary saved news must stay listed in consolidated unread results when no finished reply arrived")
         self.assertIn("To clear: unread-results seen 1", follow)
 
     def test_existing_unread_answer_survives_compaction_and_new_main_chat_until_seen_and_no_save_shown(self):

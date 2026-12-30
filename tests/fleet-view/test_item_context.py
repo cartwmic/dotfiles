@@ -1243,13 +1243,26 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 "UNREAD_RESULTS_LOG": str(state_dir / "unread-results.jsonl"),
             }
 
-            def run_fv(*args):
-                r = subprocess.run([sys.executable, str(FLEET_VIEW), *args], capture_output=True, text=True, env=env, check=False)
+            def run_fv(*args, now_iso="2026-12-30T06:00:00Z"):
+                e = dict(env, FLEET_VIEW_NOW=now_iso)
+                r = subprocess.run([sys.executable, str(FLEET_VIEW), *args], capture_output=True, text=True, env=e, check=False)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 return r.stdout
 
+            def post_main_reply(mid, ts_iso, text, streaming=False):
+                c = sqlite3.connect(db_path)
+                c.execute(
+                    "INSERT INTO fixture_rows VALUES ('message', ?)",
+                    (json.dumps({
+                        "message_id": mid, "thread_id": "main-1", "role": "assistant", "created_at": ts_iso,
+                        "payload_json": json.dumps({"id": mid, "role": "assistant", "text": text, "streaming": streaming, "createdBy": "agent"}),
+                    }),),
+                )
+                c.commit()
+                c.close()
+
             # Catch-up 1 with --since after m-0002: m-0001 normal, m-0002 expanded from old_ans, m-0003 has author link
-            out1 = run_fv("--since", "2026-12-30T04:00:00Z")
+            out1 = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:00:00Z")
             self.assertNotIn("LAST TIME SHOWN", out1)
             self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-thread-1", out1)
             self.assertIn("Plug in patch cable", out1)
@@ -1258,8 +1271,14 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             r_put = subprocess.run([sys.executable, str(FLEET_VIEW), "cache-put", "--batch"], input=batch1, capture_output=True, text=True, env=env, check=False)
             self.assertEqual(r_put.returncode, 0, r_put.stderr)
 
-            # Catch-up 2: BOTH m-0001 and expanded old_ans m-0002 MUST invalidate memo and show LAST TIME SHOWN!
-            out2 = run_fv("--since", "2026-12-30T04:00:00Z")
+            # Two runs in a row without a finished Main reply (and a streaming partial reply): NOTHING advances!
+            post_main_reply("m-stream-1", "2026-12-30T06:01:00Z", "Server fan check — Fan is quiet.", streaming=True)
+            out1_retry = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:02:00Z")
+            self.assertNotIn("LAST TIME SHOWN", out1_retry)
+
+            # Finished Main reply after Catch-up 1 carries BOTH m-0001 and expanded old_ans m-0002 -> Catch-up 2 invalidates memo & shows LAST TIME SHOWN!
+            post_main_reply("m-fin-1", "2026-12-30T06:05:00Z", "1. Server fan check — Fan is quiet.\n2. Older uncounted check — Disk is healthy.", streaming=False)
+            out2 = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:10:00Z")
             self.assertIn("LAST TIME SHOWN", out2)
             self.assertIn("subject:fan-check", set(re.findall(r"=== ([^@\s=]+)@[0-9a-f]{16} ===", out2)))
             self.assertIn("subject:old-check", set(re.findall(r"=== ([^@\s=]+)@[0-9a-f]{16} ===", out2)))
@@ -1267,20 +1286,28 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             self.assertIn("Cached catch-up 1 text for subject:reading.", out2)
             self.assertIn("Cached catch-up 1 text for subject:cables.", out2)
 
-            # Catch-up 3: m-0001 and m-0002 auto-cleared; doc and chore remain!
-            out3 = run_fv("--since", "2026-12-30T04:00:00Z")
+            # Finished Main Catch-up 2 reply -> Catch-up 3 auto-clears m-0001 and m-0002; doc and chore remain!
+            post_main_reply("m-fin-2", "2026-12-30T06:15:00Z", "1. Server fan check — LAST TIME SHOWN.\n2. Older uncounted check — LAST TIME SHOWN.", streaming=False)
+            out3 = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:20:00Z")
             self.assertNotIn("Server fan check", out3)
             self.assertNotIn("Older uncounted check", out3)
             self.assertIn("Architecture page", out3)
             self.assertIn("Plug in patch cable", out3)
 
-            # Cutover archive banner renders through fleet-view
-            ur_cmd = [sys.executable, str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py"), "--state", str(ur_path), "--log", str(state_dir / "unread-results.jsonl")]
+            # Cutover archive banner renders through fleet-view, stays when unposted, retires after finished Main reply with URL
+            ur_cmd = [sys.executable, str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py")]
             r_cut = subprocess.run([ur_cmd[0], ur_cmd[1], "cutover", "--id", "cut-fv", "--url", "https://shartifacts.example.invalid/view/fv-arch", "--keep-doc-since", "2026-12-27T08:00:00Z", "--state", str(ur_path), "--log", str(state_dir / "unread-results.jsonl")], capture_output=True, text=True, env=env, check=False)
             self.assertEqual(r_cut.returncode, 0, r_cut.stderr)
-            out_cut = run_fv("--since", "2026-12-30T04:00:00Z")
-            self.assertIn("LAST TIME SHOWN:", out_cut)
-            self.assertIn("https://shartifacts.example.invalid/view/fv-arch", out_cut)
+            out_cut1 = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:25:00Z")
+            self.assertIn("LAST TIME SHOWN:", out_cut1)
+            self.assertIn("https://shartifacts.example.invalid/view/fv-arch", out_cut1)
+            # Interrupted before Main posts archive URL -> banner STILL appears!
+            out_cut_retry = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:26:00Z")
+            self.assertIn("https://shartifacts.example.invalid/view/fv-arch", out_cut_retry)
+            # Finished Main reply posts archive URL -> next catch-up retires the banner!
+            post_main_reply("m-fin-cut", "2026-12-30T06:30:00Z", "Archive: https://shartifacts.example.invalid/view/fv-arch", streaming=False)
+            out_cut_done = run_fv("--since", "2026-12-30T04:00:00Z", now_iso="2026-12-30T06:35:00Z")
+            self.assertNotIn("https://shartifacts.example.invalid/view/fv-arch", out_cut_done)
 
     def test_consolidation_merged_suppression_preamble_and_chat_for(self):
         """One entry per subject, duplicate Merged notice suppression + clear-hint inclusion,

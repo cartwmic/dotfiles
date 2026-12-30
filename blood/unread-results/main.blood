@@ -50,6 +50,7 @@ priv struct LinksDoc {
 @derive(std.Json)
 priv struct MsgPayload {
     pub text: Option<str> = .None,
+    pub streaming: Option<bool> = .None,
     @std.Json(rename: "createdBy")
     pub created_by: Option<str> = .None,
 }
@@ -205,6 +206,38 @@ priv fn read_sign_in_prefix(sign_in_path: str) -> Option<str> needs { std.sys.Fs
     if trimmed.is_empty() { .None } else { .Some("message:mcp:client%3A${trimmed}:") }
 }
 
+priv fn read_finished_assistant_replies(
+    db_path: str,
+    thread: str,
+    since_utc: str,
+) -> Vec<str> needs { std.sys.Fs, sqlite.SqlShim } {
+    let out: Vec<str> = []
+    if std.text.trim(thread).is_empty() || std.text.trim(since_utc).is_empty() {
+        return out
+    }
+    let db_ok = try { std.sys.Fs.exists(db_path)? } catch { _ => false }
+    if !db_ok { return out }
+    let rows = try {
+        sqlite.query(
+            db_path,
+            "SELECT coalesce(payload_json, '') FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND role = 'assistant' AND created_at > ?2 ORDER BY created_at ASC",
+            thread,
+            since_utc,
+            2,
+            1,
+        )?
+    } catch { _ => return out }
+    for raw in rows {
+        let p_opt: Option<MsgPayload> = try { .Some(std.json.decode<MsgPayload>(raw)?) } catch { _ => .None }
+        if p_opt is .Some(p) {
+            if p.streaming is .Some(true) { continue }
+            let txt = std.text.trim(p.text ?? "")
+            if !txt.is_empty() { out.push(txt) }
+        }
+    }
+    out
+}
+
 priv fn verify_owner_message(
     db_path: str,
     sign_in_path: str,
@@ -342,6 +375,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
     let url_arg: Option<str> = .None
     let keep_archive = false
     let keep_doc_since_arg: Option<str> = .None
+    let page_file_arg: Option<str> = .None
     let label_arg = "19 December backlog"
     let pos: Vec<str> = []
 
@@ -386,6 +420,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             else if a == "--url" { url_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--archive" { keep_archive = true }
             else if a == "--keep-doc-since" { keep_doc_since_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--page-file" { page_file_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
             else if a == "--label" { label_arg = next_val(raw_args.view_of(), mut i, a)? }
             else if a.starts_with("-") { fail DomainErr { detail: "unknown option: ${a}", code: 2u8 } }
             else { pos.push(a.clone()) }
@@ -405,6 +440,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
     let sp = resolve_state_path(state_arg)
     let needs_lock = (cmd == "render" && save_shown)
         || (cmd == "show" && save_shown && !show_seen)
+        || cmd == "confirm-shown"
         || cmd == "save-shown"
         || cmd == "seen"
         || cmd == "keep"
@@ -419,19 +455,25 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
         }
         let store = load_store(sp)?
         if cmd == "render" {
+            let auto_cleared_ids_opt: Option<Vec<str>> = .None
+            let cleared_opt: Option<u64> = .None
+            if save_shown {
+                if store.last_shown.lookup(thread) is .Some(prev_s) && !prev_s.utc.is_empty() {
+                    let reps = read_finished_assistant_replies(db_path, thread, prev_s.utc)
+                    let ac = apply_confirm_shown(mut store, thread, reps.view_of(), utc)
+                    if !ac.ids.is_empty() {
+                        cleared_opt = .Some(ac.ids.len())
+                        auto_cleared_ids_opt = .Some(ac.ids)
+                    }
+                }
+            }
             let out = render_catchup(store, since)
             let shot = ShownShot { utc: utc.clone(), ids: out.shown_ids.clone(), versions: out.versions.clone(), check_in_id: check_in_id.clone() }
             if snapshot_out is .Some(snap_path) {
                 write_private_text(snap_path, "${common.encode_pretty_ascii(shot)}\n")?
             }
-            let auto_cleared_ids_opt: Option<Vec<str>> = .None
-            let cleared_opt: Option<u64> = .None
             if save_shown {
-                let ac = apply_save_shown(mut store, thread, shot, utc)
-                if !ac.ids.is_empty() {
-                    cleared_opt = .Some(ac.ids.len())
-                    auto_cleared_ids_opt = .Some(ac.ids)
-                }
+                let _ = apply_save_shown(mut store, thread, shot, utc)
                 save_store(sp, store)?
             }
             let text = "${std.text.join(out.lines, "\n")}\n"
@@ -439,6 +481,18 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             let unread_cnt = 0u64
             for it in store.items { if it.status == "unread" { unread_cnt = unread_cnt + 1u64 } }
             write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: auto_cleared_ids_opt, check_in_id: check_in_id.clone(), cleared: cleared_opt, count: .Some(unread_cnt), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids.clone()), item_versions: .Some(out.versions.clone()), outcome: "ok", restored: .None, selection: .None, shown: .Some(out.shown_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
+            .Ok(0u8)
+        } else if cmd == "confirm-shown" {
+            let ac = if store.last_shown.lookup(thread) is .Some(prev_s) && !prev_s.utc.is_empty() {
+                let reps = read_finished_assistant_replies(db_path, thread, prev_s.utc)
+                apply_confirm_shown(mut store, thread, reps.view_of(), utc)
+            } else {
+                IdVersionsOut { ids: [], versions: Map.new(), titles: [] }
+            }
+            save_store(sp, store)?
+            let cleared_opt: Option<u64> = if ac.ids.is_empty() { .None } else { .Some(ac.ids.len()) }
+            let ac_ids_opt: Option<Vec<str>> = if ac.ids.is_empty() { .None } else { .Some(ac.ids.clone()) }
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), auto_cleared_ids: ac_ids_opt, check_in_id: check_in_id.clone(), cleared: cleared_opt, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(ac.ids), item_versions: .Some(ac.versions), outcome: "ok", restored: .None, selection: .None, shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "show" {
             let sub: Option<str> = if !pos.is_empty() { .Some(pos[0u64].clone()) } else { subject_arg }
@@ -516,7 +570,17 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             let cid = if !id_tokens.is_empty() { id_tokens[0u64].clone() } else { "" }
             let u = url_arg ?? ""
             let lbl = if label_arg == "19 December backlog" { "Older finished work archive" } else { label_arg }
-            let out = apply_cutover(mut store, cid, u, lbl, keep_doc_since_arg, before, utc)?
+            let page_ids_opt: Option<Vec<str>> = match page_file_arg {
+                .Some(pf) if !std.text.trim(pf).is_empty() => {
+                    let raw_pg = try { std.sys.Fs.read_text(pf)? } catch {
+                        std.sys.IoError { kind, .. } => fail DomainErr { detail: "cannot read cutover page ${pf}: ${kind.message()}", code: 1u8 },
+                        std.Malformed { .. } => fail DomainErr { detail: "invalid UTF-8 in cutover page ${pf}", code: 1u8 },
+                    }
+                    .Some(extract_page_item_ids(raw_pg))
+                },
+                _ => .None,
+            }
+            let out = apply_cutover(mut store, cid, u, lbl, keep_doc_since_arg, before, utc, page_ids_opt)?
             save_store(sp, store)?
             let archived = out.ids.len()
             let _ = try { std.sys.Stdio.write_out("Archived ${archived} items into cutover ${cid}.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }

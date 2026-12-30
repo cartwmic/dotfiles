@@ -145,7 +145,19 @@ test "two-showing last call, keep, auto_cleared restore, doc persistence, and de
     assert t1.contains("Next: finished, nothing follows")
     assert t1.contains("Talk with author: t3-thread://v2/local/mcp:author-1")
     assert !t1.contains("LAST TIME SHOWN")
-    let ac1 = apply_save_shown(mut store, "main", ShownShot { utc: "2026-12-30T02:00:00Z", ids: r1.shown_ids, versions: r1.versions }, "2026-12-30T02:00:00Z")
+    let _ = apply_save_shown(mut store, "main", ShownShot { utc: "2026-12-30T02:00:00Z", ids: r1.shown_ids.clone(), versions: r1.versions.clone() }, "2026-12-30T02:00:00Z")
+    // Interrupted before reply: nothing advances
+    let empty_reps: Vec<str> = []
+    let ac_int = apply_confirm_shown(mut store, "main", empty_reps.view_of(), "2026-12-30T02:05:00Z")
+    assert ac_int.ids.is_empty()
+    assert store.items[0u64].shown_count == 0u64
+    // Interrupted in the middle (reply without this item): nothing advances
+    let partial_reps: Vec<str> = ["Still working on unrelated topic."]
+    let _ = apply_confirm_shown(mut store, "main", partial_reps.view_of(), "2026-12-30T02:06:00Z")
+    assert store.items[0u64].shown_count == 0u64
+    // Normal finished reply carrying the item advances 0 -> 1
+    let reps1: Vec<str> = ["1. Backup check — Backup passed."]
+    let ac1 = apply_confirm_shown(mut store, "main", reps1.view_of(), "2026-12-30T02:10:00Z")
     assert ac1.ids.is_empty()
     assert store.items[0u64].shown_count == 1u64
     assert store.items[0u64].status == "unread"
@@ -155,7 +167,9 @@ test "two-showing last call, keep, auto_cleared restore, doc persistence, and de
     let t2 = std.text.join(r2.lines, "\n")
     assert t2.contains("LAST TIME SHOWN")
     assert t2.contains("keep 1")
-    let ac2 = apply_save_shown(mut store, "main", ShownShot { utc: "2026-12-30T03:00:00Z", ids: r2.shown_ids, versions: r2.versions }, "2026-12-30T03:00:00Z")
+    let _ = apply_save_shown(mut store, "main", ShownShot { utc: "2026-12-30T03:00:00Z", ids: r2.shown_ids.clone(), versions: r2.versions.clone() }, "2026-12-30T03:00:00Z")
+    let reps2: Vec<str> = ["1. Backup check — LAST TIME SHOWN."]
+    let ac2 = apply_confirm_shown(mut store, "main", reps2.view_of(), "2026-12-30T03:10:00Z")
     assert ac2.ids.len() == 1u64
     assert ac2.ids[0u64] == "m-0010"
     assert store.items[0u64].status == "auto_cleared"
@@ -170,7 +184,8 @@ test "two-showing last call, keep, auto_cleared restore, doc persistence, and de
 
     let r3 = render_catchup(store, .Some("2026-12-30T03:00:00Z"))
     assert std.text.join(r3.lines, "\n").contains("LAST TIME SHOWN")
-    let ac3 = apply_save_shown(mut store, "main", ShownShot { utc: "2026-12-30T04:00:00Z", ids: r3.shown_ids, versions: r3.versions }, "2026-12-30T04:00:00Z")
+    let _ = apply_save_shown(mut store, "main", ShownShot { utc: "2026-12-30T04:00:00Z", ids: r3.shown_ids.clone(), versions: r3.versions.clone() }, "2026-12-30T04:00:00Z")
+    let ac3 = apply_confirm_shown(mut store, "main", reps2.view_of(), "2026-12-30T04:10:00Z")
     assert ac3.ids.len() == 1u64
     assert ac3.ids[0u64] == "m-0010"
     assert store.items[0u64].status == "auto_cleared"
@@ -289,8 +304,11 @@ test "open work never auto-clears or archives, restored old item is numbered, an
 
     let shot_idem = ShownShot { utc: "2026-12-30T04:05:00Z", ids: r_restored.shown_ids.clone(), versions: r_restored.versions.clone(), check_in_id: .Some("ci-idem-1") }
     let _ = apply_save_shown(mut store, "main", shot_idem.clone(), "2026-12-30T04:05:00Z")
+    assert store.items[1u64].shown_count == 0u64
+    let r_rep: Vec<str> = ["1. Finished at last call — Fan ok."]
+    let _ = apply_confirm_shown(mut store, "main", r_rep.view_of(), "2026-12-30T04:06:00Z")
     assert store.items[1u64].shown_count == 1u64
-    let ac_dup = apply_save_shown(mut store, "main", shot_idem, "2026-12-30T04:06:00Z")
+    let ac_dup = apply_confirm_shown(mut store, "main", r_rep.view_of(), "2026-12-30T04:07:00Z")
     assert ac_dup.ids.is_empty()
     assert store.items[1u64].status == "unread"
     assert store.items[1u64].shown_count == 1u64

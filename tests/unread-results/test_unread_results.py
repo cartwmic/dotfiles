@@ -1503,10 +1503,14 @@ else:
                 {
                     "id": "m-0002", "subject": "Reading reviews", "kind": "doc", "title": "Trust audit old",
                     "request": "Read audit", "result": "Old audit copy.",
-                    "links": ["https://shartifacts.example.invalid/view/ta1"],
+                    "links": [
+                        "https://shartifacts.example.invalid/view/ta1",
+                        "https://shartifacts.example.invalid/view/ta1-extra",
+                    ],
                     "asked_at": "2026-12-29T08:00:00Z", "asked_message_id": "a2",
                     "updated_at": "2026-12-29T09:00:00Z", "recorded_at": "2026-12-29T09:05:00Z",
                     "source_message_id": "s2", "in_backlog": False, "status": "unread",
+                    "author_thread": "mcp:author-audit-only",
                 },
                 {
                     "id": "m-0003", "subject": "Reading reviews", "kind": "doc", "title": "Trust audit newest",
@@ -1515,7 +1519,6 @@ else:
                     "asked_at": "2026-12-29T10:00:00Z", "asked_message_id": "a3",
                     "updated_at": "2026-12-29T11:00:00Z", "recorded_at": "2026-12-29T11:05:00Z",
                     "source_message_id": "s3", "in_backlog": False, "status": "unread",
-                    "author_thread": "mcp:author-audit",
                 },
                 {
                     "id": "m-0004", "subject": "Questions", "kind": "answer", "title": "Legacy open question",
@@ -1554,16 +1557,43 @@ else:
             st.write_text(json.dumps({"version": 1, "seq": 10, "cursors": {}, "backlog": None, "last_shown": {}, "items": items}), encoding="utf-8")
             links_sidecar.write_text(json.dumps({"items": {"m-0004": {"open_question": True}}}), encoding="utf-8")
 
-            r1 = self.run_cli(runner, ["render", "--thread", "thread-main", "--check-in-id", "ci-1", "--save-shown"], state=st, log=lg)
+            db_lc = self.tmp / f"seen-lc-{Path(runner[0]).name}.sqlite"
+            con = sqlite3.connect(db_lc)
+            con.execute(
+                "CREATE TABLE orchestration_v2_projection_messages "
+                "(message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT)"
+            )
+            con.commit()
+
+            def post_reply(mid, ts_iso, text, streaming=False):
+                con.execute(
+                    "INSERT INTO orchestration_v2_projection_messages VALUES (?, 'thread-main', 'assistant', ?, ?)",
+                    (mid, ts_iso, json.dumps({"id": mid, "role": "assistant", "text": text, "streaming": streaming})),
+                )
+                con.commit()
+
+            # 1. Catch-up 1 saved; interrupted before reply + two runs in a row -> nothing advances
+            r1 = self.run_cli(runner, ["render", "--thread", "thread-main", "--db", str(db_lc), "--check-in-id", "ci-1", "--save-shown"], state=st, log=lg, now="2026-12-30T01:10:00Z")
             self.assertEqual(r1.returncode, 0, r1.stderr)
-            self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-audit", r1.stdout)
+            self.assertIn("Talk with author: t3-thread://v2/local/mcp:author-audit-only", r1.stdout)
             self.assertNotIn("LAST TIME SHOWN", r1.stdout)
 
-            r2 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--check-in-id", "ci-2", "--save-shown"], state=st, log=lg)
+            # Interrupted in the middle (streaming=True) and partial reply missing m-0001 -> nothing advances
+            post_reply("rep-stream", "2026-12-30T01:11:00Z", "Backup ok — Backup passed.", streaming=True)
+            post_reply("rep-partial", "2026-12-30T01:12:00Z", "Only talking about Trust audit newest here.", streaming=False)
+            r1_retry = self.run_cli(runner, ["render", "--thread", "thread-main", "--db", str(db_lc), "--check-in-id", "ci-1b", "--save-shown"], state=st, log=lg, now="2026-12-30T01:13:00Z")
+            self.assertEqual(r1_retry.returncode, 0, r1_retry.stderr)
+            self.assertNotIn("LAST TIME SHOWN", r1_retry.stdout)
+
+            # Normal finished reply carrying m-0001 -> Catch-up 2 shows LAST TIME SHOWN
+            post_reply("rep-1", "2026-12-30T01:15:00Z", "1. Backup ok — Backup passed.", streaming=False)
+            r2 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-2", "--save-shown"], state=st, log=lg, now="2026-12-30T01:20:00Z")
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertIn("LAST TIME SHOWN", r2.stdout)
 
-            r3 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z"], state=st, log=lg)
+            # Finished Catch-up 2 reply -> Catch-up 3 auto-clears m-0001
+            post_reply("rep-2", "2026-12-30T01:25:00Z", "1. Backup ok — LAST TIME SHOWN.", streaming=False)
+            r3 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-3", "--save-shown"], state=st, log=lg, now="2026-12-30T01:30:00Z")
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertNotIn("Backup ok", r3.stdout)
             self.assertIn("Trust audit newest", r3.stdout)
@@ -1572,7 +1602,7 @@ else:
             self.assertEqual(rseen.returncode, 0, rseen.stderr)
             self.assertIn("[auto-cleared]", rseen.stdout)
 
-            rk = self.run_cli(runner, ["keep", "1", "--thread", "thread-main"], state=st, log=lg)
+            rk = self.run_cli(runner, ["keep", "--id", "m-0001", "--thread", "thread-main"], state=st, log=lg)
             self.assertEqual(rk.returncode, 0, rk.stderr)
             self.assertIn("Kept 1 item", rk.stdout)
 
@@ -1583,21 +1613,38 @@ else:
             r_bad_keep = self.run_cli(runner, ["keep", "--subject", "NoSuchTopic", "--thread", "thread-main"], state=st, log=lg)
             self.assertEqual(r_bad_keep.returncode, 2)
 
-            r4 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--check-in-id", "ci-4", "--save-shown"], state=st, log=lg)
+            r4 = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-4", "--save-shown"], state=st, log=lg, now="2026-12-30T01:40:00Z")
             self.assertEqual(r4.returncode, 0, r4.stderr)
             self.assertIn("LAST TIME SHOWN", r4.stdout)
+            post_reply("rep-4", "2026-12-30T01:45:00Z", "1. Backup ok — LAST TIME SHOWN.", streaming=False)
 
-            r4b = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--check-in-id", "ci-4b", "--save-shown"], state=st, log=lg)
+            r4b = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T01:10:00Z", "--db", str(db_lc), "--check-in-id", "ci-4b", "--save-shown"], state=st, log=lg, now="2026-12-30T01:50:00Z")
             self.assertEqual(r4b.returncode, 0, r4b.stderr)
             self.assertIn("LAST TIME SHOWN", r4b.stdout)
+            post_reply("rep-4b", "2026-12-30T01:55:00Z", "1. Backup ok — LAST TIME SHOWN.", streaming=False)
+            self.run_cli(runner, ["confirm-shown", "--thread", "thread-main", "--db", str(db_lc)], state=st, log=lg, now="2026-12-30T01:56:00Z")
 
             ru = self.run_cli(runner, ["unseen", "m-0001"], state=st, log=lg)
             self.assertEqual(ru.returncode, 0, ru.stderr)
             self.assertIn("Restored 1 item.", ru.stdout)
 
+            # --page-file refuses unknown ID and moves nothing
+            bad_page = self.tmp / f"bad-page-{Path(runner[0]).name}.md"
+            bad_page.write_text("- [m-0001] Backup ok\n- [m-9999] Missing item\n", encoding="utf-8")
+            r_bad_cut = self.run_cli(
+                runner,
+                ["cutover", "--id", "cut-bad", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(bad_page)],
+                state=st, log=lg,
+            )
+            self.assertEqual(r_bad_cut.returncode, 2)
+            self.assertIn("m-9999", r_bad_cut.stderr)
+
+            # --page-file moves EXACTLY listed IDs and merges distinct links + newest recorded author from m-0002 onto m-0003
+            good_page = self.tmp / f"good-page-{Path(runner[0]).name}.md"
+            good_page.write_text("# Archive\n- [m-0001] Backup ok\n- [m-0002] Trust audit old\n", encoding="utf-8")
             rcut = self.run_cli(
                 runner,
-                ["cutover", "--id", "cut-1", "--url", "https://shartifacts.example.invalid/view/cut1", "--keep-doc-since", "2026-12-27T08:00:00Z"],
+                ["cutover", "--id", "cut-1", "--url", "https://shartifacts.example.invalid/view/cut1", "--page-file", str(good_page)],
                 state=st, log=lg,
             )
             self.assertEqual(rcut.returncode, 0, rcut.stderr)
@@ -1607,19 +1654,27 @@ else:
             self.assertEqual(after_cut["m-0001"].get("background"), "Background: 2026-12-30 Backup check history.")
             self.assertEqual(after_cut["m-0002"]["status"], "auto_cleared")
             self.assertEqual(after_cut["m-0003"]["status"], "unread")
+            self.assertIn("https://shartifacts.example.invalid/view/ta1-extra", after_cut["m-0003"]["links"])
+            self.assertEqual(after_cut["m-0003"].get("author_thread"), "mcp:author-audit-only")
             self.assertEqual(after_cut["m-0004"]["status"], "unread")
             self.assertEqual(after_cut["m-0005"]["status"], "unread")
             self.assertEqual(after_cut["m-0006"]["status"], "unread")
             self.assertEqual(after_cut["m-0007"]["status"], "unread")
             self.assertEqual(after_cut["m-0006"]["kind"], "doc")
 
-            r_after_cut = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--check-in-id", "ci-5", "--save-shown"], state=st, log=lg)
+            # Archive line stays across interrupted run, retires after finished reply with URL, keep --archive holds 1 extra showing
+            r_after_cut = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-5", "--save-shown"], state=st, log=lg, now="2026-12-30T02:05:00Z")
             self.assertIn("LAST TIME SHOWN:", r_after_cut.stdout)
+            r_cut_int = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-5b", "--save-shown"], state=st, log=lg, now="2026-12-30T02:06:00Z")
+            self.assertIn("LAST TIME SHOWN:", r_cut_int.stdout)
+            post_reply("rep-cut-1", "2026-12-30T02:07:00Z", "Older archive: https://shartifacts.example.invalid/view/cut1", streaming=False)
+            self.run_cli(runner, ["confirm-shown", "--thread", "thread-main", "--db", str(db_lc)], state=st, log=lg, now="2026-12-30T02:08:00Z")
             rk_arch = self.run_cli(runner, ["keep", "--archive"], state=st, log=lg)
             self.assertEqual(rk_arch.returncode, 0, rk_arch.stderr)
-            r_arch_again = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--check-in-id", "ci-6", "--save-shown"], state=st, log=lg)
+            r_arch_again = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-6", "--save-shown"], state=st, log=lg, now="2026-12-30T02:10:00Z")
             self.assertIn("LAST TIME SHOWN:", r_arch_again.stdout)
-            r_arch_gone = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z"], state=st, log=lg)
+            post_reply("rep-cut-2", "2026-12-30T02:12:00Z", "Archive again: https://shartifacts.example.invalid/view/cut1", streaming=False)
+            r_arch_gone = self.run_cli(runner, ["render", "--thread", "thread-main", "--since", "2026-12-30T02:00:00Z", "--db", str(db_lc), "--check-in-id", "ci-7", "--save-shown"], state=st, log=lg, now="2026-12-30T02:15:00Z")
             self.assertNotIn("LAST TIME SHOWN:", r_arch_gone.stdout)
 
             ru_cut = self.run_cli(runner, ["unseen", "m-0001"], state=st, log=lg)
@@ -1631,6 +1686,9 @@ else:
             self.assertIn("Restored 1 cutover item.", rres.stdout)
             after_res = {it["id"]: it for it in json.loads(st.read_text(encoding="utf-8"))["items"]}
             self.assertEqual(after_res["m-0001"].get("background"), "Background: 2026-12-30 Backup check history.")
+            self.assertNotIn("https://shartifacts.example.invalid/view/ta1-extra", after_res["m-0003"]["links"])
+            self.assertIsNone(after_res["m-0003"].get("author_thread"))
+            con.close()
 
     def test_apply_ops_update_reset_reopen_chore_and_unresolved_notice(self):
         store = {

@@ -995,6 +995,15 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
                         sync_error = "unread-results sync returned unreadable output"
             except (OSError, subprocess.TimeoutExpired) as error:
                 sync_error = "unread-results sync: %s" % one_line(error, 180)
+    t3_db = Path(os.environ.get("FLEET_VIEW_T3_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
+    if save_shown and t3_db.is_file():
+        confirm_argv = [cmd, "confirm-shown", "--thread", thread, "--db", str(t3_db), "--state", str(state_file)]
+        if check_in_id:
+            confirm_argv += ["--check-in-id", str(check_in_id)]
+        try:
+            _run_unread_with_pgkill(confirm_argv, env, 15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     render_argv = [cmd, "render", "--thread", thread, "--state", str(state_file)]
     if check_in_id:
         render_argv += ["--check-in-id", str(check_in_id)]

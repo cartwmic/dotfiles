@@ -1,6 +1,6 @@
 namespace ur
 
-pub const USAGE_TEXT: str = "unread-results: keep reports, pages, chores, and open questions until done or answered, and show finished work once more with a loud last call before archiving.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results keep (<N>... | --id ID | --subject NAME | --archive) [--thread ID] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results cutover --id ID --url URL [--label TEXT] [--keep-doc-since ISO] [--before ISO] [--state PATH] [--log PATH]\n  unread-results restore-cutover --id ID [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n\nScope (what this tool does not do and why):\n  - Waiting notices (including queued corrections) and flushed update bundles are stored verbatim (one notice = one entry, never rewritten, split, or merged in place by a model) so nothing in an earlier notice can be lost or duplicated.\n  - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.\n  - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).\n"
+pub const USAGE_TEXT: str = "unread-results: keep reports, pages, chores, and open questions until done or answered, and show finished work once more with a loud last call before archiving.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--db PATH] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results confirm-shown --thread ID [--db PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--db PATH] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results keep (<N>... | --id ID | --subject NAME | --archive) [--thread ID] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results cutover --id ID --url URL [--page-file PATH] [--label TEXT] [--keep-doc-since ISO] [--before ISO] [--state PATH] [--log PATH]\n  unread-results restore-cutover --id ID [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n\nScope (what this tool does not do and why):\n  - Waiting notices (including queued corrections) and flushed update bundles are stored verbatim (one notice = one entry, never rewritten, split, or merged in place by a model) so nothing in an earlier notice can be lost or duplicated.\n  - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.\n  - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).\n"
 
 @derive(std.Json)
 pub struct PartialCursor {
@@ -56,6 +56,8 @@ pub struct ShownShot {
     pub ids: Vec<str> = [],
     @std.Json(omit_empty: true)
     pub expanded_ids: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub confirmed_ids: Vec<str> = [],
     pub versions: Map<str, str> = Map.new(),
     @std.Json(omit_empty: true)
     pub check_in_id: Option<str> = .None,
@@ -95,6 +97,12 @@ pub struct Item {
     pub kept_until_next: bool = false,
     pub prev_shown_count: u64 = 0,
     pub prev_kept_until_next: bool = false,
+    @std.Json(omit_empty: true)
+    pub prev_links: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true)
+    pub prev_author_thread: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub cutover_merged_id: Option<str> = .None,
     @std.Json(omit_empty: true)
     pub auto_cleared_at: Option<str> = .None,
     @std.Json(omit_empty: true)
@@ -292,6 +300,8 @@ pub fn is_open_work(item: Item) -> bool {
         || low.starts_with("waiting - no answer")
         || low.starts_with("no answer yet")
         || low.starts_with("still waiting")
+        || low.starts_with("unanswered")
+        || low.starts_with("not answered yet")
 }
 
 pub fn is_finished_work(item: Item) -> bool {
@@ -950,29 +960,130 @@ pub fn apply_unseen(
     IdVersionsOut { ids: restored_ids, versions: restored_versions }
 }
 
-pub fn apply_save_shown(mut store: Store, thread: str, shot: ShownShot, now_utc: str) -> IdVersionsOut {
-    if shot.check_in_id is .Some(cid) && !cid.is_empty() {
-        if store.last_shown.lookup(thread) is .Some(prev) {
-            if prev.check_in_id is .Some(pcid) && pcid == cid {
-                return IdVersionsOut { ids: [], versions: Map.new(), titles: [] }
+priv fn significant_words(text: str) -> Vec<str> {
+    let low = ascii_lower(flat(text))
+    let b = std.bytes.of_str(low)
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        let is_alnum = (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8)
+        if is_alnum {
+            cur.push(ch)
+        } else {
+            if cur.len() >= 4u64 {
+                let w = try { cur.to_str()? } catch { _ => "" }
+                if !w.is_empty() && !out.contains(w) { out.push(w) }
+            }
+            cur = std.bytes.Bytes.new()
+        }
+    }
+    if cur.len() >= 4u64 {
+        let w = try { cur.to_str()? } catch { _ => "" }
+        if !w.is_empty() && !out.contains(w) { out.push(w) }
+    }
+    out
+}
+
+pub fn reply_carries_item(reply_low: str, reply_raw_low: str, it: Item, num_opt: Option<u64>) -> bool {
+    for l in it.links {
+        let lu = ascii_lower(std.text.trim(l))
+        if !lu.is_empty() && reply_raw_low.contains(lu) { return true }
+    }
+    let title_low = ascii_lower(flat(it.title))
+    if title_low.len() >= 6u64 && reply_low.contains(title_low) { return true }
+    let twords = significant_words(it.title)
+    if twords.len() >= 2u64 {
+        let need = if twords.len() < 3u64 { twords.len() } else { 3u64 }
+        let matched = 0u64
+        for i in 0u64..need {
+            if reply_low.contains(twords[i]) { matched = matched + 1u64 }
+        }
+        if matched == need { return true }
+    }
+    if num_opt is .Some(n) {
+        let has_num = reply_low.contains("${n}.") || reply_low.contains("#${n}")
+        if has_num {
+            for w in twords {
+                if reply_low.contains(w) { return true }
+            }
+            let swords = significant_words(it.subject)
+            for w in swords {
+                if reply_low.contains(w) { return true }
             }
         }
     }
+    false
+}
+
+pub fn extract_page_item_ids(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let i = 0u64
+    while i + 2u64 < n {
+        if (b[i] == 109u8 || b[i] == 77u8) && b[i + 1u64] == 45u8 && b[i + 2u64] >= 48u8 && b[i + 2u64] <= 57u8 {
+            let prev_ok = i == 0u64 || !((b[i - 1u64] >= 97u8 && b[i - 1u64] <= 122u8) || (b[i - 1u64] >= 65u8 && b[i - 1u64] <= 90u8) || (b[i - 1u64] >= 48u8 && b[i - 1u64] <= 57u8) || b[i - 1u64] == 95u8)
+            let j = i + 2u64
+            while j < n && b[j] >= 48u8 && b[j] <= 57u8 { j = j + 1u64 }
+            let next_ok = j == n || !((b[j] >= 97u8 && b[j] <= 122u8) || (b[j] >= 65u8 && b[j] <= 90u8) || (b[j] >= 48u8 && b[j] <= 57u8) || b[j] == 95u8)
+            if prev_ok && next_ok && (j - (i + 2u64)) >= 4u64 {
+                let id_str = "m-${text[i + 2u64..j]}"
+                if !seen.contains(id_str) {
+                    let _ = seen.insert(id_str.clone())
+                    out.push(id_str)
+                }
+            }
+            i = j
+        } else {
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn apply_confirm_shown(mut store: Store, thread: str, replies: [str], now_utc: str) -> IdVersionsOut {
     let auto_cleared_ids: Vec<str> = []
     let auto_cleared_titles: Vec<str> = []
     let auto_cleared_versions = Map.new<str, str>()
+    if replies.is_empty() {
+        return IdVersionsOut { ids: auto_cleared_ids, versions: auto_cleared_versions, titles: auto_cleared_titles }
+    }
+    let .Some(prev) = store.last_shown.lookup(thread) else {
+        return IdVersionsOut { ids: auto_cleared_ids, versions: auto_cleared_versions, titles: auto_cleared_titles }
+    }
+    let shot = prev.clone()
+    let combined = std.text.join(replies.to_vec(), "\n")
+    let reply_raw_low = ascii_lower(combined)
+    let reply_low = ascii_lower(flat(combined))
+    if reply_low.is_empty() {
+        return IdVersionsOut { ids: auto_cleared_ids, versions: auto_cleared_versions, titles: auto_cleared_titles }
+    }
+    let already_confirmed = Set.new<str>()
+    for cid in shot.confirmed_ids { let _ = already_confirmed.insert(cid.clone()) }
+    let num_by_id = Map.new<str, u64>()
     let shown_set = Set.new<str>()
-    for sid in shot.ids { let _ = shown_set.insert(sid.clone()) }
+    for idx in 0u64..shot.ids.len() {
+        let sid = shot.ids[idx].clone()
+        let _ = shown_set.insert(sid.clone())
+        num_by_id.insert(sid, idx + 1u64)
+    }
     for eid in shot.expanded_ids { let _ = shown_set.insert(eid.clone()) }
     for i in 0u64..store.items.len() {
+        let iid = store.items[i].id.clone()
         if store.items[i].status != "unread" { continue }
-        if !shown_set.contains(store.items[i].id) { continue }
+        if !shown_set.contains(iid) || already_confirmed.contains(iid) { continue }
         if !is_finished_work(store.items[i]) { continue }
-        let shown_ver = match shot.versions.lookup(store.items[i].id) {
+        let shown_ver = match shot.versions.lookup(iid) {
             .Some(v) if !v.is_empty() => v.clone(),
             _ => item_time(store.items[i]),
         }
         if std.text.cmp(item_time(store.items[i]), shown_ver) is .Greater { continue }
+        let num_opt = num_by_id.lookup(iid)
+        if !reply_carries_item(reply_low, reply_raw_low, store.items[i], num_opt) { continue }
+        let _ = already_confirmed.insert(iid.clone())
+        shot.confirmed_ids.push(iid.clone())
         if store.items[i].kept_until_next {
             store.items[i].kept_until_next = false
             store.items[i].shown_count = 1u64
@@ -983,26 +1094,43 @@ pub fn apply_save_shown(mut store: Store, thread: str, shot: ShownShot, now_utc:
             store.items[i].auto_cleared_at = .Some(now_utc.clone())
             store.items[i].auto_cleared_version_at = .Some(shown_ver.clone())
             store.items[i].cleared_how = .Some("last_call")
-            auto_cleared_ids.push(store.items[i].id.clone())
+            auto_cleared_ids.push(iid.clone())
             auto_cleared_titles.push(flat(store.items[i].title))
-            auto_cleared_versions.insert(store.items[i].id.clone(), shown_ver)
+            auto_cleared_versions.insert(iid, shown_ver)
         }
     }
-    if shot.versions.contains("__cutover__") {
+    if shot.versions.contains("__cutover__") && !already_confirmed.contains("__cutover__") {
         if store.cutover.clone() is .Some(c) && c.status == "active" {
-            let next_c = c.clone()
-            if next_c.kept_until_next {
-                next_c.kept_until_next = false
-                next_c.shown_count = 1u64
-            } else {
-                next_c.shown_count = next_c.shown_count + 1u64
-                next_c.status = "auto_cleared"
+            let curl = ascii_lower(std.text.trim(c.url))
+            if !curl.is_empty() && reply_raw_low.contains(curl) {
+                let next_c = c.clone()
+                if next_c.kept_until_next {
+                    next_c.kept_until_next = false
+                    next_c.shown_count = 1u64
+                } else {
+                    next_c.shown_count = next_c.shown_count + 1u64
+                    next_c.status = "auto_cleared"
+                }
+                store.cutover = .Some(next_c)
+                shot.confirmed_ids.push("__cutover__")
             }
-            store.cutover = .Some(next_c)
+        }
+    }
+    store.last_shown.insert(thread.clone(), shot)
+    IdVersionsOut { ids: auto_cleared_ids, versions: auto_cleared_versions, titles: auto_cleared_titles }
+}
+
+pub fn apply_save_shown(mut store: Store, thread: str, shot: ShownShot, now_utc: str) -> IdVersionsOut {
+    let _ = now_utc
+    if shot.check_in_id is .Some(cid) && !cid.is_empty() {
+        if store.last_shown.lookup(thread) is .Some(prev) {
+            if prev.check_in_id is .Some(pcid) && pcid == cid {
+                return IdVersionsOut { ids: [], versions: Map.new(), titles: [] }
+            }
         }
     }
     store.last_shown.insert(thread.clone(), shot.clone())
-    IdVersionsOut { ids: auto_cleared_ids, versions: auto_cleared_versions, titles: auto_cleared_titles }
+    IdVersionsOut { ids: [], versions: Map.new(), titles: [] }
 }
 
 pub fn apply_keep(
@@ -1085,6 +1213,42 @@ pub fn apply_keep(
     IdVersionsOut { ids: kept_ids, versions: kept_versions, titles: kept_titles }
 }
 
+priv fn merge_repeat_into_kept(mut store: Store, kept_idx: u64, dup_idx: u64, cutover_id: str) {
+    let changed = false
+    let existing = Set.new<str>()
+    for l in store.items[kept_idx].links {
+        let p = url_path_only(l)
+        if !p.is_empty() { let _ = existing.insert(p) }
+    }
+    let add_links: Vec<str> = []
+    for l in store.items[dup_idx].links {
+        let p = url_path_only(l)
+        if !p.is_empty() && !existing.contains(p) {
+            let _ = existing.insert(p)
+            add_links.push(l.clone())
+        }
+    }
+    let dup_author = match store.items[dup_idx].author_thread.clone() {
+        .Some(a) if !flat(a).is_empty() => .Some(a),
+        _ => .None,
+    }
+    let need_author = match store.items[kept_idx].author_thread.clone() {
+        .Some(a) if !flat(a).is_empty() => false,
+        _ => dup_author.is_some(),
+    }
+    if !add_links.is_empty() || need_author {
+        if store.items[kept_idx].cutover_merged_id.is_none() {
+            store.items[kept_idx].prev_links = .Some(store.items[kept_idx].links.clone())
+            store.items[kept_idx].prev_author_thread = store.items[kept_idx].author_thread.clone()
+            store.items[kept_idx].cutover_merged_id = .Some(cutover_id.clone())
+        }
+        for l in add_links { store.items[kept_idx].links.push(l) }
+        if need_author { store.items[kept_idx].author_thread = dup_author }
+        changed = true
+    }
+    let _ = changed
+}
+
 pub fn apply_cutover(
     mut store: Store,
     cutover_id: str,
@@ -1093,6 +1257,7 @@ pub fn apply_cutover(
     keep_doc_since: Option<str>,
     before: Option<str>,
     now_utc: str,
+    page_ids: Option<Vec<str>> = .None,
 ) -> IdVersionsOut fails { DomainErr } {
     if std.text.trim(cutover_id).is_empty() || std.text.trim(url).is_empty() {
         fail DomainErr { detail: "cutover requires --id and --url", code: 2u8 }
@@ -1100,40 +1265,104 @@ pub fn apply_cutover(
     let archived_ids: Vec<str> = []
     let archived_titles: Vec<str> = []
     let archived_versions = Map.new<str, str>()
-    let seen_kept_urls = Set.new<str>()
     let order: Vec<u64> = []
     for i in 0u64..store.items.len() { order.push(i) }
     order.sort_by() { a, b => cmp_item_desc(store.items[a], store.items[b]) }
-    for idx in order {
-        if store.items[idx].status != "unread" || store.items[idx].in_backlog { continue }
-        if is_open_work(store.items[idx]) { continue }
-        let ts = item_time(store.items[idx])
-        if before is .Some(b) && !b.is_empty() && (std.text.cmp(ts, b) is .Greater) { continue }
-        let keep_page = false
-        if is_doc_item(store.items[idx]) && !store.items[idx].links.is_empty() {
-            let recent_enough = match keep_doc_since {
-                .Some(ks) if !ks.is_empty() => !(std.text.cmp(ts, ks) is .Less),
-                _ => true,
+
+    if page_ids is .Some(pids) {
+        if pids.is_empty() {
+            fail DomainErr { detail: "cutover page contains no item ids", code: 2u8 }
+        }
+        let idx_by_id = Map.new<str, u64>()
+        for i in 0u64..store.items.len() { idx_by_id.insert(store.items[i].id.clone(), i) }
+        let missing: Vec<str> = []
+        let open_bad: Vec<str> = []
+        let want_archive = Set.new<str>()
+        for pid in pids {
+            if idx_by_id.lookup(pid) is .Some(ix) {
+                if is_open_work(store.items[ix]) { open_bad.push(pid.clone()) }
+                let _ = want_archive.insert(pid.clone())
+            } else {
+                missing.push(pid.clone())
             }
-            if recent_enough {
+        }
+        if !missing.is_empty() {
+            fail DomainErr { detail: "cutover page lists unknown item id(s): ${std.text.join(missing, ", ")}", code: 2u8 }
+        }
+        if !open_bad.is_empty() {
+            fail DomainErr { detail: "cutover page lists open-work item(s): ${std.text.join(open_bad, ", ")}", code: 2u8 }
+        }
+        let kept_by_primary = Map.new<str, u64>()
+        for idx in order {
+            if store.items[idx].status != "unread" || store.items[idx].in_backlog { continue }
+            if want_archive.contains(store.items[idx].id) { continue }
+            if is_doc_item(store.items[idx]) && !store.items[idx].links.is_empty() {
                 let primary = url_path_only(store.items[idx].links[0u64])
-                if !primary.is_empty() && !seen_kept_urls.contains(primary) {
-                    let _ = seen_kept_urls.insert(primary)
-                    keep_page = true
+                if !primary.is_empty() && !kept_by_primary.contains(primary) {
+                    kept_by_primary.insert(primary, idx)
                 }
             }
         }
-        if keep_page { continue }
-        store.items[idx].prev_shown_count = store.items[idx].shown_count
-        store.items[idx].prev_kept_until_next = store.items[idx].kept_until_next
-        store.items[idx].status = "auto_cleared"
-        store.items[idx].auto_cleared_at = .Some(now_utc.clone())
-        store.items[idx].auto_cleared_version_at = .Some(ts.clone())
-        store.items[idx].cleared_how = .Some("cutover_archive")
-        store.items[idx].cutover_id = .Some(cutover_id.clone())
-        archived_ids.push(store.items[idx].id.clone())
-        archived_titles.push(flat(store.items[idx].title))
-        archived_versions.insert(store.items[idx].id.clone(), ts)
+        for idx in order {
+            if store.items[idx].status != "unread" || store.items[idx].in_backlog { continue }
+            if !want_archive.contains(store.items[idx].id) { continue }
+            if is_doc_item(store.items[idx]) && !store.items[idx].links.is_empty() {
+                let primary = url_path_only(store.items[idx].links[0u64])
+                if !primary.is_empty() {
+                    if kept_by_primary.lookup(primary) is .Some(kidx) {
+                        merge_repeat_into_kept(mut store, kidx, idx, cutover_id)
+                    }
+                }
+            }
+            let ts = item_time(store.items[idx])
+            store.items[idx].prev_shown_count = store.items[idx].shown_count
+            store.items[idx].prev_kept_until_next = store.items[idx].kept_until_next
+            store.items[idx].status = "auto_cleared"
+            store.items[idx].auto_cleared_at = .Some(now_utc.clone())
+            store.items[idx].auto_cleared_version_at = .Some(ts.clone())
+            store.items[idx].cleared_how = .Some("cutover_archive")
+            store.items[idx].cutover_id = .Some(cutover_id.clone())
+            archived_ids.push(store.items[idx].id.clone())
+            archived_titles.push(flat(store.items[idx].title))
+            archived_versions.insert(store.items[idx].id.clone(), ts)
+        }
+    } else {
+        let kept_by_primary = Map.new<str, u64>()
+        for idx in order {
+            if store.items[idx].status != "unread" || store.items[idx].in_backlog { continue }
+            if is_open_work(store.items[idx]) { continue }
+            let ts = item_time(store.items[idx])
+            if before is .Some(b) && !b.is_empty() && (std.text.cmp(ts, b) is .Greater) { continue }
+            let keep_page = false
+            if is_doc_item(store.items[idx]) && !store.items[idx].links.is_empty() {
+                let recent_enough = match keep_doc_since {
+                    .Some(ks) if !ks.is_empty() => !(std.text.cmp(ts, ks) is .Less),
+                    _ => true,
+                }
+                if recent_enough {
+                    let primary = url_path_only(store.items[idx].links[0u64])
+                    if !primary.is_empty() {
+                        if kept_by_primary.lookup(primary) is .Some(kidx) {
+                            merge_repeat_into_kept(mut store, kidx, idx, cutover_id)
+                        } else {
+                            kept_by_primary.insert(primary, idx)
+                            keep_page = true
+                        }
+                    }
+                }
+            }
+            if keep_page { continue }
+            store.items[idx].prev_shown_count = store.items[idx].shown_count
+            store.items[idx].prev_kept_until_next = store.items[idx].kept_until_next
+            store.items[idx].status = "auto_cleared"
+            store.items[idx].auto_cleared_at = .Some(now_utc.clone())
+            store.items[idx].auto_cleared_version_at = .Some(ts.clone())
+            store.items[idx].cleared_how = .Some("cutover_archive")
+            store.items[idx].cutover_id = .Some(cutover_id.clone())
+            archived_ids.push(store.items[idx].id.clone())
+            archived_titles.push(flat(store.items[idx].title))
+            archived_versions.insert(store.items[idx].id.clone(), ts)
+        }
     }
     store.cutover = .Some(CutoverMeta {
         id: cutover_id.clone(),
@@ -1155,6 +1384,15 @@ pub fn apply_restore_cutover(mut store: Store, cutover_id: str, now_utc: str) ->
     let restored_titles: Vec<str> = []
     let restored_versions = Map.new<str, str>()
     for i in 0u64..store.items.len() {
+        if store.items[i].cutover_merged_id.clone() is .Some(mcid) && mcid == cutover_id {
+            if store.items[i].prev_links.clone() is .Some(pl) {
+                store.items[i].links = pl
+            }
+            store.items[i].author_thread = store.items[i].prev_author_thread.clone()
+            store.items[i].prev_links = .None
+            store.items[i].prev_author_thread = .None
+            store.items[i].cutover_merged_id = .None
+        }
         if store.items[i].status != "auto_cleared" { continue }
         let hit = match store.items[i].cutover_id {
             .Some(cid) if cid == cutover_id => true,
