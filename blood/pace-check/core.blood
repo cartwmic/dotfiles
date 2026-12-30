@@ -703,6 +703,19 @@ pub fn format_hook_pass_with_context(harness: str, context: str) -> str {
     }
 }
 
+pub fn last_input(tail: str) -> Option<str> {
+    let previous: Option<str> = .None
+    for line in tail.lines() {
+        if !line.contains("USER_INPUT") { continue }
+        let cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+        let kind = try { cursor.field("type")?.as_str()? } catch { std.json.Bad { .. } => "" }
+        if kind == "USER_INPUT" {
+            previous = try { .Some(cursor.field("content")?.as_str()?.clone()) } catch { std.json.Bad { .. } => .None }
+        }
+    }
+    previous
+}
+
 pub fn format_hook_output(harness: str, hold_reason: Option<str>) -> str {
     match hold_reason {
         .None => if harness == "antigravity" { "{}" } else { "" }

@@ -77,7 +77,8 @@ class PaceCheckCli(unittest.TestCase):
         self.t3_db = self.t3_home / "userdata/statev2.sqlite"
         self.workflows_log = self.dir / "workflows.jsonl"
         self.off_file = self.dir / "pace-check.off"
-        _write_fake_bin(self.dir / "systemctl", "exit 0")
+        if sys.platform.startswith("linux"):
+            _write_fake_bin(self.dir / "systemctl", "exit 0")
         self.sends_log = self.dir / "t3-sends.jsonl"
         self.fail_flag = self.dir / "t3-fail"
         # Validate exact real `t3 thread send <thread> -` CLI contract (reject unknown flags like --client-request-id, require stdin `-`).
@@ -298,10 +299,13 @@ class PaceCheckCli(unittest.TestCase):
         self.assertIn("Programs outside T3 were not stopped", stop.stdout)
         self.assertEqual(stop.returncode, 0, stop.stderr)
         self.assertEqual(len(calls), 4)
-        lead, helper = sorted(calls[-2:], key=lambda cmd: cmd["type"])
-        self.assertEqual((lead["type"], lead["runId"], lead["holdQueue"]), ("run.interrupt", "run-busy", False))
-        self.assertEqual((helper["type"], helper["threadId"], helper["stopDelegatedTasks"]),
-                         ("thread.stop", "thread:delegated-task:helper", False))
+        by_thread = {cmd["threadId"]: cmd for cmd in calls[-2:]}
+        self.assertEqual((by_thread["busy"]["type"], by_thread["busy"]["runId"], by_thread["busy"]["holdQueue"]),
+                         ("run.interrupt", "run-busy", False))
+        self.assertEqual((by_thread["thread:delegated-task:helper"]["type"],
+                          by_thread["thread:delegated-task:helper"]["runId"],
+                          by_thread["thread:delegated-task:helper"]["holdQueue"]),
+                         ("run.interrupt", "run-thread:delegated-task:helper", False))
         self.assertIn("threads=2 queues=1", stop.stdout + stop.stderr)
         self.assertIn("Other computers were not touched", stop.stdout + stop.stderr)
         for tid in ("busy", "waiting"):
@@ -393,6 +397,42 @@ print(json.dumps({'structuredContent': out}))
                 row = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])
                 self.assertEqual(row["outcome"], "partial")
                 self.assertIn(reason, row["error"])
+
+    def test_stop_and_push_watch_without_systemctl_on_darwin_vs_linux(self):
+        self.protected_chats()
+        bridge = _write_fake_bin(self.dir / "bridge", """echo '{"structuredContent":{"threads":[]}}'""")
+        for os_name, expect_rc, expect_outcome in (("Darwin", 0, "ok"), ("Linux", 1, "partial")):
+            with self.subTest(os_name=os_name):
+                self.state_dir = self.dir / ("state-nosystemctl-" + os_name)
+                no_sys = self.dir / ("bin-" + os_name)
+                no_sys.mkdir(exist_ok=True)
+                _write_fake_bin(no_sys / "uname", f"echo {os_name}")
+                _write_fake_bin(no_sys / "sleep", "exit 0")
+                import shutil
+                for tool in ("sh", "env"):
+                    src = shutil.which(tool)
+                    if src and not (no_sys / tool).exists():
+                        os.symlink(src, no_sys / tool)
+                # PATH contains only no_sys so `systemctl` cannot be found.
+                stop = self.run_cli("stop", "codex", extra_env={
+                    "T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": "",
+                    "PATH": str(no_sys),
+                })
+                self.assertEqual(stop.returncode, expect_rc, stop.stderr)
+                row = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])
+                self.assertEqual(row["outcome"], expect_outcome)
+                if expect_rc == 0:
+                    self.assertIn("run_and_wake=0", stop.stdout)
+                    self.sends_log.unlink(missing_ok=True)
+                    Path(str(self.sends_log) + ".sample").unlink(missing_ok=True)
+                    watch = self.run_cli("push-watch", "codex", extra_env={
+                        "T3_ACP_MCP_NODE": str(bridge), "T3_ACP_MCP_ENTRYPOINT": "",
+                        "PATH": str(no_sys), "COORD_STOP": str(self._binary),
+                    })
+                    self.assertEqual(watch.returncode, 0, watch.stderr)
+                    self.assertEqual(len(self.sends_log.read_text().splitlines()), 1)
+                else:
+                    self.assertIn("systemctl", stop.stderr)
 
     def test_stop_protects_caller(self):
         self.protected_chats()
@@ -500,9 +540,11 @@ print(json.dumps({'structuredContent': out}))
                 queue.write_text(json.dumps({"held": [], "stopped_plans": [], "held_threads": [tid]} if case == "manual" else {
                     "held": [], "stopped_plans": [{"plan": "antigravity", "stopped_at": "2026-12-28T06:00:00Z"}]}))
                 transcript = self.dir / "transcript.jsonl"
-                transcript.write_text(json.dumps({"type": "USER_INPUT", "content": "already answered", "step_index": 1})
+                transcript.write_text(json.dumps({"type": "USER_INPUT", "content": "older turn", "step_index": 1})
+                                      + "\n" + json.dumps({"type": "PLANNER_RESPONSE", "content": "older reply", "step_index": 2})
+                                      + "\n" + json.dumps({"type": "USER_INPUT", "content": "already answered", "step_index": 3})
                                       + "\n" + json.dumps({"type": "PLANNER_RESPONSE", "content": "x" * (2**21 + 1),
-                                                          "step_index": 2}) + "\n")
+                                                          "step_index": 4}) + "\n")
                 previous = wrapper + "already answered"
                 t3_store.add(self.t3_home, "orchestration_v2_projection_messages",
                              message_id="old-" + case, thread_id=tid, role="user", created_at="2026-12-28T05:00:00Z",
@@ -1525,7 +1567,7 @@ print(json.dumps({'structuredContent': out}))
 
         # 3) Stateful fake T3_ACP_MCP_NODE covering:
         #    - complete snapshots before and after interrupts
-        #    - local lead + local delegated helper (`task_cancel` + `t3_thread_interrupt`)
+        #    - local lead + local delegated helper (`t3_thread_interrupt` with `stop=false`, `task_cancel` only on fallback)
         #    - waiting `run-and-wake` scope stopped via `systemctl --user stop`
 
         mcp_state = self.dir / "mcp-state.json"
@@ -1534,10 +1576,6 @@ print(json.dumps({'structuredContent': out}))
                 {"threadId": "t-cx-hi", "providerInstanceId": "codex", "model": "gpt-6.3-astra"},
                 {"threadId": "thread:delegated-task:helper-1", "providerInstanceId": "codex", "model": "gpt-6.3-astra"},
             ],
-            "queues": {
-                "t-cx-hi": ["q1", "q2"],
-                "thread:delegated-task:helper-1": ["q3"],
-            },
             "refuse_thread": "",
         }), encoding="utf-8")
         mcp_log = self.dir / "mcp-calls.jsonl"
@@ -1557,8 +1595,14 @@ print(json.dumps({'structuredContent': out}))
             "    assert 'cursor' not in payload\n"
             "    out = {'threads': st['local_threads']}\n"
             "    print(json.dumps({'structuredContent': out}))\n"
-            "elif tool == 'task_cancel' and st.get('refuse_cancel'):\n"
-            "    print(json.dumps({'isError': True, 'content': [{'type': 'text', 'text': 'cancellation refused'}]}))\n"
+            "elif tool == 'task_cancel':\n"
+            "    if st.get('refuse_cancel'):\n"
+            "        print(json.dumps({'isError': True, 'content': [{'type': 'text', 'text': 'cancellation refused'}]}))\n"
+            "    else:\n"
+            "        tid = payload['taskId'].replace('node:delegated-task:', 'thread:delegated-task:')\n"
+            "        st['local_threads'] = [t for t in st['local_threads'] if t['threadId'] != tid]\n"
+            "        open(state_path, 'w').write(json.dumps(st))\n"
+            "        print(json.dumps({'structuredContent': {'ok': True}}))\n"
             "elif tool == 't3_thread_interrupt':\n"
             "    tid = payload['threadId']\n"
             "    if st.get('refuse_thread') == tid:\n"
@@ -1607,20 +1651,19 @@ print(json.dumps({'structuredContent': out}))
         self.assertIn("threads=2 queues=0 run_and_wake=1", stop_ok.stdout)
         st_after = json.loads(mcp_state.read_text(encoding="utf-8"))
         self.assertEqual(st_after["local_threads"], [])
-        self.assertTrue(st_after["queues"]["t-cx-hi"])
         self.assertIn("t-cx-hi", json.loads(self.run_cli("list", "--json").stdout)["stopped_threads"])
         calls = [json.loads(line) for line in mcp_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([c["tool"] for c in calls].count("t3_thread_list"), 2)
         self.assertIn("unscoped", stop_ok.stdout)
-        self.assertIn("node:delegated-task:helper-1", [c["payload"]["taskId"] for c in calls if c["tool"] == "task_cancel"])
-        self.assertFalse(any(c["tool"] in ("t3_environment_links", "t3_queue") for c in calls))
+        interrupt_calls = [c for c in calls if c["tool"] == "t3_thread_interrupt"]
+        self.assertTrue(interrupt_calls and all(c["payload"].get("stop") is False for c in interrupt_calls))
+        self.assertFalse(any(c["tool"] in ("task_cancel", "t3_environment_links", "t3_queue") for c in calls))
         self.assertIn("run-and-wake-test1.scope", systemctl_log.read_text(encoding="utf-8"))
         self.assertIn("Programs outside T3 were not stopped", stop_ok.stdout)
 
         # Tool-level JSON refusal (`isError: true` with exit 0) must fail closed (exit 1) and name the refused thread.
         mcp_state.write_text(json.dumps({
             "local_threads": [{"threadId": "t-cx-refused", "providerInstanceId": "codex", "model": "gpt-6.3-astra"}],
-            "queues": {},
             "refuse_thread": "t-cx-refused",
         }), encoding="utf-8")
         stop_refused = self.run_cli(
@@ -1630,16 +1673,38 @@ print(json.dumps({'structuredContent': out}))
         self.assertEqual(stop_refused.returncode, 1)
         self.assertIn("thread:t-cx-refused", stop_refused.stderr)
 
-        helper = "thread:delegated-task:refused"
+        # Lead-spawned helper: interrupt succeeds without needing task_cancel (which only the delegating parent can call).
+        helper = "thread:delegated-task:lead-helper"
         mcp_state.write_text(json.dumps({
             "local_threads": [{"threadId": helper, "providerInstanceId": "codex"}],
             "refuse_cancel": True,
         }))
-        cancel_refused = self.run_cli("stop", "codex", extra_env={
+        helper_ok = self.run_cli("stop", "codex", extra_env={
             "T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": "",
         })
-        self.assertEqual(cancel_refused.returncode, 1, cancel_refused.stderr)
-        self.assertIn(helper, cancel_refused.stderr)
+        self.assertEqual(helper_ok.returncode, 0, helper_ok.stderr)
+
+        # Delegated helper fallback: when interrupt fails, task_cancel is tried; fails closed only if both fail.
+        mcp_state.write_text(json.dumps({
+            "local_threads": [{"threadId": helper, "providerInstanceId": "codex"}],
+            "refuse_thread": helper,
+            "refuse_cancel": False,
+        }))
+        fallback_ok = self.run_cli("stop", "codex", extra_env={
+            "T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": "",
+        })
+        self.assertEqual(fallback_ok.returncode, 0, fallback_ok.stderr)
+
+        mcp_state.write_text(json.dumps({
+            "local_threads": [{"threadId": helper, "providerInstanceId": "codex"}],
+            "refuse_thread": helper,
+            "refuse_cancel": True,
+        }))
+        both_refused = self.run_cli("stop", "codex", extra_env={
+            "T3_ACP_MCP_NODE": str(fake_mcp), "T3_ACP_MCP_ENTRYPOINT": "",
+        })
+        self.assertEqual(both_refused.returncode, 1, both_refused.stderr)
+        self.assertIn(helper, both_refused.stderr)
 
         # 4) While codex is stopped: ordinary turns, routine Coordinator tasks, AND owner card answers are blocked;
         #    Pre-assigned item rank (`item:AGENT-999` rank 1) is promoted even when first turn arrives while stopped.
@@ -1709,7 +1774,6 @@ print(json.dumps({'structuredContent': out}))
                 (self.dir / "waited").unlink(missing_ok=True)
                 mcp_state.write_text(json.dumps({
                     "local_threads": [{"threadId": "t-cx-hi", "providerInstanceId": "codex", "model": "gpt-6.3-astra"}],
-                    "queues": {"t-cx-hi": ["pending"]},
                     "refuse_thread": "t-cx-hi" if signal == "partial" else "", "refuse_once": True,
                 }))
                 watch = self.run_cli("push-watch", "codex", now=f"2026-12-28T06:{minute}:00Z", extra_env={
@@ -1722,7 +1786,6 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(len(self.sends_log.read_text().splitlines()), 2 if signal == "partial" else 1)
                 state = json.loads(mcp_state.read_text())
                 self.assertEqual(state["local_threads"], [])
-                self.assertEqual(state["queues"]["t-cx-hi"], ["pending"])
 
 
 if __name__ == "__main__":

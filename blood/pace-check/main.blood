@@ -462,19 +462,6 @@ priv fn previous_gemini_input(path: str, prompt: str) -> bool needs { std.sys.Fs
     false
 }
 
-priv fn last_input(tail: str) -> Option<str> {
-    let previous: Option<str> = .None
-    for line in tail.lines() {
-        if !line.contains("USER_INPUT") { continue }
-        let cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
-        let kind = try { cursor.field("type")?.as_str()? } catch { std.json.Bad { .. } => "" }
-        if kind == "USER_INPUT" {
-            previous = try { .Some(cursor.field("content")?.as_str()?.clone()) } catch { std.json.Bad { .. } => .None }
-        }
-    }
-    previous
-}
-
 priv fn last_transcript_step_info(path: str) -> (str, str) needs { std.sys.Fs } {
     let last_line = read_last_nonempty_line(path)
     if last_line.is_empty() { return ("", "") }
@@ -1892,6 +1879,16 @@ priv fn str_in(xs: [str], needle: str) -> bool {
     false
 }
 
+priv fn is_darwin_host() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("uname")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    try {
+        let res = std.sys.Process.run(cmd)?
+        match res.status { .Code { code } if code == 0 && !res.timed_out => res.stdout.trim() == "Darwin", _ => false }
+    } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+}
+
 priv fn stop_plan_run_and_wake(
     paths: Paths,
     plan: str,
@@ -1904,11 +1901,16 @@ priv fn stop_plan_run_and_wake(
         std.sys.arg(mut cmd, a)
     }
     std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let not_found: bool = false
     let discovery: Option<str> = try {
         let res = std.sys.Process.run(cmd)?
         match res.status { .Code { code } if code == 0 && !res.timed_out => .Some(res.stdout), _ => .None }
-    } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { .. } => .None }
+    } catch {
+        std.sys.IoError { .. } => { not_found = true; .None }
+        std.sys.Nonzero { .. } => .None
+    }
     let .Some(listing) = discovery else {
+        if not_found && is_darwin_host() { return (0u64, 0u64) }
         failures.push("systemctl could not list managed waits")
         return (0u64, 1u64)
     }
@@ -2376,11 +2378,7 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
                         continue
                     }
                     let cid = "pc-stop-${now.ns}-${commands.len()}"
-                    if run.thread_id.starts_with("thread:delegated-task:") {
-                        commands.push("{\"type\":\"thread.stop\",\"commandId\":${std.json.encode(cid)},\"threadId\":${std.json.encode(run.thread_id)},\"reason\":${std.json.encode(reason)},\"stopDelegatedTasks\":false}")
-                    } else {
-                        commands.push("{\"type\":\"run.interrupt\",\"commandId\":${std.json.encode(cid)},\"threadId\":${std.json.encode(run.thread_id)},\"runId\":${std.json.encode(run.run_id)},\"reason\":${std.json.encode(reason)},\"holdQueue\":false}")
-                    }
+                    commands.push("{\"type\":\"run.interrupt\",\"commandId\":${std.json.encode(cid)},\"threadId\":${std.json.encode(run.thread_id)},\"runId\":${std.json.encode(run.run_id)},\"reason\":${std.json.encode(reason)},\"holdQueue\":false}")
                     active.push(run.thread_id.clone())
                 }
                 if save_stop(paths, plan, reason, targets.view_of(), true, now, timer) != 0 { return 1 }
@@ -2410,15 +2408,17 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
         if save_stop(paths, plan, reason, matched_tids.view_of(), true, now, timer) != 0 { return 1 }
         for tid in matched_tids {
             let etid = std.json.encode(tid)
-            let int_ok = acp_mcp_call("t3_thread_interrupt", "{\"threadId\":$etid,\"stop\":true,\"reason\":${std.json.encode(reason)}}").is_some()
-            let cancel_ok = if tid.starts_with("thread:delegated-task:") {
+            let int_ok = acp_mcp_call("t3_thread_interrupt", "{\"threadId\":$etid,\"stop\":false,\"reason\":${std.json.encode(reason)}}").is_some()
+            let stopped = if int_ok {
+                true
+            } else if tid.starts_with("thread:delegated-task:") {
                 let rest = tid[22u64..tid.len()]
                 let task_id = "node:delegated-task:$rest"
                 acp_mcp_call("task_cancel", "{\"taskId\":${std.json.encode(task_id)},\"reason\":${std.json.encode(reason)}}").is_some()
             } else {
-                true
+                false
             }
-            if int_ok && cancel_ok {
+            if stopped {
                 stopped_threads.push(tid.clone())
             } else {
                 failed_threads += 1u64
