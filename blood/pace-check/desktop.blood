@@ -159,3 +159,84 @@ priv fn inherit_desktop_stop(paths: Paths, mut q: HoldQueue, id: str) -> bool ne
     q.desktop_stops = stops
     true
 }
+
+@derive(std.Json)
+pub struct ReleaseOffer {
+    pub revision: u64
+    pub plan: str
+    pub rank: u64
+}
+
+@derive(std.Json)
+pub struct ReleaseChoice {
+    pub offer: ReleaseOffer
+    pub remote: str
+    pub confirmed: bool
+}
+
+@derive(std.Json)
+priv struct ReleaseReceipt {
+    pub environmentId: str
+    pub choice: ReleaseChoice
+}
+
+priv fn candidate_rank(ranks: RankStore, tid: Option<str>) -> u64 {
+    let .Some(id) = tid else { return 18_446_744_073_709_551_615 }
+    let .Some(entry) = find_rank(ranks.entries.view_of(), id) else { return 999_999 }
+    entry.rank
+}
+
+priv fn select_release(paths: Paths, mut q: HoldQueue, offer: ReleaseOffer, now: std.time.Timestamp) -> Option<ReleaseChoice> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, sqlite.SqlShim } {
+    if offer.revision == 0 || offer.revision != q.desktop_revision || desktop_holds(q, offer.plan) { return .None }
+    if q.release_choice is .Some(old) && old.offer.revision == offer.revision {
+        if std.json.encode(old.offer) != std.json.encode(offer) || !old.confirmed { return .None }
+        return .Some(old.clone())
+    }
+    if !reconcile_held_locked(paths, mut q, ts_ms(now)) || plan_has_pending_release(q, offer.plan) { return .None }
+    let ranks = read_ranks(paths)
+    let best = pick_highest_ranked_held(q, ranks.entries.view_of(), offer.plan)
+    let remote = ""
+    if is_plan_stopped(q, offer.plan).is_none() && candidate_rank(ranks, best) < offer.rank {
+        remote = best ?? ""
+    }
+    let choice = ReleaseChoice { offer: offer.clone(), remote: remote.clone(), confirmed: remote.is_empty() }
+    q.release_choice = .Some(choice.clone())
+    if !write_queue(paths, q) { return .None }
+    .Some(choice)
+}
+
+priv fn choose_release(paths: Paths, offer: ReleaseOffer, now: std.time.Timestamp) -> Option<ReleaseChoice> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, sqlite.SqlShim } {
+    let .Some(lock) = acquire_lock(paths) else { return .None }
+    let selected: Option<ReleaseChoice> = match read_queue_strict(paths) {
+        .Ok(q) => select_release(paths, mut q, offer, now)
+        .Err(_) => .None
+    }
+    std.sys.Fs.Lock.release(move lock)
+    let .Some(choice) = selected else { return .None }
+    if choice.confirmed { return .Some(choice) }
+    let (sent, _) = release_one_chat(paths, choice.remote, .None, std.time.format_rfc3339(now), ts_ms(now), true, .Some(offer.plan.clone()))
+    if !sent { return .None }
+    let .Some(done) = acquire_lock(paths) else { return .None }
+    let saved = false
+    if read_queue_strict(paths) is .Ok(q) && q.desktop_revision == offer.revision {
+        choice.confirmed = true
+        q.release_choice = .Some(choice.clone())
+        saved = write_queue(paths, q)
+    }
+    std.sys.Fs.Lock.release(move done)
+    if saved { .Some(choice) } else { .None }
+}
+
+priv fn remote_choice(paths: Paths, offer: ReleaseOffer) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Ok(q) = read_queue_strict(paths) else { return .None }
+    if q.revision != offer.revision || q.confirmed_revision != offer.revision || q.confirmed_environment.is_empty() { return .None }
+    let cmd = std.sys.command(std.path.join(env_or("HOME", ""), ".local/bin/agent-host-sync"))
+    for arg in ["choose-release", q.confirmed_environment.clone(), std.json.encode(offer)] { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    let res = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return .None, std.sys.Nonzero { .. } => return .None }
+    let .Code { code } = res.status else { return .None }
+    if code != 0 || res.timed_out { return .None }
+    let receipt = try { std.json.decode<ReleaseReceipt>(res.stdout)? } catch { std.json.Bad { .. } => return .None }
+    if receipt.environmentId != q.confirmed_environment || !receipt.choice.confirmed || std.json.encode(receipt.choice.offer) != std.json.encode(offer) { return .None }
+    .Some(receipt.choice.remote)
+}

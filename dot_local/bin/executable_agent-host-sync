@@ -447,15 +447,29 @@ def main(argv):
         return compare("--tell" in argv)
     if len(argv) == 2 and argv[0] == "pace":
         return pace(argv[1])
-    if argv and argv[0] in ("there-apply", "there-look", "there-pace"):
+    if len(argv) == 3 and argv[0] == "choose-release":
+        try:
+            answer = on_agent_host(30, "there-choose-release", *argv[1:])
+            if answer["environmentId"] != argv[1] or answer["choice"]["offer"] != json.loads(argv[2]):
+                return 1
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, NotNow):
+            return 1
+        print(json.dumps(answer))
+        return 0
+    if argv and argv[0] in ("there-apply", "there-look", "there-pace", "there-choose-release"):
         print("started", flush=True)
         try:
-            if argv[0] == "there-pace":
+            if argv[0] in ("there-pace", "there-choose-release"):
                 binary = os.path.join(HOME, ".local/share/blood/bin/pace-check")
                 environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
                 if not environment:
                     raise ValueError
-                answer = {"environmentId": environment, "holds": json.loads(run(binary, "receive-holds", argv[1], check=True).stdout)}
+                if argv[0] == "there-choose-release":
+                    if environment != argv[1]:
+                        raise ValueError
+                    answer = {"environmentId": environment, "choice": json.loads(run(binary, "choose-release", argv[2], check=True).stdout)}
+                else:
+                    answer = {"environmentId": environment, "holds": json.loads(run(binary, "receive-holds", argv[1], check=True).stdout)}
             elif argv[0] == "there-apply":
                 answer = there_apply(*json.loads(argv[1]))
             else:

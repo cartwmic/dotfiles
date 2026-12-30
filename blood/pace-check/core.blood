@@ -57,6 +57,7 @@ pub struct HoldQueue {
     pub revision: u64 = 0
     pub confirmed_revision: u64 = 0
     pub confirmed_environment: str = ""
+    pub release_choice: Option<ReleaseChoice> = .None
     pub desktop_revision: u64 = 0
     pub desktop_stops: Vec<StoppedPlan> = []
     pub held_threads: Vec<str> = []

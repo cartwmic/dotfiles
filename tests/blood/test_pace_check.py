@@ -245,6 +245,14 @@ class PaceCheckCli(unittest.TestCase):
             export HOME="$HOME/destination"
             export T3CODE_HOME="$HOME/.t3"
             unset PACE_CHECK_STATE_DIR XDG_STATE_HOME PACE_CHECK_T3_DB
+            case "$command" in
+                *there-choose-release*)
+                    if [ "$DROP_CHOICE" = yes ]; then
+                        eval "${command##* -- }" >/dev/null
+                        printf 'started\\n{}\\n'
+                        exit 0
+                    fi ;;
+            esac
             eval "exec ${command##* -- }"
         """)
         self.idle_store(remote / ".t3")
@@ -283,6 +291,38 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(self.run_cli("tick", "--json", extra_env=env).returncode, 0)
         self.assertNotIn("desktop", child())
         self.assertIn("desktop", self.run_cli("hook", "claude", stdin='{"prompt":"work"}', extra_env=remote_env).stdout)
+
+    def test_release_next_selects_one_across_hosts_and_replay_cannot_send_again(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        remote_state = remote / ".local/state/pace-check"
+        remote_env = {"HOME": str(remote), "PACE_CHECK_STATE_DIR": str(remote_state),
+                      "T3CODE_HOME": str(remote / ".t3"), "PACE_CHECK_T3_DB": str(remote / ".t3/userdata/statev2.sqlite")}
+        for plan, harness, local_rank, remote_rank, winner in [
+            ("codex", "codex", 5, 1, "away"),
+            ("claudeAgent", "claude", 1, 5, "here"),
+            ("antigravity", "antigravity", 3, 2, "away"),
+        ]:
+            self.run_cli("stop", plan)
+            for where, env, rank in [("here", {}, local_rank), ("away", remote_env, remote_rank)]:
+                tid = f"{where}-{plan}"
+                self.assertEqual(self.run_cli("mark", tid, "--rank", str(rank), extra_env=env).returncode, 0)
+                held = self.run_cli("hook", harness, stdin='{"prompt":"save this"}',
+                                    extra_env={**env, "T3CODE_THREAD_ID": tid})
+                self.assertIn("held", held.stdout)
+            lose_reply = plan == "antigravity"
+            result = self.run_cli("release-next", plan, extra_env={"DROP_CHOICE": "yes" if lose_reply else "no"})
+            self.assertEqual(result.returncode, 1 if lose_reply else 0, result.stderr)
+            if lose_reply:
+                self.assertIn("release unconfirmed", result.stderr)
+            sent, = self.sends_log.read_text().splitlines()
+            self.assertEqual(json.loads(sent)["thread"], f"{winner}-{plan}")
+            self.sends_log.unlink()
+            q = json.loads((remote_state / "queue.json").read_text())
+            replay = self.run_cli("choose-release", json.dumps(dict(plan=plan, revision=q["desktop_revision"],
+                                  rank=local_rank)), extra_env=remote_env)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertFalse(self.sends_log.exists())
 
     def test_installed_helper_commands_respect_hard_stops_while_pacing_is_off(self):
         binary = self.dir / ".local/share/blood/bin/pace-check"

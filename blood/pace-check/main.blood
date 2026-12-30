@@ -2599,6 +2599,7 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
             }
         }
     }
+    let offer = ReleaseOffer { plan: plan.clone(), revision: 0, rank: 0 }
     let next_tid: Option<str> = .None
     if acquire_lock(paths) is .Some(lk) {
         match read_queue_strict(paths) {
@@ -2617,6 +2618,8 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
                 q.revision += 1u64
                 let ranks = read_ranks(paths)
                 next_tid = pick_highest_ranked_held(q, ranks.entries.view_of(), plan)
+                offer.revision = q.revision
+                if !plan_has_pending_release(q, plan) { offer.rank = candidate_rank(ranks, next_tid) }
                 let saved = write_queue(paths, q)
                 std.sys.Fs.Lock.release(move lk)
                 if !saved {
@@ -2647,6 +2650,19 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
         return 1
     }
     if !sync_holds(paths, timer) { return 1 }
+    if follows_desktop() && offer.rank != 0 {
+        let .Some(remote) = remote_choice(paths, offer) else {
+            std.sys.Stdio.eprintln("Agent host release unconfirmed. Check both queues before resuming another chat.")
+            return 1
+        }
+        if !remote.is_empty() {
+            let row = simple_log(utc, "release-next", "remote", timer.elapsed_ms())
+            row.plan = .Some(plan.clone())
+            row.thread = .Some(remote.clone())
+            append_log(paths, row)
+            return try { std.sys.Stdio.write_out("Unheld $plan and released $remote on the agent host.\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+        }
+    }
     if next_tid is .Some(tid) {
         let (ok, err) = release_one_chat(paths, tid.clone(), .None, utc.clone(), now_ms, true, .Some(plan.clone()))
         let row = simple_log(utc, "release-next", if ok { "ok" } else { "send-failed" }, timer.elapsed_ms())
@@ -2925,6 +2941,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let now = now_timestamp()
     let cmd = args[0]
     provide { sqlite.SqlShim } {
+        if cmd == "choose-release" {
+            if args.len() != 2 { return 2 }
+            let offer = try { std.json.decode<ReleaseOffer>(args[1])? } catch { std.json.Bad { .. } => return 2 }
+            let .Some(choice) = choose_release(paths, offer, now) else { return 1 }
+            return try { std.sys.Stdio.write_out("${std.json.encode(choice)}\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+        }
         if cmd == "receive-holds" {
             let saved = args.len() == 2 && receive_holds(paths, args[1], now, timer)
             append_log(paths, simple_log(std.time.format_rfc3339(now), cmd, if saved { "confirmed" } else { "refused" }, timer.elapsed_ms()))
