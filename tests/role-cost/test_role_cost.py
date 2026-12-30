@@ -63,18 +63,28 @@ class RoleCost(unittest.TestCase):
         (self.bin / "t3").write_text(FAKE_T3)
         (self.bin / "t3").chmod(0o755)
         self.count = 0
-        self.turn("Seat: Old", "claudeAgent", "seat-old", usage(9, 9, 9, 9, "claude-a"), at="2026-01-01T12:00:00.000Z")
+        with sqlite3.connect(self.make_store()) as db:
+            db.executescript("""
+                create table %(t)sprovider_threads (provider_thread_id, thread_id, driver, provider_instance_id, updated_at, payload_json);
+                create table %(t)sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json);
+                create table %(t)smessages (message_id, thread_id, role, created_at, payload_json);
+            """ % dict(t=TABLES))
+        self.turn("Seat: Old", "claudeAgent", usage(9, 9, 9, 9, "claude-a"), at="2026-01-01T12:00:00.000Z")
+
+    def make_store(self):
+        self.userdata.mkdir(parents=True)
+        return self.store
 
     def sql(self, script):
         db = sqlite3.connect(self.store)
         db.executescript(script)
         db.close()
 
-    def turn(self, first_line, driver, instance, record, at=DAY + "T12:00:00.000Z", role="user", field="text"):
+    def turn(self, first_line, driver, record, at=DAY + "T12:00:00.000Z", role="user", field="text", instance=None):
         """A thread whose first user message is `first_line` (None: no message), with one turn. A later message names another role and must not count."""
         self.count += 1
         n, home = str(self.count), self.userdata.parent
-        t3_store.add(home, TABLES + "provider_threads", provider_thread_id="p" + n, driver=driver, provider_instance_id=instance, updated_at=at)
+        t3_store.add(home, TABLES + "provider_threads", provider_thread_id="p" + n, thread_id="t" + n, driver=driver, provider_instance_id=instance or driver, updated_at=at)
         t3_store.add(home, TABLES + "provider_turns", provider_turn_id="u" + n, thread_id="t" + n, provider_thread_id="p" + n, completed_at=at,
                      payload_json=json.dumps({"turnTokenUsage": record} if record else {}))
         for order, text in (("2", "Seat: Later"), ("1", first_line)) if first_line is not None else ():
@@ -95,7 +105,7 @@ class RoleCost(unittest.TestCase):
 
     def tasks(self, *rows, since=DAY, until=DAY):
         program = self.bin / "task-cost"
-        lines = ["\t".join((turn, job)) for turn, job in rows]
+        lines = ["\t".join((turn, job, how[0] if how else "written")) for turn, job, *how in rows]
         program.write_text(f"""#!{sys.executable}
 import sys
 assert sys.argv[1:] == ["--since", {since!r}, "--until", {until!r}, "--turns"], sys.argv
@@ -106,13 +116,13 @@ for line in {lines!r}:
 
     def test_allowance_snapshot_uses_individual_turns(self):
         first, second = "2026-12-26", "2026-12-27"
-        self.tasks(("u2", "JOB-12"), ("u3", "JOB-12"), ("u4", "JOB-13"), since=first, until=second)
-        self.turn("Seat: Lead", "codex", "codex", usage(0, 248_972_805, 0, 0, "a"), at=first + "T23:53:58Z")
-        for n, time, count in [(3, "02:36:02", 37_676_807), (4, "02:44:21", 7_753_465)]:
+        self.tasks(("u2", "JOB-12"), ("u13", "JOB-12"), ("u14", "JOB-13"), since=first, until=second)
+        self.turn("Seat: Lead", "codex", usage(0, 248_972_805, 0, 0, "a"), at=first + "T23:53:58Z")
+        for n, time, count in [(13, "02:36:02", 37_676_807), (14, "02:44:21", 7_753_465)]:
             t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id=f"u{n}", thread_id="t2",
                          provider_thread_id="p2", completed_at=second + "T" + time + "Z",
                          payload_json=json.dumps({"turnTokenUsage": usage(0, count, 0, 0, "a")}))
-        self.turn("Seat: Builder", "codex", "codex", usage(0, 2, 0, 0, "b"), at=first + "T13:00:00Z")
+        self.turn("Seat: Builder", "codex", usage(0, 2, 0, 0, "b"), at=first + "T13:00:00Z")
         self.cost(dict(bucket("codex", "a", 0, 100, 0, 0, first), pricedCachedInputTokens=250_000_000),
                   bucket("codex", "b", 0, 10, 0, 0, first),
                   dict(bucket("codex", "a", 0, 20, 0, 0, second), pricedCachedInputTokens=50_000_000))
@@ -126,7 +136,7 @@ for line in {lines!r}:
 
     def test_two_priced_models_count_the_turn_once(self):
         self.tasks(("u2", "JOB-1"))
-        self.turn("Seat: Lead", "codex", "codex", usage(0, 15, 0, 0, "a", "b"))
+        self.turn("Seat: Lead", "codex", usage(0, 15, 0, 0, "a", "b"))
         self.cost(bucket("codex", "a", 0, 1, 0, 0), bucket("codex", "b", 0, 2, 0, 0))
         result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -135,26 +145,35 @@ for line in {lines!r}:
 
     def test_rules_without_commands(self):
         rules = runpy.run_path(str(COMMAND))
-        labels = rules["parse_jobs"]("u1\tJOB-1\nu2\tJOB-2\n")
-        self.assertEqual(labels, {"u1": "JOB-1", "u2": "JOB-2"})
-        for bad in ("u1\tJOB-1\nu1\tJOB-2", "u1", "\tJOB-1"):
+        labels = rules["parse_jobs"]("u1\tJOB-1\twritten\nu2\tno record\tno record\n")
+        self.assertEqual(labels, {"u1": ("JOB-1", "written"), "u2": ("unassigned", "no record")})
+        for bad in ("u1\tJOB-1\twritten\n" * 2, "u1", "u1\tJOB-1", "\tJOB-1\twritten"):
             with self.assertRaises(rules["Stop"]):
                 rules["parse_jobs"](bad)
-        group = (DAY, "JOB-2", "lead")
+        payer = rules["Payer"](DAY, "JOB-2", "lead", "written")
         key = (DAY, "codex", "a")
-        amounts = rules["share"]({key: {"input": 10}}, {key[:2]: {"a": {group: {"input": 10}}}},
-                                  units={key: {"input": 8, "cap": 8}})
-        self.assertEqual(amounts[group, "input"], 8)
-        self.assertEqual(amounts[(DAY, "outside T3", "not placed"), "input"], 2)
-        self.assertEqual(rules["breakdown_cents"]({(group, "input"): .016}, False)[group, "input"], 2)
+        amounts, _ = rules["share"]({key: {"input": 10}}, {key[:2]: {"a": {(payer, False): {"input": 10}}}}, {key: {"input": 8, "cap": 8}}, True)
+        self.assertEqual(amounts[payer, "input"], 8)
+        self.assertEqual(amounts[(DAY, "unassigned", "outside T3", "outside T3"), "input"], 2)
+        self.assertEqual(rules["breakdown_cents"]({(DAY, "JOB-2", "lead", "input"): .016}, False), {(DAY, "JOB-2", "lead", "input"): 2})
+
+    def test_what_placed_the_cost_agrees_with_the_rows_to_the_cent(self):
+        self.tasks(("u2", "checks", "shared"), ("u3", "JOB-1", "inherited"), ("u4", "JOB-1", "written"))
+        for _ in range(3):
+            self.turn("Seat: Lead", "codex", usage(1, 1, 1, 1, "a"))
+        self.cost(bucket("codex", "a", .11, .22, .05, .13))
+        report = json.loads(self.run_it("--since", DAY, "--until", DAY, "--breakdown").stdout)
+        checks = sum(r["cents"] for r in report["rows"] if r["job"] == "checks")
+        self.assertEqual(round(report["placedUSD"][DAY]["shared"] * 100), checks)
+        self.assertEqual((sum(r["cents"] for r in report["rows"]), round(sum(report["placedUSD"][DAY].values()) * 100)), (51, 51))
 
     def test_rounding_reconciles_each_day_only_for_complete_reports(self):
         cents = runpy.run_path(str(COMMAND))["breakdown_cents"]
         days = ("2026-12-26", "2026-12-27")
-        shares = {((day, "JOB-1", "lead"), kind): .006 for day in days for kind in ("input", "output")}
+        shares = {(day, "JOB-1", "lead", kind): .006 for day in days for kind in ("input", "output")}
         for partial, expected in [(False, [1, 1]), (True, [2, 2])]:
             rows = cents(shares, partial)
-            self.assertEqual([sum(n for (group, _), n in rows.items() if group[0] == day) for day in days], expected)
+            self.assertEqual([sum(n for key, n in rows.items() if key[0] == day) for day in days], expected)
 
     def test_assignment_diagnostics_reach_terminal_and_history(self):
         self.tasks()
@@ -176,11 +195,13 @@ for line in {lines!r}:
 
     def test_outside_spending_and_action_history(self):
         self.tasks(("u2", "JOB-1"))
-        self.turn("Seat: Lead", "codex", "codex", usage(10, 0, 0, 0, "a"))
+        self.turn("Seat: Lead", "codex", usage(10, 0, 0, 0, "a"))
         self.cost(dict(bucket("codex", "a", 10, 0, 0, 0), t3CostUsd=8, totals={"uncachedInputTokens": 8}))
         args = ("--since", DAY, "--until", DAY, "--breakdown")
         rows = json.loads(self.run_it(*args).stdout)["rows"]
-        self.assertEqual([(r["job"], r["cents"]) for r in rows], [("JOB-1", 800), ("unassigned", 200)])
+        self.assertEqual([(r["job"], r["role"], r["cents"]) for r in rows], [("JOB-1", "lead", 800), ("unassigned", "outside T3", 200)])
+        self.assertEqual(self.table(), {"lead": 8, "outside T3": 2})
+        self.assertEqual(json.loads(self.run_it("--since", DAY, "--until", DAY, "--thread", "t2").stdout)["dollarsWithoutHelpers"], 8)
         self.assertEqual(json.loads(self.run_it(*args, "--thread", "t2").stdout)["totalCents"], 800)
         self.assertEqual(self.run_it("--through", "bad", *args, "--thread=t4").returncode, 2)
         self.answer({"fail": 17})
@@ -195,7 +216,7 @@ for line in {lines!r}:
         self.assertEqual(events[0]["report"]["rows"], rows)
 
     def test_old_reports_accept_shortened_options(self):
-        self.turn("Seat: Lead", "codex", "codex", usage(10, 0, 0, 0, "a"))
+        self.turn("Seat: Lead", "codex", usage(10, 0, 0, 0, "a"))
         self.cost(bucket("codex", "a", 5, 0, 0, 0))
         after = DAY + "T00:00:00Z"
         for short, full in [
@@ -231,7 +252,7 @@ for line in {lines!r}:
 
     def test_missing_t3_amount_stays_outside_even_with_same_model(self):
         self.tasks(("u2", "JOB-1"))
-        self.turn("Seat: Lead", "codex", "codex", usage(10, 0, 0, 0, "a"))
+        self.turn("Seat: Lead", "codex", usage(10, 0, 0, 0, "a"))
         outside = bucket("codex", "a", 0, 4, 0, 0)
         del outside["t3CostUsd"]
         self.cost(bucket("codex", "a", 5, 0, 0, 0), outside)
@@ -247,10 +268,11 @@ for line in {lines!r}:
         result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["rows"], [
-            dict(day=DAY, job="unassigned", role="not placed", kind="input", tokens=0, cents=100)])
+            dict(day=DAY, job="unassigned", role="outside T3", kind="input", tokens=0, cents=100)])
+        self.assertEqual(self.table(), {"outside T3": 1})
 
     def test_breakdown(self):
-        self.tasks(("u2", "JOB-12"), ("u3", "several tasks"), ("u4", "no link"))
+        self.tasks(("u2", "JOB-12"), ("u3", "no record", "no record"), ("u4", "no record", "no record"), ("u5", "JOB-12", "inherited"))
         root = self.userdata.parent / ".local/state/agent-ops"
         root.mkdir(parents=True)
         (root / "agent-check-utility.jsonl").write_text(json.dumps(
@@ -258,11 +280,11 @@ for line in {lines!r}:
         (root / "agent-check.jsonl").write_text("".join(
             json.dumps(dict(utc=DAY + "T12:00:00Z", action=name, cost_usd=cost)) + "\n"
             for name, cost in [("bench", .02), ("stop", .01), ("churn", .03), ("triage", .01), ("quiet", .01), ("vouch", .02)]))
-        self.turn("Seat: Lead\nBoard item: AGENT-12 (private text)", "codex", "codex", dict(usage(3, 1, 0, 0, "a"), otherUsage={"inputTokens": 40, "outputTokens": 2}))
-        self.turn("Seat: Lead\nYour job is board item AGENT-13", "codex", "codex", usage(1, 3, 0, 0, "a"))
-        self.turn("Seat: Reviewer\nRead-only independent review of owner/repo#31 at abc", "codex", "codex", usage(0, 0, 1, 0, "a"))
-        self.turn("Seat: Lead\nSee also AGENT-12", "codex", "codex", usage(0, 0, 0, 2, "a"))
-        self.turn("Seat: Lead", "codex", "codex", None)
+        self.turn("Seat: Lead\nBoard item: AGENT-12 (private text)", "codex", dict(usage(3, 1, 0, 0, "a"), otherUsage={"inputTokens": 40, "outputTokens": 2}))
+        self.turn("Seat: Lead\nYour job is board item AGENT-13", "codex", usage(1, 3, 0, 0, "a"))
+        self.turn("Seat: Reviewer\nRead-only independent review of owner/repo#31 at abc", "codex", usage(0, 0, 1, 0, "a"))
+        self.turn("Seat: Lead\nSee also AGENT-12", "codex", usage(0, 0, 0, 2, "a"))
+        self.turn("Seat: Lead", "codex", None)
         self.cost(bucket("codex", "a", 8, 4, 3, 1), bucket("codex", "missing", 1, 0, 0, 0))
         result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -277,7 +299,8 @@ for line in {lines!r}:
         self.assertEqual(rows["JOB-12", "lead", "input"], (3, 600))
         self.assertEqual(rows["unassigned", "lead", "input"], (1, 200))
         self.assertEqual(rows["unassigned", "reviewer", "cacheWrite"], (1, 300))
-        self.assertEqual(rows["unassigned", "lead", "output"], (2, 100))
+        self.assertEqual(rows["JOB-12", "lead", "output"], (2, 100))
+        self.assertEqual(report["placedUSD"], {DAY: {"written": 7, "inherited": 1, "no record": 8, "no turn": 1}})
         self.assertEqual(report["unpricedHelpers"], [dict(day=DAY, job="JOB-12", role="lead", inputTokens=40, outputTokens=2)])
         self.assertEqual(report["totalTokens"], 11)
         self.assertEqual(report["totalCents"], 1700)
@@ -287,7 +310,7 @@ for line in {lines!r}:
 
     def test_unpriced_turn_does_not_erase_adjacent_assignments(self):
         self.tasks(("u2", "JOB-1"), ("u4", "JOB-2"))
-        self.turn("Seat: Lead", "codex", "codex", usage(2, 0, 0, 0, "a"))
+        self.turn("Seat: Lead", "codex", usage(2, 0, 0, 0, "a"))
         for n, model in [(3, "unpriced"), (4, "a")]:
             t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id=f"u{n}", thread_id="t2",
                          provider_thread_id="p2", completed_at=DAY + f"T1{n}:00:00Z",
@@ -301,9 +324,9 @@ for line in {lines!r}:
                              {"JOB-1": (2, 200), "unassigned": (1, 0), "JOB-2": (1, 100)})
 
     def test_breakdown_mixed_thread_keeps_its_share_and_does_not_guess(self):
-        self.tasks(("u2", "several tasks"), ("u3", "JOB-2"))
+        self.tasks(("u2", "no record", "no record"), ("u3", "JOB-2"))
         for count in (3, 7):
-            self.turn("Seat: Lead", "codex", "codex", usage(0, count, 0, 0, "a"))
+            self.turn("Seat: Lead", "codex", usage(0, count, 0, 0, "a"))
         self.cost(bucket("codex", "a", 0, 1, 0, 0))
         args = ("--since", DAY, "--until", DAY, "--breakdown", "--thread", "t2")
         result = self.run_it(*args)
@@ -328,7 +351,7 @@ for line in {lines!r}:
         tomorrow = "2026-12-23"
         self.tasks(until=tomorrow)
         for day in (DAY, tomorrow):
-            self.turn("Seat: Lead", "codex", "codex", usage(1, 0, 0, 0, "a"), at=day + "T12:00:00Z")
+            self.turn("Seat: Lead", "codex", usage(1, 0, 0, 0, "a"), at=day + "T12:00:00Z")
         self.cost(*(bucket("codex", "a", .016, 0, 0, 0, day) for day in (DAY, tomorrow)))
         result = self.run_it("--since", DAY, "--until", tomorrow, "--breakdown")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -357,58 +380,58 @@ for line in {lines!r}:
             self.assertIn(name, result.stderr)
 
     def one_lead(self, record=None, **changes):
-        self.turn("Seat: Lead", "claudeAgent", "seat-lead", record or usage(1, 1, 1, 1, "claude-a"), **changes)
+        self.turn("Seat: Lead", "claudeAgent", record or usage(1, 1, 1, 1, "claude-a"), **changes)
         self.cost(bucket("claude", "claude-a", 1, 1, 1, 1))
 
     # What it shares out.
 
     def test_each_kind_of_token_is_shared_by_its_own_tokens(self):
-        self.turn("Seat: Lead", "claudeAgent", "seat-lead", usage(1, 90, 0, 50, "claude-a"))
-        self.turn("Seat: Builder", "claudeAgent", "seat-builder", usage(3, 10, 5, 50, "claude-a"))
+        self.turn("Seat: Lead", "claudeAgent", usage(1, 90, 0, 50, "claude-a"))
+        self.turn("Seat: Builder", "claudeAgent", usage(3, 10, 5, 50, "claude-a"))
         self.cost(bucket("claude", "claude-a", 4, 100, 7, 20))
         self.assertEqual(self.table(), {"lead": 1 + 90 + 0 + 10, "builder": 3 + 10 + 7 + 10})
         self.assertIn("estimate", self.text)
 
     def test_codex_is_included_and_never_mixed_with_another_provider(self):
-        self.turn("Seat: Lead", "claudeAgent", "seat-lead", usage(5, 0, 0, 0, "claude-a"))
-        self.turn("Seat: Reviewer", "codex", "codex", usage(500, 0, 0, 0, "gpt-a"))
+        self.turn("Seat: Lead", "claudeAgent", usage(5, 0, 0, 0, "claude-a"))
+        self.turn("Seat: Reviewer", "codex", usage(500, 0, 0, 0, "gpt-a"))
         self.cost(bucket("claude", "claude-a", 30, 0, 0, 0), bucket("codex", "gpt-a", 12, 0, 0, 0))
         self.assertEqual(self.table(), {"lead": 30, "reviewer": 12})
 
     def test_an_effort_suffix_finds_the_model_and_an_exact_name_wins(self):
-        self.turn("Seat: Lead", "antigravity", "antigravity", usage(5, 0, 0, 0, "gemini-a-medium"))
-        self.turn("Seat: Planner", "antigravity", "antigravity", usage(5, 0, 0, 0, "gemini-a-high"))
-        self.turn("Seat: Scout", "antigravity", "antigravity", usage(5, 0, 0, 0, "gemini-b-high"))
+        self.turn("Seat: Lead", "antigravity", usage(5, 0, 0, 0, "gemini-a-medium"))
+        self.turn("Seat: Planner", "antigravity", usage(5, 0, 0, 0, "gemini-a-high"))
+        self.turn("Seat: Scout", "antigravity", usage(5, 0, 0, 0, "gemini-b-high"))
         self.cost(bucket("antigravity", "gemini-a", 8, 0, 0, 0), bucket("antigravity", "gemini-b", 3, 0, 0, 0), bucket("antigravity", "gemini-b-high", 2, 0, 0, 0))
         self.assertEqual(self.table(), {"lead": 4, "planner": 4, "scout": 2, "not placed": 3})
 
     def test_a_model_with_another_name_in_the_cost_is_found(self):
-        self.turn("Seat: Lead", "antigravity", "antigravity", usage(5, 0, 0, 0, "gemini-helium-high"))
+        self.turn("Seat: Lead", "antigravity", usage(5, 0, 0, 0, "gemini-helium-high"))
         self.cost(bucket("antigravity", "gemini-4-helium", 8, 0, 0, 0))
         self.assertEqual(self.table(), {"lead": 8})
 
     def test_two_cost_rows_for_one_model_are_one_model(self):
-        self.turn("Seat: Lead", "antigravity", "antigravity", usage(5, 0, 0, 0, "gemini-a-low"))
+        self.turn("Seat: Lead", "antigravity", usage(5, 0, 0, 0, "gemini-a-low"))
         self.cost(bucket("antigravity", "gemini-a", 8, 0, 0, 0), bucket("antigravity", "gemini-a", 1, 0, 0, 0))
         self.assertEqual(self.table(), {"lead": 9})
 
     def test_a_turn_that_names_no_model_counts_for_every_model_of_its_provider(self):
-        self.turn("Seat: Lead", "pi", "pi", usage(10, 0, 0, 0))
-        self.turn("Seat: Builder", "pi", "pi", usage(30, 0, 0, 0))
+        self.turn("Seat: Lead", "pi", usage(10, 0, 0, 0))
+        self.turn("Seat: Builder", "pi", usage(30, 0, 0, 0))
         self.cost(bucket("pi", "x/one", 4, 0, 0, 0), bucket("pi", "y/two", 8, 0, 0, 0))
         self.assertEqual(self.table(), {"lead": 3, "builder": 9})
 
     def test_cost_with_no_matching_turn_is_not_placed(self):
-        self.turn("Seat: Lead", "claudeAgent", "seat-lead", usage(5, 5, 0, 5, "claude-a"))
+        self.turn("Seat: Lead", "claudeAgent", usage(5, 5, 0, 5, "claude-a"))
         self.cost(bucket("claude", "claude-a", 1, 1, 6, 1), bucket("claude", "claude-b", 2, 0, 0, 0), bucket("codex", "gpt-a", 4, 0, 0, 0))
         self.assertEqual(self.table(), {"lead": 3, "not placed": 12})
 
     def test_each_day_is_shared_by_its_own_turns_and_both_days_count(self):
-        self.turn("Seat: Lead", "claudeAgent", "seat-lead", usage(5, 0, 0, 0, "claude-a"), at="2026-12-21T00:00:00.000Z")
-        self.turn("Seat: Builder", "claudeAgent", "seat-builder", usage(5, 0, 0, 0, "claude-a"), at="2026-12-22T23:59:59.999Z")
-        self.turn("Seat: Scout", "claudeAgent", "seat-scout", usage(500, 0, 0, 0, "claude-a"), at="2026-12-23T00:00:00.000Z")
-        self.turn("Seat: Scout", "claudeAgent", "seat-scout", None, at="2026-12-23T00:00:00.000Z")
-        self.turn("Seat: Scout", "claudeAgent", "seat-scout", usage(500, 0, 0, 0, "claude-a"), at="2026-12-20T23:59:59.999Z")
+        self.turn("Seat: Lead", "claudeAgent", usage(5, 0, 0, 0, "claude-a"), at="2026-12-21T00:00:00.000Z")
+        self.turn("Seat: Builder", "claudeAgent", usage(5, 0, 0, 0, "claude-a"), at="2026-12-22T23:59:59.999Z")
+        self.turn("Seat: Scout", "claudeAgent", usage(500, 0, 0, 0, "claude-a"), at="2026-12-23T00:00:00.000Z")
+        self.turn("Seat: Scout", "claudeAgent", None, at="2026-12-23T00:00:00.000Z")
+        self.turn("Seat: Scout", "claudeAgent", usage(500, 0, 0, 0, "claude-a"), at="2026-12-20T23:59:59.999Z")
         self.cost(bucket("claude", "claude-a", 1, 0, 0, 0, day="2026-12-21"), bucket("claude", "claude-a", 9, 0, 0, 0))
         self.assertEqual(self.table("--since", "2026-12-21", "--until", DAY), {"lead": 1, "builder": 9})
         self.assertEqual((self.bin / "asked").read_text(), "usage cost --since 2026-12-21 --until %s\n" % DAY)
@@ -416,7 +439,7 @@ for line in {lines!r}:
 
     def test_rows_add_up_when_plain_rounding_would_not(self):
         for role in ("Lead", "Builder", "Scout"):
-            self.turn("Seat: " + role, "claudeAgent", "claudeAgent", usage(1, 0, 0, 0, "claude-a"))
+            self.turn("Seat: " + role, "claudeAgent", usage(1, 0, 0, 0, "claude-a"))
         self.cost(bucket("claude", "claude-a", 100, 0, 0, 0))
         self.assertEqual(sorted(self.table().values()), [33.33, 33.33, 33.34])
 
@@ -424,27 +447,32 @@ for line in {lines!r}:
 
     def test_ways_to_write_one_role_are_one_role(self):
         for line in ("Seat: Builder", "Seat: builder. Model: claude-a", "Seat: Builder (claude-a)", "Seat: BUILDER, claude-a", "Do this task.\n\nSeat: Builder - x"):
-            self.turn(line, "claudeAgent", "claudeAgent", usage(1, 0, 0, 0, "claude-a"))
+            self.turn(line, "claudeAgent", usage(1, 0, 0, 0, "claude-a"))
         for line in ("Seat: Reviewer gpt-a", "Seat: Reviewers"):
-            self.turn(line, "claudeAgent", "claudeAgent", usage(1, 0, 0, 0, "claude-a"))
-        self.turn("Seat: Fast-Ship Lead (claude-a)", "claudeAgent", "claudeAgent", usage(1, 0, 0, 0, "claude-a"))
+            self.turn(line, "claudeAgent", usage(1, 0, 0, 0, "claude-a"))
+        self.turn("Seat: Fast-Ship Lead (claude-a)", "claudeAgent", usage(1, 0, 0, 0, "claude-a"))
         self.cost(bucket("claude", "claude-a", 8, 0, 0, 0))
         self.assertEqual(self.table(), {"builder": 5, "reviewer": 2, "lead": 1})
 
     def test_without_a_seat_line_the_instance_names_the_role(self):
         quoted = "hello\n" + "line\n" * 20 + "Seat: Quoted"
-        for line, instance in (("hello", "seat-lead"), ("hello", "coordinator"), ("hello", "claudeAgent"), (quoted, "claudeAgent"), (None, "claudeAgent")):
-            self.turn(line, "claudeAgent", instance, usage(1, 0, 0, 0, "claude-a"))
-        self.cost(bucket("claude", "claude-a", 5, 0, 0, 0))
-        self.assertEqual(self.table(), {"lead": 1, "coordinator": 1, "no role named": 3})
+        self.turn("Seat: Lead", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), instance="seat-scout")
+        for line, instance in (("hello", "seat-lead"), ("hello", "coordinator"), ("hello", None), (quoted, None), (None, None)):
+            self.turn(line, "claudeAgent", usage(1, 0, 0, 0, "claude-a"), instance=instance)
+        self.cost(bucket("claude", "claude-a", 7, 0, 0, 0))
+        # The chat of seat-lead ran on the plain program later: that turn has no role from the earlier instance.
+        t3_store.add(self.userdata.parent, TABLES + "provider_threads", provider_thread_id="later", thread_id="t3", driver="claudeAgent", provider_instance_id="claudeAgent", updated_at=DAY + "T13:00:00Z")
+        t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id="later", thread_id="t3", provider_thread_id="later", completed_at=DAY + "T13:00:00Z",
+                     payload_json=json.dumps({"turnTokenUsage": usage(1, 0, 0, 0, "claude-a")}))
+        self.assertEqual(self.table(), {"lead": 2, "coordinator": 1, "no role named": 4})
         self.assertNotIn("hello", self.text)
 
     # What it says beside the table.
 
     def test_it_says_how_many_turns_had_no_tokens_and_what_had_no_price(self):
-        self.turn("Seat: Scout", "claudeAgent", "seat-scout", {"usageStatus": "unavailable", "models": ["claude-a"]})
-        self.turn("Seat: Scout", "codex", "codex", None)
-        self.turn("Seat: Lead", "claudeAgent", "seat-lead", usage(5, 0, 0, 0, "claude-a", status="partial"))
+        self.turn("Seat: Scout", "claudeAgent", {"usageStatus": "unavailable", "models": ["claude-a"]})
+        self.turn("Seat: Scout", "codex", None)
+        self.turn("Seat: Lead", "claudeAgent", usage(5, 0, 0, 0, "claude-a", status="partial"))
         no_price = {"day": DAY, "provider": "antigravity", "model": "gemini-new", "costUsd": 0}
         self.cost(bucket("claude", "claude-a", 4, 0, 0, 0), no_price, unpricedRecords=278)
         self.assertEqual(self.table(), {"lead": 4})
@@ -556,7 +584,7 @@ for line in {lines!r}:
                 self.stops(name)
 
     def test_stops_when_there_is_cost_but_no_turn_with_tokens(self):
-        self.turn("Seat: Lead", "claudeAgent", "seat-lead", None)
+        self.turn("Seat: Lead", "claudeAgent", None)
         self.cost(bucket("claude", "claude-a", 1, 1, 1, 1))
         self.stops("no turn", DAY)
         self.tasks()
@@ -565,13 +593,44 @@ for line in {lines!r}:
         self.assertIn("no turn", result.stderr)
 
     def test_one_thread_costs_what_its_own_turns_since_a_time_cost(self):
-        self.turn("Seat: Lead", "claudeAgent", "claudeAgent", dict(usage(1, 1, 1, 1, "claude-a"), otherUsage={"inputTokens": 40, "outputTokens": 2}))   # t2, 12:00
-        self.turn("Seat: Lead", "claudeAgent", "claudeAgent", usage(3, 3, 3, 3, "claude-a"))
+        self.turn("Seat: Lead", "claudeAgent", dict(usage(1, 1, 1, 1, "claude-a"), otherUsage={"inputTokens": 40, "outputTokens": 2}))   # t2, 12:00
+        self.turn("Seat: Lead", "claudeAgent", usage(3, 3, 3, 3, "claude-a"))
         self.cost(bucket("claude", "claude-a", 4, 8, 12, 16))
         for more, dollars, turns, helpers in (((), 10.0, 1, 42), (("--after", DAY + "T12:00:00Z"), 10.0, 1, 42), (("--after", DAY + "T12:00:01Z"), 0, 0, 0)):
             result = self.run_it("--thread", "t2", "--since", DAY, *more)
             self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {"dollarsWithoutHelpers": dollars, "turns": turns, "helperTokens": helpers, "turnsWithoutTokens": 0}), result.stderr)
         self.assertEqual(self.run_it("--after", DAY + "T12:00:00Z").returncode, 2)
+
+    def cached_codex_turn(self, start, end, *calls):
+        """A lead's Codex turn u2 in thread t2 whose calls are in the local cache, each of 100 cached tokens."""
+        self.turn("Seat: Lead", "codex", usage(0, 100 * len(calls), 0, 0, "a"), at=end)
+        for table, key, fields in (("provider_threads", "provider_thread_id", {"payload_json": json.dumps({"nativeThreadRef": {"nativeId": "s"}})}),
+                                   ("provider_turns", "provider_turn_id", {"started_at": start})):
+            t3_store.update(self.userdata.parent, TABLES + table, key, "p2" if table == "provider_threads" else "u2", **fields)
+        rows = [[round(datetime.datetime.fromisoformat(at).timestamp() * 1000), 0, 0, 0, 100, 0, 0, 0, at, None, 0, None] for at in calls]
+        (self.userdata / "usage-scan-cache-v23.json.changes").write_text(json.dumps({"models": ["a"], "sessions": ["s"], "files": {"/tmp/s.jsonl": {"p": "codex", "r": rows}}}))
+
+    def test_a_time_with_milliseconds_leaves_out_what_ran_earlier_in_that_second(self):
+        self.cached_codex_turn(DAY + "T12:00:00.000Z", DAY + "T12:01:00.000Z", DAY + "T12:00:05.200Z", DAY + "T12:00:05.700Z")
+        self.cost(bucket("codex", "a", 0, 4, 0, 0))
+        for after, dollars, turns in ((".200", 4, 1), (".201", 2, 1), (".700", 2, 1), (".701", 0, 0)):
+            with self.subTest(after):
+                result = json.loads(self.run_it("--thread", "t2", "--after", DAY + "T12:00:05" + after + "Z", "--until", DAY).stdout)
+                self.assertEqual((result["dollarsWithoutHelpers"], result["turns"]), (dollars, turns))
+
+    def test_a_turn_counts_on_the_days_of_its_calls_in_every_view(self):
+        after = "2026-12-23"
+        self.cached_codex_turn(DAY + "T23:50:00.000Z", after + "T00:01:00.000Z", DAY + "T23:55:00.000Z")   # finished the next day, all its calls were before midnight
+        self.turn("Seat: Scout", "codex", usage(0, 100, 0, 0, "a"), at=after + "T10:00:00.000Z")
+        self.cost(bucket("codex", "a", 0, 5, 0, 0, day=after))
+        thread = json.loads(self.run_it("--thread", "t2", "--since", after, "--until", after).stdout)
+        self.assertEqual((thread["dollarsWithoutHelpers"], thread["turns"]), (0, 0))
+        self.assertEqual(self.table("--since", after, "--until", after), {"scout": 5})
+        self.tasks(("u2", "JOB-1"), ("u3", "JOB-2"), since=after, until=after)
+        for extra, turns, cents in (((), 1, 500), (("--thread", "t2"), 0, 0), (("--through", after + "T09:00:00Z"), 0, 0), (("--through", after + "T11:00:00Z"), 1, 500)):
+            with self.subTest(extra):
+                report = json.loads(self.run_it("--breakdown", "--since", after, "--until", after, *extra).stdout)
+                self.assertEqual((report["turns"], report["totalCents"]), (turns, cents))
 
     def test_refuses_days_it_cannot_read(self):
         for args in (("--since", "yesterday"), ("--since", "2026-12-22", "--until", "2026-12-21")):
@@ -586,12 +645,9 @@ for line in {lines!r}:
         d1, d2 = "2026-12-27", "2026-12-28"
         # Set up threads & turns in SQLite directly so we have nativeThreadRef / nativeTurnRef and started_at/completed_at.
         with sqlite3.connect(self.store) as db:
-            db.execute("alter table %sprovider_threads add column thread_id text" % TABLES)
-            db.execute("alter table %sprovider_threads add column payload_json text" % TABLES)
-            db.execute("alter table %sprovider_turns add column started_at text" % TABLES)
             # Lead thread on Antigravity (turn 1 unavailable in SQLite)
-            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
-                       ("pt-ag", "antigravity", "seat-lead", d2 + "T12:00:00Z", "th-ag",
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, updated_at, payload_json) values (?,?,?,?)" % TABLES,
+                       ("pt-ag", "antigravity", d2 + "T12:00:00Z",
                         json.dumps({"nativeThreadRef": {"nativeId": "conv-ag"}})))
             db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
                        ("turn-ag-1", "th-ag", "pt-ag", d1 + "T10:00:00Z", d1 + "T10:01:00Z",
@@ -600,8 +656,8 @@ for line in {lines!r}:
             db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
                        ("m-ag", "th-ag", "user", d1 + "T09:59:00Z", json.dumps({"text": "Seat: Lead\nwork"})))
             # Reviewer thread on Codex (cross-midnight turn: started d1 23:59, completed d2 00:02)
-            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
-                       ("pt-cx", "codex", "seat-reviewer", d2 + "T12:00:00Z", "th-cx",
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, updated_at, payload_json) values (?,?,?,?)" % TABLES,
+                       ("pt-cx", "codex", d2 + "T12:00:00Z",
                         json.dumps({"nativeThreadRef": {"nativeId": "sess-cx"}})))
             db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
                        ("turn-cx-1", "th-cx", "pt-cx", d1 + "T23:59:00Z", d2 + "T00:02:00Z",
@@ -609,8 +665,8 @@ for line in {lines!r}:
             db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
                        ("m-cx", "th-cx", "user", d1 + "T23:58:00Z", json.dumps({"text": "Seat: Reviewer\nreview"})))
             # Scout thread on Claude (helper subagent in scan cache)
-            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
-                       ("pt-cl", "claudeAgent", "seat-scout", d2 + "T12:00:00Z", "th-cl",
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, updated_at, payload_json) values (?,?,?,?)" % TABLES,
+                       ("pt-cl", "claudeAgent", d2 + "T12:00:00Z",
                         json.dumps({"nativeThreadRef": {"nativeId": "sess-cl"}})))
             db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
                        ("turn-cl-1", "th-cl", "pt-cl", d1 + "T11:00:00Z", d1 + "T11:05:00Z",
@@ -733,8 +789,8 @@ for line in {lines!r}:
 
         # Cross-midnight turn whose ONLY call ran on d1 (complete in SQLite on d2): running d2 alone must NOT double-count via SQLite!
         with sqlite3.connect(self.store) as db:
-            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
-                       ("pt-xm", "codex", "seat-builder", d2 + "T12:00:00Z", "th-xm",
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, updated_at, payload_json) values (?,?,?,?)" % TABLES,
+                       ("pt-xm", "codex", d2 + "T12:00:00Z",
                         json.dumps({"nativeThreadRef": {"nativeId": "sess-xm"}})))
             db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
                        ("turn-xm-1", "th-xm", "pt-xm", d1 + "T23:59:00Z", d2 + "T00:01:00Z",
@@ -757,8 +813,8 @@ for line in {lines!r}:
         # Open/in-progress turn + unmapped Antigravity call must be excluded by --through and --thread --after,
         # and a helper-only cache must NOT clear parent turnsWithoutTokens or suppress unpriced otherUsage.
         with sqlite3.connect(self.store) as db:
-            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
-                       ("pt-open", "codex", "seat-lead", d2 + "T12:00:00Z", "th-open",
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, updated_at, payload_json) values (?,?,?,?)" % TABLES,
+                       ("pt-open", "codex", d2 + "T12:00:00Z",
                         json.dumps({"nativeThreadRef": {"nativeId": "sess-open"}})))
             db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
                        ("turn-open-1", "th-open", "pt-open", d2 + "T10:00:00Z", None,
@@ -766,8 +822,8 @@ for line in {lines!r}:
             db.execute("insert into %smessages (message_id, thread_id, role, created_at, payload_json) values (?,?,?,?,?)" % TABLES,
                        ("m-open", "th-open", "user", d2 + "T09:59:00Z", json.dumps({"text": "Seat: Lead\nopen"})))
             # Claude turn with unavailable parent, unpriced helper in cache, and otherUsage in SQLite
-            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
-                       ("pt-cl2", "claudeAgent", "seat-scout", d2 + "T12:00:00Z", "th-cl2",
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, updated_at, payload_json) values (?,?,?,?)" % TABLES,
+                       ("pt-cl2", "claudeAgent", d2 + "T12:00:00Z",
                         json.dumps({"nativeThreadRef": {"nativeId": "sess-cl2"}})))
             db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
                        ("turn-cl2-1", "th-cl2", "pt-cl2", d2 + "T11:00:00Z", d2 + "T11:05:00Z",
@@ -810,8 +866,8 @@ for line in {lines!r}:
 
         # Real Dec 28 pattern: running chat after midnight where only a priced helper has called (00:00:13) before any parent call must report turns == 1 alongside helper dollars (never >$0 beside 0 turns).
         with sqlite3.connect(self.store) as db:
-            db.execute("insert into %sprovider_threads (provider_thread_id, driver, provider_instance_id, updated_at, thread_id, payload_json) values (?,?,?,?,?,?)" % TABLES,
-                       ("pt-midh", "claudeAgent", "seat-lead", d2 + "T00:05:00Z", "th-midh",
+            db.execute("insert into %sprovider_threads (provider_thread_id, driver, updated_at, payload_json) values (?,?,?,?)" % TABLES,
+                       ("pt-midh", "claudeAgent", d2 + "T00:05:00Z",
                         json.dumps({"nativeThreadRef": {"nativeId": "sess-midh"}})))
             db.execute("insert into %sprovider_turns (provider_turn_id, thread_id, provider_thread_id, started_at, completed_at, payload_json) values (?,?,?,?,?,?)" % TABLES,
                        ("turn-midh-1", "th-midh", "pt-midh", d2 + "T00:00:00Z", None,
@@ -845,7 +901,7 @@ for line in {lines!r}:
 
     def test_today_summary_footer_describes_running_replies_accurately(self):
         today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-        self.turn("Seat: Lead", "claudeAgent", "claudeAgent", usage(10, 0, 0, 5, "claude-a"), at=today + "T12:00:00.000Z")
+        self.turn("Seat: Lead", "claudeAgent", usage(10, 0, 0, 5, "claude-a"), at=today + "T12:00:00.000Z")
         self.cost(bucket("claude", "claude-a", 1, 0, 0, 1, day=today))
         res = self.run_it("--since", today, "--until", today)
         self.assertEqual(res.returncode, 0, res.stderr)

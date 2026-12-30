@@ -1,129 +1,121 @@
 /// The whole report from made-up records, in the form the queries give them.
 namespace taskcost
 
-/// Adds the fields of one row, which are written with "|" between them.
-priv fn row(mut to: Vec<str>, fields: str) {
-    for x in fields.split("|") { to.push(x.clone()) }
+priv struct Made {
+    pub costs: Vec<str>,
+    pub total: f64 = 0.0,
+    pub turns: Vec<Turn>,
+    pub spans: Map<str, Span>,
 }
 
-priv fn cost(mut to: Vec<str>, day: str, provider: str, model: str, dollars: str, tokens: str, t3_dollars: str) {
-    row(mut to, "${day}|${provider}|${model}|${dollars}|0|0|0|${dollars}|0|0|0|${tokens}|${t3_dollars}")
+priv fn cost(mut to: Made, day: str, provider: str, model: str, dollars: f64, tokens: u64, t3_dollars: f64) {
+    for field in "${day}|${provider}|${model}|${dollars}|0|0|0|${dollars}|0|0|0|${tokens}|${t3_dollars}".split("|") { to.costs.push(field.clone()) }
+    to.total = to.total + dollars
 }
 
-priv fn turn(mut to: Vec<str>, chat: str, hour: str, tokens: str, driver: str, model: str) {
-    row(mut to, "${chat}|${hour[0u64..10u64]}|${driver}|${model}|0|0|0|${tokens}|0|${hour}:10|${hour}:20|${chat}-${hour}")
+/// A turn that ran for ten minutes of an hour, started by the run of the same name.
+priv fn turn(mut to: Made, chat: str, hour: str, tokens: u64, provider: str, model: str) {
+    let id = "${chat}-${hour}"
+    to.turns.push(Turn { payer: id.clone(), day: hour[0u64..10u64].clone(), provider: provider.clone(), model: model.clone(), tokens: [0u64, 0u64, 0u64, tokens] })
+    to.spans.insert(id.clone(), Span { thread: chat.clone(), run: id, start: "${hour}:10:00Z" })
 }
 
-priv fn fixture_turns(tflat: [str]) -> Read {
-    let turns: Vec<Turn> = []
-    let spans: Vec<Span> = []
-    let j = 0u64
-    while j + 12u64 <= tflat.len() {
-        turns.push(Turn { thread: tflat[j].clone(), day: tflat[j + 1u64].clone(), provider: cost_provider(tflat[j + 2u64]), model: tflat[j + 3u64].clone(), tokens: [0u64, 0u64, 0u64, u64_of(tflat[j + 7u64])] })
-        spans.push(Span { id: tflat[j + 11u64].clone(), start: tflat[j + 9u64].clone(), end: tflat[j + 10u64].clone() })
-        j = j + 12u64
-    }
-    Read { turns: turns, spans: spans, no_count: 0u64 }
-}
-
-priv fn chat(mut to: Vec<str>, name: str, title: str, parent: str, workflow: bool) {
-    row(mut to, "${name}|${parent}|${title}||2026-01-01T10:30|${if workflow { "1" } else { "0" }}")
-}
-
-/// Two days: a lead with a helper, a review by another model, Main, a landing that names the task, a chat given one task
-/// and then two at once, and 20 of the first day's 100 tokens used outside T3. `more` adds 40 small tasks.
-priv fn made(since: str, until: str, rows: bool, more: bool, assignments: bool) -> Written fails { Stop } {
-    let flat: Vec<str> = []
-    let total: f64 = 0.0
-    if since <= "2026-01-01" {
-        cost(mut flat, "2026-01-01", "claude", "opus", "10", "100", "8")
-        total = total + 10.0
-        if more {
-            cost(mut flat, "2026-01-01", "codex", "m", "40", "40", "40")
-            total = total + 40.0
-        }
-    }
-    if until >= "2026-01-02" {
-        cost(mut flat, "2026-01-02", "claude", "opus", "6", "60", "6")
-        cost(mut flat, "2026-01-02", "antigravity", "gemini-4-neon", "3", "30", "3")
-        total = total + 9.0
-    }
-    let t: Vec<str> = []
-    let h: Vec<str> = []
-    chat(mut h, "lead", "Build it (AGENT-1)", "", false)
-    chat(mut h, "helper", "Read files", "lead", false)
-    chat(mut h, "review", "Review o/r#7 neon", "", false)
-    chat(mut h, "main", "Main", "", false)
-    chat(mut h, "landing", "Land AGENT-1", "", true)
-    chat(mut h, "long", "Long chat", "", false)
-    if since <= "2026-01-01" {
-        turn(mut t, "lead", "2026-01-01T10", "40", "claudeAgent", "opus")
-        turn(mut t, "helper", "2026-01-01T11", "20", "claudeAgent", "opus")
-        turn(mut t, "main", "2026-01-01T12", "20", "claudeAgent", "opus")
-        if more {
-            for n in 100u64..140u64 {
-                chat(mut h, "c${n}", "Work (AGENT-${n})", "", false)
-                turn(mut t, "c${n}", "2026-01-01T10", "1", "codex", "m")
-            }
-        }
-    }
-    if until >= "2026-01-02" {
-        turn(mut t, "review", "2026-01-02T12", "30", "antigravity", "gemini-4-neon-medium")
-        turn(mut t, "landing", "2026-01-02T09", "10", "claudeAgent", "opus")
-        turn(mut t, "long", "2026-01-02T10", "20", "claudeAgent", "opus")
-        turn(mut t, "long", "2026-01-02T12", "30", "claudeAgent", "opus")
-    }
-    let c = Chats { parents: Map.new(), links: Map.new(), prs: Map.new(), seen: Set.new(), created: Map.new(), shared: Set.new(), checks: Set.new(), reviews: Map.new() }
-    take(mut c, h)
-    take_pulls(mut c, "o/r", ["7", "Closes #1\nPlane: AGENT-1"])
-    let events: Map<str, Vec<Event>> = Map.new()
-    take_messages(mut events, [
-        "long", "2026-01-01T20", "AGENT-2: do this", "1", "2026-01-02T20",
-        "long", "2026-01-02T11", "AGENT-3/4: do both", "0", "2026-01-03T11",
+priv fn chats() -> Map<str, Chat> {
+    let book: Map<str, Chat> = Map.new()
+    let made = "2026-01-01T10:30:00Z"
+    take_chats(mut book, [
+        "lead", "", "Lead", made.clone(), "0", "",
+        "helper", "lead", "Read files", made.clone(), "0", "",
+        "review", "", "Review o/r#7 neon", made.clone(), "1", "",
+        "main", "", "Main", made.clone(), "0", "",
+        "vouch", "", "Vouch", made.clone(), "1", "",
+        "typed", "", "AGENT-77: typed by hand", made.clone(), "0", "",
+        "answer", "", "Answer", made.clone(), "0", "",
     ])
-    let costs = cost_rows(flat, total)?
-    written(since, until, rows, assignments, total, "0", costs, move fixture_turns(t), move c, move events)
+    take_messages(mut book, [
+        "lead", "lead-2026-01-01T10", "2026-01-01T10:10:00Z", "chat", "Job: AGENT-1",
+        "review", "review-2026-01-02T12", "2026-01-02T12:10:00Z", "chat", "Job: as lead at 2026-01-01T12:00:00Z",
+    ])
+    take_messages(mut book, ["answer", "answer-2026-01-02T13", "2026-01-02T13:10:00Z", "chat", "Job: AGENT-1, AGENT-2"])
+    book
 }
 
-test "a period shows every task with its models, reviews and helpers included, and adds up" {
-    let w = made("2026-01-01", "2026-01-02", false, false, false)?
-    assert(!w.off)
-    for part in ["T3's total            $19.00", "Sum of the lines      $19.00", "On one task           $11.00", "Shared                $3.00", "Cannot be told        $5.00", "Tasks with cost: 2"] {
-        assert(w.text.contains(part))
+/// Two days: a lead with a helper, a review by another model, Main, a workflow's check, a chat with no record, an answer to two jobs, and 20 of the first day's 100 tokens used outside T3.
+priv fn days(since: str, until: str) -> Made {
+    let m = Made { costs: [], turns: [], spans: Map.new() }
+    if since <= "2026-01-01" {
+        cost(mut m, "2026-01-01", "claude", "opus", 10.0, 100u64, 8.0)
+        turn(mut m, "lead", "2026-01-01T10", 40u64, "claude", "opus")
+        turn(mut m, "helper", "2026-01-01T11", 20u64, "claude", "opus")
+        turn(mut m, "main", "2026-01-01T12", 20u64, "claude", "opus")
     }
-    assert(w.text.contains("AGENT-1         $9.00  claude/opus, antigravity/gemini-4-neon") || w.text.contains("AGENT-1         $9.00  antigravity/gemini-4-neon, claude/opus"))
-    assert(w.text.contains("AGENT-2         $2.00  claude/opus"))
-    // The landing names the task and is shared all the same; use outside T3 stands on the line for no turn.
-    assert(w.text.contains("checks                      $1.00"))
-    assert(w.text.contains("no turn                     $2.00"))
+    if until >= "2026-01-02" {
+        cost(mut m, "2026-01-02", "claude", "opus", 6.0, 60u64, 6.0)
+        cost(mut m, "2026-01-02", "antigravity", "gemini-4-neon", 3.0, 30u64, 3.0)
+        turn(mut m, "review", "2026-01-02T12", 30u64, "antigravity", "gemini-4-neon-medium")
+        turn(mut m, "vouch", "2026-01-02T09", 10u64, "claude", "opus")
+        turn(mut m, "lead", "2026-01-02T10", 20u64, "claude", "opus")
+        turn(mut m, "typed", "2026-01-02T12", 20u64, "claude", "opus")
+        turn(mut m, "answer", "2026-01-02T13", 10u64, "claude", "opus")
+    }
+    m
+}
+
+priv fn report_of(since: str, until: str, rows: bool) -> Written fails { Stop } {
+    let m = days(since, until)
+    let costs = cost_rows(m.costs, m.total)?
+    written(since, until, rows, m.total, "0", costs, Read { turns: m.turns, spans: m.spans, no_count: 0u64 }, chats())
+}
+
+test "a period shows what placed the cost, every task with its models, and adds up" {
+    let w = report_of("2026-01-01", "2026-01-02", false)?
+    assert(!w.off)
+    let words = std.text.join(w.text.split(" ").filter { x => !x.is_empty() }, " ")
+    for part in [
+        "T3's total $19.00", "Sum of the lines $19.00", "Written for the turn $7.00 36.8%", "Inherited from the chat's last job $2.00 10.5%", "From the parent chat $2.00 10.5%",
+        "Shared $3.00 15.8%", "all tasks $2.00", "checks $1.00", "Several jobs $1.00 5.3%", "No record $2.00 10.5%", "Used outside T3 $2.00 10.5%", "No turn $0.00 0.0%", "Tasks with cost: 1", "AGENT-1 $11.00",
+    ] {
+        assert(words.contains(part))
+    }
+    assert(!w.text.contains("AGENT-77"))
 }
 
 test "every task is listed, however many" {
-    let w = made("2026-01-01", "2026-01-01", false, true, false)?
+    let m = Made { costs: [], turns: [], spans: Map.new() }
+    cost(mut m, "2026-01-01", "codex", "m", 40.0, 40u64, 40.0)
+    let book: Map<str, Chat> = Map.new()
+    for n in 100u64..140u64 {
+        turn(mut m, "c${n}", "2026-01-01T10", 1u64, "codex", "m")
+        take_chats(mut book, ["c${n}", "", "Work", "2026-01-01T09:00:00Z", "chat", ""])
+        take_messages(mut book, ["c${n}", "c${n}-2026-01-01T10", "2026-01-01T10:10:00Z", "chat", "Item: AGENT-${n}"])
+    }
+    let costs = cost_rows(m.costs, m.total)?
+    let w = written("2026-01-01", "2026-01-01", false, m.total, "0", costs, Read { turns: m.turns, spans: m.spans, no_count: 0u64 }, book)
     for n in 100u64..140u64 { assert(w.text.contains("AGENT-${n} ")) }
 }
 
 test "a day gives the same lines alone and inside a period" {
-    let alone: Vec<str> = []
-    for l in made("2026-01-02", "2026-01-02", true, false, false)?.text.lines() { alone.push(l.clone()) }
-    let within: Vec<str> = []
-    for l in made("2026-01-01", "2026-01-02", true, false, false)?.text.lines() { if l.starts_with("2026-01-02") { within.push(l.clone()) } }
+    let alone = report_of("2026-01-02", "2026-01-02", true)?.text.lines()
+    let within = report_of("2026-01-01", "2026-01-02", true)?.text.lines().filter { l => l.starts_with("2026-01-02") }
     alone.sort()
     within.sort()
-    assert(alone.len() == 4u64)
+    assert(alone.len() == 5u64)
     assert(std.text.join(alone, "\n") == std.text.join(within, "\n"))
 }
 
 test "costs that miss T3's total are refused" {
-    let flat: Vec<str> = []
-    cost(mut flat, "2026-01-01", "claude", "opus", "10", "100", "10")
-    let refused = try { let _ = cost_rows(flat, 11.0)?; false } catch { _ => true }
+    let m = Made { costs: [], turns: [], spans: Map.new() }
+    cost(mut m, "2026-01-01", "claude", "opus", 10.0, 100u64, 10.0)
+    let refused = try { let _ = cost_rows(m.costs, 11.0)?; false } catch { _ => true }
     assert(refused)
 }
 
-test "the turn export keeps shared checks and mixed work separate from named jobs" {
-    let w = made("2026-01-02", "2026-01-02", false, false, true)?
-    assert(w.text.contains("long-2026-01-02T10\tAGENT-2\n"))
-    assert(w.text.contains("long-2026-01-02T12\tseveral tasks\n"))
-    assert(w.text.contains("landing-2026-01-02T09\tchecks\n"))
+test "the turn export gives each turn's job and what placed it" {
+    let m = days("2026-01-02", "2026-01-02")
+    m.spans.insert("open", Span { thread: "lead", run: "x", start: "2026-01-02T13:00:00Z" })
+    let text = turn_lines(m.spans, chats())
+    assert(text.contains("review-2026-01-02T12\tAGENT-1\twritten\n"))
+    assert(text.contains("vouch-2026-01-02T09\tchecks\tshared\n"))
+    assert(text.contains("typed-2026-01-02T12\tno record\tno record\n"))
+    assert(text.contains("open\tAGENT-1\tinherited\n"))
 }
