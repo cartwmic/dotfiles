@@ -16,25 +16,18 @@ The priority field in Plane is the only order. Urgent goes first, then High, Med
 
 ## Activity labels are off
 
-The scheduled reader skips activity and writes no labels. Use the latest handoff and the running chat to check work. The label descriptions below apply only when activity returns in a separate change.
+The scheduled reader skips activity and writes no labels. Use the latest handoff and the running chat to check work. The Coordinator assigns a lead with a `Given to: THREAD` comment. Raising priority alone does not start a job or release a hold. Whoever ordered a manual hold lifts it with `pace-check release THREAD`. See [turn-start pacing](allowance-warning.md#turn-start-pacing-pace-check) for stopped plans.
 
-The reader saves completed ticket histories and handoffs older than the overlap in a private local cache. It checks the ticket version and agent accounts again on retry. It reads recent changes again during the two-minute overlap so late history entries can arrive. It publishes the order only after all required histories are available.
+## Interrupted priority reads
 
-Beside a ticket’s priority and any `May pass the pace` label, look for the first of these that applies.
+The reader saves only priority events for a retry. Each private file contains a version fingerprint, event times, priority values and whether the account was the owner's or an agent's. The reader keeps comments and handoff text in memory only. When the existing handoff record is missing or outdated, it fetches the comments again.
 
-- **Working now** means a turn, test, review or installation linked to the job is running. A quiet chat alone does not count. Work without a known job stays unmarked. The Coordinator gets one list of chats that need a link.
-- **Paused** means the pace check holds the chat. Ordinary holds return in priority order when eligible and under pace. Manual holds and stopped plans need someone to release them.
-- **Waiting** means the latest handoff says `Waits for:`. Open the ticket for the reason. The label stays until the note changes, even after the wait ends.
-- **Not started** means Todo or Backlog with no assigned chat. Other tickets have no activity label.
-
-The Coordinator links a lead with a `Given to: THREAD` comment. A lead records `Waits for: REASON, until ITEM` on the ticket and replaces it with a new `Given to:` note on resuming. A running turn can also name its ticket on its `Job:` line. A test without a recorded link stays unmarked. Whoever ordered a manual hold lifts it with `pace-check release THREAD`. See [turn-start pacing](allowance-warning.md#turn-start-pacing-pace-check) for stopped plans.
-
-Raise the priority in Plane to move a job up in the order. This does not yet start it, end a hold or reserve a place. Progress steps and automatic switching come later.
-
-If a source cannot be read, the previous view stays. A refused write can leave some labels stale until the next successful run. The local connector and timer share a lock. Plane replaces all labels at once, so a simultaneous edit in the web interface can still conflict.
+The next read checks the ticket version and agent accounts. It fetches recent changes within the two-minute overlap again, along with any history whose last event disagreed with the ticket. If the temporary files cannot be saved, the read continues and the next retry has more work to do. The reader clears the files after a complete read.
 
 Commands: `plane-order show` prints the order and when Plane was last read.
 
-Undo: `plane-order off`. Label updates stop. The last order stays in force and `pace-check mark` gives ranks by hand again. `plane-order on` goes back.
+To stop automatic ordering, run `plane-order off`. The last order stays in force and `pace-check mark` gives ranks by hand again. Run `plane-order on` to resume.
+
+On rollback, once the reader has stopped, remove any interrupted read with `find "${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/plane-priority-history" -maxdepth 1 -type f -delete`.
 
 Log: one JSON line per run in `~/.local/state/plane-order/log.jsonl`, with the jobs that moved, proposed activity changes and failures. For scheduled reads, `outcome` is `written` after publishing ranks, `unchanged` when no refresh was due and `kept` on a read error. Check `error` and `failed` for details. The `activity_scan` field reads `skipped` when no scan ran, `attempted` when the scan failed and `completed` when it finished. With `completed`, an empty `activity` list means no label changes were needed. Match its action id to `reader_run` in `~/.local/state/agent-harness/plane-item.jsonl` for history counts, reused histories, actual writes and unmatched chats.

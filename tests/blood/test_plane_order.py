@@ -70,6 +70,48 @@ class PlaneOrder(unittest.TestCase):
         path = self.dir / "sent"
         return path.read_text() if path.exists() else ""
 
+    def test_scheduled_history_failure_keeps_ranks_and_retries_the_changed_board(self):
+        import runpy
+        import threading
+        from http.server import ThreadingHTTPServer
+        board = runpy.run_path(str(PKG_DIR.parents[1] / "tests/plane-page/test_plane_item.py"))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), board["FakePlane"])
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        jobs = board["items"](201)
+        server.state = dict(identifier="AGENT", items=jobs, comments={}, requests=[], page_size=100)
+        for job in jobs:
+            job.update(priority="low", updated_at="2026-12-30T18:00:00Z")
+        jobs[0]["description_html"] = "Given to: mcp:reader"
+        self.script("adapter", f'export PLANE_BASE_URL=http://127.0.0.1:{server.server_port} PLANE_API_KEY={board["KEY"]} PLANE_ITEM_LOG="$D/log.jsonl"\nexec "{board["SCRIPT"]}" "$@"')
+        def tick(code, outcome):
+            result = self.run_it(board=str(self.dir / "adapter"))
+            self.assertEqual(result.returncode, code, result.stderr)
+            row = json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(row["outcome"], outcome)
+            self.assertEqual(row["activity_scan"], "skipped")
+            return row
+        def rank():
+            return next(e["rank"] for e in json.loads(self.ranks.read_text())["entries"] if e["thread"] == "mcp:reader")
+        tick(0, "written")
+        self.assertEqual(rank(), 40)
+        previous = self.ranks.read_bytes()
+        for job in jobs:
+            job["updated_at"] = "2026-12-30T18:05:00Z"
+        server.state["fail_history"] = "item-150"
+        failed = tick(1, "kept")
+        self.assertIn("AGENT-150", failed["error"])
+        self.assertIn("history AGENT-150", failed["failed"])
+        self.assertEqual(self.ranks.read_bytes(), previous)
+        del server.state["fail_history"]
+        jobs[0].update(priority="high", updated_at="2026-12-30T18:06:00Z")
+        server.state["requests"].clear()
+        self.assertFalse(tick(0, "written")["failed"])
+        self.assertEqual(rank(), 20)
+        self.assertCountEqual([path.split("/")[-3] for _, path in server.state["requests"]
+                               if path.endswith("/activities/")], ["item-1", "item-150"])
+
     def test_unchanged_tick_distinguishes_skipped_and_empty_scans(self):
         self.assertEqual(self.run_it().returncode, 0)
         for self.activity, expected in [(False, "skipped"), (True, "completed")]:
