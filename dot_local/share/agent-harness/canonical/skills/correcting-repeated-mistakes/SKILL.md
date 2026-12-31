@@ -1,6 +1,6 @@
 ---
 name: correcting-repeated-mistakes
-description: Use to retro your own failure, miss or bug, whether a code change or a process went wrong, when one serious failure or incident needs a retro, when the same correction or review finding comes up a second time, when a finding is labelled repeat or follow-on, or when a rule is already written down and agents still break it. Traces the failure to a mechanism you can change, names its class, climbs to the larger pattern, generalizes a stack-wide rule for a brand-new repo, proposes both a local fix across the enforcement pyramid (paired with a paved road) and the stack-wide rule, runs a dual-answer blind pass, proves the fix on the real failure, and records what now enforces it. Not for a trivial one-off bug; fix that and move on.
+description: Use to retro your own failure, miss or bug, whether a code change or a process went wrong, when one serious failure or incident needs a retro, when the same correction or review finding comes up a second time, when a finding is labelled repeat or follow-on, when a rule is already written down and agents still break it, or when the owner states a lasting preference about how the stack should work. Traces the failure to a mechanism you can change, names its class, climbs to the larger pattern, generalizes a stack-wide rule for a brand-new repo, proposes both a local fix across the enforcement pyramid (paired with a paved road) and the stack-wide rule, runs a dual-answer blind pass, proves the fix on the real failure, and records what now enforces it (with a short path for new owner preferences). Not for a trivial one-off bug; fix that and move on.
 ---
 
 # Correcting repeated mistakes
@@ -9,7 +9,7 @@ Make a failure impossible, or loud, instead of promising to do better. Another w
 
 ## 1. Find the class
 
-Two ways in. Both end with a named class and then steps 2 to 7.
+Three ways in. All end with a named class (or preference) and then steps 2 to 7 (with a short path for straightforward owner preferences below).
 
 ### From a repeat
 
@@ -34,6 +34,17 @@ Use this for a serious incident, a bug that cost real time, or a miss in your ow
 5. **Judge what you found.**
    - At least one earlier case: it is a repeated class. Continue with the repeat bar.
    - None: still name the class and pick the fix level, but say plainly that the class rests on one case. Aim the fix at the mechanism of the pattern you find in step 2, which covers siblings nobody has seen by construction. Do not add layered defenses nobody asked for (§9).
+
+### From a lasting owner preference
+
+Use this when the owner states a standing preference about how the stack should work, even when nothing has broken yet.
+
+1. **Use the owner's words as the class.** Check the existing tool where the owner meets this preference.
+2. **Choose the highest tier that fits (`design-principles.md` Enforcement):**
+   - **Code (Tier 1) by default** when changing an existing tool makes the right way the normal path with no extra refusal check.
+   - **Refusal check (Tiers 2–3)** only when a real case already hurt the owner (paired with a paved road).
+   - **Written rule (Tier 4)** only for judgment calls code cannot make.
+3. **Short path:** For a straightforward Tier 1 or prose preference, skip the pattern climb (Step 2) and blind pass (Step 4). Still prove it on the installed tool (Step 5), delete any replaced prose in the same change, update the `## Standing Rules` list in private `owner-calls.md` (Step 6), and put one short public sentence naming what changed plus the ending in `small.repaired` (for a small repair) or the closing result (`"<what changed> — held by code"` or `"<what changed> — held by a check"`, adding `", old note removed"` when a prior note was deleted, or `"<what changed> — kept as a written rule because it needs judgment"`). In shared repositories, ship pure internal-tooling changes under small repairs without a second card (personal repositories already need no card); still open a card if it changes what the owner sees, weakens safety or proof, costs money, or touches the work computer.
 
 ## 2. Climb to the pattern above the class
 
@@ -86,7 +97,7 @@ If your session cannot start subagents, do the pass yourself as a separate writt
 
 ## 5. Prove it
 
-If the fix removed the step or made the right way the normal one, repeat what led to the past failure and show that it now ends right. No refusal is needed.
+If the fix removed the step or made the right way the normal one, repeat what led to the past failure and show that it now ends right. No refusal is needed. On the short path for a new owner preference (where nothing has broken yet), run the real path on the installed tool and show that it behaves as intended.
 
 For each new check, show it fails on the real past failure and passes now: rerun the old commit, or a copy of the bad code. Run it the way the repo's gate runs it (CI, kgate or whatever the repo uses). A check you only saw pass is not proven.
 
@@ -94,19 +105,21 @@ Capture the check's actual refusal on the old mistake. Follow the printed instru
 
 ## 6. Keep the record
 
-- Where the repo has a rule table, or the coordinator playbook has an `Enforced by` field, record what now enforces the rule.
+- Where the repo has a rule table, or private `owner-calls.md` has a `## Standing Rules` list, record what now holds the rule (**Code**, **Check**, or **Written rule** with the reason).
 - If the rule was already written and nothing enforced it, that is a repeat: fix it at a higher level in the same change.
-- Drop a rule once its mistake cannot happen.
+- Drop a rule in the same change once its mistake cannot happen or a newer owner word replaces it. Ask on a card before removing an unwaived guard.
 
 ## 7. Reply
 
-One entry per class, keeping **Local fix** and **Stack-wide rule** distinct:
+On the short path for a new owner preference, reply with the preference, chosen tier, installed proof, updated `owner-calls.md` entry, and the catch-up finish line (omitting the retrospective bullets below).
+
+Otherwise, one entry per class, keeping **Local fix** and **Stack-wide rule** distinct:
 
 - The cause chain (for a single failure) and the evidence (each case, with commits, finding ids or quotes). If you found only one case, say: "This class rests on one case."
 - The pattern or patterns above it, where the evidence stops, and a table of one fix per tier for each pattern.
 - **Local fix:** what was removed or made the normal way. Where a check was needed: the chosen gate and why higher tiers did not work, the repo’s paved road (or why this is a pure ban), and the exact steering error.
 - **Stack-wide rule:** the invariant, where it belongs in the design, skill or harness, and how it works in a brand-new repo (or why the cause is strictly local).
-- **Blind-pass comparison:** both independent answers compared against yours, omissions resolved, and what changed (or state that nothing changed).
+- **Blind-pass comparison:** both independent answers compared against yours, omissions resolved, and what changed (or state that nothing changed). Omit on the short path for a new owner preference.
 - The proof from Step 5.
 
 One missing answer or an unexplained exception requires revision.
