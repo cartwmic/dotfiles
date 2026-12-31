@@ -283,7 +283,10 @@ async function review(pr=7,env={}){
  const id='review-'+(++seq);
  landStep('running review '+id);
  const out=await going('review',payload,id);
- return {...out.result,agents:out.calls.map(c=>({name:c.name,...c.opts})),sends:threadSends(),trace:log().filter(r=>r.change_id===payload.change_id),record:readRecord(repo,pr)};
+ const record=readRecord(repo,pr);
+ // Every notice says that the full review has finished exactly when it has.
+ same(/The full review has finished\./.test(out.result.summary),out.result.outcome==='reviewed'&&!record.rounds.at(-1).look);
+ return {...out.result,agents:out.calls.map(c=>({name:c.name,...c.opts})),sends:threadSends(),trace:log().filter(r=>r.change_id===payload.change_id),record};
 }
 let seq=0;
 // Run a workflow. T3 lists it as running meanwhile, unless the test says otherwise.
@@ -2444,7 +2447,7 @@ cli('settle','7','1-'+first.name+'-1','fixed'); fix('try-1',"print('a  b')\n");
 const two=await review(); prove(two);
 same(two.agents.map(c=>c.name),['review-'+first.name]); same(two.agents[0].thread?.threadId,chat);
 same(two.record.rounds[1].look,'first'); same(two.record.rounds[1].required.map(r=>r.name),[first.name]);
-assert.match(two.sends.at(-1).body,/First look: only .* not done yet\. The other reviewers were not woken\./);
+assert.match(two.sends.at(-1).body,/First look: only .* did not accept it yet\. The other reviewers were not started, so nothing is still running\./);
 await reject('',/has not finished/,[7],'',{change:null});
 // It is done: the raiser says so, then all three read the final commit as before, and it can land.
 cli('settle','7','2-'+first.name+'-1','fixed'); fix('try-2',"print('a   b')\n"); bad=false;
@@ -2453,7 +2456,7 @@ fs.writeFileSync(meter,'console.log(JSON.stringify('+JSON.stringify({rule:'any-t
 const three=await review(); prove(three);
 same(three.agents.map(c=>c.name),['review-'+first.name,...[first,roster[2]].map(s=>'review-'+s.name+'-full')]);
 same(three.record.rounds.map(r=>r.look||'whole'),['whole','first','first','whole']);
-assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: .*finished. The whole review started/);
+assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: passed by [^.]*\. The full review has finished\./);
 assert.match(three.agents.at(-1).brief,/Earlier review rounds/);
 assert(three.agents.at(-1).brief.includes('1-'+first.name+'-1'));
 assert(three.record.rounds.at(-1).reviewers.find(r=>r.name===roster[2].name).covered.includes('2-'+first.name+'-1'));
@@ -2478,15 +2481,38 @@ cli('settle','7','1-'+first.name+'-1','fixed'); fix('try-1',"print('a  b')\n");
 const two=await review();
 same(two.agents.map(c=>c.name),['review-'+first.name]); same(two.agents[0].thread?.threadId,chat);
 same(two.record.rounds[1].look,'first'); same(two.record.rounds[1].required.map(r=>r.name),[first.name]);
-assert.match(two.sends.at(-1).body,/First look: only .* not done yet\. The other reviewers were not woken\./);
+assert.match(two.sends.at(-1).body,/First look: only .* did not accept it yet\. The other reviewers were not started, so nothing is still running\./);
 await reject('',/has not finished/,[7],'',{change:null});
 // It is done: the raiser says so, then all three read the final commit as before, and it can land.
 cli('settle','7','2-'+first.name+'-1','fixed'); fix('try-2',"print('a   b')\n"); bad=false;
 const three=await review();
 same(three.agents.map(c=>c.name),['review-'+first.name,...[first,second,third].map(s=>'review-'+s.name+'-full')]);
 same(three.record.rounds.map(r=>r.look||'whole'),['whole','first','first','whole']);
-assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: .*finished. The whole review started/);
+assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: passed by [^.]*\. The full review has finished\./);
 same((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_the_notice_calls_the_full_review_finished_only_when_every_reviewer_is(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+says=name=>name===first.name?{findings:[note({serious:true})]}:{};
+await review();
+cli('settle','7','1-'+first.name+'-1','fixed');
+data[7]=pin(commit('fix',data[7].head.sha,{'price.py':"print('a  b')\n"}));
+says=name=>name===second.name?{fault:'wrong-model'}:{};
+const partial=await review();
+same(partial.outcome,'incomplete');
+const body=partial.sends.at(-1).body;
+assert(body.includes('Not finished: '+second.name+'. First look: passed by '+first.name+'. '),body);
+assert.doesNotMatch(body,/full review has finished/i);
+says=()=>({}); const retried=await review(); same(retried.outcome,'reviewed'); same(retried.agents.map(a=>a.name),['review-'+second.name]);
+assert.match(retried.sends.at(-1).body,/The full review has finished\./); assert.doesNotMatch(retried.sends.at(-1).body,/First look/);
+cli('settle','7','1-'+first.name+'-1','fixed');
+data[7]=pin(commit('again',data[7].head.sha,{'price.py':"print('a   b')\n"}));
+says=()=>{ process.env.SEAT_MODELS_PATH=path.join(scratchHome,'gone.json'); return {}; };
+const stopped=await review(); same(stopped.outcome,'refused'); same(stopped.agents.length,1);
+assert(stopped.summary.startsWith('First look: passed by '+first.name+'. seat models file '+process.env.SEAT_MODELS_PATH+' is missing'),stopped.summary);
+assert(stopped.summary.endsWith('. The other reviewers were not started, so nothing is still running.')); assert(stopped.sends.at(-1).body.includes(stopped.summary));
 """)
 
     def test_retry_uses_the_chat_that_answered_and_resumes_the_whole_review(self):
@@ -2551,8 +2577,8 @@ says=name=>name===second.name?{fault:'wrong-model'}:{fits:false,fitsReason:'Miss
 const partial=await review();
 same(partial.outcome,'incomplete');
 same(partial.agents.length,2);
-assert.match(partial.summary,/First look: .*incomplete/);
-assert.doesNotMatch(partial.summary,/not done yet/);
+assert.match(partial.sends.at(-1).body,/First look: incomplete\. The other reviewers were not started, so nothing is still running\./);
+assert.doesNotMatch(partial.summary,/did not accept/);
 for(const agent of partial.agents) assert(one.record.rounds[0].reviewers.some(r=>r.thread===agent.thread.threadId));
 cli('settle','7','2-'+first.name+'-fits','wrong','Line 1 is covered.','price.py:1');
 says=()=>({});

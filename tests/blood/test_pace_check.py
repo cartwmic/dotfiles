@@ -28,6 +28,7 @@ REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/pace-check"
 sys.path.insert(0, str(REPO / "tests/support"))
 import source_slice
+import google_alerts  # noqa: E402
 import t3_store  # noqa: E402
 
 
@@ -457,6 +458,47 @@ class PaceCheckCli(unittest.TestCase):
                 self.assertIn("release unconfirmed", status)
         self.run_cli("stop", "codex")
         self.assertEqual(message().count("release-next codex"), 1)
+
+    def test_same_plan_stopped_on_both_computers_needs_both_releases(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        state = remote / ".local/state/pace-check"
+        host = {"HOME": str(remote), "PACE_CHECK_STATE_DIR": str(state), "T3CODE_HOME": str(remote / ".t3"),
+                "PACE_CHECK_T3_DB": str(remote / ".t3/userdata/statev2.sqlite")}
+        here, self.t3_home = self.t3_home, remote / ".t3"
+        for tid in ("main-thread-1", "coord-thread-1"):
+            self._add_thread(tid, "codex", "gpt", tid)
+        self.t3_home = here
+        first = "release-next codex on this computer, then pace-check release-next codex on the desktop"
+
+        def order():
+            return self.run_cli("hook", "codex", stdin='{"prompt":"order"}',
+                                extra_env={**host, "T3CODE_THREAD_ID": "away"}).stdout
+
+        for desktop_first in (False, True):
+            with self.subTest(desktop_first=desktop_first):
+                self.run_cli("stop", "codex", extra_env=host)
+                self.assertTrue(json.loads((state / "queue.json").read_text())["stopped_plans"])
+                self.run_cli("stop", "codex")
+                self.assertIn(first, order())
+                if desktop_first:
+                    self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
+                    self.assertFalse(self.sends_log.exists())
+                    self.assertIn(first, order())
+                own = self.run_cli("release-next", "codex", extra_env=host)
+                self.assertEqual(own.returncode, 0, own.stderr)
+                self.assertIn("release-next codex on the desktop", own.stdout)
+                self.assertFalse(self.sends_log.exists())
+                self.assertNotIn("this computer", order())
+                self.assertNotEqual(self.run_cli("release-next", "codex", extra_env=host).returncode, 0)
+                last = self.run_cli("release-next", "codex")
+                self.assertEqual(last.returncode, 0, last.stderr)
+                sent, = [json.loads(line) for line in self.sends_log.read_text().splitlines()]
+                self.assertEqual(sent["thread"], "away")
+                accepted = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": sent["body"]}),
+                                        extra_env={**host, "T3CODE_THREAD_ID": "away"})
+                self.assertEqual(accepted.stdout, "")
+                self.sends_log.unlink()
 
     def test_disconnected_release_retries_one_choice_on_tick(self):
         self.protected_chats()
@@ -1916,6 +1958,36 @@ print(json.dumps({'structuredContent': out}))
             res = self.run_cli("hook", "codex", stdin=json.dumps({"session_id": "sess-wal-42", "prompt": "Start turn"}), extra_env={"T3CODE_THREAD_ID": ""})
             self.assertEqual(res.returncode, 0)
             self.assertEqual(json.loads(res.stdout)["decision"], "block")
+
+    def test_a_held_google_chat_is_known_in_t3s_shared_process(self) -> None:
+        self._add_thread("shared-a", "antigravity", "gemini-4-neon", "Shared A")
+        with t3_store.wal_writer(
+            self.t3_home, "orchestration_v2_projection_provider_threads", thread_id="shared-a", driver="antigravity", provider_instance_id="antigravity",
+            updated_at="2026-12-28T05:59:00Z", payload_json=json.dumps({"nativeThreadRef": {"nativeId": "chat-a"}}),
+        ):
+            self.assertEqual(self.run_cli("hold", "shared-a").returncode, 0)
+            t3 = "/x/userdata/providers/antigravity/a"
+            for root, profile, outcomes, says in (("chat-a", t3, ["hold-stopped"], "This chat is held"), ("nobody", t3, ["pass-unknown-chat"], "{}"), ("nobody", "", [], "{}"),
+                                                  ("nobody", t3, ["stopped-unknown-chat", "hold-stopped"], "This message was not saved: to clear the stop, run pace-check release-next antigravity, then check")):
+                if "stopped-unknown-chat" in outcomes:
+                    queue = json.loads((self.state_dir / "queue.json").read_text())
+                    (self.state_dir / "queue.json").write_text(json.dumps({**queue, "stopped_plans": [{"plan": "antigravity", "stopped_at": "2026-12-28T05:00:00Z", "reason": "test"}]}))
+                self.workflows_log.write_text("")
+                log = self.state_dir / "log.jsonl"
+                log.write_text("")
+                res = self.run_cli("hook", "antigravity", stdin=json.dumps({"conversationId": "a-helper", "rootConversationId": root, "invocationNum": 0, "lastUserInput": "go"}),
+                                   extra_env={"T3CODE_THREAD_ID": "", "GEMINI_HOME": profile})
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(json.loads(res.stdout).get("terminationBehavior") == "terminate", "hold-stopped" in outcomes, res.stdout)
+                self.assertIn(says, res.stdout)
+                rows = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual([(r["outcome"], r.get("thread")) for r in rows], [(outcome, "shared-a" if root == "chat-a" else None) for outcome in outcomes])
+                self.assertEqual([{k: v for k, v in r.items() if k != "utc"} for r in map(json.loads, self.workflows_log.read_text().splitlines())],
+                                 [google_alerts.STOPPED if outcome.startswith("stopped") else google_alerts.UNKNOWN for outcome in outcomes if "unknown" in outcome])
+            res = self.run_cli("hook", "antigravity", stdin=json.dumps({"rootConversationId": "nobody", "invocationNum": 0, "lastUserInput": "[pace-check-release: x] go"}), extra_env={"T3CODE_THREAD_ID": "", "GEMINI_HOME": t3})
+            self.assertEqual(json.loads(res.stdout).get("terminationBehavior"), "terminate", "a release queued before the full stop")
+            self.assertEqual(self.run_cli("release-next", "antigravity").returncode, 0)
+            self.assertEqual(json.loads((self.state_dir / "queue.json").read_text())["stopped_plans"], [])
 
     def test_manual_reset_overrides_beacon(self) -> None:
         self._write_history([

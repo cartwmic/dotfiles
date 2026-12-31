@@ -553,25 +553,38 @@ pub fn stopped_chat_ids(q: HoldQueue) -> Vec<str> {
     ids
 }
 
+priv fn push_release(mut steps: Vec<str>, plan: str, where: str) {
+    let arg = if plan.contains(" ") { "\"$plan\"" } else { plan.clone() }
+    let step = "pace-check release-next $arg$where"
+    if !steps.contains(step) { steps.push(step) }
+}
+
 pub fn release_advice(q: HoldQueue, plan: str, id: str) -> str {
+    let receiver = receives_desktop(q)
     let steps: Vec<str> = []
-    let seen: Vec<str> = []
-    for sp in effective_stops(q) {
+    // A receiver clears its own stop first, so the desktop's one choice can include its chats.
+    for sp in q.stopped_plans {
         if sp.plan == plan || sp.threads.contains(id) {
-            if pending_stop(q, sp.plan) {
-                return "pace-check list --json and wait for the pending release on the desktop. Do not request another release"
-            }
-            if seen.contains(sp.plan) { continue }
-            seen.push(sp.plan.clone())
-            let arg = if sp.plan.contains(" ") { "\"${sp.plan}\"" } else { sp.plan.clone() }
-            let where = if sp.reason == "stopped on desktop" { " on the desktop" } else { "" }
-            steps.push("pace-check release-next $arg$where")
+            push_release(mut steps, sp.plan, if receiver { " on this computer" } else { "" })
         }
     }
-    if steps.is_empty() && q.ranked_waiters.contains(id) {
-        let arg = if plan.contains(" ") { "\"$plan\"" } else { plan.clone() }
-        steps.push("pace-check release-next $arg on the desktop")
+    let wait = false
+    for sp in effective_stops(q) {
+        if (sp.plan == plan || sp.threads.contains(id)) && pending_stop(q, sp.plan) { wait = true }
     }
+    if wait {
+        if !receiver { steps = [] }
+        steps.push("pace-check list --json and wait for the pending release on the desktop. Do not request another release")
+        return std.text.join(steps, ", then ")
+    }
+    let desktop: Vec<str> = []
+    for sp in q.desktop_stops {
+        if sp.plan == plan || sp.threads.contains(id) { push_release(mut desktop, sp.plan, " on the desktop") }
+    }
+    if desktop.is_empty() && q.ranked_waiters.contains(id) && (receiver || steps.is_empty()) {
+        push_release(mut desktop, plan, " on the desktop")
+    }
+    for step in desktop { steps.push(step.clone()) }
     if !steps.is_empty() {
         steps.push("check pace-check list --json because each plan resumes its highest-ranked eligible chat")
     }
