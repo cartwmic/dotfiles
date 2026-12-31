@@ -504,6 +504,37 @@ class CheckIn(FleetCase):
         self.assertIn("questions and requests, threads and jobs", text)
         self.assertIsNone(self.rows()[-1]["needs"])
 
+    def test_bad_chat_does_not_hide_urgent_decisions(self):
+        import sqlite_fixture
+        self.add_thread("bad", "Unreadable", "Unrelated")
+        sqlite_fixture.set_payload(self.con, "bad", "[]")
+        self.oi["json"]["stdout"] = json.dumps([dict(card_entry("pump", "Repair the pump?"), urgent=True)])
+        for args in (("--questions-only",), ()):
+            self.assertIn("Could not be read: some threads.", self.view(*args))
+            self.assertEqual(self.rows()[-1]["outcome"], "partial")
+            self.assertIn("Repair the pump?", self.view("--batch", "1"))
+
+    def test_unreadable_saved_wording_cannot_be_pasted_as_a_complete_question(self):
+        self.oi["json"]["stdout"] = json.dumps([card_entry("pump", "Old question")])
+        path = self.state / "card-paragraphs.json"
+        body = "**Repair the pump?**\n\nA leak.\n\n- **Yes:** Fix\n- **No:** Wait\n- **Advice:** Fix\n\n[Full record](https://example.org/pump)"
+        path.write_text(json.dumps({"pump": body}))
+        self.view("--questions-only")
+        self.assertIn(body, self.view("--batch", "1"))
+        for broken in (b"{", b"[]", b"\xff"):
+            path.write_bytes(broken)
+            failure = self.run_view("--questions-only")
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn("older card background", failure.stderr)
+            self.assertEqual(failure.stdout, "")
+            self.assertIn(body, self.view("--clarify", "201"))
+        self.assertIn("older card background", self.view())
+        for args in (("--batch", "1"), ("--clarify", "201"), ("--item", "201")):
+            self.assertNotEqual(self.run_view(*args).returncode, 0)
+        path.write_text(json.dumps({"pump": body}))
+        self.view("--questions-only")
+        self.assertIn(body, self.view("--batch", "1"))
+
     def test_partial_refresh_keeps_previous_questions_and_never_gives_a_total(self):
         self.busy_day()
         self.view()
@@ -1785,6 +1816,7 @@ class InFlightCLI(FleetCase):
         batch = self.view("--batch", "3")
         self.assertIn("4 questions without cards", batch)
         self.assertNotIn("linked-", batch)
+        self.assertNotIn("are waiting", batch)
         result(prompt=answer)
         result(sender=COORDINATOR, prompt=f"Answer {key[:-1]}b card Main: yes")
         result(prompt=f"Answer {key[:-1]}c card {'1'*32}: withdrawn")
