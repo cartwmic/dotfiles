@@ -712,6 +712,23 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
             self.assertEqual(record["detail"], expected)
             self.assertEqual(self.read(".a"), "one\n")
 
+    def test_install_after_releasing_holds_keeps_clean_verification(self):
+        cmd = self.installer()
+        self.holds.write_text("")
+        env = {**self.env, "RUN": "10_mark.sh", "SAVE": str(self.home / "generated")}
+        subprocess.run(cmd, env=env, check=True, capture_output=True)
+        result = subprocess.run(cmd + ["go"], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "two\n"))
+        self.assertEqual(self.read("generated"), "replaced\n")
+        self.assertEqual(self.chezmoi("status", "--exclude=scripts").stdout, "")
+        verification = (self.receipts / "verify.txt").read_text().splitlines()
+        self.assertIn("[verify_dotfiles] PASS", verification)
+        self.assertNotIn("Only explicitly pending paths differ", verification)
+        record = json.loads((self.receipts / "actions.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((record["action"], record["step"], record["exit"]), ("install", "verify", 0))
+        self.assertFalse(list(self.receipts.glob("new*")))
+
     def test_combined_install_keeps_holds_receipts_and_undo(self):
         cmd = self.installer()
         preview = subprocess.run(cmd, env=self.env, capture_output=True, text=True)
