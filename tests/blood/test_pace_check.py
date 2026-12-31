@@ -500,6 +500,36 @@ class PaceCheckCli(unittest.TestCase):
                 self.assertEqual(accepted.stdout, "")
                 self.sends_log.unlink()
 
+    def test_desktop_choice_before_the_host_release_resumes_only_one_chat(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        state = remote / ".local/state/pace-check"
+        host = {"HOME": str(remote), "PACE_CHECK_STATE_DIR": str(state), "T3CODE_HOME": str(remote / ".t3"),
+                "PACE_CHECK_T3_DB": str(remote / ".t3/userdata/statev2.sqlite")}
+        here, self.t3_home = self.t3_home, remote / ".t3"
+        for tid in ("main-thread-1", "coord-thread-1"):
+            self._add_thread(tid, "codex", "gpt", tid)
+        self.t3_home = here
+        (remote / ".config/agent-harness").mkdir(parents=True, exist_ok=True)
+        self.off_file.touch()
+
+        def order(tid, env):
+            return self.run_cli("hook", "codex", stdin='{"prompt":"order"}', extra_env={**env, "T3CODE_THREAD_ID": tid}).stdout
+
+        self.run_cli("stop", "codex", extra_env=host)
+        self.run_cli("stop", "codex")
+        for tid, env, rank in (("here", {}, 2), ("away", host, 3), ("late", host, 1)):
+            self.run_cli("mark", tid, "--rank", str(rank), extra_env=env)
+        self.assertIn("held", order("here", {}))
+        self.assertIn("held", order("away", host))
+        self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertIn("held", order("late", host))
+        cleared = self.run_cli("release-next", "codex", extra_env=host)
+        self.assertEqual(cleared.returncode, 0, cleared.stderr)
+        self.assertIn("No chat was sent. To resume one waiting chat", cleared.stdout)
+        self.run_cli("tick", "--json", extra_env=host)
+        self.assertEqual([json.loads(line)["thread"] for line in self.sends_log.read_text().splitlines()], ["here"])
+
     def test_disconnected_release_retries_one_choice_on_tick(self):
         self.protected_chats()
         remote, hosts = self.connect_host("test-destination")

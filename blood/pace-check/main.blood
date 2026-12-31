@@ -2244,8 +2244,9 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
         match read_queue_strict(paths) {
             .Ok(q) => {
                 let next_stopped: Vec<StoppedPlan> = []
+                let desktop_chose = false
                 for sp in q.stopped_plans {
-                    if sp.plan != plan { next_stopped.push(sp.clone()) }
+                    if sp.plan != plan { next_stopped.push(sp.clone()) } else { desktop_chose = sp.desktop_chose }
                 }
                 let members: Vec<str> = []
                 if is_plan_stopped(q, plan) is .Some(old) {
@@ -2267,7 +2268,7 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
                     return .None
                 }
                 for id in ids { if !members.contains(id) { members.push(id.clone()) } }
-                next_stopped.push(StoppedPlan { threads: members.clone(), plan: plan.clone(), stopped_at: utc.clone(), reason: reason.clone() })
+                next_stopped.push(StoppedPlan { threads: members.clone(), plan: plan.clone(), stopped_at: utc.clone(), reason: reason.clone(), desktop_chose })
                 q.stopped_plans = next_stopped
                 if !capture {
                     q.revision += 1u64
@@ -2722,7 +2723,7 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
                         return 1
                     }
                     let waiting = ranked_candidate(q, ranks, plan) ?? ""
-                    let _ = try { std.sys.Stdio.write_out("Cleared this computer's own stop for $plan. No chat was sent. Next, run ${release_advice(q, plan, waiting)}.\n")?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = try { std.sys.Stdio.write_out("Cleared this computer's own stop for $plan. No chat was sent. To resume one waiting chat, run ${release_advice(q, plan, waiting)}.\n")?; true } catch { std.sys.IoError { .. } => false }
                     return 0
                 }
                 next_tid = ranked_candidate(q, ranks, plan)

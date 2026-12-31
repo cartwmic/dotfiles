@@ -589,3 +589,12 @@ test "a chat reserved by the desktop waits for it after the local stop is cleare
     assert !desktop_decides(q, ranks, "codex")
     assert !release_advice(q, "codex", "waiting").contains("desktop")
 }
+
+test "after a desktop choice the cleared local stop leaves every waiting chat to the desktop" {
+    let ranks = RankStore { entries: [RankEntry { thread: "late", rank: 1 }] }
+    let q = HoldQueue { desktop_revision: 2, held: [waiting_chat("waiting", "codex"), waiting_chat("late", "codex")], ranked_waiters: ["waiting"] }
+    q.stopped_plans = [StoppedPlan { plan: "codex", stopped_at: "t", desktop_chose: true }]
+    let _ = clear_own_stop(mut q, "codex")
+    assert desktop_decides(q, ranks, "codex")
+    assert q.ranked_waiters.contains("late")
+}

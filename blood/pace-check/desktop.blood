@@ -262,13 +262,14 @@ priv fn ranked_candidate(q: HoldQueue, ranks: RankStore, plan: str) -> Option<st
 
 priv fn receives_desktop(q: HoldQueue) -> bool { q.desktop_revision != 0 }
 
-// Clears this computer's own stop. A desktop hold on the same plan keeps the stopped chats.
 priv fn clear_own_stop(mut q: HoldQueue, plan: str) -> Option<Vec<str>> {
     let rest: Vec<StoppedPlan> = []
     let members: Option<Vec<str>> = .None
+    let chosen = false
     for sp in q.stopped_plans {
-        if sp.plan == plan { members = .Some(sp.threads.clone()) } else { rest.push(sp.clone()) }
+        if sp.plan == plan { members = .Some(sp.threads.clone()); chosen = sp.desktop_chose } else { rest.push(sp.clone()) }
     }
+    if chosen { reserve_waiters(mut q, plan) }
     q.stopped_plans = rest
     if members is .Some(ids) {
         let plans: Vec<str> = [plan.clone()]
@@ -280,7 +281,6 @@ priv fn clear_own_stop(mut q: HoldQueue, plan: str) -> Option<Vec<str>> {
     members
 }
 
-// Only a desktop choice may send a chat which the desktop holds or has reserved.
 priv fn desktop_decides(q: HoldQueue, ranks: RankStore, plan: str) -> bool {
     if desktop_holds(q, plan) || (q.pending_choice.is_none() && pending_stop(q, plan)) { return true }
     if !receives_desktop(q) { return false }
@@ -357,6 +357,13 @@ priv fn select_release(paths: Paths, mut q: HoldQueue, offer: ReleaseOffer, now:
         choice.first_seq = chat.messages[0].seq
     }
     reserve_waiters(mut q, offer.plan)
+    let own: Vec<StoppedPlan> = []
+    for sp in q.stopped_plans {
+        let next = sp.clone()
+        if next.plan == offer.plan { next.desktop_chose = true }
+        own.push(next)
+    }
+    q.stopped_plans = own
     q.release_choice = .Some(choice.clone())
     if !write_queue(paths, q) { return .None }
     .Some(choice)

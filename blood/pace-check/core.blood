@@ -50,6 +50,7 @@ pub struct StoppedPlan {
     pub plan: str
     pub stopped_at: str
     pub reason: str = ""
+    pub desktop_chose: bool = false
 }
 
 @derive(std.Json)
@@ -562,7 +563,6 @@ priv fn push_release(mut steps: Vec<str>, plan: str, where: str) {
 pub fn release_advice(q: HoldQueue, plan: str, id: str) -> str {
     let receiver = receives_desktop(q)
     let steps: Vec<str> = []
-    // A receiver clears its own stop first, so the desktop's one choice can include its chats.
     for sp in q.stopped_plans {
         if sp.plan == plan || sp.threads.contains(id) {
             push_release(mut steps, sp.plan, if receiver { " on this computer" } else { "" })
