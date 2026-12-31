@@ -450,16 +450,17 @@ workflow("review", {
   if (!once.ok) return yield* end(Date.now(), () => ({ outcome: "refused", summary: once.reason }));
   key = keyOf(once.item);
   let ran = once, firstNote = "";
+  const alone = "The other reviewers were not started, so nothing is still running.";
   if (once.first) {
     const names = once.askedSeats.map(({ name }) => name).join(" and ");
     const done = yield* attempt("first-look", "load", async () => firstLookPassed(readRecord(p.repo, p.pr)!, once.round));
-    if (done.reason) return yield* end(once.start, () => ({ outcome: "refused", summary: done.reason! }));
+    if (done.reason) return yield* end(once.start, () => ({ outcome: "refused", summary: done.reason!.replace(/\.?$/, ". ") + alone }));
     if (done.value) {
+      firstNote = "First look: passed by " + names + ".";
       const all = yield* pass("-full", once.item);
-      if (!all.ok) return yield* end(once.start, () => ({ outcome: "refused", summary: all.reason }));
+      if (!all.ok) return yield* end(once.start, () => ({ outcome: "refused", summary: firstNote + " " + all.reason.replace(/\.?$/, ". ") + alone }));
       ran = all;
-      firstNote = "First look: " + names + " finished. The whole review started.";
-    } else firstNote = "First look: only " + names + " read the repair, and it is not done yet. The other reviewers were not woken.";
+    } else firstNote = "First look: only " + names + " read the repair, and did not accept it yet. " + alone;
   }
   const { item, at, round, start, reviewers, refused, jobs, left } = ran;
   let { circlesLogged, earlyCircles } = ran;
@@ -516,12 +517,13 @@ workflow("review", {
     const open = record ? withMark(record) : [];
     const asked = askedRound(record, round, at);
     const waiting = ran.askedSeats.filter(seat => !asked || !finished(asked, seat)).map(seat => seat.name);
-    if (ran.first && waiting.length) firstNote = "First look: incomplete. The other reviewers were not woken.";
+    if (ran.first && waiting.length) firstNote = "First look: incomplete. " + alone;
     const answers = open.filter(finding => needsAnswer(finding)).length;
     return { outcome: waiting.length ? "incomplete" : "reviewed", summary: [
       "Review of " + item.head.slice(0, 9) + ": " + answers + " findings to answer, " + (open.length - answers) + " that stop nothing.",
       ...(waiting.length ? ["Not finished: " + waiting.join(", ") + "."] : []),
       ...(firstNote ? [firstNote] : []),
+      ...(!ran.first && !waiting.length ? ["The full review has finished."] : []),
       ...left.filter(Boolean).map(reason => reason + "."),
       ...(waiting.length ? ["Run change review " + p.pr + " again."] : []),
       ...(circles ? ["This looks like it is going in circles: " + circles + "."] : []),
