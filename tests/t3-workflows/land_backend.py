@@ -251,6 +251,16 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                     emit({})
                 if route.startswith("commits/"):
                     head = route.split("/")[1]
+                    if data["fault"] == "unprotected-third-failure":
+                        if "/statuses?" in route:
+                            if head == data["9"]["head"]["sha"]:
+                                data["polls"] = data.get("polls", 0) + 1
+                                save(data)
+                                if data["polls"] >= 3:
+                                    emit([[{"context": "external", "state": "failure"}]])
+                            emit([[]])
+                        if "check-runs" in route:
+                            emit([{"check_runs": []}])
                     if data["fault"] in ("unprotected-late-failure", "unprotected-late-pending"):
                         if "/statuses?" in route:
                             if head == data.get("reviewed"):

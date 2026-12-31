@@ -171,7 +171,15 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     const pages = await api("commits/" + head + "/check-runs?filter=latest&per_page=100", "--paginate", "--slurp");
     return pages.flatMap((page: any) => page.check_runs);
   };
-  const hasActiveWorkflows = async (integration: boolean) => {
+  const expectsChecks = async (integration: boolean) => {
+    if (integration) {
+      const declared = await run("python3", ["-IB", "-c",
+        `import runpy, sys
+rows = runpy.run_path(sys.argv[1])["repos"]().values()
+print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True for row in rows))`,
+        path.join(home, ".local/bin/ci-main-status"), p.repo]);
+      if (declared.trim() !== "True") return true;
+    }
     const endpoint = "repos/" + p.repo + "/actions/workflows?per_page=100";
     const pages = JSON.parse(await run("gh", ["api", endpoint, "--paginate", "--slurp"], "", integration ? undefined : "workflows"));
     if (!integration && pages === null) return false;
@@ -210,7 +218,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     // A new integration head can look green before any jobs have registered.
     // Only the names carry over from the source PRs, never their results.
     const integration = !required && !pins.some(pin => pin.pr === target.pr);
-    let activeWorkflows: boolean | undefined;
+    let checksExpected: boolean | undefined;
     const expected = new Set<string>();
     if (integration) {
       for (const pin of pins) {
@@ -254,8 +262,8 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
             }
           }
         } else if (!results.length && !expected.size) {
-          activeWorkflows ??= await hasActiveWorkflows(integration);
-          if (activeWorkflows) pending.push(integration ? "integration CI" : "GitHub Actions checks");
+          checksExpected ??= await expectsChecks(integration);
+          if (checksExpected) pending.push(integration ? "integration CI" : "GitHub Actions checks");
         }
       }
       for (const name of required?.names ?? []) {

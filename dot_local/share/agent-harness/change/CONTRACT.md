@@ -599,8 +599,10 @@ happens in two rare cases:
    work, check the available runs and latest commit status per context
    instead. Pending checks wait and failures block. Exclude `land/reviewed`.
    On a combined GitHub commit with no results and no checks expected from
-   the source changes, skip the wait only if a complete workflow listing
-   confirms none are active. Refuse the merge if that lookup fails.
+   the source changes, skip the wait only for a repository explicitly
+   marked `no_ci` in the personal `ci-main-status` table and only when the
+   complete workflow list confirms none are active. For other repositories
+   keep waiting for external checks. Refuse the merge if a lookup fails.
    Recheck unprotected GitHub integration commits at the end of premerge.
    A newly pending, missing or failing check prevents the merge.
 4. Stop if T3 ended this run or the run lost a PR. Then publish
