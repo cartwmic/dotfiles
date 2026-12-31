@@ -341,17 +341,25 @@ def linked_question(call, payload, separate, send_with_missing):
     if not job or (os.environ.get("STEWARD_HOSTNAME") != "agent-host" and not (Path(state_dir()) / "coordinator-relay-thread-id").exists()):
         return
     db = Path(os.environ.get("ASK_OWNER_T3_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
+    failure = "database-unavailable"
     try:
         with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as store:
             row = store.execute("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?", (job,)).fetchone()
+        if row is None:
+            failure = "job-missing"
+            raise ValueError
+        failure = "invalid-route"
         source = json.loads(row[0]).get("delegatedFrom")
         if source is None:
             return
-        host = (db.parent / "environment-id").read_text().strip()
         parent = source["threadId"]
+        failure = "environment-unavailable"
+        host = (db.parent / "environment-id").read_text().strip()
+        failure = "invalid-route"
         if not all(THREAD_ID_SHAPE.fullmatch(x) for x in (host, job, parent, source["environmentId"])):
             raise ValueError
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        call.rec.update(job=job, failure=failure)
         print("Cannot verify the starting chat. Stop and return the problem to it. Nothing opened.", file=sys.stderr)
         return call.finish(EXIT_ERROR, "parent-unverified")
     key = "linked-" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([host, job, source["environmentId"], parent, payload["key"]])).hex
