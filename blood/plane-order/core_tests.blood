@@ -233,9 +233,24 @@ test "review alone never protects a place and a reopened change loses protection
     assert refresh(mut jobs).is_empty()
     assert !nearly_finished(jobs[0], Work { total: 2, remaining: 1 })
     assert !nearly_finished(jobs[0], Work { total: 2, reviewing: true })
+    assert !nearly_finished(jobs[0], Work { total: 2, rework: true })
     jobs[0].work = .Some(Work { live: true, reviewing: true })
     assert refresh(mut jobs).len() == 1
     assert !jobs[0].labels.contains(NEAR)
     assert jobs[0].labels.contains(PASS_LABEL) && jobs[0].labels.contains("other")
     assert joborder.step(jobs[0].labels) == 4
+}
+
+test "secondary chats take the same rank without a pass and closed jobs shed only progress labels" {
+    let j = job("A-1", "none", "one")
+    j.chats = ["two"]
+    j.labels = [PASS_LABEL.clone(), ACTIVE.clone(), NEAR.clone(), joborder.STEPS[4].clone()]
+    let ranked = order([j.clone(), job("A-2", "none", "three")], [], [], [], "t")
+    assert ranked[place(ranked, "two")].rank == 45 && !ranked[place(ranked, "two")].top
+    assert ranked[2].thread == "three"
+    j.group = "cancelled"
+    let jobs: Vec<Job> = [j]
+    let changes = refresh(mut jobs)
+    assert changes.len() == 1 && changes[0].labels.is_empty()
+    assert jobs[0].labels.len() == 1 && jobs[0].labels.contains(PASS_LABEL)
 }

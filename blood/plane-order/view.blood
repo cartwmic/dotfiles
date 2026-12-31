@@ -7,6 +7,7 @@ pub struct Work {
     pub testing: bool = false
     pub reviewing: bool = false
     pub installing: bool = false
+    pub rework: bool = false
     pub held: bool = false
     pub building: bool = false
     pub reviewed: bool = false
@@ -29,7 +30,7 @@ pub struct Change {
 
 /// The same decision drives the visible promise and eligibility for a switch.
 pub fn nearly_finished(job: Job, work: Work) -> bool {
-    work.total > 0 && work.remaining == 0 && !work.reviewing && !is_paused(job)
+    work.total > 0 && work.remaining == 0 && !work.rework && !work.reviewing && !is_paused(job)
 }
 
 pub fn progress(job: Job, work: Work) -> u64 {
@@ -59,8 +60,11 @@ pub fn refresh(mut jobs: Vec<Job>) -> Vec<Change> {
     let changes: Vec<Change> = []
     for i in 0..jobs.len() {
         let j = jobs[i].clone()
-        let .Some(work) = j.work else { continue }
-        let wanted = card(j, work)
+        let wanted: Vec<str> = []
+        if j.group != "completed" && j.group != "cancelled" {
+            let .Some(work) = j.work else { continue }
+            wanted = card(j, work)
+        }
         let before: Vec<str> = []
         let keep: Vec<str> = []
         for label in j.labels {

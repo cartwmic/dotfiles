@@ -819,6 +819,7 @@ for(const fault of ['non-strict','missing-strict','strict']){
  const result=await land(fault);
  assert.equal(result.outcome,'merged',JSON.stringify(result));
  const tested=result.trace.find(r=>r.outcome==='tested');
+ assert.deepEqual(tested.pins,[{pr:7,head}]);
  assert.equal(tested.pr,fault==='strict'?7:9);
  assert.equal(tested.head===head,fault==='strict');
  assert.equal(git('rev-parse',tested.head+'^{tree}'),git('rev-parse',head+'^{tree}'));
@@ -903,6 +904,7 @@ assert.match(fixCard.background,/^\d{4}-\d\d-\d\d .*merge check.*not verified/);
 assert.equal(fixCard.decision,'Fix forward '+repo+'? The merged commit did not match what was tested.');
 const failed=await reject('race',/Fix forward/,[7,8]);
 const tested=failed.trace.find(r=>r.outcome==='tested');
+assert.deepEqual(tested.pins.map(pin=>pin.pr),[7,8]);
 assert.equal(tested.pr,9);
 assert.equal(git('show',tested.head+':third'),'third');
 assert.equal(git('show',tested.head+':price.py'),"print('a b')");

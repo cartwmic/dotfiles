@@ -12,6 +12,7 @@ pub struct Job {
     pub priority: str = "none"
     pub labels: Vec<str> = []
     pub lead: str = ""
+    pub chats: Vec<str> = []
     pub handoff: str = ""
     pub waits_for_owner: bool = false
     /// The item this job waits for is finished.
@@ -138,17 +139,18 @@ pub const START_PASS_MS: i64 = 600_000
 pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], utc: str) -> Vec<RankEntry> {
     let best: Map<str, RankEntry> = Map.new()
     for job in jobs {
-        if !is_open(job) || job.lead.is_empty() { continue }
+        if !is_open(job) { continue }
         let rank = if is_paused(job) { priority_rank("none") } else { job_rank(job) }
-        let top = has_pass(job)
-        let entry = RankEntry { thread: job.lead.clone(), rank, top }
-        if best.lookup(job.lead) is .Some(e) {
-            // A later step can move the chat up, but never give an ordinary job a pass.
-            if e.rank < rank { entry.rank = e.rank }
-            if (rank + 9) / 10 == (e.rank + 9) / 10 { entry.top = e.top && top }
-            else if e.rank < rank { entry.top = e.top }
+        for thread in chats(job) {
+            let top = thread == job.lead && has_pass(job)
+            let entry = RankEntry { thread: thread.clone(), rank, top }
+            if best.lookup(thread) is .Some(e) {
+                if e.rank < rank { entry.rank = e.rank }
+                if (rank + 9) / 10 == (e.rank + 9) / 10 { entry.top = e.top && top }
+                else if e.rank < rank { entry.top = e.top }
+            }
+            best.insert(thread.clone(), entry)
         }
-        best.insert(job.lead.clone(), entry)
     }
     for thread in unranked {
         if !best.contains(thread) {
@@ -184,9 +186,18 @@ pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], 
 }
 
 /// The chats that lead an open job.
+priv fn chats(job: Job) -> Vec<str> {
+    let out = job.chats.clone()
+    if !job.lead.is_empty() && !out.contains(job.lead) { out.push(job.lead.clone()) }
+    out
+}
+
 pub fn leads(jobs: [Job]) -> Vec<str> {
     let out: Vec<str> = []
-    for job in jobs { if is_open(job) && !job.lead.is_empty() && !out.contains(job.lead) { out.push(job.lead.clone()) } }
+    for job in jobs {
+        if !is_open(job) { continue }
+        for thread in chats(job) { if !out.contains(thread) { out.push(thread.clone()) } }
+    }
     out
 }
 

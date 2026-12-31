@@ -18,6 +18,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -235,16 +236,30 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(first["remaining"], 2)
         self.assertEqual(second, {"held": True})
         running.clear()
+        append(dict(land, outcome="tested", stage="compose", pins=[dict(pr=0, head="c0")]))
+        self.assertEqual(read()[0]["remaining"], 1)
         append(dict(land, outcome="sending", pins=[dict(pr=0, head="c0")]),
                dict(land, stage="result", outcome="merged", merge_sha="merged"))
         (root / "dotfiles-apply").mkdir()
-        (root / "dotfiles-apply/log.jsonl").write_text(json.dumps(dict(commit="merged", action="apply", exit=0, outcome="applied")))
+        (root / "dotfiles-apply/log.jsonl").write_text(json.dumps(dict(commit="later", asked="merged", action="apply", exit=0, outcome="applied")))
         first, _ = read()
         self.assertTrue(first["live"])
         self.assertEqual(first["remaining"], 1)
         self.assertNotIn("reviewing", first)
+        (root / "dotfiles-apply/log.jsonl").write_text(json.dumps(dict(commit="merged", action="apply", exit=1, outcome="failed")))
+        self.assertTrue(read()[0]["rework"])
         append(dict(review, head="other", covers=[1, 2]))
         self.assertEqual(read()[0]["remaining"], 2)
+
+    def test_progress_without_an_approval_card(self):
+        digest = "a" * 64
+        root = Path(self.records(**{digest: ("WORK-1", None)})["XDG_STATE_HOME"])
+        (root / f"coordinator/intents/{digest}.json").write_text(json.dumps(
+            {"repo": "owner/app", "plane": "Plane: WORK-1", "lines": ["one"]}))
+        (root / "coordinator/actions.jsonl").write_text(json.dumps(
+            dict(action="change-brief", outcome="ok", sha256=digest)))
+        facts, _ = runpy.run_path(str(SCRIPT))["change_facts"](root, {"WORK-1"})
+        self.assertEqual(facts["WORK-1"], dict(building=True, remaining=1, total=1))
 
     def test_progress_changes_only_its_own_labels_once(self):
         self.state["identifier"] = "AGENT"
@@ -260,6 +275,40 @@ class PlaneItemTests(unittest.TestCase):
         self.assertNotEqual(write(["May pass the pace"]).returncode, 0)
         self.assertEqual(self.state["patches"], [("item-1", {"labels": ["lb-ops", "now", "pass", "step"]})])
         self.assertEqual(self.rows()[0]["changed"], ["AGENT-1"])
+
+        self.state["items"][0].update(state="s-done", labels=["now", "pass", "lb-ops", "step"])
+        self.assertEqual(write([]).returncode, 0)
+        self.assertEqual(self.state["patches"][-1], ("item-1", {"labels": ["lb-ops", "pass"]}))
+
+    def test_progress_attributes_background_work_at_dispatch(self):
+        root = Path(self.tmp.name)
+        (root / "pace-check").mkdir()
+        (root / "pace-check/queue.json").write_text('{"held_threads":[],"held":[]}')
+        (root / "run-and-wake").mkdir()
+        (root / "run-and-wake/log.jsonl").write_text(json.dumps(
+            dict(event="start", ts="02", job="install", thread="shared", cmd=["dotfiles-apply"])))
+        adapter = runpy.run_path(str(SCRIPT))
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE orchestration_v2_projection_runs(thread_id, requested_at, completed_at, status, payload_json);
+                CREATE TABLE orchestration_v2_projection_messages(thread_id, message_id, search_text);
+                CREATE TABLE orchestration_v2_projection_subagents(thread_id, child_thread_id, status);
+                CREATE TABLE workflow_runs(run_id, workflow, input_json, ended_at, status);
+                INSERT INTO orchestration_v2_projection_runs VALUES
+                    ('shared','01','03','completed','{"userMessageId":"a"}'),
+                    ('second','04',NULL,'running','{"userMessageId":"b"}');
+                INSERT INTO orchestration_v2_projection_messages VALUES
+                    ('shared','a','Job: AGENT-1'),('second','b','Board item: AGENT-2');
+            """)
+            inputs = adapter["progress_inputs"](root, db)
+            stamp = adapter["progress_stamp"](root, inputs)
+            rows = [dict(key=k, group="started", lead="shared") for k in ("AGENT-1", "AGENT-2")]
+            adapter["add_work"](rows, root, inputs)
+            self.assertEqual(rows[0]["work"], {"installing": True})
+            self.assertEqual(rows[1]["work"], {"turn": True})
+            self.assertEqual(rows[1]["chats"], ["second"])
+            db.execute("UPDATE orchestration_v2_projection_runs SET status='completed'")
+            self.assertNotEqual(stamp, adapter["progress_stamp"](root, adapter["progress_inputs"](root, db)))
 
     def test_the_history_says_whose_priority_it_is(self):
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
@@ -1387,7 +1436,7 @@ class PlaneItemTests(unittest.TestCase):
         item["description_html"] += "<p>Fix both</p><p>Said: off-t3: meeting</p>"
         self.assertNotEqual(read()["words"], prior["words"])
 
-    def test_lead_queue_includes_board_position_and_started_handoffs(self):
+    def test_lead_queue_includes_started_handoffs(self):
         self.state["items"][0].update(state="s-prog", sort_order=2.5)
         self.state["items"][1].update(state="s-todo", sort_order=1)
         self.state["items"][2].update(state="s-done")
@@ -1397,7 +1446,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = json.loads(result.stdout)
         self.assertEqual(rows[0]["handoff"], "Given to: lead")
-        self.assertEqual([r["sort_order"] for r in rows[:2]], [2.5, 1])
+        self.assertNotIn("sort_order", rows[0])
         self.assertEqual(rows[1]["handoff"], "Waits for: delivery: drive, until Monday")
         self.assertEqual(rows[2]["group"], "completed")
         text = self.run_script("list", "WORK", "--state", "Todo", "--leads")

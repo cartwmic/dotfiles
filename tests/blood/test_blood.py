@@ -58,7 +58,7 @@ class NightlyTimerTests(unittest.TestCase):
                 output = subprocess.check_output(
                     ["systemd-analyze", "calendar", "--base-time=" + day + " 00:00", "--iterations=10", rule],
                     env=dict(os.environ, TZ="America/Los_Angeles", LC_ALL="C"), text=True)
-                starts.extend(re.findall(r"(?:Next elapse|Iteration #\d+): \w+ " + day + r" (\d+:\d+:\d+)", output))
+                starts.extend(re.findall(r"(?:Next elapse|Iter(?:ation|\.) #\d+): \w+ " + day + r" (\d+:\d+:\d+)", output))
             self.assertCountEqual(starts, [slot + ":00" for slot in self.slots])
         minutes = int(re.search(r"^TimeoutStartSec=(\d+)min$", service, re.M)[1])
         self.assertGreaterEqual(minutes, 140)
@@ -918,7 +918,7 @@ printf "LN=%s\\n" "$ln_out"
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         tree = self.tmp / "workspace"
-        for name in ("common", "components", "sqlite", "unread-results", "design-matrix", "repo-facts", "lead-next"):
+        for name in ("common", "components", "sqlite", "unread-results", "design-matrix", "repo-facts", "lead-next", "joborder"):
             shutil.copytree(ROOT / "blood" / name, tree / "blood" / name, ignore=shutil.ignore_patterns(".blood"))
         for name in ("workspace.blood", "package.lock"):
             shutil.copyfile(ROOT / "blood" / name, tree / "blood" / name)
@@ -934,6 +934,7 @@ printf "LN=%s\\n" "$ln_out"
             ("sqlite/shim.c", {"unread-results"}),
             ("common/process.blood", {"unread-results", "design-matrix", "repo-facts"}),
             ("lead-next/package.blood", {"lead-next"}),
+            ("joborder/order.blood", {"lead-next"}),
         ):
             with self.subTest(path=path):
                 file = tree / "blood" / path
