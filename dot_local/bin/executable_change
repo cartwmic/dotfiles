@@ -405,14 +405,16 @@ async function settle() {
     given.card = owner ? "asking" : "";
     const intent = record.rounds.at(-1).intent;
     const checked = current => {
+      if (current.findings.find(item => item.id === id)?.breaks !== finding?.breaks) throw Error("The finding changed. Read change settle again");
       addMark(current, id, given);
       return { type: "mark", id, mark: given };
     };
-    await io.exclusive(record.pr, async () => {
+    const lock = (given.cut || (approved && needsWrongCheck(finding))) && io.reserve(record.pr);
+    const settleMark = async () => {
       record = await io.addUnlessHeld(record.pr, () => null);
       if (record.rounds.at(-1).intent !== intent || JSON.stringify(record.findings.find(item => item.id === id)) !== JSON.stringify(finding))
         throw Error("The finding changed. Read change settle again");
-      const save = () => { record = addEntry(repo, record.pr, checked); };
+      const save = async () => { record = await io.addUnlessHeld(record.pr, checked); };
       const old = record.marks[id] ?? record.lastCuts?.[id], previous = old?.cut;
       const prefix = markKey(record, id);
       const { answer, pending, withdrawn, unopened } = evidence("history", prefix);
@@ -444,13 +446,13 @@ async function settle() {
         const result = JSON.parse(execFileSync("python3", [path.join(root, "workflow_clients", "reviewer_read.py"), "wrong-check"],
           { input, encoding: "utf8", timeout: 240_000 }));
         given.wrongCheck = result;
-        save();
+        record = addEntry(repo, record.pr, checked);
         return console.log("Reviewer " + reviewer + (result.agreed ? " agreed: " : " disagreed. Saved the disagreement. Use `fixed`, `cut` or --owner: ") + result.reason);
       }
       if (retry) {
         Object.assign(given, { at: old.at, card: asking ? answer.id : old.card });
         if (previous) given.cut = { ...previous };
-        if (asking) save();
+        if (asking) await save();
         if (!given.cut) return console.log("Already asked the owner: card " + given.card);
       }
       checked(record);
@@ -465,19 +467,20 @@ async function settle() {
             throw Error("Resolve the earlier owner request first. Repair a refused cut or withdraw an unanswered request before replacing it");
         }
       }
-      if (!retry && (given.cut || dispute)) save();
+      if (!retry && (given.cut || dispute)) await save();
       if (owner && !retry) {
         given.card = askCard({ ...markQuestion(record, id, given), story: given.story, background: formatStory(given.story) });
         console.log("Asked the owner: card " + given.card);
         cutAction.card = given.card;
-        if (given.cut) save();
+        if (given.cut) await save();
       }
       if (given.cut) {
         given.cut.comment = recordCut(record, finding, given);
         console.log("Recorded on " + given.cut.list + " comment " + given.cut.comment);
       }
-      if (!retry || previous.comment !== given.cut.comment) save();
-    });
+      if (!retry || previous.comment !== given.cut.comment) await save();
+    };
+    try { await settleMark(); } finally { if (lock) lock.close(); }
     const { serious, already } = record.findings.find(item => item.id === id);
     if (!approved && !owner && mark !== "fixed" && serious && !already) {
       console.log("The reviewer called " + id + " serious. The reason must name what you checked: a code line, a test or a run. " +

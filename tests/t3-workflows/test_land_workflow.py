@@ -1914,7 +1914,8 @@ assert.equal(readCalls().length,0,'direct --owner escalation must not block on a
         self.cut_journey(r"""
 const io=globals.__loadHarnessFile('workflow_clients/land-io.ts').landIo({repo,projectPath});
 reviewed(7,withFinding());
-await io.exclusive(7,()=>assert.rejects(io.take(7,'other'),/locked/));
+const lock=io.reserve(7);
+try { await assert.rejects(io.take(7,'other'),/locked/); } finally { lock.close(); }
 addEntry(repo,7,()=>({type:'round',head,fork:base,intent:record.sha256,run:'next'}));
 for (const seat of [first,second]) addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(seat),findings:[note({key:id})]}));
 const one='2-'+first.name+'-1', two='2-'+second.name+'-1';

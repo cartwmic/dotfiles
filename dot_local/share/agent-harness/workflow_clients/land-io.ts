@@ -398,26 +398,29 @@ export function landIo(p: { repo: string; projectPath: string }) {
       const holder = await free(pr, self);
       // Another run can take the PR while T3 answers. Then ask again, about that run.
       let taken = false;
-      const record = addEntry(p.repo, pr, now => {
-        taken = now.lock !== holder;
-        return taken ? null : next(now);
-      });
-      if (!taken) return record;
+      const lock = self && reserve(pr);
+      try {
+        const record = addEntry(p.repo, pr, now => {
+          taken = now.lock !== holder;
+          return taken ? null : next(now);
+        });
+        if (!taken) return record;
+      } finally { if (lock) lock.close(); }
     }
   };
-  // Share settle's per-PR lock so a workflow cannot take the PR between a reviewer reply and its mark.
-  const exclusive = async <T>(pr: number, work: () => Promise<T>) => {
+  // Settlement holds this while consulting a reviewer. A workflow holds it only for the lock entry.
+  const reserve = (pr: number) => {
     fs.mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(path.join(stateDir(), "cuts-" + p.repo.replace("/", "-") + "-" + pr + ".sqlite"));
-    try { db.exec("BEGIN EXCLUSIVE"); return await work(); }
-    finally { db.close(); }
+    try { db.exec("BEGIN EXCLUSIVE"); return db; }
+    catch (error) { db.close(); throw error; }
   };
-  const take = (pr: number, self: string) => exclusive(pr, () => addUnlessHeld(pr, now => {
+  const take = (pr: number, self: string) => addUnlessHeld(pr, now => {
     if (!now.runs.includes(self)) return { type: "lock", run: self };
     mustHold(now, pr, self);
     return null;
-  }, self));
-  return { home, harness, run, git, forge, giteaApi, api, helper, evidence, current, toPin, pin, fetchAll, load, diffSince, mustGo, mustHave, free, addUnlessHeld, exclusive, take };
+  }, self);
+  return { home, harness, run, git, forge, giteaApi, api, helper, evidence, current, toPin, pin, fetchAll, load, diffSince, mustGo, mustHave, free, addUnlessHeld, reserve, take };
 }
 
 type Log = (stage: string, outcome: string, start: number, extra?: object) => void;
