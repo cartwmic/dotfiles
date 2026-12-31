@@ -734,7 +734,7 @@ fi
             dict(driver="claudeAgent", key="kc", kind="weekly", state="ok", left=80, headroomPerHour=0.5),
             dict(driver="codex", key="kx", kind="weekly", state="ok", left=50, headroomPerHour=-0.5)])
         self.plane_file.write_text(json.dumps([
-            dict(key="JOB-3", group="started", sort_order=1, lead="first", handoff="Waits for: a place, until JOB-4"),
+            dict(key="JOB-3", group="started", lead="first", handoff="Waits for: a place, until JOB-4"),
             dict(key="JOB-5", group="started", handoff="Given to: retired"),
             dict(key="JOB-6", group="started", handoff="Given to: retired"),
             dict(key="JOB-7", handoff="Waits for: delivery: drive, until 2026-12-25"),
@@ -803,12 +803,12 @@ fi
             dict(driver="claudeAgent", key="kc", kind="weekly", state="ok", left=80, headroomPerHour=0.5),
             dict(driver="codex", key="kx", kind="weekly", state="ok", left=50, headroomPerHour=-0.5)])
         queue = [dict(key="JOB-1", group="completed"),
-                 dict(key="JOB-3", group="started", sort_order=1, handoff="Waits for: a place, until JOB-4"),
+                 dict(key="JOB-3", group="started", handoff="Waits for: a place, until JOB-4"),
                  dict(key="JOB-4", group="started", handoff="Given to: stale")]
         waits = ["work, until JOB-1", "count: use, until 2026-12-24", "answer, until card " + "a"*32,
                  "count: use, until 2026-12-25T07:06:00Z", "work, until JOB-4", "answer, until card " + "b"*32]
         self.open_items_file.write_text(json.dumps([dict(kind="card", runId="b"*32)]))
-        queue.extend(dict(key=f"JOB-{n}", group="unstarted", sort_order=n, handoff="Waits for: "+note)
+        queue.extend(dict(key=f"JOB-{n}", group="unstarted", handoff="Waits for: "+note)
                      for n,note in enumerate(waits,5))
         def read():
             self.plane_file.write_text(json.dumps(queue))

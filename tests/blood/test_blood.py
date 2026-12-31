@@ -58,7 +58,7 @@ class NightlyTimerTests(unittest.TestCase):
                 output = subprocess.check_output(
                     ["systemd-analyze", "calendar", "--base-time=" + day + " 00:00", "--iterations=10", rule],
                     env=dict(os.environ, TZ="America/Los_Angeles", LC_ALL="C"), text=True)
-                starts.extend(re.findall(r"(?:Next elapse|Iter(?:ation|\.) #\d+): \w+ " + day + r" (\d+:\d+:\d+)", output))
+                starts.extend(re.findall(r"(?:Next elapse|Iteration #\d+): \w+ " + day + r" (\d+:\d+:\d+)", output))
             self.assertCountEqual(starts, [slot + ":00" for slot in self.slots])
         minutes = int(re.search(r"^TimeoutStartSec=(\d+)min$", service, re.M)[1])
         self.assertGreaterEqual(minutes, 140)
