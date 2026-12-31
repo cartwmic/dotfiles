@@ -1920,6 +1920,11 @@ def reader_shot(row):
 def shown_questions(args, row):
     shot = reader_shot(row)
     numbered = {q["n"]: q for q in shot["needs"]}
+    for n in args.urgent:
+        if n not in numbered:
+            raise Failure("use --urgent with a question number in this check-in")
+        numbered[n] = dict(numbered[n], urgent=True)
+    row["urgent_updates"] = args.urgent
     if args.clarify:
         if len(set(args.clarify)) != len(args.clarify) or not numbered.keys() >= set(args.clarify):
             raise Failure("give each question number from the posted check-in once")
@@ -1939,7 +1944,7 @@ def shown_questions(args, row):
             if not key.isdecimal() or int(key) not in numbered or int(key) in deadlines or when is None:
                 raise Failure("use --due NUMBER=ISO_TIME once per dated question from this check-in")
             deadlines[int(key)] = when
-        pending = [q for q in shot["needs"] if q["n"] not in shown]
+        pending = [q for n, q in numbered.items() if n not in shown]
         selected = ordered_questions(pending, deadlines)[:args.batch]
         remaining = len(pending) - len(selected)
         row.update(shown=sorted(shown), deadlines={str(n): fs.utc_stamp(t) for n, t in deadlines.items()})
@@ -2335,6 +2340,7 @@ def main(argv=None):
     mode.add_argument("--since", metavar="ISO_TIME", help="start of the last check-in that covered finished work, UTC unless an offset is given")
     mode.add_argument("--batch", type=int, metavar="COUNT", help="print a batch from this thread's check-in in deadline order")
     mode.add_argument("--clarify", type=int, nargs="+", metavar="N", help="ask about the listed questions in full, in posted order")
+    parser.add_argument("--urgent", action="append", type=int, default=[], metavar="N", help="question reported urgent after opening")
     parser.add_argument("--due", action="append", default=[], metavar="N=ISO_TIME", help="current deadline for a question in --batch")
     parser.add_argument("--shown", type=int, nargs="+", default=[], help="fixed question numbers already posted in this catch-up")
     mode.add_argument("--questions-only", dest="mode", action="store_const", const="questions-only", help="refresh questions without replacing the numbered unread results")
@@ -2359,6 +2365,8 @@ def main(argv=None):
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
         row["utc"] = fs.utc_stamp(now)
+        if args.urgent and args.batch is None and not args.clarify:
+            raise Failure("--urgent requires --batch or --clarify")
         if args.batch is None and (args.due or args.shown):
             raise Failure("--due and --shown require --batch")
         if args.batch is not None or args.clarify:
