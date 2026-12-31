@@ -288,7 +288,7 @@ function recordCut(record, finding, given) {
 function cutReport(record, open) {
   const { activeComments, approvedFinding, answerProblem, checkDelay, delayGroup, markKey, markQuestion } = require(root + "/change/review.ts");
   const { repo, pr, findings, marks } = record;
-  const missing = findings.filter(f => approvedFinding(f) && (!marks[f.id] || answerProblem(f, marks[f.id]))).map(f => f.id);
+  const missing = findings.filter(f => approvedFinding(f) && (!marks[f.id] || answerProblem(f, marks[f.id], record))).map(f => f.id);
   const report = { missing, lost: [], duplicates: [], waiting: [], approvals: [], listed: [], manual: [] };
   const released = readActionRows().findLast(row => row.action === "land" && row.repo === repo && row.stage === "result" &&
     row.outcome === "merged" && row.prs?.includes(pr));
@@ -422,8 +422,7 @@ async function settle() {
       checked(record);
       if (confirm && choice === "wrong") {
         Object.assign(cutAction, { repo, pr: record.pr, finding: id, reviewer: finding.reviewer });
-        if (old?.confirmation) throw Error(old.confirmation.agreed ? "Already checked. Read change settle." :
-          "Reviewer disagreed. Fix it or use cut with --owner.");
+        if (old?.confirmation?.agreed) throw Error("Already checked. Read change settle.");
         const reviewer = finding.reviewer, model = record.rounds[finding.round - 1].reviewers.find(r => r.name === reviewer)?.model;
         if (!model) throw Error("Reviewer unavailable. Fix it or use cut with --owner.");
         const { lines, exclusions } = intentDoc;
@@ -492,9 +491,12 @@ async function settle() {
       if (!active && group.length) console.log("Other findings and earlier answers");
       for (const { item, checks } of group) {
         const given = record.marks[item.id];
-        if (given?.mark === "declined" && given.confirmation?.agreed === false)
-          console.log(item.id + " reviewer disagreed: " + given.confirmation.reason + " Rebuttal: " + given.reason);
-        console.log([item.id, given && !answerProblem(item, given) ? (given.cut ? "cut " + given.cut.list + "/" + given.cut.comment : given.proof ? "wrong, evidence " + given.proof : given.mark) + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", noted(item),
+        const refusal = record.refusals?.[item.id];
+        if (refusal) console.log(item.id + " reviewer disagreed (" + refusal.confirmation.reviewer + "): " +
+          refusal.confirmation.reason + " Rebuttal: " + refusal.reason + " Evidence: " + refusal.proof);
+        if (refusal && given?.mark === "fixed" && given.round === record.rounds.length)
+          console.log("Recheck the repair with change review " + record.pr);
+        console.log([item.id, given && !answerProblem(item, given, record) ? (given.cut ? "cut " + given.cut.list + "/" + given.cut.comment : given.proof ? "wrong, evidence " + given.proof : given.mark) + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", noted(item),
           ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
           item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
         for (const { reviewer, key, checked } of checks) console.log("  " + reviewer + " checked for " + key + " " + JSON.stringify(checked));

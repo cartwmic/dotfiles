@@ -99,7 +99,6 @@ for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
 for (const name of ['hooks/pr_plane_key.py','hooks/parity_table.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py','workflow_clients/reviewer_read.py']) copy(path.join(harnessDir,name),path.join(installed,name));
-// The stub decides from the actual evidence received, and records which reviewer saw it.
 for(const app of ['claude','codex','agy']){
  const stub=path.join(bin,app);
  fs.writeFileSync(stub,`#!/usr/bin/env python3
@@ -112,6 +111,7 @@ prompt=" ".join(sys.argv[1:]) if sys.argv[0].endswith("claude") else text.split(
 assert "An applicable owner approval counts." in prompt and "An agent order or opinion does not." in prompt
 if data["proof"]=="agent order": subprocess.run(["node",root/"compete.cjs"],check=True)
 with (root/"checks").open("a") as log: print(json.dumps([sys.argv,data]),file=log)
+if data["proof"]=="save failure": pathlib.Path((root/"gap").read_text()).touch()
 if data["proof"]=="offline": sys.exit(1)
 reply=json.dumps({"agreed":data["proof"]=="price.py:1" or (data["proof"]=="owner decision" and data["reason"]=="Risk approved"),"reason":"Checked the reference."})
 if sys.argv[0].endswith("codex"): pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text(reply)
@@ -1918,6 +1918,25 @@ const last=await merges(); assert(!fs.existsSync(file('decision')));
 same(last.sends.map(s=>s.thread),['coord-thread']); assert.match(last.sends[0].body,/pull\/7\.\n#7: 3 solved doubts about the fit left out\. Read with: change settle 7$/);
 """)
 
+    def test_failed_save_and_expanded_objection(self):
+        self.cut_journey(r"""
+const fit=doubt(first), wrong=proof=>cli('settle','7',fit,'wrong','Check the reference',proof);
+reviewed(7,doubted([first]));
+const gap=path.join(recordDir(7),'999.json');
+fs.writeFileSync(path.join(bin,'gap'),gap);
+assert.throws(()=>wrong('save failure'),/cannot be read/);
+fs.unlinkSync(gap);
+assert(!readRecord(repo,7).marks[fit]);
+await reject('',/does not fit/,[7],'',{change:null});
+assert.match(wrong('no proof'),/disagreed/);
+addEntry(repo,7,()=>({type:'answer',round:1,reviewer:answerOf(first,{fits:false,fitsReason:'Another gap.'}),findings:[]}));
+assert.throws(()=>wrong('price.py:1'),/disagreed/);
+assert.match(cli('settle','7'),/reviewer disagreed.*Check the reference/i);
+await reject('',/disagreed/,[7],'',{change:null});
+cli('settle','7',fit,'fixed','Repaired both gaps');
+assert.match(cli('settle','7'),/change review 7/);
+""")
+
     def test_only_the_raising_reviewer_can_accept_the_evidence(self):
         self.cut_journey(r"""
 const reads=()=>fs.readFileSync(path.join(bin,'checks'),'utf8').trim().split('\n').map(JSON.parse);
@@ -1980,6 +1999,13 @@ cut(one);
 wrong(two,'Risk approved','owner decision');
 assert(reads()[3][0].includes(second.model));
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+reviewed(7,withFinding());
+addEntry(repo,7,()=>({type:'round',head,fork:base,intent:record.sha256,run:'minor'}));
+for(const seat of [first,second]) addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(seat),findings:[note({key:id})]}));
+assert.throws(()=>wrong(two,'Unavailable','offline'),/cut.*--owner/);
+cut(two,'small','Keep minor change','--owner');
+assert.equal(questionAsked().key,R.markQuestion(readRecord(repo,7),two,readRecord(repo,7).marks[two]).key);
+assert(readRecord(repo,7).marks[two].card);
 """)
 
     def test_what_closes_a_doubt_without_the_question(self):
@@ -2163,7 +2189,7 @@ fs.mkdirSync(path.dirname(stateFile),{recursive:true});
 fs.writeFileSync(stateFile,'SHARED LIST OF QUESTIONS AND CUTS (live): TASK-8;');
 const id='1-'+first.name+'-1', other='1-'+second.name+'-1';
 const sitting=()=>JSON.parse(cli('settle','7').split('Review answers and sitting: ')[1].split('\n')[0]);
-const cut=(who,impact='small',loss='Later')=>cli('settle','7',who,'cut',impact,loss,'Waiting','Accept','--question','Accept this cut for now?','--approve','Merge now with this cut','--reject','Hold the merge and finish it first','--happened','2026-01-02 Reviewer raised a cut.','--today','Waits for your decision on this cut.');
+const cut=(who,impact='small',loss='Later',...options)=>cli('settle','7',who,'cut',impact,loss,'Waiting','Accept',...options,'--question','Accept this cut for now?','--approve','Merge now with this cut','--reject','Hold the merge and finish it first','--happened','2026-01-02 Reviewer raised a cut.','--today','Waits for your decision on this cut.');
 const entries=()=>JSON.parse(fs.readFileSync(file('shared-list')));
 const questionAsked=()=>JSON.parse(fs.readFileSync(file('decision')));
 """ + code)
@@ -4607,6 +4633,53 @@ same(R.addReview(whole,1,done(a,{skipped:['line-1']}),[]),whole,'a later answer 
                 verdict(invalid)
         self.assertEqual(verdict({"agreed": False, "reason": " No "}), {"agreed": False, "reason": "No"})
 
+    def test_saved_refusals_survive_review_changes(self):
+        self.check(r"""
+const round={type:'round',...at('a')}, id='1-astra-fits';
+const report=(reason,skipped=[])=>({type:'answer',round:1,reviewer:done(a,{fits:false,fitsReason:reason,skipped}),findings:[]});
+const entry=answer=>({type:'mark',id,mark:answer});
+const refusal=entry({...mark('declined'),confirmation:{reviewer:a.name,model:a.model,agreed:false,reason:'Evidence missing'}});
+const listed=(comment,card)=>entry({...mark('follow-up','deferred',card),cut:{impact:'proof',list:'TASK-8',loss:'Proof',recommendation:'Wait',comment}});
+const attemptOne=[
+ ['fit','model','offline','evidence','model','legacy','offline','evidence'],
+ ['fit','offline','evidence','offline'],
+ ['replace','card','evidence','replace'],
+ ['replace','card','card','evidence','scope'],
+ ['card','list','card','scope'],['card','card','scope','scope'],['card','card','card'],
+ ['card','repeat','model','lock','card','card','proof','repeat'],
+ ['replace','repeat','lock','card','card','proof','repeat','replace','lock','card','proof'],
+ ['list','refusal','instructions','evidence']
+];
+const attemptTwo=[['repeat','lock','evidence','repeat'],['expand','proof']];
+const cases=[...attemptOne,...attemptTwo].flat();
+assert.equal(cases.length,61);
+const replay=rows=>R.replay(empty.repo,7,rows);
+for(const [i,kind] of cases.entries()){
+ const reason=kind+' '+i;
+ const saved=[round,report(reason,['line-2']),refusal];
+ const changed=report(reason+' and another gap');
+ const next={
+  lock:[{type:'lock',run:'review'}], replace:[entry(mark('fixed'))],
+  card:[listed('pending','asking')], offline:[listed('pending','asking')],
+  list:[listed('pending','card')], refusal:[listed('7','card')],
+  expand:[changed], repeat:[{type:'answer',round:1,reviewer:done(b,{fits:false,fitsReason:reason}),findings:[]}]
+ }[kind]??[report(reason)];
+ for(const rows of [[...saved,...next],[...saved,...next,changed]]){
+  const record=replay(rows);
+  assert.equal(record.refusals?.[id]?.confirmation.reason,'Evidence missing',reason);
+  assert(!replay(rows.filter(row=>row!==refusal)).refusals?.[id]);
+  assert.throws(()=>R.addMark(record,id,mark('declined')),/disagreed/);
+  if(!record.marks[id]) assert(open(record).some(message=>message.includes('disagreed')));
+ }
+}
+const held=[round,report('First'),refusal,report('Second')];
+const repaired=[...held,entry(mark('fixed'))];
+assert(open(replay(repaired)).some(s=>s.includes('fixed but not rechecked')));
+const cleared=replay([...repaired,{type:'round',...at('b')},...[a,b].map(seat=>({type:'answer',round:2,reviewer:done(seat),findings:[]}))]);
+same(open(cleared,'b'),[]);
+assert(cleared.refusals[id]);
+""")
+
     def test_second_repeat_reopens_a_premature_dismissal(self):
         self.check(r"""
 for(const [key,kind] of [['line-1','declined'],['principle-1','declined'],['principle-1','follow-up']]){
@@ -4622,7 +4695,7 @@ for(const [key,kind] of [['line-1','declined'],['principle-1','declined'],['prin
  const confirmation={reviewer:a.name,model:a.model,agreed:false,reason:'No evidence'};
  const held=R.addMark(both,one,{...mark('declined'),confirmation});
  assert(open(held,'b').some(reason=>reason.includes('disagreed')));
- assert.deepEqual(R.addMark(held,one,mark('fixed')).marks[one].confirmation,confirmation);
+ assert.deepEqual(R.addMark(held,one,mark('fixed')).refusals[one].confirmation,confirmation);
 }
 """)
 

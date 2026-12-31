@@ -408,7 +408,6 @@ export function landIo(p: { repo: string; projectPath: string }) {
       } finally { if (lock) lock.close(); }
     }
   };
-  // Settlement holds this while consulting a reviewer. A workflow holds it only for the lock entry.
   const reserve = (pr: number) => {
     fs.mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(path.join(stateDir(), "cuts-" + p.repo.replace("/", "-") + "-" + pr + ".sqlite"));
