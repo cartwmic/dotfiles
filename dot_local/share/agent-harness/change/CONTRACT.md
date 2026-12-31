@@ -26,7 +26,7 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
-| `small` | Only for a small repair of our own tests or agent set-up that the owner would not notice: `{"reason": "why the owner would not notice it", "repaired": "what was repaired, in one plain sentence"}`. Leave it out otherwise |
+| `small` | Only for a small repair of our own tests or agent set-up, or an update of an outside library that closes known security flaws, that the owner would not notice and that one step undoes: `{"reason": "why the owner would not notice it", "repaired": "what was repaired, in one plain sentence"}`. Leave it out otherwise |
 
 A request with `small` needs no card, also in a shared repository, because the
 owner does not want to be asked about such repairs. Personal work needs no
@@ -35,7 +35,10 @@ It is refused when `reason` or `repaired` is empty, together with `exceptions`
 or `--ask`, and on a path listed in `shared_paths`. `land` saves `repaired` from
 the request for his next catch-up, where it stays until he has acknowledged it.
 A cut of a small repair always goes to the owner. The reviewers get both
-sentences and the list of what is never small. One of them who says it does not
+sentences and the list of what is never small (a cut, weaker safety or proof,
+money, access, sign-ins, data, privacy, any other security change, a changed
+promise, anything the owner would notice, anything not one-step reversible, or
+touching the work computer in a new way). One of them who says it does not
 fit is enough: the lead repairs that, or `land` asks the owner. If the repair
 turns out differently, correct the request, run `change intent` and
 `change brief` again and put the two lines that changed in the PR body. That
