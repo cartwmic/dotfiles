@@ -335,13 +335,14 @@ fi
 {{- $codex := dict "driver" "codex" "displayName" "Codex (hub)" "enabled" true }}
 {{- $codexConfig := dict "setupMode" "existing" "launchArgs" "-c model_provider=cliproxy" }}
 {{- $active := printf "%s/.t3/tools/codex/active.json" $home }}
-{{- if stat $active }}
+{{- $codexSteward := eq (includeTemplate "codex_steward" .) "true" }}
+{{- if and (not $codexSteward) (stat $active) }}
 {{- $_ := set $codexConfig "binaryPath" (printf "%s/.t3/tools/codex/%s/bin/codex" $home (include $active | fromJson).version) }}
 {{- end }}
 {{- $_ := set $codex "config" $codexConfig }}
 {{- $hubDefault := includeTemplate "hub" . }}
 {{- $defaultBinary := "" }}
-{{- if and (eq $hubDefault "on") (stat $active) }}
+{{- if eq $hubDefault "on" }}
 {{- $defaultBinary = get $codexConfig "binaryPath" }}
 {{- end }}
 {{- $fizzy := dict "name" "CLAUDE_CODE_FIZZY_GROVE" "value" "1" "sensitive" false }}
@@ -392,7 +393,6 @@ fi
 
 # The management key, read only while the hub is on. op_read_cached.sh uses the service-account token under an empty HOME.
 MGMT_KEY=''
-{{- $codexSteward := eq (includeTemplate "codex_steward" .) "true" }}
 {{- if not $codexSteward }}
 # Settled: our entry is enabled and T3 has already moved the key into its secret store (the file holds T3's placeholder,
 # not a cpa_ literal). Then skip the read and write nothing, so chezmoi diff and verbose previews never show the key.
