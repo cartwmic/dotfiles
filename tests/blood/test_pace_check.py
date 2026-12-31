@@ -1450,14 +1450,19 @@ print(json.dumps({'structuredContent': out}))
                                         extra_env={"T3CODE_THREAD_ID": tid})
                 self._add_run("r-" + tid, tid, "codex", "gpt-6.3-astra", "2026-12-28T04:00:00Z", "2026-12-28T05:59:00Z")
                 self.run_cli("mark", tid, "--rank", "2")
-                self.assertEqual(json.loads(hook("work").stdout)["decision"], "block")
+                order = f"Read the saved order for {tid}"
+                self.assertEqual(json.loads(hook(order).stdout)["decision"], "block")
                 self.run_cli("mark", tid, "--rank", "1", "--top")
                 self.assertEqual(self.run_cli("release", tid).returncode, 0)
                 body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+                self.assertEqual(body.splitlines().count(order), 1)
                 t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="msg-" + tid,
                              thread_id=tid, role="user", created_at="2026-12-28T06:00:01Z",
                              payload_json=json.dumps({"text": context + wrapper + body if tid == "quote" else body}))
-                hook(context + wrapper + body)
+                delivered = hook(context + wrapper + body)
+                self.assertEqual(delivered.returncode, 0, delivered.stderr)
+                if tid != "quote":
+                    self.assertEqual(delivered.stdout, "")
                 outcome = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"]
                 pending = any(c["thread"] == tid for c in json.loads((self.state_dir / "queue.json").read_text())["held"])
                 tick = self.run_cli("tick", "--json", now="2026-12-28T06:10:00Z")
