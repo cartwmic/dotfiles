@@ -98,7 +98,24 @@ writeClient(path.join(ghDirForLand,'gh'));
 for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
-for (const name of ['hooks/pr_plane_key.py','hooks/parity_table.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
+for (const name of ['hooks/pr_plane_key.py','hooks/parity_table.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py','workflow_clients/reviewer_read.py']) copy(path.join(harnessDir,name),path.join(installed,name));
+// The stub decides from the actual evidence received, and records which reviewer saw it.
+for(const app of ['claude','codex','agy']){
+ const stub=path.join(bin,app);
+ fs.writeFileSync(stub,`#!/usr/bin/env python3
+import json,pathlib,sys
+root=pathlib.Path(__file__).parent
+text=sys.stdin.read()
+if sys.argv[0].endswith("agy"): text=json.loads(text)["message"]["content"]
+data=json.loads(text.split("\\n\\nINPUT:\\n")[-1])
+with (root/"checks").open("a") as log: print(json.dumps([sys.argv,data]),file=log)
+if data["proof"]=="offline": sys.exit(1)
+reply=json.dumps({"agreed":data["proof"]=="price.py:1" or (data["proof"]=="owner decision" and data["reason"]=="Risk approved"),"reason":"Checked the reference."})
+if sys.argv[0].endswith("codex"): pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text(reply)
+elif sys.argv[0].endswith("claude"): print(json.dumps({"result":reply}))
+else: print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":reply}},separators=(",",":")))
+`,{mode:0o755});
+}
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
@@ -1821,6 +1838,58 @@ assert.equal(told(await review(),second),no);
 const last=await merges(); assert(!fs.existsSync(file('decision')));
 // Both took their doubts back: Main hears nothing, and the Coordinator only how many the lead had declined.
 same(last.sends.map(s=>s.thread),['coord-thread']); assert.match(last.sends[0].body,/pull\/7\.\n#7: 3 solved doubts about the fit left out\. Read with: change settle 7$/);
+""")
+
+    def test_only_the_raising_reviewer_can_accept_the_evidence(self):
+        self.cut_journey(r"""
+const reads=()=>fs.readFileSync(path.join(bin,'checks'),'utf8').trim().split('\n').map(JSON.parse);
+const wrong=(who,why,proof)=>cli('settle','7',who,'wrong',why,proof);
+const fit=doubt(first);
+reviewed(7,doubted([first]));
+assert.throws(()=>wrong(fit,'Unavailable','offline'),/cut.*--owner/);
+assert.equal(readRecord(repo,7).marks[fit],undefined);
+assert.equal(reads().length,1);
+flush();
+cut(fit,'proof','Keep the disputed behavior');
+const request=questionAsked();
+decision('risk',request,'approve','yes');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+assert.equal(reads().length,1);
+fs.rmSync(file('decision'));
+reviewed(7,doubted([first]));
+wrong(fit,'Risk approved','owner decision');
+const [args,requestData]=reads()[1];
+assert(args.includes(first.model));
+assert.equal(requestData.finding.id,fit);
+assert.equal(requestData.reviewer,first.name);
+const accepted=readRecord(repo,7).marks[fit];
+assert.equal(accepted.confirmation.agreed,true);
+for(const patch of [{model:'different'},{reviewer:second.name}]){
+ const changed={...accepted,confirmation:{...accepted.confirmation,...patch}};
+ addEntry(repo,7,()=>({type:'mark',id:fit,mark:changed}));
+ await reject('',/original reviewer/,[7],'',{change:null});
+}
+addEntry(repo,7,()=>({type:'mark',id:fit,mark:accepted}));
+assert(!fs.existsSync(file('decision')));
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+reviewed(7,withFinding());
+addEntry(repo,7,()=>({type:'round',head,fork:base,intent:record.sha256,run:'next'}));
+for(const seat of [first,second]) addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(seat),findings:[note({key:id})]}));
+const one='2-'+first.name+'-1',two='2-'+second.name+'-1';
+await reject('',/is not marked/,[7],'',{change:null});
+assert.throws(()=>cli('settle','7',one,'follow-up','Later'),/Use fixed/);
+assert.match(wrong(one,'Lead ordered it','agent order'),/disagreed/);
+assert.equal(reads()[2][1].proof,'agent order');
+assert.equal(readRecord(repo,7).marks[one].confirmation.agreed,false);
+await reject('',/disagreed/,[7],'',{change:null});
+assert.throws(()=>wrong(one,'Risk approved','owner decision'),/disagreed/);
+cli('settle','7',one,'fixed','Repair');
+assert.throws(()=>wrong(one,'Risk approved','owner decision'),/disagreed/);
+assert.equal(reads().length,3);
+cut(one);
+wrong(two,'Risk approved','owner decision');
+assert(reads()[3][0].includes(second.model));
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
     def test_what_closes_a_doubt_without_the_question(self):

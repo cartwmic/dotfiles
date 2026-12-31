@@ -337,7 +337,7 @@ function cutReport(record, open) {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { activeComments, approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, noted, openReasons, ownerQuestionProblem, refusedBefore, repairList } = require(root + "/change/review.ts");
+  const { activeComments, approvedFinding, answerProblem, addMark, markKey, markQuestion, needsAnswer, needsConfirmation, noted, openReasons, ownerQuestionProblem, refusedBefore, repairList } = require(root + "/change/review.ts");
   const { landIo, readRecord, requiredReviewers } = require(root + "/workflow_clients/land-io.ts");
   const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
@@ -404,12 +404,14 @@ async function settle() {
     }
     given.card = owner ? "asking" : "";
     const checked = current => {
-      if (current.findings.find(item => item.id === id)?.breaks !== finding?.breaks)
+      const live = current.findings.find(item => item.id === id);
+      if (live?.breaks !== finding?.breaks || live?.repeated !== finding?.repeated)
         throw Error("The finding changed. Read change settle again");
       addMark(current, id, given);
       return { type: "mark", id, mark: given };
     };
-    const lock = given.cut && new (require("node:sqlite").DatabaseSync)(path.join(state, "cuts-" + repo.replace("/", "-") + "-" + record.pr + ".sqlite"));
+    const confirm = finding && needsConfirmation(finding);
+    const lock = (given.cut || confirm) && new (require("node:sqlite").DatabaseSync)(path.join(state, "cuts-" + repo.replace("/", "-") + "-" + record.pr + ".sqlite"));
     try {
       if (lock) lock.exec("BEGIN EXCLUSIVE");
       record = await io.addUnlessHeld(record.pr, () => null);
@@ -419,6 +421,19 @@ async function settle() {
       const closed = !pending && old?.card && (withdrawn[old.card] || unopened.includes(old.card));
       if (closed?.reason && !answer && !owner) given.withdrawn = { card: old.card, reason: closed.reason };
       checked(record);
+      if (confirm && choice === "wrong") {
+        if (old?.confirmation) throw Error(old.confirmation.agreed ? "Already checked. Read change settle." :
+          "Reviewer disagreed. Fix it or use cut with --owner.");
+        const reviewer = finding.reviewer, model = record.rounds[finding.round - 1].reviewers.find(r => r.name === reviewer)?.model;
+        if (!model) throw Error("Reviewer unavailable. Fix it or use cut with --owner.");
+        const { lines, exclusions } = intentDoc;
+        const input = JSON.stringify({ reviewer, model, finding, intent: { lines, exclusions }, reason, proof: given.proof });
+        const call = spawnSync("python3", [path.join(root, "workflow_clients/reviewer_read.py")],
+          { input, encoding: "utf8", timeout: 240_000 });
+        if (call.status !== 0) throw Error("No reviewer answer saved. Fix it or use cut with --owner.");
+        given.confirmation = { ...JSON.parse(call.stdout), reviewer, model };
+        Object.assign(cutAction, { reviewer, agreed: given.confirmation.agreed });
+      }
       const retry = given.cut && record.marks[id]?.cut && !closed && old.reason === reason && previous.loss === given.cut.loss &&
         previous.impact === detail && previous.recommendation === given.cut.recommendation && previous.list === given.cut.list && !!old.card === owner;
       if (owner && (!retry || old.card === "asking")) {
@@ -453,6 +468,7 @@ async function settle() {
         console.log("Recorded on " + given.cut.list + " comment " + given.cut.comment);
       }
       if (!retry || previous.comment !== given.cut.comment) record = await io.addUnlessHeld(record.pr, checked);
+      if (given.confirmation) console.log("Reviewer " + (given.confirmation.agreed ? "agreed" : "disagreed") + ": " + given.confirmation.reason);
     } finally { if (lock) lock.close(); }
     const { serious, already } = record.findings.find(item => item.id === id);
     if (!approved && !owner && mark !== "fixed" && serious && !already) {
@@ -471,6 +487,8 @@ async function settle() {
       if (!active && group.length) console.log("Other findings and earlier answers");
       for (const { item, checks } of group) {
         const given = record.marks[item.id];
+        if (given?.mark === "declined" && given.confirmation?.agreed === false)
+          console.log(item.id + " reviewer disagreed: " + given.confirmation.reason + " Rebuttal: " + given.reason);
         console.log([item.id, given && !answerProblem(item, given) ? (given.cut ? "cut " + given.cut.list + "/" + given.cut.comment : given.proof ? "wrong, evidence " + given.proof : given.mark) + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", noted(item),
           ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
           item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));

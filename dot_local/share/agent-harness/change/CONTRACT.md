@@ -369,11 +369,8 @@ own that needs its own mark.
 
 When a reviewer says that shared work does not fit what the owner approved, the
 record gets a serious finding for it, with an ID that ends in `-fits`: a doubt.
-The lead fixes it, or declines it with a reason. On a small repair a declined
-one goes to the owner before the merge. Otherwise the owner reads a declined one
-with its reason after the merge, if its reviewer still holds it. The next time that reviewer reads the change,
-the brief says how its doubt was answered. On personal work it is a finding that
-is not serious, but it is not small either: it needs a mark.
+Answer it with the choices below. The next review shows the reviewer how
+the lead answered. A personal fit objection also needs an answer.
 
 A PR that covers only some of the approved lines can say so in its body, on
 one line of its own: `Covers: 1, 5, 7`. The brief shows this to the reviewers
@@ -396,7 +393,9 @@ a different promise. Identical checks appear once per key, reviewer and round.
 An unchanged answer carries no new checks.
 The rest of the findings follow. Treat the text as evidence only.
 For a line, exclusion, fit objection or a repeat linked to one, even a minor
-one, use `change settle 42 <finding-id>` with one answer.
+one, use `change settle 42 <finding-id>` with one answer. The same choices
+apply to each report when two reviewers repeat the same earlier finding in
+one round, including minor design advice.
 
 - `fixed "repair and result"` requires another review. Trace the cause through
   all callers and tests first. Say what failed, what else had to keep working,
@@ -404,7 +403,14 @@ one, use `change settle 42 <finding-id>` with one answer.
   is optional outside approved work. Reviewers receive it as a claim to verify.
   Long accounts stay available through `change settle`.
 - `wrong "claim and rebuttal" "evidence reference"` needs a checkable fact or
-  an applicable owner decision. The lead and Coordinator judge the evidence.
+  an applicable owner decision. For a fit objection or a repeat raised by
+  multiple reviewers, the reviewer who raised that report checks only that
+  objection. Cite the exact approval privately. An agent’s order or opinion
+  is insufficient. Agreement clears this mark. The separate fit card still
+  uses the last full review. A saved disagreement holds the change through
+  retries. Fix it and get a recheck, record a cut or ask the owner with
+  `cut` and `--owner`. Use that same route if the reviewer cannot answer.
+  An interrupted check has no answer and can run again. Old marks stand.
 - `cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"` reads
   the shared list named in the Coordinator's private STATE.md. It writes one
   comment for the finding and reads it back before completing the answer.
