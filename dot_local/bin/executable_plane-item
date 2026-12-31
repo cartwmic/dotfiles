@@ -78,6 +78,7 @@ import json
 import os
 import re
 import runpy
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -1271,10 +1272,17 @@ def running_work():
     if turns:
         today = datetime.now(timezone.utc).date().isoformat()
         since = min([today] + [day for _, _, day in turns if day])
-        result = subprocess.run(["task-cost", "--turns", "--since", since, "--until", today],
-                                env=dict(os.environ, TASK_COST_PLANE_ITEM=str(Path(__file__).resolve())),
-                                capture_output=True, text=True, timeout=60, check=True)
-        jobs = dict(line.split("\t")[:2] for line in result.stdout.splitlines())
+        cmd = ["task-cost", "--turns", "--since", since, "--until", today]
+        env = dict(os.environ, TASK_COST_PLANE_ITEM=str(Path(__file__).resolve()))
+        with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as task:
+            try:
+                output, _ = task.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                os.killpg(task.pid, signal.SIGKILL)
+                raise
+            if task.returncode:
+                raise subprocess.CalledProcessError(task.returncode, cmd)
+        jobs = dict(line.split("\t")[:2] for line in output.splitlines())
     return turns, jobs, workflows
 
 
