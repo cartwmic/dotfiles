@@ -52,7 +52,9 @@ def rule_commands():
     ans_help = subprocess.check_output(["python3", str(REPO / "dot_local/bin/executable_decision-answer"), "--help"], text=True).splitlines()
     stripped_open = [line.strip() for line in open_help]
     stripped_ans = [line.strip() for line in ans_help]
+    off = rule_spans("canonical/skills/main-inbox/SKILL.md", "When the decision inbox is switched off")
     return {
+        "linkedSend": one_span(off, "t3_thread_send", True),
         "p26": {"send": one_span(p26, "decision-answer send --run <runId>"), "close": one_span(p26, "DECISION_NOTE_END", True)},
         "c16": {
             "open": one_span(stripped_open, "decision-open <<'DECISION_INPUT_END'", True), "close": one_span(stripped_open, "DECISION_INPUT_END", True),
@@ -80,6 +82,8 @@ const fs = require('fs');
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   if (process.argv[2] === 'environment') {
+    if (process.env.TEST_LINK === 'error') process.exit(7);
+    if (process.env.TEST_LINK === 'invalid') return console.log('invalid');
     console.log(JSON.stringify([{environmentId: 'other-home', status: process.env.TEST_LINK || 'reachable'}]));
     return;
   }
@@ -750,18 +754,32 @@ process.env.ASK_OWNER_T3_DB = linkedDb;
 script.store.set('decision-inbox','off');
 await sim.start('k1',base({replyThreadId:child}));
 const notice = toThread(MAIN)[0].stdin;
-if(!notice.includes('other-home') || !notice.includes(child) || notice.includes('t3 thread send')) fail(notice);
+if(!notice.includes(RULES.linkedSend) || notice.includes('t3 thread send')) fail(notice);
+const linkedRequest = JSON.parse(notice.split('\n').at(-1));
+linkedRequest.message = linkedRequest.message.replace('<choice>. <reason>', 'pick. yes');
+same([linkedRequest.environmentId,linkedRequest.threadId,linkedRequest.clientRequestId],['other-home',child,'decision-'+recs[0].id],'Main uses the original linked request');
+if(!linkedRequest.message.endsWith('Decision k1: pick. yes\n(answered by Main)')) fail(linkedRequest.message);
+for (const mode of ['available','failed','missing','error','invalid']) {
 fresh();
 process.env.ASK_OWNER_T3_DB = linkedDb;
-setFail([parent]);
+if(mode === 'missing') {
+  delete process.env.AGENT_COORDINATOR_THREAD_ID;
+  fs.rmSync(path.join(tmpState,'agent-ops','coordinator-thread-id'),{force:true});
+}
+if(mode === 'error' || mode === 'invalid') process.env.TEST_LINK = mode;
+setFail(mode === 'failed' ? [parent,'coord-thread'] : [parent]);
 const lost = await sim.start('k1',base({replyThreadId:child, item:'TEST-1'}));
 T3.sleep = name => mkYieldable(() => {
   if(name === 'linked-reconnect-1') throw new Suspended(name);
 });
 try { await sim.signal(lost.runId,'decision','two',JSON.stringify({choice:'pick'})); }
 catch(e) { if(!e.suspended) throw e; }
-same([besides('coord-thread').length,toThread(child).length,toThread(MAIN).length,sim.result(lost.runId)],[1,0,0,null],'one warning, no reroute or release');
-if(besides('coord-thread')[0].stdin.includes('pick')) fail('answer leaked');
+same([besides('coord-thread').length,toThread(child).length,besides(MAIN).length,sim.result(lost.runId)],[Number(mode !== 'missing'),0,Number(mode === 'missing' || mode === 'failed'),null],'one warning, no reroute or release');
+const reason = mode === 'error' ? 'environment-list-exit-7' : mode === 'invalid' ? 'environment-list-invalid' : 'parent-absent';
+same(logRows().filter(r=>r.outcome==='linked-pending').map(r=>r.detail),[reason,reason],'pending cause');
+delete process.env.TEST_LINK;
+if([...besides('coord-thread'),...besides(MAIN)].some(c => c.stdin.includes('pick'))) fail('answer leaked');
+}
 """, prefix="const linkedDb = " + json.dumps(str(home / "userdata/statev2.sqlite")) + ";\n")
 
     def test_forward_gate_routes_sends_or_fails_a_folded_card_answer_by_code(self):

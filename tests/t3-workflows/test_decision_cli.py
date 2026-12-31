@@ -324,7 +324,7 @@ class Open(Base):
                    T3CODE_THREAD_ID="job", ASK_OWNER_T3_DB=str(home / "userdata/statev2.sqlite"))
         card = dict(PAYLOAD, urgent=True, choices=[{"value": "keep", "requireReason": True}, "skip"])
         first = self.open(stdin=json.dumps(card), env=env)
-        self.assertEqual(first.returncode, 1, first.stderr)
+        self.assertEqual(first.returncode, 4, first.stderr)
         route = json.loads(first.stdout)
         self.assertEqual((route["environmentId"], route["threadId"]), ("desktop", "parent"))
         self.assertEqual(json.loads(route["message"].splitlines()[-1]), dict(card, replyThreadId="job"))
@@ -337,6 +337,10 @@ class Open(Base):
         local = self.open(env=dict(env, T3CODE_THREAD_ID="local"))
         self.assertEqual(local.returncode, 0, local.stderr)
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7]), PAYLOAD)
+        forwarded = route["message"].splitlines()[-1]
+        desktop = self.open(stdin=forwarded, env=dict(env, STEWARD_HOSTNAME="desktop", T3CODE_THREAD_ID="parent"))
+        self.assertEqual(desktop.returncode, 0, desktop.stderr)
+        self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), dict(card, replyThreadId="job"))
 
     def test_missing_quote_does_not_prevent_opening_a_correction(self):
         card = dict(PAYLOAD, correction=True)

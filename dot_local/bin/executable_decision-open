@@ -6,7 +6,7 @@
     DECISION_INPUT_END
 
 Supply one JSON object with a non-empty string key on stdin. A delegated job on the agent host gets a linked send request
-on stdout and exit 1 while waiting for its original parent. Send it once with t3_thread_send. Only the parent opens the card.
+on stdout and exit 4 while waiting for its original parent. Send it once with t3_thread_send. Only the parent opens the card.
 If the address cannot be verified, nothing opens and the job stays waiting. For a local job this command runs
 `t3 workflow start decision --key KEY --json --input JSON` and reads the run from its reply.
 
@@ -31,7 +31,7 @@ Opening a card never withdraws other open cards that share the same `item`: two 
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
 1 cli-error (fail closed: t3 failed, board item pointers/page could not be read, or the run is paused or in a status this does not know), 2 already-ended (the key was used
 before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main; pass --separate for a different question),
-64 usage-error, refused-question (missing background or recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
+4 linked request prepared (waiting for parent), 64 usage-error, refused-question (missing background or recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
 agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON or owner text. open-items is OPEN_ITEMS_BIN,
 else the sibling open-items, else open-items on PATH.
@@ -59,7 +59,7 @@ import words_check   # noqa: E402
 
 GENERIC_RECOMMENDATION = "Check the numbered lines and exclusions"   # the default change intent.ts wrote before it asked for a recommendation
 CHECK_SECONDS = 180   # fresh reader timeout plus Plane/T3/shartifacts read overhead
-EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_USAGE = 0, 1, 2, 3, 64
+EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_LINKED, EXIT_USAGE = 0, 1, 2, 3, 4, 64
 PROG = "decision-open"
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
 OPEN_STATUSES = ("waiting", "running")
@@ -372,7 +372,7 @@ def return_question(call, parent, thread, payload, separate, send_with_missing):
     print("Waiting for the original chat. No question opened here. Call t3_thread_send once with the following JSON. "
           "If sending fails, report the error and keep the job waiting. Never open a local copy.", file=sys.stderr)
     print(json.dumps(request, ensure_ascii=False))
-    return call.finish(EXIT_ERROR, "request-prepared")
+    return call.finish(EXIT_LINKED, "request-prepared")
 
 
 def do_open(call, separate=False, send_with_missing=False):
@@ -494,6 +494,8 @@ Exit codes:
   1  cli-error (fail closed; stop and tell Main)
   2  already-ended (key used before; bump n and open a new card)
   3  refused-duplicate (open owner gate; pass --separate for a different question)
+  4  linked job waiting. Call t3_thread_send once with the JSON on stdout unchanged. Only the original parent
+     opens the card. Until it confirms the card, stay waiting. Report a failure and never open a local copy.
   64 usage-error; or the card has no recommendation, its first sentence is over 120 characters, or the fresh reader found missing owner content (repair or pass --send-with-missing)
 """
 

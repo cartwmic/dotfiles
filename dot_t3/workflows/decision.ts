@@ -28,7 +28,7 @@
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, bareId, collectNotices, deliverToThread, jobAt, linkedAnswer, linkedAvailable, linkedDispatch, linkedReceipt, linkedReply, makeAskOwner, messageRecord, stageRows, THREAD_ID_SHAPE } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, deliverToThread, jobAt, linkedAnswer, linkedStatus, linkedDispatch, linkedReceipt, linkedReply, makeAskOwner, messageRecord, stageRows, THREAD_ID_SHAPE } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
@@ -450,18 +450,25 @@ workflow(
             let detail = yield* Effect.promise(() => linkedReceipt(runCommand, linked, dispatch.message, opened.startedAtMs));
             let failure = "";
             if (detail === "missing" || (detail === "busy" && !queued)) {
-              if (yield* Effect.promise(() => linkedAvailable(runCommand, linked))) {
+              detail = yield* Effect.promise(() => linkedStatus(runCommand, linked));
+              if (detail === "reachable") {
                 const request = linkedAnswer(linked, runId, given.text, assignment, attempt);
                 const sent = yield* Effect.promise(() => deliverToThread(runCommand, linked.parent, request, true, job));
                 failure = sent.detail;
                 detail = sent.state === "delivered" ? "parent-queued" : "parent-" + sent.state;
-              } else detail = "link-unavailable";
+              }
             }
             let notified = warned;
-            if (!warned && thread.threadId && ["parent-absent", "parent-unknown", "unreadable"].includes(detail)) {
+            if (!warned && (detail.startsWith("environment-") || ["parent-absent", "parent-unknown", "unreadable"].includes(detail))) {
               const warning = `Decision ${key} is saved but delivery to ${linked.child} is pending (${detail}). Check the original parent ${linked.parent} and its connection to ${linked.environment}. The workflow retries automatically. Do not forward the answer or start another job.`;
-              const notice = yield* Effect.promise(() => deliverToThread(runCommand, thread.threadId, warning, true, job));
-              notified = notice.state === "delivered";
+              for (const recipient of new Set([thread.threadId, mainThreadId])) {
+                if (!recipient || bareId(recipient) === bareId(linked.child)) continue;
+                const notice = yield* Effect.promise(() => deliverToThread(runCommand, recipient, warning, false, job));
+                if (notice.state === "delivered") {
+                  notified = true;
+                  break;
+                }
+              }
             }
             row({ stage: "reply", outcome: detail === "received" ? "delivered" : "linked-pending", detail, failure, notified,
               thread: linked.child, parent: linked.parent, environment: linked.environment, attempt, durationMs: Date.now() - started });

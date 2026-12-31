@@ -207,14 +207,17 @@ export function linkedReply(run: OwnerRunner, thread: string): Promise<LinkedRep
   })();
 }
 
-export function linkedAvailable(run: OwnerRunner, route: LinkedReply): Promise<boolean> {
+export function linkedStatus(run: OwnerRunner, route: LinkedReply): Promise<string> {
   return (async () => {
     const links = await run(t3Bin(), ["environment", "list", "--json"], { timeout: 20_000 });
-    if (links.code !== 0) return false;
+    if (links.code !== 0) return "environment-list-exit-" + links.code;
     try {
-      return JSON.parse(links.stdout).some((entry: any) => entry.environmentId === route.environment && entry.status === "reachable");
+      const entry = JSON.parse(links.stdout).find((link: any) => link.environmentId === route.environment);
+      if (!entry) return "environment-missing";
+      if (typeof entry.status !== "string") return "environment-list-invalid";
+      return entry.status === "reachable" ? "reachable" : "link-unavailable";
     } catch {
-      return false;
+      return "environment-list-invalid";
     }
   })();
 }
