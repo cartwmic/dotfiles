@@ -659,11 +659,40 @@ sys.exit(1)  # accepted, but the caller did not receive confirmation
         done = self.tick()
         self.assertEqual(done.returncode, 0, done.stderr + str(self.log()))
         self.assertFalse(self.file.exists())
-        self.assertEqual(self.messages.read_text(), "Late report written at " + self.row["sentAt"] + "\n\n" + self.row["message"] + "\n")
+        self.assertEqual(self.messages.read_text(), self.report + "\n\nLate report written at " + self.row["sentAt"] + "\nJob: checks\nSeat: as the-coordinator\n")
         dump(self.file, self.row)  # a lost acknowledgement leaves the same report
         self.assertEqual(self.tick().returncode, 0)
         self.assertEqual(self.messages.read_text().count(self.report), 1)
         self.assertFalse(self.file.exists())
+
+    def test_retry_only_the_same_thread_with_the_suggested_prefix(self):
+        t3 = self.w / "bin/t3"
+        t3.write_text(t3.read_text().replace("assert sys.argv[1:] == ['thread','send','the-coordinator','-']", """
+if sys.argv[3] == 'the-coordinator':
+    print('Unknown thread. Did you mean `mcp:the-coordinator`?', file=sys.stderr)
+    sys.exit(1)
+assert sys.argv[3] == 'mcp:the-coordinator'
+"""))
+        self.assertEqual(self.tick().returncode, 0, self.log())
+        self.assertFalse(self.file.exists())
+        self.assertTrue(self.messages.read_text().startswith(self.report))
+        dump(self.file, self.row)
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertEqual(self.messages.read_text().count(self.report), 1)
+        self.assertEqual([r["target"] for r in self.log() if r["outcome"] == "retry"],
+                         ["the-coordinator", "mcp:the-coordinator"])
+
+    def test_a_suggestion_for_another_chat_never_gets_the_report(self):
+        t3 = self.w / "bin/t3"
+        t3.write_text(t3.read_text().replace("assert sys.argv[1:] == ['thread','send','the-coordinator','-']", """
+if sys.argv[3] == 'the-coordinator':
+    print('Unknown thread. Did you mean `mcp:another`?', file=sys.stderr)
+    sys.exit(1)
+"""))
+        self.assertEqual(self.tick().returncode, 1)
+        self.assertTrue(self.file.exists())
+        self.assertFalse(self.messages.exists())
+        self.assertEqual([r["target"] for r in self.log() if r["outcome"] == "retry"], ["the-coordinator"])
 
     def test_unreadable_and_wrong_destination_do_not_block_other_reports_or_each_others_warnings(self):
         broken = self.file.with_name("0" * 36 + ".json")

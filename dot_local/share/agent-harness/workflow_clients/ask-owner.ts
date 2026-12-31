@@ -405,7 +405,6 @@ function withJob(threadId: string, message: string, job = jobAt(threadId)): stri
  * Sends `message` to `threadId`. Never throws or rejects. `route` says how: "relay" when a relay file exists and `threadId` is the Coordinator's own thread (see `readRelay`), else "direct".
  * Direct: `t3 thread send <id> -`, message on stdin. A bare id can be a real thread, so the id is tried as given first. If t3 fails and its first stderr line suggests another id (`Did you mean \`mcp:<id>\`?`),
  * the send is retried ONCE with that id. `threadIdUsed` and `retriedFrom` are set only when a retry was made; a failed retry keeps both failures in `detail` (bounded to about 300 characters).
- * The desktop recovers agent-host reports. Retrying here could race it.
  */
 export function sendToThread(
   run: OwnerRunner,

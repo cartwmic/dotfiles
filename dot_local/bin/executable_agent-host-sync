@@ -491,6 +491,31 @@ def report_received(db, target, message, since=""):
         (bare, "mcp:"+bare, since, message)).fetchone()
 
 
+def send_report(db, began, target, message, nonce, since="", action="retry"):
+    bare = target.removeprefix("mcp:")
+    other = bare if target != bare else "mcp:" + bare
+    for address in (target, other):
+        suggested = False
+        try:
+            sent = subprocess.run(["t3", "thread", "send", address, "-"], input=message,
+                                  text=True, capture_output=True, errors="replace", timeout=15)
+            result = "exit %d" % sent.returncode
+            if sent.returncode:
+                hint = re.search(r"Did you mean `([\w:.-]+)`\?", sent.stderr or sent.stdout)
+                suggested = bool(hint and hint.group(1) == other)
+                if hint:
+                    result += " (thread id suggestion)" if suggested else " (different thread refused)"
+        except (OSError, subprocess.SubprocessError) as error:
+            result = type(error).__name__
+        received = bool(report_received(db, target, message, since))
+        log(began, "reports", nonce=nonce, outcome=action, target=address, result=result, received=received)
+        if received:
+            return "received"
+        if not suggested:
+            break
+    return "missing receipt after " + result
+
+
 def recover_report(began, row):
     if "error" in row:
         return row["error"]
@@ -499,37 +524,30 @@ def recover_report(began, row):
     if (not environment or row["environment"] != environment or not target.removeprefix("mcp:")
             or row["thread"].removeprefix("mcp:") != target.removeprefix("mcp:")):
         return "destination changed"
-    if not row["text"].strip() or row["text"] not in row["message"]:
+    text = row["text"]
+    if not text.strip() or not row["message"].startswith(text):
         return "invalid report"
+    late = text + f"\n\nLate report written at {row['sentAt']}" + row["message"][len(text):]
     with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
-        if report_received(db, target, row["message"], row["sentAt"]):
+        if any(report_received(db, target, message, row["sentAt"]) for message in (row["message"], late)):
             return "received"
         if row["active"]:
             return "overdue" if row["overdue"] else "queued"
-        try:
-            sent = subprocess.run(["t3", "thread", "send", target, "-"], input=f"Late report written at {row['sentAt']}\n\n" + row["message"],
-                                  text=True, capture_output=True, timeout=15)
-            result = "exit %d" % sent.returncode
-        except (OSError, subprocess.SubprocessError) as error:
-            result = type(error).__name__
-        log(began, "reports", nonce=row["nonce"], outcome="retry", result=result)
-        return "received" if report_received(db, target, row["message"], row["sentAt"]) else "missing receipt after " + result
+        return send_report(db, began, target, late, row["nonce"], row["sentAt"])
 
 
 def warn_missing(began, nonce, reason):
     alarm = Path(STATE, "report-warned-" + nonce)
     if alarm.exists():
         return
-    warning = f"The desktop could not confirm agent-host report {nonce} ({reason}). The next watchdog scan retries."
-    why = notify(warning)
-    received = not why
-    if why:
-        target = Path(STATE, "coordinator-thread-id").read_text().strip()
-        with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
-            received = bool(report_received(db, target, warning))
-    log(began, "reports", nonce=nonce, outcome="warning", reason=reason, error=why, received=received)
-    if received:
-        alarm.touch()
+    target = Path(STATE, "coordinator-thread-id").read_text().strip()
+    if not target.removeprefix("mcp:"):
+        raise ValueError("missing Coordinator thread")
+    warning = (f"The desktop could not confirm agent-host report {nonce} ({reason}). The next watchdog scan retries."
+               f"\nJob: checks\nSeat: as {target}")
+    with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+        if report_received(db, target, warning) or send_report(db, began, target, warning, nonce, action="warning") == "received":
+            alarm.touch()
 
 
 def reports():
@@ -540,7 +558,7 @@ def reports():
             host = linked_agent_host(for_reports=True)
             batch = on_agent_host(15, "there-reports", host, "[]")["reports"]
         except REPORT_ERRORS as error:
-            log(began, "reports", outcome="disconnected", reason=type(error).__name__)
+            log(began, "reports", outcome="fetch failed", reason=type(error).__name__)
             return 0
         confirmed = []
         waiting = {}
@@ -567,8 +585,7 @@ def reports():
                 warn_missing(began, nonce, reason)
             except REPORT_ERRORS as error:
                 log(began, "reports", nonce=nonce, outcome="warning", reason=reason, error=type(error).__name__)
-        if batch:
-            log(began, "reports", outcome="checked", received=confirmed, waiting=waiting)
+        log(began, "reports", outcome="checked", received=confirmed, waiting=waiting)
         return int(ack_failed or bool(waiting))
 
 

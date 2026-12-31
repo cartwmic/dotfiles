@@ -77,7 +77,7 @@ same(events().map(r => [r.outcome, r.route, r.state, r.notifyFailures, r.marker,
 
     def test_a_relay_that_gives_no_answer_is_not_success(self):
         scenario("relay-no-answer", r"""
-process.env.STEWARD_HOSTNAME = 'omarchy'; // relay without a desktop collecting its reports
+process.env.STEWARD_HOSTNAME = 'omarchy';
 fs.writeFileSync(relay, config);
 fs.writeFileSync(t3ListFile, 'f0e1d2c3b4a5  failed  change  change x\n');
 process.env.RELAY_FAIL = '1';
