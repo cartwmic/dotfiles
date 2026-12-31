@@ -531,6 +531,23 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.receipts = self.home / "tmp/apply-example"
         return ["bash", str(ROOT / "scripts/install-any.sh"), "example", change]
 
+    def test_installer_does_not_write_a_later_version_of_the_previewed_file(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, capture_output=True, check=True)
+        self.assertIn("two", (self.receipts / "diff.txt").read_text())
+        self.write("dot_a", "three\n")
+        expected = self.rev(cmd[-1] + "^{tree}", self.author)
+        self.set_green(self.commit("later change to the same file"))
+        selected = self.rev("HEAD^{tree}", self.author)
+        result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(self.read(".a"), "one\n", result.stdout + result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.rev("HEAD"), self.base)
+        self.assertIn(expected, result.stdout)
+        self.assertIn(selected, result.stdout)
+        self.assertIn("Preview again", result.stdout)
+        self.assertEqual(self.log()[-1]["outcome"], "preview-changed")
+
     def test_cannot_request_an_automatic_script_as_a_named_target(self):
         cmd = self.installer()
         self.write("run_after_20_always.sh", '#!/bin/sh\necho ran > "$HOME/always-ran"\n')
@@ -638,6 +655,7 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
         self.assertFalse(list(self.receipts.glob("new*")))
         self.assertIn("left pending: .b", preview.stdout)
+        self.assertIn("held: generated", preview.stdout.splitlines())
         self.assertIn("10_mark.sh", preview.stdout)
         self.assertEqual((self.receipts / "list.txt").read_text()[3:].strip(), ".a")
         self.assertIn("two", (self.receipts / "diff.txt").read_text())

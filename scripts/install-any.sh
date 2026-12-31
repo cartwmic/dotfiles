@@ -162,10 +162,10 @@ for f in "${first[@]}"; do
         if [[ $path != "$HOME/$f" ]] && ! contains "$path" "${installed[@]}"; then later+=(--leave-pending "$path"); fi
     done
     while IFS= read -r line; do later+=(--leave-pending "$HOME/${line:3}"); done < "$N/dirs.txt"
-    dotfiles-apply --contains "$sha" "${args[@]}" "${later[@]}" "$HOME/$f" >> "$N/apply-first.txt" 2>&1 || { tail -20 "$N/apply-first.txt"; exit 1; }
+    dotfiles-apply --contains "$sha" --expected-tree "$tree" "${args[@]}" "${later[@]}" "$HOME/$f" >> "$N/apply-first.txt" 2>&1 || { tail -20 "$N/apply-first.txt"; exit 1; }
     installed+=("$HOME/$f")
 done
-dotfiles-apply --contains "$sha" "${args[@]}" "${files[@]}" "${scripts[@]}" > "$N/apply.txt" 2>&1 || { tail -20 "$N/apply.txt"; exit 1; }
+dotfiles-apply --contains "$sha" --expected-tree "$tree" "${args[@]}" "${files[@]}" "${scripts[@]}" > "$N/apply.txt" 2>&1 || { tail -20 "$N/apply.txt"; exit 1; }
 echo "apply exit 0"
 if printf '%s\n' "${files[@]}" | grep -E '/\.local/share/agent-harness/(workflow_clients|change|seats)/.*\.(ts|json)$' >/dev/null && ! printf '%s\n' "${files[@]}" | grep '/\.t3/workflows/' >/dev/null; then
     touch "$HOME/.t3/workflows/land.ts"
