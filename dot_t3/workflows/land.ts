@@ -19,7 +19,6 @@ type Payload = {
   // Plain `land`: these are all the PRs that were ready. It asks the owner nothing, and leaves out a PR that breaks the batch.
   ready?: boolean;
   objectionUrgent?: boolean;
-  quotes?: { spend?: string; "one-way-door"?: string };
   notifyThreadId?: string;
 };
 // What the steps after the merge need of a PR, as it was when the merge was sent.
@@ -32,7 +31,7 @@ export function clients(p: Payload) {
     const existing = await io.evidence("decision-key", request.key);
     if (existing) return existing.runId;
     const starter = readThreadId(p.notifyThreadId);
-    const { digest, ...data } = request;
+    const { digest, urgent, ...data } = request;
     let readerText: string | undefined;
     if (digest) {
       const prepared = await runCommand("python3",
@@ -58,7 +57,7 @@ export function clients(p: Payload) {
       }
     }
     const started = JSON.parse(await io.run("t3", ["workflow", "start", "decision", "--key", request.key,
-      "--json", "--input", JSON.stringify({ ...data, readerText, ...(starter.source === "payload" ? { replyThreadId: starter.threadId } : {}) })]));
+      "--json", "--input", JSON.stringify({ ...data, urgent: digest || urgent ? urgent : undefined, readerText, ...(starter.source === "payload" ? { replyThreadId: starter.threadId } : {}) })]));
     const id = started.runId ?? started.id ?? started.run?.runId;
     if (!id) throw Error("Could not open the owner decision " + request.key);
     return id;
@@ -325,9 +324,6 @@ workflow("land", {
     prs: Schema.Array(Schema.Number), heads: Schema.Array(Schema.String), override: Schema.String, change_id: Schema.String,
     notifyThreadId: Schema.optionalKey(Schema.String), ready: Schema.optionalKey(Schema.Boolean),
     objectionUrgent: Schema.optionalKey(Schema.Boolean),
-    quotes: Schema.optionalKey(Schema.Struct({
-      spend: Schema.optionalKey(Schema.String), "one-way-door": Schema.optionalKey(Schema.String),
-    })),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
   // T3 runs onEnd only when a run actually terminates (cancelled/failed), never

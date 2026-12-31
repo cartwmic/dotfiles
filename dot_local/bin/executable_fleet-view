@@ -392,6 +392,7 @@ def need_of(row, paragraphs=None):
         "item": item_key,
         "background": stories,
         "readerText": visible,
+        "reserved_release": (row.get("card_key") or "").startswith("land-intent-reserved-"),
         "has_story": has_story,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
@@ -633,7 +634,7 @@ def need_lines(need, now, *, expand_cached=False):
     """Always include the full question. Saved wording is only a writing aid."""
     asked = fs.parse_time(need["askedAt"])
     age = ", %s old" % ago(now - asked) if asked else ""
-    urgency = ", urgent" if need.get("urgent") else ""
+    urgency = ", urgent" if need.get("urgent") and not need.get("reserved_release") else ""
     header = "**%d. %s%s%s**" % (need["n"], need["kind"].capitalize(), age, urgency)
     if saved_question(need):
         body = need["readerText"]
@@ -645,6 +646,8 @@ def need_lines(need, now, *, expand_cached=False):
     saved = None if (expand_cached or has_story) else need.get("cached_text")
     suffix = " [WRITE NEW — save as === %s ===]" % tag if tag and not saved else ""
     out = [header + suffix]
+    if has_story and need.get("reserved_release"):
+        out.append("[VERBATIM — copy word for word]")
     if saved:
         out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
 

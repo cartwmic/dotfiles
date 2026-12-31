@@ -79,7 +79,7 @@ who tells Main. Do not open a second question.
 | --- | --- |
 | `decision-open` with ordinary or custom choices | The writer sets `urgent`. A correction is always urgent. |
 | `change intent FILE --ask` | The request's `urgent` value. |
-| `land PR` for spending, an irreversible action or both | The approved request's priority. Quote the actions exactly with `--spend` and `--one-way-door` as applicable. |
+| `land PR` for spending, an irreversible action or both | The approved request's priority affects ordering only. Keep the existing release question and permission choices unchanged. |
 | `land PR` for an objection to a change or a small repair | The request's priority. Use `--objection-urgent` or `--objection-routine` to change it for this objection alone. |
 | `change settle PR FINDING` for a cut, declined finding or follow-up | The request's priority. Use `--urgent` or `--routine` to change it for this question alone. Put a new deadline in `--context`. |
 | `land PR` after the merge differs from what was tested | Always urgent. |

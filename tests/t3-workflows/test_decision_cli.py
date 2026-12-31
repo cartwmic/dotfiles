@@ -801,10 +801,9 @@ const use=(name,exceptions=[],small)=>{
  data[7]={...pin(head),body:pin(head).body.replace(record.sha256,intent.sha256)};
  flush();
 };
-const quotes={spend:'Buy a disk.','one-way-door':'Erase the old disk.'};
-for(const [name,exceptions] of [['purchase',['spend']],['irreversible',['one-way-door']],['both',Object.keys(quotes)]]){
+for(const [name,exceptions] of [['purchase',['spend']],['irreversible',['one-way-door']],['both',['spend','one-way-door']]]){
  use(name,exceptions);
- await reject('',/Await owner decision/,[7],'',{quotes});
+ await reject('',/Await owner decision/,[7]);
  save(name);
 }
 for(const name of ['objection','small objection','changed objection']){
@@ -850,11 +849,20 @@ fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify(questions))
                 with self.subTest(name=name, urgent=urgent):
                     expected = not urgent if name in changed else urgent or name in ("correction", "repair")
                     older = need("older", dict(data, key="older", urgent=False), "2027-01-01T12:00:00Z")
-                    self.assertIs(cards[name].get("urgent"), urgent if name == "correction" else expected)
+                    release = name in ("purchase", "irreversible", "both")
+                    if release and not urgent:
+                        self.assertNotIn("urgent", cards[name])
+                    else:
+                        self.assertIs(cards[name].get("urgent"), urgent if name == "correction" else expected)
                     current = need(name, data, "2027-01-01T13:00:00Z")
                     self.assertIs(current["urgent"], expected)
                     self.assertEqual(fleet["order_needs"]([older, current])[0]["runId"], name if expected else "older")
                     shown = "\n".join(fleet["need_lines"](dict(current, n=1), fleet["fs"].parse_time("2027-01-01T14:00:00Z")))
+                    if release:
+                        self.assertNotIn("readerText", cards[name])
+                        self.assertIn(cards[name]["background"], shown)
+                        self.assertNotIn("urgent", shown.splitlines()[0])
+                        continue
                     self.assertIn(cards[name]["readerText"], shown)
                     self.assertEqual("urgent" in shown.splitlines()[0], expected)
                     self.assertIn("Full record", current["readerText"])

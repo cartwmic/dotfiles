@@ -562,7 +562,7 @@ const reserved={...record,lines:['1. Buy a disk for $12.','2. Include the second
 reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
 fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
-await reject('',/Await owner decision/,[7],'',{quotes:{spend:'Buy a disk for $12.'}});
+await reject('',/Await owner decision/);
 const ask=JSON.parse(fs.readFileSync(file('decision')));
 assert.match(ask.decision,/spend/); assert(ask.key.includes(head)); assert(!ask.decision.includes(head.slice(0,8)));
 decision('reserved',ask,'approve','approve');
@@ -570,7 +570,7 @@ const approved=await land();
 assert.equal(approved.outcome,'merged',JSON.stringify(approved));
 assert(!calls().some(args=>args.includes('--admin')));
 data[7].head.sha=member;
-await reject('',/answered owner card/,[7],"",{quotes:{spend:"Buy a disk for $12."}});
+await reject('',/answered owner card/);
 """)
 
     def test_parity_board_item_gate_in_land(self):
@@ -1236,17 +1236,15 @@ same(got,want);
     def test_executable_change_forwards_notify_thread_id(self):
         self.journey(r"""
 flush();
-execFileSync(path.join(bin, 'land'), ['7','--objection-routine','--spend','Buy a disk.','--one-way-door','Erase the old disk.'], {
+execFileSync(path.join(bin, 'land'), ['7','--objection-routine'], {
   cwd: projectPath,
   env: { ...process.env, T3CODE_THREAD_ID: 'lead-thread-123' },
 });
 const launch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
 assert.equal(launch.notifyThreadId, 'lead-thread-123');
 assert.equal(launch.objectionUrgent,false);
-same(launch.quotes,{spend:'Buy a disk.','one-way-door':'Erase the old disk.'});
 const payload=registered.find(w=>w.name==='land').opts.payload;
 for(const field of Object.keys(launch)) assert(field in payload,field+' is missing from the land workflow input');
-for(const field of Object.keys(launch.quotes)) same(payload.quotes._opt[field],Schema.optionalKey(Schema.String));
 """)
 
     def test_the_answer_to_a_card_goes_to_the_thread_that_asked(self):
@@ -1258,29 +1256,20 @@ fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 // The Coordinator's own thread is known here, so a card must not name it as the thread that asked.
 process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
-process.env.SEAT_MODELS_BIN=path.join(bin,'reader-settings');
-process.env.WORDS_CHECK_RUNNER=path.join(bin,'suggestion');
-fs.writeFileSync(process.env.SEAT_MODELS_BIN,`#!/bin/sh\necho '{"model":"reader","instanceId":"claudeAgent"}'\n`,{mode:0o755});
-fs.writeFileSync(process.env.WORDS_CHECK_RUNNER,`#!/bin/sh\ncat >/dev/null\necho '{"hint":"Explain the price."}'\n`,{mode:0o755});
-const quotes={spend:'Buy a disk for $12.'};
 for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
- const result=await reject('',/Await owner decision/,[7],'',{notifyThreadId,quotes});
- assert(result.sends.some(s=>s.thread===notifyThreadId && s.body.includes('Explain the price.')), JSON.stringify(result.sends));
- checkQuestion(record.story.what, record.digest.context, quotes.spend, reserved.approve);
- assert.match(asked().decision,/spend/);
- assert.match(asked().readerText,/\*\*Should we pay for this now\?\*\*/);
- assert.match(asked().readerText,/paused.*separate permission/);
- assert.match(asked().readerText,/\[Full record\]/);
-assert.match(asked().background,/PR #7 .*separate approval/); assert.doesNotMatch(asked().background,/protected-paths/); assert.equal(asked().replyThreadId,notifyThreadId);
+ await reject('',/Await owner decision/,[7],'',{notifyThreadId});
+ assert.equal(asked().decision,'Allow spend for this change?');
+ assert.equal(asked().choices[0].description,'Allow spend and continue');
+ assert.match(asked().background,/PR #7 .*separate approval/);
+ assert.doesNotMatch(asked().background,/protected-paths/);
+ assert.equal(asked().replyThreadId,notifyThreadId);
 }
 for(const extra of [{},{notifyThreadId:'not a thread'}]){
- const result=await reject('',/Await owner decision/,[7],'',{...extra,quotes});
- assert(result.sends.some(s=>s.thread==='coordinator-thread' && s.body.includes('Explain the price.')), JSON.stringify(result.sends));
+ await reject('',/Await owner decision/,[7],'',extra);
  assert(!('replyThreadId' in asked()),JSON.stringify(extra));
 }
 event('decision',{id:'already-open',status:'waiting',request:asked()});
-const retry=await reject('',/Await owner decision/,[7]);
-assert(!retry.sends.some(s=>s.body.includes('Explain the price.')));
+await reject('',/Await owner decision/,[7]);
 reviewed(7,withFinding({serious:true}));
 const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--question','Keep this behavior as it is?','--context','The reviewer found a change in the search order.','--approve','Merge now with this behavior','--reject','Hold the merge and change it','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior.','--today','Waiting for your decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
@@ -1297,21 +1286,6 @@ assert.match(asked().key,/^land-intent-/); assert.equal(asked().replyThreadId,'l
 request('owner-asked-by-hand',{});
 assert.match(asked().key,/^land-intent-/); assert(!('replyThreadId' in asked()));
 """)
-
-    def test_release_quotes_come_from_approved_terms(self):
-        self.assertTrue(run_harness(self._testMethodName, r"""
-const assert = require('node:assert/strict');
-const { releaseTerms } = globals.__loadHarnessFile('change/intent.ts');
-const terms = {lines:['1. Replace the disk.'],exceptions:['spend'],approve:'Buy a disk for $12.',what:'Buy a disk for $40.'};
-const ask = spend => releaseTerms(terms, 7, {spend});
-assert.throws(()=>ask(terms.approve), /--spend/);
-terms.digest = {question:'Replace the disk?', context:'Storage is full.'};
-assert.throws(()=>ask(terms.what), /--spend/);
-assert.throws(()=>ask('spend'), /--spend/);
-assert(ask(terms.approve).context.includes(terms.approve));
-assert(ask('Replace the disk.').choices[0].description.includes(terms.approve));
-console.log(JSON.stringify({ok:true}));
-""")["ok"])
 
     def test_merge_status_from_lines_pure(self):
         self.assertTrue(run_harness(self._testMethodName, r"""
@@ -1797,11 +1771,9 @@ assert.equal(declined.outcome,'merged',JSON.stringify(declined));
 same(declined.sends.map(s=>s.thread),['coord-thread',mainThread]);
 assert(declined.sends[1].body.endsWith('\nFindings left as they are:\n#7 (serious): '+first.name+' misses line 2. (It is meant to.)'),declined.sends[1].body);
 // The work computer.
-const limits='Spend at most $12 by noon Pacific. Proceed only after the backup passes.';
 const approve=(name,exceptions)=>{
  const intent={...record,exceptions,card:name,lines:['1. Buy a disk.','2. Erase the old disk.'],
-   digest:{...record.digest,context:limits+(name==='undo'?' You can revert this.':'')},approve:'Replace the disk now.'};
- if(name==='legacy'){delete intent.digest;delete intent.approve;}
+   approve:'Prepare only. Ask separately before paying.'};
  intent.sha256=hashIntent(intent); decision(name,question(intent),'approve','approve');
  fs.writeFileSync(path.join(dir,'intents',intent.sha256+'.json'),JSON.stringify(intent));
  data[7]={...pin(head),body:pin(head).body.replace(record.sha256,intent.sha256)};
@@ -1812,28 +1784,15 @@ assert.equal(work.outcome,'merged',JSON.stringify(work));
 approve('prot',['protected-paths']);
 const prot=await land(); noCard();
 assert.equal(prot.outcome,'merged',JSON.stringify(prot));
-approve('both',['work-machine','protected-paths','spend']);
-const spend='Buy a disk.', door='Erase the old disk.';
-const attempt=async(quotes,match=/Await owner decision reserved/)=>reject('',match,[7],'',{quotes});
-await attempt({},/--spend/); noCard();
-await attempt({spend:'Pay $120 for a disk.'},/--spend/); noCard();
-await attempt({spend});
-checkQuestion(record.story.what,spend,limits,'Replace the disk now.');
-approve('both-actions',['spend','one-way-door']);
-fs.rmSync(file('decision'));
-await attempt({spend},/--one-way-door/); noCard();
-await attempt({spend,'one-way-door':door});
-checkQuestion(record.story.what,spend,door,limits,'Replace the disk now.','cannot be undone');
-assert(!JSON.parse(fs.readFileSync(file('decision'))).readerText.includes('You can revert this.'));
-approve('door',['one-way-door']);
-await attempt({'one-way-door':door});
-checkQuestion(record.story.what,door,limits,'cannot be undone');
-approve('undo',['spend','one-way-door']);
-await attempt({spend,'one-way-door':door});
-checkQuestion('About the build: '+limits+' You can revert this.',spend,'This cannot be undone: “'+door+'”');
-approve('legacy',['one-way-door']);
-await attempt({'one-way-door':door});
-checkQuestion(record.story.what,door,'cannot be undone','quoted action now');
+for(const actions of ['spend','one-way-door','spend, one-way-door']){
+ approve('reserved-'+actions,['work-machine','protected-paths',...actions.split(', ')]);
+ await reject('',/Await owner decision reserved/);
+ const card=JSON.parse(fs.readFileSync(file('decision')));
+ assert.equal(card.decision,'Allow '+actions+' for this change?');
+ same(card.choices,[{value:'approve',description:'Allow '+actions+' and continue'},
+                    {value:'reject',description:'Block '+actions+' and hold this change'}]);
+ assert(!card.readerText);
+}
 """)
 
     def test_two_reviewers_who_doubt_ask_the_owner_once(self):
@@ -1951,8 +1910,7 @@ const both=doubted([first,'declined'],[second,'declined']), ready=r=>both(marked
 // One serious finding left for later, and two reviewers who say the work does not fit: three cards with the reserved action.
 reviewed(7,ready);
 const ask=reservedQuestion(reserved,7,head), risk=R.markQuestion(readRecord(repo,7),id,mark('follow-up')), fits=R.fitsQuestion(readRecord(repo,7));
-const quotes={spend:'Buy a disk for $12.'};
-const tried=async(override='')=>{ fs.rmSync(file('decision'),{force:true}); const {outcome,summary}=await land('',[7],override,{change:null,quotes}); return outcome==='merged'?outcome:summary; };
+const tried=async(override='')=>{ fs.rmSync(file('decision'),{force:true}); const {outcome,summary}=await land('',[7],override,{change:null}); return outcome==='merged'?outcome:summary; };
 const lastAsked=()=>JSON.parse(fs.readFileSync(file('decision'))).key;
 assert.equal(await tried(),first7+' '+incomplete(id+': '+wait('risk'),unfit+wait('fits'))); assert.equal(lastAsked(),fits.key);
 // Two yeses of three are not enough. An override answers all but the reserved action.
@@ -1978,7 +1936,7 @@ for(const [change,why] of [[r=>both(withFinding({serious:true})(r)),/is not mark
 reviewed(7,ready);
 for(const card of Object.keys(all)) answer(card,all[card],'approve');
 // The check just before the merge says the same.
-const run=await stopAt('full-ci','land',[7],{quotes});
+const run=await stopAt('full-ci','land',[7]);
 for(const card of Object.keys(all)) answer(card);
 const {result}=await run.answer();
 assert.equal(result.summary,first7+' '+incomplete(id+': '+wait('risk'),unfit+wait('fits'))); assert(!calls().some(c=>c[1]==='merge'));

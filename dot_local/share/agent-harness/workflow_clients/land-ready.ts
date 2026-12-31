@@ -3,7 +3,7 @@
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import * as timers from "node:timers/promises";
-import { answered, extractStory, formatStory, legacyReservedDecision, legacyShortReservedDecision, questionUrgency, releaseTerms, reservedQuestion, storyProblem } from "../change/intent.ts";
+import { answered, extractStory, formatStory, legacyReservedDecision, legacyShortReservedDecision, questionUrgency, reservedQuestion, storyProblem } from "../change/intent.ts";
 import type { CardStory } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
 import { fitsKey, fitsQuestion, legacyMarkDecision, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
@@ -26,7 +26,7 @@ export function about<T>(pr: number, task: Promise<T>): Promise<T> {
   return task.catch(error => { throw Object.assign(error, { pr }); });
 }
 
-export function landReady(p: { repo: string; projectPath: string; quotes?: Record<string, string>; objectionUrgent?: boolean }, openCard?: (request: Question & { urgent: boolean }) => Promise<string>) {
+export function landReady(p: { repo: string; projectPath: string; objectionUrgent?: boolean }, openCard?: (request: Question & { urgent: boolean }) => Promise<string>) {
   const io = landIo(p);
   const { home, run, git, api, evidence, current } = io;
   // The card with this question. Without a way to open one, only a card that has its answer counts.
@@ -36,10 +36,6 @@ export function landReady(p: { repo: string; projectPath: string; quotes?: Recor
       const id = (await evidence("answer", request.key))?.id;
       if (!id) throw Error("Await owner decision: only `land " + pr + "` asks for it");
       return id;
-    }
-    if (kind === "release") {
-      const existing = await evidence("decision-key", request.key);
-      if (existing) return existing.runId;
     }
     const baseStory = extractStory(item.intent as unknown as Record<string, unknown>);
     const fallbackWhat = item.intent.small?.repaired || item.intent.background || item.intent.lines?.[0] || item.title;
@@ -60,10 +56,7 @@ export function landReady(p: { repo: string; projectPath: string; quotes?: Recor
     }
     const background = formatStory(story);
     const urgent = questionUrgency(item.intent, kind === "objection" ? p.objectionUrgent : undefined);
-    if (kind === "release") {
-      const { question, context, ...terms } = releaseTerms(item.intent, pr, p.quotes);
-      return await openCard({ ...request, ...terms, story, background, urgent, digest: { question, context: story.what + " " + context } });
-    }
+    if (kind === "release") return await openCard({ ...request, story, background, urgent });
     const [question, ...detail] = request.decision.split(/(?<=\?)\s+/);
     const context = [...new Set([story.what, item.intent.small?.repaired, item.intent.digest?.context && "About the build: " + item.intent.digest.context, "The release is paused until you settle the objection.", ...detail].filter(Boolean))].join(" ");
     return await openCard({ ...request, story, background, urgent, digest: { question, context } });

@@ -293,31 +293,6 @@ export function legacyShortReservedDecision(intent: RecordFile, pr: number, head
     " (commit " + head.slice(0, 8) + ", intent " + intent.sha256.slice(0, 8) + ")?";
 }
 
-export function releaseTerms(intent: RecordFile, pr: number, quotes: Record<string, string> = {}) {
-  const yes = intent.digest && intent.approve?.trim();
-  const terms = [...intent.lines, ...(intent.examples ?? []), yes, intent.digest?.question, intent.digest?.context];
-  const actions: string[] = [];
-  for (const [kind, label] of [["spend", "Purchase"], ["one-way-door", "This cannot be undone"]]) {
-    if (!intent.exceptions.includes(kind)) continue;
-    const text = quotes[kind];
-    if (typeof text !== "string" || !text.trim() || !terms.some(term => term?.includes(text))) {
-      throw Error('Run land ' + pr + ' with --' + kind + ' "exact words naming the action" from the approved request. If it does not name the action, correct the request and obtain approval first.');
-    }
-    actions.push(label + ': “' + text + '”');
-  }
-  const irreversible = intent.exceptions.includes("one-way-door");
-  const subject = actions.length > 1 ? "both quoted actions" : "the quoted action";
-  return {
-    question: irreversible ? "Should we go ahead even though this cannot be undone?" : "Should we pay for this now?",
-    context: [intent.digest?.context && "About the build: " + intent.digest.context, ...actions, "The release is paused for your separate permission."].filter(Boolean).join(" "),
-    recommendation: "Approve only if you want " + subject + " to go ahead now. Independent review still applies.",
-    choices: [
-      { value: "approve", description: yes ? '“' + yes + '”' : "Carry out exactly " + subject + " now." },
-      { value: "reject", description: "Keep the release on hold and do not proceed." },
-    ],
-  };
-}
-
 export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
   const reserved = intent.exceptions.filter(action => action !== "work-machine" && action !== "protected-paths");
   if (!reserved.length) return;
