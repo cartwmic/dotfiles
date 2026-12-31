@@ -416,9 +416,14 @@ const denied = async (bin, args, opts) => {
   if (!opts.input.includes(nonce) || !opts.input.includes('orchestration_v2_projection_messages')) fail('read only the failed turn');
   return {code: 0, stdout: JSON.stringify([{status:'failed',error:'pre-tool hook denied t3_thread_send: record-unreadable'}]), stderr:''};
 };
-const result = await aoMod.sendToThread(denied, 'coord-thread', body);
-same([result.ok,result.detail],[false,'relay reply: pre-tool hook denied t3_thread_send: record-unreadable'],'actual error');
 const folder = path.join(stateOps(), 'relay-reports');
+await aoMod.sendToThread(denied, 'coord-thread', 'a question');
+if (fs.existsSync(folder)) fail('saved a question');
+const success = async (bin,args,opts) => ({code:0,stderr:'',stdout:JSON.stringify({output:{status:'relayed',nonce:/^NONCE: (.*)$/m.exec(opts.input)[1]}})});
+await aoMod.sendRunEndNotice(success,'steward-board-grooming',{threadId:'coord-thread',run:'one'},{outcome:'flagged',message:body});
+same(fs.readdirSync(folder),[],'no second check of successful delivery');
+const result = await aoMod.sendRunEndNotice(denied,'steward-board-grooming',{threadId:'coord-thread',run:'two'},{outcome:'flagged',message:body});
+same([result.ok,result.detail],[false,'relay reply: pre-tool hook denied t3_thread_send: record-unreadable'],'actual error');
 const files = fs.readdirSync(folder);
 same(files.length,1,'one report');
 const saved = JSON.parse(fs.readFileSync(path.join(folder, files[0]), 'utf8'));

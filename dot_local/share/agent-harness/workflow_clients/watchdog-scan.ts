@@ -1646,9 +1646,8 @@ const newMarker = (kind: string): string => `wd-${kind}-${watchdogNow().toString
 async function deliverNotice(kind: string, dest: string, text: string, extra: { items?: string[]; marker?: string; job?: string; told?: (saved: Alerted) => void } = {}): Promise<{ ok: boolean; detail: string; route: "relay" | "direct" }> {
   const marker = extra.marker || newMarker(kind);
   const route = isRelayTarget(dest) ? "relay" : "direct";
-  const { state, detail, recovery } = dest === "" ? { state: "absent", detail: "no Coordinator thread id; the notice was not sent", recovery: undefined } : await deliverToThread(runIntentCommand, dest, `${text}\n\n[${marker}]`, false, extra.job);
+  const { state, detail, recovery } = dest === "" ? { state: "absent", detail: "no Coordinator thread id; the notice was not sent", recovery: undefined } : await deliverToThread(runIntentCommand, dest, `${text}\n\n[${marker}]`, false, extra.job, true);
   const ok = state === "delivered";
-  // The desktop owns retries after the report has been saved. Keep the failed send visible in the log.
   if ((ok || recovery) && extra.told) updateAlerted(extra.told);
   // `state` tells a send that failed ("absent") from one that may still arrive ("unknown").
   appendWorkflowLog("watchdog-hourly", ok ? "sent" : "not-sent", `${kind} ${detail}`.trim().slice(0, 240), { action: "watchdog-delivery", kind, marker, route, state, recovery, destination: dest, items: extra.items ?? [], notifyFailures: ok ? 0 : 1 });

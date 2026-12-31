@@ -414,8 +414,8 @@ def compare(telling):
     return {True: 0, False: 1, None: 2}[row["equal"]]
 
 
-def linked_agent_host():
-    if Path(HOME, ".config/agent-harness/agent-host-follow").read_text().strip() != "on":
+def linked_agent_host(*, for_reports=False):
+    if not for_reports and Path(HOME, ".config/agent-harness/agent-host-follow").read_text().strip() != "on":
         raise NotNow("following is switched off")
     links = json.loads(run("t3", "environment", "list", "--json", timeout=5, check=True).stdout)
     target, = [row["environmentId"] for row in links if row["label"] == "agent-host"]
@@ -449,6 +449,9 @@ def pace(raw):
     return 0
 
 
+REPORT_ERRORS = (AttributeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError, RuntimeError, NotNow)
+
+
 def there_reports(confirmed):
     folder = Path(STATE, "relay-reports")
     for nonce in confirmed:
@@ -459,77 +462,114 @@ def there_reports(confirmed):
         return []
     reports = []
     for path in sorted(folder.glob("*.json")):
-        row = json.loads(path.read_text())
-        if path.stem != row["nonce"]:
-            raise ValueError("wrong report")
-        # A relay queued behind another turn can still send long after the CLI timed out.
-        with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
-            status = db.execute("""SELECT r.status
-                FROM orchestration_v2_projection_messages m LEFT JOIN orchestration_v2_projection_runs r
-                  ON r.thread_id=m.thread_id AND r.run_id=m.run_id
-                WHERE m.thread_id=? AND m.role='user' AND instr(json_extract(m.payload_json,'$.text'),?)>0
-                ORDER BY m.created_at DESC LIMIT 1""", (row["relay"], "\nNONCE: "+row["nonce"]+"\n")).fetchone()
-        # Use the relay CLI's existing wait when a crash left no T3 turn at all.
-        sent = datetime.datetime.fromisoformat(row["sentAt"].replace("Z", "+00:00")).timestamp()
-        row["overdue"] = time.time() - sent >= 180
-        row["active"] = (status[0] not in ("completed", "failed", "cancelled", "interrupted", "rolled_back")
-                         if status else row["state"] == "sending" and not row["overdue"])
-        reports.append(row)
+        try:
+            row = json.loads(path.read_text())
+            if not isinstance(row, dict) or path.stem != row["nonce"] or not re.fullmatch(r"[0-9a-f-]{36}", path.stem):
+                raise ValueError("wrong report")
+            sent = datetime.datetime.fromisoformat(row["sentAt"].replace("Z", "+00:00")).timestamp()
+            row["overdue"] = time.time() - sent >= 180
+            if row["state"] == "sending" and not row["overdue"]:
+                continue
+            with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+                status = db.execute("""SELECT r.status
+                    FROM orchestration_v2_projection_messages m LEFT JOIN orchestration_v2_projection_runs r
+                      ON r.thread_id=m.thread_id AND r.run_id=m.run_id
+                    WHERE m.thread_id=? AND m.role='user' AND instr(json_extract(m.payload_json,'$.text'),?)>0
+                    ORDER BY m.created_at DESC LIMIT 1""", (row["relay"], "\nNONCE: "+row["nonce"]+"\n")).fetchone()
+            row["active"] = bool(status and status[0] not in ("completed", "failed", "cancelled", "interrupted", "rolled_back"))
+            reports.append(row)
+        except REPORT_ERRORS as error:
+            reports.append({"nonce": path.stem, "error": type(error).__name__})
     return reports
 
 
-def report_received(db, target, row):
+def report_received(db, target, message, since=""):
     bare = target.removeprefix("mcp:")
     return db.execute("""SELECT 1 FROM orchestration_v2_projection_messages
         WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
         AND instr(json_extract(payload_json,'$.text'),?)>0 LIMIT 1""",
-        (bare, "mcp:"+bare, row["sentAt"], row["message"])).fetchone()
+        (bare, "mcp:"+bare, since, message)).fetchone()
+
+
+def recover_report(began, row):
+    if "error" in row:
+        return row["error"]
+    target = Path(STATE, "coordinator-thread-id").read_text().strip()
+    environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
+    if (not environment or row["environment"] != environment or not target.removeprefix("mcp:")
+            or row["thread"].removeprefix("mcp:") != target.removeprefix("mcp:")):
+        return "destination changed"
+    if not row["text"].strip() or row["text"] not in row["message"]:
+        return "invalid report"
+    with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+        if report_received(db, target, row["message"], row["sentAt"]):
+            return "received"
+        if row["active"]:
+            return "overdue" if row["overdue"] else "queued"
+        try:
+            sent = subprocess.run(["t3", "thread", "send", target, "-"], input=f"Late report written at {row['sentAt']}\n\n" + row["message"],
+                                  text=True, capture_output=True, timeout=15)
+            result = "exit %d" % sent.returncode
+        except (OSError, subprocess.SubprocessError) as error:
+            result = type(error).__name__
+        log(began, "reports", nonce=row["nonce"], outcome="retry", result=result)
+        return "received" if report_received(db, target, row["message"], row["sentAt"]) else "missing receipt after " + result
+
+
+def warn_missing(began, nonce, reason):
+    alarm = Path(STATE, "report-warned-" + nonce)
+    if alarm.exists():
+        return
+    warning = f"The desktop could not confirm agent-host report {nonce} ({reason}). The next watchdog scan retries."
+    why = notify(warning)
+    received = not why
+    if why:
+        target = Path(STATE, "coordinator-thread-id").read_text().strip()
+        with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+            received = bool(report_received(db, target, warning))
+    log(began, "reports", nonce=nonce, outcome="warning", reason=reason, error=why, received=received)
+    if received:
+        alarm.touch()
 
 
 def reports():
-    """The desktop checks the original destination, even after a positive relay reply."""
     began = time.time()
-    alarm = Path(STATE, "reports-unconfirmed")
     with open(Path(STATE, "reports.lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            host = linked_agent_host()
-            target = Path(STATE, "coordinator-thread-id").read_text().strip()
-            environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
+            host = linked_agent_host(for_reports=True)
             batch = on_agent_host(15, "there-reports", host, "[]")["reports"]
-            confirmed = []
-            waiting = []
-            with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
-                for row in batch:
-                    nonce = row["nonce"]
-                    if ((row["environment"], row["thread"]) != (environment, target) or not target
-                            or not row["text"].strip() or row["text"] not in row["message"]):
-                        waiting.append(nonce)
-                        continue
-                    if not report_received(db, target, row):
-                        if row["active"]:
-                            if row["overdue"]:
-                                waiting.append(nonce)
-                            continue
-                        log(began, "reports", nonce=nonce, outcome="retry")
-                        subprocess.run(["t3", "thread", "send", target, "-"], input=row["message"],
-                                       text=True, capture_output=True, timeout=15)
-                        if not report_received(db, target, row):
-                            waiting.append(nonce)
-                            continue
-                    confirmed.append(nonce)
-            if confirmed:
-                on_agent_host(15, "there-reports", host, json.dumps(confirmed))
-            log(began, "reports", outcome="checked", received=confirmed, waiting=waiting)
-            if waiting:
-                raise NotNow("unconfirmed report")
-            alarm.unlink(missing_ok=True)
+        except REPORT_ERRORS as error:
+            log(began, "reports", outcome="disconnected", reason=type(error).__name__)
             return 0
-        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError, RuntimeError, NotNow) as error:
-            log(began, "reports", outcome="unconfirmed", reason=type(error).__name__)
-            if not alarm.exists() and not notify("The desktop could not confirm agent-host reports. Check agent-host-sync.jsonl for missing deliveries. The next watchdog scan retries."):
-                alarm.touch()
-            return 1
+        confirmed = []
+        waiting = {}
+        for row in batch:
+            nonce = row["nonce"]
+            try:
+                result = recover_report(began, row)
+                if result == "received":
+                    confirmed.append(nonce)
+                    Path(STATE, "report-warned-" + nonce).unlink(missing_ok=True)
+                elif result != "queued":
+                    waiting[nonce] = result
+            except REPORT_ERRORS as error:
+                waiting[nonce] = type(error).__name__
+        ack_failed = False
+        if confirmed:
+            try:
+                on_agent_host(15, "there-reports", host, json.dumps(confirmed))
+            except REPORT_ERRORS as error:
+                log(began, "reports", outcome="acknowledgement failed", reason=type(error).__name__, received=confirmed)
+                ack_failed = True
+        for nonce, reason in waiting.items():
+            try:
+                warn_missing(began, nonce, reason)
+            except REPORT_ERRORS as error:
+                log(began, "reports", nonce=nonce, outcome="warning", reason=reason, error=type(error).__name__)
+        if batch:
+            log(began, "reports", outcome="checked", received=confirmed, waiting=waiting)
+        return int(ack_failed or bool(waiting))
 
 
 def main(argv):

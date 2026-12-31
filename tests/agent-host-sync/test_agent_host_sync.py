@@ -651,17 +651,53 @@ sys.exit(1)  # accepted, but the caller did not receive confirmation
 
     def test_the_desktop_recovers_the_whole_report_once_after_a_failed_relay(self):
         (self.w / "mode").write_text("down")
-        self.assertNotEqual(self.tick().returncode, 0)
-        self.assertIn("could not confirm", self.messages.read_text())
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertFalse(self.messages.exists())
         self.assertTrue(self.file.exists())
         (self.w / "mode").unlink()
+        (self.here / ".config/agent-harness/agent-host-follow").write_text("off\n")
         done = self.tick()
         self.assertEqual(done.returncode, 0, done.stderr + str(self.log()))
         self.assertFalse(self.file.exists())
+        self.assertEqual(self.messages.read_text(), "Late report written at " + self.row["sentAt"] + "\n\n" + self.row["message"] + "\n")
         dump(self.file, self.row)  # a lost acknowledgement leaves the same report
         self.assertEqual(self.tick().returncode, 0)
         self.assertEqual(self.messages.read_text().count(self.report), 1)
         self.assertFalse(self.file.exists())
+
+    def test_unreadable_and_wrong_destination_do_not_block_other_reports_or_each_others_warnings(self):
+        broken = self.file.with_name("0" * 36 + ".json")
+        broken.write_text("{")
+        dump(self.file, dict(self.row, thread="mcp:the-coordinator"))
+        self.assertEqual(self.tick().returncode, 1)
+        self.assertFalse(self.file.exists())
+        self.assertIn(self.report, self.messages.read_text())
+        self.assertIn(broken.stem, self.messages.read_text())
+        dump(self.file, dict(self.row, thread="wrong"))
+        self.assertEqual(self.tick().returncode, 1)
+        self.assertEqual(self.tick().returncode, 1)
+        self.assertEqual(self.messages.read_text().count("could not confirm"), 2)
+        self.assertIn(self.nonce, self.messages.read_text())
+        self.assertTrue(broken.exists() and self.file.exists())
+        self.assertEqual(len([r for r in self.log() if r["outcome"] == "warning"]), 2)
+
+    def test_an_unconfirmed_send_does_not_block_another_report(self):
+        nonce = "0" * 36
+        failed = self.file.with_name(nonce + ".json")
+        dump(failed, dict(self.row, nonce=nonce, message="missing report", text="missing report"))
+        t3 = self.w / "bin/t3"
+        t3.write_text(t3.read_text().replace("text = sys.stdin.read()", "text = sys.stdin.read()\nif 'missing report' in text: sys.exit(9)"))
+        self.assertEqual(self.tick().returncode, 1)
+        self.assertTrue(failed.exists())
+        self.assertFalse(self.file.exists())
+        self.assertIn(self.report, self.messages.read_text())
+        self.assertIn("exit 9", self.messages.read_text())
+
+    def test_an_in_progress_send_is_left_alone(self):
+        dump(self.file, dict(self.row, state="sending", sentAt="2099-01-01T00:00:00Z"))
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertFalse(self.messages.exists())
+        self.assertTrue(self.file.exists())
 
     def test_a_queued_turn_is_not_sent_again_even_when_overdue(self):
         import sqlite3
