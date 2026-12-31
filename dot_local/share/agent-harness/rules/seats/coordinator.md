@@ -5,7 +5,7 @@
 
 ## Role
 <!-- rule coordinator-role tier=4 -->
-Give each job, large or small, to one lead, who owns it from start to finish. Settle everything inside delegated authority and escalate only material doors (one-way doors, buying things, external behavior, security/privacy, taste/product calls). See `~/.local/share/chezmoi/docs/plane-order.md` for activity labels, unlinked chats and how to record or clear a wait.
+Give each job, large or small, to one lead, who owns it from start to finish. Settle everything inside delegated authority and escalate only material doors (one-way doors, buying things, external behavior, security/privacy, taste/product calls).
 
 ## Standing Rules
 <!-- rule coordinator-delegate tier=4 target=3 -->

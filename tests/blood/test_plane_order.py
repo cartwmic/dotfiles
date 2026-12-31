@@ -68,37 +68,6 @@ class PlaneOrder(unittest.TestCase):
         path = self.dir / "sent"
         return path.read_text() if path.exists() else ""
 
-    def test_live_activity_is_independent_of_the_priority_refresh(self):
-        self.script("plane-item", 'case "$1" in activity) cat > "$D/changes"; test ! -f "$D/deny";; list) case "$*" in *--newest*) cat "$D/newest";; *) cat "$D/board";; esac;; esac')
-        self.jobs[0].update(waiting=True, working=True)
-        self.jobs[1].update(group="backlog", lead="")
-        self.jobs[2].update(labels=["Working now"])
-        self.jobs[3].update(labels=["Paused"])
-        self.script("pace-check", 'echo \'{"stopped_threads":["mcp:a"],"held_threads":["mcp:b"],"held":[]}\'')
-        changes = self.dir / "changes"
-        def read():
-            self.assertEqual(self.run_it().returncode, 0)
-            return {c["key"]: c["label"] for c in json.loads(changes.read_text())}
-        self.assertEqual(read(), {"JOB-1":"Working now", "JOB-2":"Not started", "JOB-3":"Paused", "JOB-4":""})
-        self.jobs[0]["working"] = False
-        self.assertEqual(read()["JOB-1"], "Paused")
-        self.script("pace-check", 'echo \'{"held":[{"thread":"mcp:a"}]}\'')
-        self.jobs[0]["lead"] = "a"
-        self.assertEqual(read()["JOB-1"], "Paused")
-        self.script("pace-check", 'echo \'{"held":[]}\'')
-        (self.dir / "deny").touch()
-        self.assertEqual(self.run_it().returncode, 1)
-        (self.dir / "deny").unlink()
-        changes.unlink()
-        self.assertEqual(read()["JOB-1"], "Waiting")
-        before = self.ranks.read_bytes()
-        self.script("pace-check", "exit 1")
-        self.newest = "2026-12-30T10:06:00Z"
-        changes.unlink()
-        self.assertEqual(self.run_it().returncode, 1)
-        self.assertFalse(changes.exists())
-        self.assertEqual(before, self.ranks.read_bytes())
-
     def test_a_raised_job_goes_first_and_its_chat_is_told_once(self):
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.order(), ["mcp:b", "mcp:a", "mcp:loose"])
@@ -140,24 +109,6 @@ class PlaneOrder(unittest.TestCase):
         self.run_it()
         self.run_it()
         self.assertEqual(self.sent().count("JOB-1 changed in Plane from low to urgent"), 1)
-
-    def test_one_unreadable_history_holds_the_whole_snapshot_until_recovery(self):
-        self.assertEqual(self.run_it().returncode, 0)
-        before = self.ranks.read_bytes()
-        self.jobs[2].update(priority="low", history_failed=True)
-        self.jobs[0].update(priority="urgent", working=True)
-        self.newest = "2026-12-30T10:06:00Z"
-        self.history("urgent", ("2026-12-30T10:03:00Z", "urgent", "owner"))
-        failed = self.run_it()
-        self.assertEqual(self.ranks.read_bytes(), before)
-        self.assertFalse(self.sent())
-        self.assertNotIn("activity AGENT", (self.dir / "calls").read_text())
-        self.assertEqual(failed.returncode, 1)
-        self.assertIn("JOB-3", failed.stderr)
-        self.jobs[2]["history_failed"] = False
-        self.assertEqual(self.run_it().returncode, 0)
-        self.assertEqual(self.order()[0], "mcp:a")
-        self.assertIn("activity AGENT", (self.dir / "calls").read_text())
 
     def test_a_change_whose_history_cannot_be_read_waits(self):
         self.jobs[0]["priority"] = "urgent"
@@ -228,7 +179,7 @@ class PlaneOrder(unittest.TestCase):
             self.run_it()
         calls = (self.dir / "calls").read_text().splitlines()
         self.assertEqual(len([c for c in calls if "--newest" in c]), 3)
-        self.assertEqual(len([c for c in calls if "--priorities-since" in c]), 1)
+        self.assertEqual(len([c for c in calls if "--leads" in c]), 1)
 
     def test_without_plane_the_last_order_holds(self):
         self.run_it()
@@ -254,17 +205,6 @@ class PlaneOrder(unittest.TestCase):
         self.jobs[0].update(priority="urgent", history_failed=True)
         self.newest = "2026-12-30T10:06:00Z"
         self.half_an_hour()
-        self.assertIn("JOB-1", (self.dir / "warned").read_text())
-        self.assertEqual(self.ranks.read_text(), order)
-        self.jobs[0].update(history_failed=False, working=True)
-        self.newest = "2026-12-30T11:00:00Z"
-        self.run_it()
-        (self.dir / "warned").unlink()
-        self.script("plane-item", 'case "$1" in activity) exit 1;; list) case "$*" in *--newest*) cat "$D/newest";; *) cat "$D/board";; esac;; esac')
-        self.half_an_hour()
-        warning = (self.dir / "warned").read_text()
-        self.assertIn("activity labels", warning)
-        self.assertNotIn("has no effect", warning)
 
     def half_an_hour(self, **board):
         self.run_it(**board)

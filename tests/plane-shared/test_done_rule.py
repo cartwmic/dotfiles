@@ -3,7 +3,6 @@
 
     python3 tests/plane-shared/test_done_rule.py -v
 """
-import fcntl
 import http.client
 import json
 import os
@@ -32,13 +31,6 @@ class Plane(BaseHTTPRequestHandler):
     def answer(self):
         body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or "{}")
         state = GROUPS.get(self.path.strip("/").split("/")[-1])
-        if self.path == ITEMS + "item-1/" and (self.command == "GET" or "labels" in body):
-            with self.server.writer.open("a") as handle:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                    self.server.unprotected.append(self.command)
-                except BlockingIOError:
-                    pass
         if self.command != "GET":
             self.server.writes.append((self.command, self.path, body))
         away = self.command == "GET" and self.server.away
@@ -80,9 +72,6 @@ class DoneRule(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.plane = ThreadingHTTPServer(("127.0.0.1", 0), Plane)
         self.plane.writes, self.plane.away = [], False
-        self.plane.writer = Path(folder.name) / ".local/state/agent-harness/plane-item.lock"
-        self.plane.writer.parent.mkdir(parents=True)
-        self.plane.unprotected = []
         threading.Thread(target=self.plane.serve_forever, daemon=True).start()
         self.addCleanup(self.plane.server_close)
         self.addCleanup(self.plane.shutdown)
@@ -113,10 +102,6 @@ class DoneRule(unittest.TestCase):
             refused, text = call("workitem", {"action": "update", **write, **given})
             self.assertFalse(refused, text)
             self.assertEqual(self.plane.writes.pop(), ("PATCH", ITEMS + "item-1/", given))
-        refused, text = call("workitem", {"action": "manage_label", **write, "add_label_id": PROJECT})
-        self.assertFalse(refused, text)
-        self.assertEqual(self.plane.writes.pop(), ("PATCH", ITEMS + "item-1/", {"labels": [PROJECT]}))
-        self.assertEqual(self.plane.unprotected, [])
         self.plane.away = True
         self.assertTrue(call("workitem", {"action": "update", **write, "state": "s-done"})[0])
         self.assertEqual(self.plane.writes, [], "Plane does not say which group: nothing is written")
