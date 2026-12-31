@@ -15,6 +15,7 @@ import type { HistoryLine } from "./burn-rate.ts";
 type Start = Commitment & {
   reviews?: string[];
   pending?: boolean;
+  caller?: string;
   run: string;
   kind: string;
   item: string;
@@ -74,6 +75,11 @@ export function refused({ code, timedOut, stderr }: { code: number; timedOut: bo
   return /^(?:The server refused the (?:arguments|request):|Model .+ (?:on provider .+ rejected options:|is not advertised by provider |needs provider )|Provider instance .+ is disabled for project |No running T3 Code server uses |Thread .+ (?:was not found|is no longer available)\b|Invalid arguments\b|Unknown option\b)/i.test(
     stderr.trim(),
   );
+}
+
+export function ticketKey(raw: string | undefined) {
+  const match = raw?.match(/^([a-zA-Z][a-zA-Z0-9]*)-0*([0-9]+)$/);
+  return match ? match[1]!.toUpperCase() + "-" + match[2] : undefined;
 }
 
 export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
@@ -282,7 +288,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const usable = accounts.filter(a => a.usable);
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
-      const isTopStart = args.includes("--top");
+      const isTopStart = kind === "lead" && args.includes("--top");
       const canStart = (key: string) => !stoppedPlans.has(key) && (isTopStart || !overPacePlans.has(key));
       const ready = available.filter(a => canStart(a.key) && choose([a], kind, plans));
       const launchable = usable.filter(a => {
@@ -294,17 +300,18 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: overPacePlans.has(account(row)) || (!!a && a.recent > a.rate) });
       }
       if (args.length) {
-        const [, item, path, ...rest] = args;
+        const [, rawItem, path, ...rest] = args;
+        const item = ticketKey(rawItem);
         let top = false;
         for (let i = 0; i < rest.length; i++) {
           if (rest[i] === "--top") {
-            top = true;
+            top = isTopStart;
           } else {
             throw Error("Unknown option: " + rest[i]);
           }
         }
         const brief = readFileSync(path!, "utf8").trim();
-        if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
+        if (!item || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
         function wait(statuses: Status[] = []) {
           const reasons = roster.map((r) => {
@@ -329,7 +336,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const allowances = rows.filter(row => launchable.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
-        const board = await runCommandResult(picker, ["--json", "--project", item!.split("-")[0]!], {
+        const board = await runCommandResult(picker, ["--json", "--project", item.split("-")[0]!], {
           timeout: 90000,
           env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind },
         }).finally(() => unlinkSync(snapshot));
@@ -337,11 +344,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const report = JSON.parse(board.stdout);
         const next = report.pick?.item;
         // The place in the order comes from the priority in Plane. `plane-order` keeps it current after the start.
-        const row = next?.key === item ? next : report.waiting?.find((w: { key?: string }) => w.key === item);
+        const row = ticketKey(next?.key) === item ? next : report.waiting?.find((w: { key?: string }) => ticketKey(w.key) === item);
         let priority = row?.priority;
         if (kind === "player" && !row) {
           // The job of a test player is usually under way, so it is not among the waiting ones.
-          const read = await runCommandResult(process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item"), ["priority", item!], { timeout: 30000 });
+          const read = await runCommandResult(process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item"), ["priority", item], { timeout: 30000 });
           try { priority = JSON.parse(read.stdout).priority; } catch { log("rank-unknown", { item, kind, exit: read.code }); }
         }
         const rank = 10 * (["urgent", "high", "medium", "low"].indexOf(priority) + 1 || 5);
@@ -350,16 +357,14 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           return report.summary;
         }
         if (kind === "lead" && !next && report.waiting?.length) return wait(report.models);
-        if (kind === "lead" && next?.key !== item) {
+        if (kind === "lead" && ticketKey(next?.key) !== item) {
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
         }
         if (kind === "player") {
-          const itemUpper = item!.toUpperCase();
           const ownerWaits = report.ownerWaits ?? report.owner_waits;
           const hasOwnerWait = Array.isArray(ownerWaits) && ownerWaits.some((w: unknown) => {
-            const s = String(w).trim().toUpperCase();
-            return s === itemUpper || s.startsWith(itemUpper + " ");
+            return ticketKey(String(w).trim().split(" ", 1)[0]) === item;
           });
           let hasOpenCard = false;
           if (!hasOwnerWait) {
@@ -371,7 +376,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
               const text = String(raw ?? "").trim().toUpperCase();
               if (!text) return false;
               const m = text.match(/\b[A-Z][A-Z0-9]*-[0-9]+\b/);
-              return (m ? m[0] : text) === itemUpper;
+              return ticketKey(m?.[0]) === item;
             };
             hasOpenCard = oiRows.some((r) =>
               (r.kind === "card" && matchesItem(r.item)) ||
@@ -391,7 +396,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
         const prior = state.starts.find(
-          (s) => s.item === item && s.kind === kind && (!s.id ||
+          (s) => s.kind === kind && ticketKey(s.item) === item && (!s.id ||
             (!ended.get(s.id) && ![...groups.values()].some((ts) => ts.some((t) => t.id === s.id && t.finished)))),
         );
         if (prior) {
@@ -414,6 +419,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           return "Wait for a fresh reading after renewal";
         }
         const start = {
+          caller,
           run,
           key: pick.key,
           resetsAt: chosen.resetsAt,
@@ -483,14 +489,14 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         let rankWarning: string | undefined;
-        const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item!];
+        const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item];
         const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
         if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
         let planeWarning: string | undefined;
         if (kind === "lead") {
           const planeBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
-          const moved = await runCommandResult(planeBin, ["transition", item!, "--state", "In Progress", "--group", "started"], { timeout: 30000 });
-          const noted = await runCommandResult(planeBin, ["comment", item!, "--text", `Given to: ${start.id}`], { timeout: 30000 });
+          const moved = await runCommandResult(planeBin, ["transition", item, "--state", "In Progress", "--group", "started"], { timeout: 30000 });
+          const noted = await runCommandResult(planeBin, ["comment", item, "--text", `Given to: ${start.id}`], { timeout: 30000 });
           const planeErrors: string[] = [];
           if (moved.code) planeErrors.push(`transition failed (exit ${moved.code}): ${(moved.stderr || moved.stdout).trim()}`);
           if (noted.code) planeErrors.push(`comment failed (exit ${noted.code}): ${(noted.stderr || noted.stdout).trim()}`);

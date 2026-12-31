@@ -654,6 +654,9 @@ fi
         self.assertIn("over pace per pace-check", over_res.stdout)
         self.assertFalse((self.dir/"received").exists())
         # --top still starts even while pace-check reports over_pace, and pace-check off also allows normal starts.
+        player_over = self.run_cli("--player", "JOB-1", str(brief), "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
+        self.assertIn("over pace per pace-check", player_over.stdout)
+        self.assertFalse((self.dir/"received").exists())
         top_over_res = self.run_cli("--start", "JOB-1", str(brief), "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
         self.assertIn("Started new", top_over_res.stdout, top_over_res.stderr)
         (meters/"dispatch.json").unlink()
@@ -671,6 +674,10 @@ fi
         self.assertEqual(waiting_player.returncode, 0, waiting_player.stderr)
         self.assertIn("waiting for an owner answer", waiting_player.stdout)
         self.assertFalse((self.dir/"received").exists())
+        for alias in ("JOB-001", "job-1"):
+            blocked = self.run_cli("--player", alias, str(brief), now=at(0), extra_env=env)
+            self.assertIn("JOB-1 is waiting for an owner answer", blocked.stdout, blocked.stderr)
+            self.assertFalse((self.dir/"received").exists())
         self.open_items_file.write_text("[]")
         self.plane_file.write_text(json.dumps([dict(key="JOB-1", title="One", priority="high", created_at="2026-12-20T00:00:00Z", waits_for_owner=True)]))
         waiting_desc = start("--player")

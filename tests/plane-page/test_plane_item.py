@@ -215,6 +215,113 @@ class PlaneItemTests(unittest.TestCase):
         self.state = self.server.state
         self.reviewers = reviewer_stub.Reviewers(self.tmp.name)
 
+    def test_assignment_uses_start_and_authorized_moves_only(self):
+        read = runpy.run_path(str(SCRIPT))["job_assignment"]
+        first = ("01", "agent", "lead", "Seat: Test Player\nBoard item: WORK-1\nJob: WORK-1")
+        messages = [first, ("02", "agent", "peer", "Job: WORK-2\nCan we coordinate?"),
+                    ("03", "system", None, "woke\nJob: WORK-2"), ("04", "agent", "lead", "Question\nJob: WORK-2")]
+        def resolve(start=None, parent=None):
+            return read(start, messages, parent, {"coordinator"})
+        self.assertEqual(resolve(), "WORK-1")
+        self.assertEqual(resolve("WORK-1"), "WORK-1")
+        self.assertEqual(resolve("work-001"), "WORK-1")
+        self.assertEqual(read("work-01", [], None, set()), "WORK-1")
+        self.assertEqual(read(None, [], "work-01", set()), "WORK-1")
+        self.assertIsNone(resolve("WORK-2"))
+        messages.append(("05", "agent", "lead", "Job: WORK-2\nTake over"))
+        self.assertEqual(resolve(), "WORK-2")
+        messages.append(("06", "agent", "coordinator", "Job: none"))
+        self.assertIsNone(resolve())
+        messages.append(("07", "agent", "peer", "Job: WORK-1"))
+        self.assertIsNone(resolve())
+        messages[:] = [("00", "agent", None, "Please help")]
+        self.assertEqual(resolve(parent="WORK-1"), "WORK-1")
+        self.assertIsNone(resolve())
+        messages[:] = [("01", "agent", "lead", "Job: WORK-1, WORK-2")]
+        self.assertIsNone(resolve())
+
+    def test_lead_uses_the_stored_chat_spelling_for_assignment_and_pass(self):
+        store = Path(self.tmp.name) / ".t3"
+        self.state.update(items=items(2, "s-prog"))
+        for i, (chat, note) in enumerate([("one", "mcp:one"), ("mcp:two", "two")], 1):
+            t3_store.add(store, "orchestration_v2_projection_threads", thread_id=chat, created_at="01",
+                         title=chat, archived_at=None, deleted_at=None, payload_json="{}")
+            t3_store.add(store, "orchestration_v2_projection_messages", thread_id=chat, message_id=chat,
+                         created_at="01", role="user", payload_json=json.dumps(dict(createdBy="agent", text=f"Job: work-00{i}")))
+            t3_store.add(store, "orchestration_v2_projection_runs", thread_id=chat, status="running", completed_at=None)
+            self.state["comments"][f"item-{i}"] = [dict(id=str(i), created_at="01", comment_html=f"Given to: {note}")]
+        result = self.run_script("list", "WORK", "--leads", "--json", "--assignments", "--chat", "mcp:one",
+                                 "--chat", "two", XDG_STATE_HOME=self.tmp.name, AGENT_COORDINATOR_THREAD_ID="co")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        board = json.loads(result.stdout)
+        self.assertEqual([(r["lead"], r["workers"]) for r in board["jobs"]], [("one", []), ("mcp:two", [])])
+        self.assertEqual(board["no_job"], [])
+
+    def test_assignment_read_errors_are_logged_with_the_reader(self):
+        def check(source):
+            result = self.run_script("list", "WORK", "--leads", "--json", "--assignments",
+                                     "--reader-run", "tick", XDG_STATE_HOME=self.tmp.name,
+                                     AGENT_COORDINATOR_THREAD_ID="co")
+            self.assertEqual(result.returncode, 1)
+            row = self.rows()[-1]
+            self.assertEqual((row["reader_run"], row["outcome"]), ("tick", "failed"))
+            self.assertIn(source, row["error"])
+        check("chat database")
+        directory = Path(self.tmp.name) / "steward-checks/allowances"
+        directory.mkdir(parents=True)
+        (directory / "dispatch.json").write_text("{")
+        check("dispatch.json")
+
+    def test_order_resolves_handover_and_parent_at_creation_without_activity(self):
+        store = Path(self.tmp.name) / ".t3"
+        directory = Path(self.tmp.name) / "steward-checks/allowances"
+        directory.mkdir(parents=True)
+        (directory / "dispatch.json").write_text(json.dumps({"starts": [
+            dict(id="lead", item="WORK-1", kind="lead"), dict(id="player", item="WORK-1", kind="player", caller="lead")]}))
+        def thread(t, when, parent=None):
+            t3_store.add(store, "orchestration_v2_projection_threads", thread_id=t, created_at=when,
+                         title="Coordinator" if t=="co" else t, archived_at=None, deleted_at=None,
+                         payload_json=json.dumps({"lineage": {"parentThreadId": parent}}))
+        def message(t, when, sender, text):
+            t3_store.add(store, "orchestration_v2_projection_messages", thread_id=t, message_id=t+when,
+                         created_at=when, role="user", payload_json=json.dumps(dict(createdBy="agent", senderThreadId=sender, text=text)))
+        for name in ["lead", "co", "player", "loose", "other"]:
+            thread(name, "01")
+        thread("child", "03", "lead")
+        message("lead", "01", None, "Seat: Lead\nJob: WORK-1")
+        message("lead", "02", "other", "Job: WORK-2\nA question")
+        message("lead", "04", "co", "Job: WORK-2\nMove")
+        message("lead", "05", None, "Done\nJob: WORK-1")
+        message("other", "01", None, "Seat: Lead\nJob: WORK-1")
+        t3_store.add(store, "orchestration_v2_projection_runs", thread_id="child", status="running", completed_at=None)
+        self.state.update(items=items(2, "s-prog"))
+        self.state["comments"]["item-1"] = [dict(id="c", created_at="01", comment_html="Given to: lead")]
+        def read():
+            r=self.run_script("list", "WORK", "--leads", "--json", "--assignments", "--chat", "loose",
+                              "--chat", "other", XDG_STATE_HOME=self.tmp.name, AGENT_COORDINATOR_THREAD_ID="co")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)["jobs"]
+        first, second = read()
+        self.assertFalse(first["lead"])
+        self.assertEqual(first["workers"], ["child", "other", "player"])
+        self.assertEqual(second["workers"], ["lead"])
+        self.assertEqual(self.rows()[-1]["no_job"], ["loose"])
+        message("player", "01", None, "Seat: Test Player\nJob: WORK-1")
+        message("player", "02", "lead", "Job: WORK-2")
+        message("player", "03", "other", "Job: WORK-1")
+        message("lead", "06", "co", "Job: none")
+        first, second = read()
+        self.assertEqual(first["workers"], ["child", "other"])
+        self.assertEqual(second["workers"], ["player"])
+        self.assertEqual(self.rows()[-1]["no_job"], ["lead", "loose"])
+        message("loose", "01", None, "No initial ticket")
+        message("loose", "07", "co", "Job: work-002")
+        message("lead", "07", "co", "Job: work-01")
+        first, second = read()
+        self.assertEqual(first["lead"], "lead")
+        self.assertEqual(second["workers"], ["loose", "player"])
+        self.assertEqual(self.rows()[-1]["no_job"], [])
+
     def test_activity_reads_live_sources_and_preserves_other_labels(self):
         self.state.update(identifier="AGENT", items=items(2))
         names = ["Working now", "Paused", "Waiting", "Not started", "May pass the pace"]
