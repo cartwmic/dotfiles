@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, checkAsk, hashIntent, LONGEST, planeLine, question, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkAsk, hashIntent, LONGEST, planeLine, question, questionUrgency, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 const thread = (process.env.T3CODE_THREAD_ID || "").trim();
@@ -154,20 +154,21 @@ function intentText(record) {
 }
 /** Compare the request against the board item's T3 owner messages using a fresh reader.
  * Refuses (throws) when missing content is found for the first time or on unreadable item/pointers; never puts owner words in the action log. */
-function checkWords(record, sendWithMissing, file) {
+function checkWords(record, ask, sendWithMissing, file) {
   const itemKey = String(record.plane || "").replace(/^Plane:\s*/i, "").trim();
   const script = process.env.WORDS_CHECK_SCRIPT || path.join(root, "workflow_clients/words_check.py");
   const args = ["-IB", script, "--item", itemKey, "--caller", "change-intent:" + change_id, "--text-stdin"];
   if (sendWithMissing) args.push("--send-with-missing");
   const request = record.retryRef || randomUUID();
   const env = { ...process.env, WORDS_CHECK_REQUEST: request };
+  env.WORDS_CHECK_VISIBLE = renderQuestion({ ...ask, digest: record.digest }, true);
   const { status, stdout, stderr, error } = spawnSync("python3", args, { env, input: intentText(record), encoding: "utf8", timeout: 180_000 });
   if (status === 0) {
     let parsed;
     try { parsed = JSON.parse(String(stdout || "")); } catch { parsed = null; }
     if (parsed && typeof parsed.missing === "string") {
-      if (parsed.status === "reader_error" && String(stderr || "").trim()) console.error(String(stderr).trim());
-      return parsed.missing.trim();
+      if (String(stderr || "").trim()) console.error(String(stderr).trim());
+      return { missing: parsed.missing.trim(), reviewRequest: request, reviewedBody: env.WORDS_CHECK_VISIBLE };
     }
     throw Error("Fresh reader returned an unreadable result, so no card opens.");
   }
@@ -182,7 +183,18 @@ function checkWords(record, sendWithMissing, file) {
   throw Error("Fresh reader check failed, so no card opens.");
 }
 /** Opens a card. The answer goes to the thread that asked. Without one the Coordinator gets it. */
-function askCard(ask) {
+function renderQuestion(ask, preview = false) {
+  return execFileSync("python3", ["-IB", root + "/workflow_clients/words_check.py", "--prepare-card"], {
+    input: JSON.stringify({ ...ask, preview }), encoding: "utf8", stdio: ["pipe", "pipe", "inherit"],
+  }).trim();
+}
+function askCard(ask, digest, origin, { priority, review }) {
+  if (!review) {
+    const existing = evidence("decision-key", ask.key);
+    if (existing) return existing.runId;
+  }
+  ask.urgent = questionUrgency(origin, priority);
+  ask.readerText = renderQuestion({ ...ask, digest, ...review });
   return workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
 }
 /** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is.
@@ -192,11 +204,14 @@ function askOwner(record, sendWithMissing, file) {
   const ask = question(record);
   const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
   if (open) return open.runId;
+  const existing = evidence("decision-key", ask.key);
+  if (existing) return existing.runId;
   checkAsk(record);
-  const missing = checkWords(record, sendWithMissing, file);
+  if (!record.digest) throw Error("Give digest.question and digest.context for a new question, plus approve and reject.");
+  const { missing, ...review } = checkWords(record, ask, sendWithMissing, file);
   delete record.retryRef;
   const advice = record.recommendation.trim();
-  return askCard({ ...ask, urgent: false, recommendation: advice, ...(missing ? { missing } : {}) });
+  return askCard({ ...ask, recommendation: advice, ...(missing ? { missing } : {}) }, record.digest, record, { review });
 }
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
@@ -205,17 +220,27 @@ function start(name, repo, request) {
   console.log("Started. Read t3 workflow show " + id + " and change replay " + change_id);
   return { run: id, repo };
 }
+function priorityFlag(previous, flag) {
+  if (previous !== undefined) throw Error("Choose only one priority for this question");
+  return flag.endsWith("-urgent");
+}
 async function launch() {
+  const usage = "Use land to merge every change that is ready, land --look to see which those are, land <pr> [--objection-urgent | --objection-routine] for one change as an exception, or land --override <card-id>";
   const override = arg === "--override" ? rest[0] : "", plain = arg === undefined || arg === "--look";
-  if (override ? rest.length !== 1 : rest.length || !(plain || /^[1-9]\d*$/.test(arg))) {
-    throw Error("Use land to merge every change that is ready, land --look to see which those are, land <pr> for one change as an exception, or land --override <card-id>");
+  if (!(override || plain || /^[1-9]\d*$/.test(arg)) || (plain && rest.length)) {
+    throw Error(usage);
+  }
+  let objectionUrgent;
+  for (const flag of rest.slice(override ? 1 : 0)) {
+    if (flag !== "--objection-urgent" && flag !== "--objection-routine")
+      throw Error(usage);
+    objectionUrgent = priorityFlag(objectionUrgent, flag);
   }
   const repo = here();
-  // Both read past the cached gh. land merges these heads and no later one.
   const { look, pin } = require(root + "/workflow_clients/land-ready.ts").landReady({ repo, projectPath: process.cwd() });
   if (!plain) {
     const { head, pr } = await pin(override ? overrideTarget(evidence("card", override), override).pr : Number(arg));
-    return { ...start("land", repo, { prs: [pr], heads: [head], override }), prs: [String(pr)] };
+    return { ...start("land", repo, { prs: [pr], heads: [head], override, objectionUrgent }), prs: [String(pr)] };
   }
   const { pins, left } = await look();
   for (const { pr, title } of pins) console.log("Ready: #" + pr + " " + title);
@@ -345,17 +370,21 @@ async function settle() {
   const io = landIo({ repo, projectPath: process.cwd() });
   const required = await requiredReviewers(record, reviewers, io.evidence);
   const { extractStory, formatStory, storyProblem } = require(root + "/change/intent.ts");
-  let owner = false;
+  let owner = false, settlementUrgent;
   const storyFlags = {};
   const positional = [];
   for (let i = 0; i < rest.length; i++) {
     const w = rest[i];
+    if (w === "--urgent" || w === "--routine") {
+      settlementUrgent = priorityFlag(settlementUrgent, w);
+      continue;
+    }
     if (w === "--owner") { owner = true; continue; }
     if (w === "--story-file" && i + 1 < rest.length) {
       Object.assign(storyFlags, JSON.parse(fs.readFileSync(rest[++i], "utf8")));
       continue;
     }
-    if ((w === "--what" || w === "--happened" || w === "--his-words" || w === "--today" || w === "--question" || w === "--approve" || w === "--reject") && i + 1 < rest.length) {
+    if ((w === "--context" || w === "--what" || w === "--happened" || w === "--his-words" || w === "--today" || w === "--question" || w === "--approve" || w === "--reject") && i + 1 < rest.length) {
       storyFlags[w.slice(2).replace("-", "_")] = rest[++i];
       continue;
     }
@@ -442,7 +471,15 @@ async function settle() {
       if (owner) {
         if (given.card === "asking") {
           const background = formatStory(settleStory);
-          given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background });
+          const context = [
+            settleStory.what, intentDoc.digest?.context && "About the build: " + intentDoc.digest.context,
+            storyFlags.context || settleStory.today,
+            "Reviewer finding: " + finding.breaks,
+            given.cut && "What you lose: " + given.cut.loss,
+            "Why: " + given.reason,
+          ].filter(Boolean).join(" ");
+          given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background },
+            { question: given.question, context }, intentDoc, { priority: settlementUrgent });
           console.log("Asked the owner: card " + given.card);
           if (given.cut) record = await io.addUnlessHeld(record.pr, checked);
         }
@@ -564,14 +601,14 @@ function circlesGrade() {
 const USAGE = `change intent [file]                               write a request (intent.json when no file is named) or check it
 change intent <file> --ask [--send-with-missing]   check a request against the board item's messages and open the owner's card
 change brief <file>                                print what building it needs
-change verify-intent <file>                        check that an approved request is unchanged
+change verify-intent <file>                        check the approved terms and save the current priority
 change closeout <file>                             account for every line of a request
 change review <pr>                                 start the review of a pull request
-change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation" [--question "..." --approve "..." --reject "..." --happened "YYYY-MM-DD ..." --today "..."]]
+change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation" [--urgent | --routine] [--question "..." --context "..." --approve "..." --reject "..." --happened "YYYY-MM-DD ..." --today "..."]]
 change circles-grade <pr> <round> right|wrong "<reason>" [--repo owner/repo]
 change circles-counts [--json]                     count review-circle alerts, right and wrong, per source
 change replay <id>                                 print what the log holds about one change
-land [--look | <pr> | --override <card-id>]`;
+land [--look | <pr> | --override <card-id>] [--objection-urgent | --objection-routine]`;
 function main() {
   // Before anything reads the word as a file name: intent writes a new file under a name it does not find.
   if ([command, arg].some(word => word === "--help" || word === "-h")) { console.log(USAGE); return { help: true }; }
@@ -603,12 +640,13 @@ function main() {
       throw Error("Use change intent [file] or change intent <file> --ask [--send-with-missing]");
     }
     if (!fs.existsSync(file)) {
-      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], what: "", happened: "", his_words: "", today: "", recommendation: "" });
-      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, give a recommendation and the four story fields: what (what it is and does), happened (what happened and when, with real YYYY-MM-DD dates), his_words (his words with a t3-citation:// or t3-thread:// link, or \"he has not said anything on this, looked in <places>\"), and today (what is true today). Run change intent " + file + " (add --ask for shared work, except for a small repair: see CONTRACT.md).");
+      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], urgent: false, digest: { question: "", context: "" }, approve: "", reject: "", what: "", happened: "", his_words: "", today: "", recommendation: "" });
+      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, add digest with question and context (why, current state, evidence and risk, preferably in one or two sentences), approve and reject (what each does), a recommendation and the four story fields: what (what it is and does), happened (what happened and when, with real YYYY-MM-DD dates), his_words (his words with a t3-citation:// or t3-thread:// link, or \"he has not said anything on this, looked in <places>\"), and today (what is true today). Set urgent to true for a time-sensitive decision. Put any deadline in digest.context in Pacific time. Never drop the effect, cost or way back to make it shorter. Run change intent " + file + " (add --ask for shared work, except for a small repair: see CONTRACT.md).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
     fillIn(record, file);
+    if (!ask && record.digest && !record.digest.question && !record.digest.context) delete record.digest;
     const sha256 = hashIntent(record);
     if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
