@@ -1649,6 +1649,11 @@ class InFlightCLI(FleetCase):
         self.assertIn("Do not send another delegation", report)
         path.write_text(json.dumps(dict(starts=[dict(start, id="received")])))
         self.assertNotIn("no confirmed start", self.view())
+        start["link"].update(uncertain="their-run", boardPending=True)
+        path.write_text(json.dumps(dict(starts=[dict(start, id="received")])))
+        report = self.view()
+        self.assertIn("needs host confirmation for run their-run", report)
+        self.assertIn("needs a board update for received", report)
 
 
     """End-to-end fleet-view check-in renders # In flight with all four buckets and degrades gracefully on pace-check failure."""

@@ -430,8 +430,6 @@ def linked_agent_host(*, for_reports=False, for_lead=False):
     return target
 
 
-# Charged memory including shared processes, divided across the live jobs in
-# the desktop and pod samples. These are reservations, not concurrency caps.
 DESKTOP_BYTES = round(9.13 * 2**30 / 18)
 HOST_BYTES = round(5.52 * 2**30 / 2)
 
@@ -443,22 +441,21 @@ def fits(pressure, current, high, maximum, reserve):
     return float(match[1]) < 5 and current + reserve < min(high, maximum)
 
 
-def memory_room(group, reserve, desktop=False):
+def memory_room(group, reserve, desktop=False, proc=Path("/proc")):
     current = int((group / "memory.current").read_text())
     maximum = int((group / "memory.max").read_text())
     high = (group / "memory.high").read_text().strip()
     if desktop:
-        return fits(Path("/proc/pressure/memory").read_text(), current, int(high), min(maximum, 14 * 2**30), reserve)
-    node = re.search(r"^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text(), re.M)
+        return fits((proc / "pressure/memory").read_text(), current, int(high), min(maximum, 14 * 2**30), reserve)
+    node = re.search(r"^MemAvailable:\s+(\d+) kB$", (proc / "meminfo").read_text(), re.M)
     if not node:
         raise ValueError("missing node memory")
     available = int(node[1]) * 1024
     return (fits((group / "memory.pressure").read_text(), current, maximum if high == "max" else int(high), maximum, reserve)
-            and fits(Path("/proc/pressure/memory").read_text(), 0, available, available, reserve))
+            and fits((proc / "pressure/memory").read_text(), 0, available, available, reserve))
 
 
 def model_ready(cache, provider, model):
-    # The configured Codex proxy reports unknown even on successful turns.
     authorized = cache["auth"]["status"] == "authenticated" or (provider == "codex" and cache["auth"]["status"] == "unknown")
     return cache["enabled"] and cache["status"] == "ready" and authorized and any(m["slug"] == model for m in cache["models"])
 
@@ -483,6 +480,13 @@ def lead_target(request):
     cache = load(home / ".t3/caches" / (provider + ".json"))
     if not model_ready(cache, provider, request["model"]):
         return {"wait": "host model"}
+    project = lead_project(home, request)
+    if "wait" in project:
+        return project
+    return {**project, "comparison": there_look()}
+
+
+def lead_project(home, request):
     name = request["project"]
     root = home / "coordinator-seat"
     if name in SHARED_PROJECTS:
@@ -495,7 +499,7 @@ def lead_target(request):
         return {"wait": "project missing"}
     with closing(sqlite3.connect((home / ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
         (project,), = db.execute("SELECT project_id FROM projection_projects WHERE workspace_root=? AND deleted_at IS NULL AND archived_at IS NULL AND NOT auto_pull", (str(root),))
-    return {"projectId": project, "comparison": there_look()}
+    return {"projectId": project}
 
 
 def placement(request):
@@ -540,6 +544,47 @@ def checked_target(target, request, here, answer):
             or not all(here["versions"].values()) or not all(value for key, value in here["things"].items() if key.startswith("login "))):
         return {"wait": "host out of step"}
     return {"destination": "agent-host", "environmentId": target, "projectId": answer["projectId"]}
+
+
+def reserved_call(start, caller, call):
+    link = start["link"]
+    request = link["admission"]
+    if (not caller or caller != link["parent"] or start["id"] or start.get("reported") or link.get("sent")
+            or call["target"] != request["target"] or call.get("mode") != "async"
+            or hashlib.sha256(call["task"].encode()).hexdigest() != request["digest"]):
+        raise NotNow("changed or used reservation")
+    return request
+
+
+def confirm_destination(link, route, local_only, now):
+    request = link["admission"]
+    if (route.get("destination") != "agent-host" or route.get("environmentId") != link["environmentId"]
+            or route.get("projectId") != link["projectId"] or local_only
+            or (request["expires"] is not None and now >= request["expires"])):
+        raise NotNow(route.get("wait", "admission changed"))
+    link["sent"] = True
+
+
+def admit_lead(caller, call):
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path(HOME, ".local/state")) / "steward-checks/allowances"
+    with closing(sqlite3.connect(root / "dispatch.lock", timeout=3)) as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+        path = root / "dispatch.json"
+        state = load(path)
+        start, = [s for s in state["starts"] if s["run"] == call["clientRequestId"]]
+        request = reserved_call(start, caller, call)
+        pending = sum(1 for s in state["starts"] if s.get("link") and not s["id"] and not s.get("reported"))
+        route = placement(dict(request, remote=pending - 1, pretendFull=True))
+        confirm_destination(start["link"], route, (root / "local-only").exists(), time.time() * 1000)
+        with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as out:
+            json.dump(state, out)
+        os.replace(out.name, path)
+
+
+def ended_run(db, child, run_id):
+    row = db.execute("""SELECT run_id,status,completed_at FROM orchestration_v2_projection_runs
+                        WHERE thread_id=? ORDER BY requested_at DESC,rowid DESC LIMIT 1""", (child,)).fetchone()
+    return bool(row and row[0] == run_id and row[1] in ("failed", "interrupted", "cancelled") and row[2])
 
 
 def pace(raw):
@@ -793,6 +838,29 @@ def questions():
 
 
 def main(argv):
+    if len(argv) == 2 and argv[0] == "admit-lead":
+        began = time.time()
+        request = None
+        try:
+            call = json.load(sys.stdin)
+            request = call["clientRequestId"]
+            admit_lead(argv[1], call)
+        except REPORT_ERRORS as error:
+            log(began, "admit-lead", request=request, outcome="held", reason=str(error) if isinstance(error, NotNow) else type(error).__name__)
+            return 1
+        log(began, "admit-lead", request=request, outcome="admitted")
+        return 0
+    if len(argv) == 4 and argv[0] == "lead-ended":
+        try:
+            if linked_agent_host(for_lead=True) != argv[1]:
+                return 1
+            answer = on_agent_host(12, "there-lead-ended", *argv[1:])
+            if answer == {"environmentId": argv[1], "ended": True}:
+                print("ended")
+                return 0
+        except REPORT_ERRORS:
+            pass
+        return 1
     if len(argv) == 5 and argv[0] == "lead-rank":
         began = time.time()
         try:
@@ -804,7 +872,7 @@ def main(argv):
             if answer != {"environmentId": target, "item": item}:
                 raise ValueError
         except REPORT_ERRORS as error:
-            log(began, "lead-rank", outcome="failed", reason=type(error).__name__)
+            log(began, "lead-rank", outcome="failed", item=item, environmentId=target, reason=type(error).__name__)
             return 1
         log(began, "lead-rank", outcome="marked", item=item, rank=rank, top=top)
         return 0
@@ -814,8 +882,9 @@ def main(argv):
             request = json.loads(argv[1])
             answer = placement(request)
         except REPORT_ERRORS as error:
+            request = {}
             answer = {"wait": str(error) if isinstance(error, NotNow) else type(error).__name__}
-        log(began, "placement", **answer)
+        log(began, "placement", item=request.get("item"), request=request.get("run"), **answer)
         print(json.dumps(answer))
         return 0
     if argv == ["questions"]:
@@ -852,15 +921,18 @@ def main(argv):
             return 1
         print(json.dumps(answer))
         return 0
-    if argv and argv[0] in ("there-lead-rank", "there-lead", "there-apply", "there-look", "there-reports", "there-pace", "there-choose-release"):
+    if argv and argv[0] in ("there-lead-ended", "there-lead-rank", "there-lead", "there-apply", "there-look", "there-reports", "there-pace", "there-choose-release"):
         print("started", flush=True)
         try:
-            if argv[0] in ("there-lead-rank", "there-lead", "there-pace", "there-choose-release", "there-reports"):
+            if argv[0] in ("there-lead-ended", "there-lead-rank", "there-lead", "there-pace", "there-choose-release", "there-reports"):
                 binary = os.path.join(HOME, ".local/share/blood/bin/pace-check")
                 environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
                 if not environment or environment != argv[1]:
                     raise ValueError
-                if argv[0] == "there-lead-rank":
+                if argv[0] == "there-lead-ended":
+                    with closing(sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+                        answer = {"environmentId": environment, "ended": ended_run(db, argv[2], argv[3])}
+                elif argv[0] == "there-lead-rank":
                     run(binary, "mark", "item:" + argv[2], "--rank", argv[3], *(["--top"] if argv[4] == "true" else []), check=True)
                     answer = {"environmentId": environment, "item": argv[2]}
                 elif argv[0] == "there-lead":

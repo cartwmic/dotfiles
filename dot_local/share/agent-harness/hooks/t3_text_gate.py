@@ -397,12 +397,23 @@ def overwrite_args(raw, updated):
     return replace(args, "Arguments", updated) if outer else updated
 
 
-def check_start(call, action_id, started):
+def check_start(call, action_id, started, raw):
     def decision(action, reason, refusal=None):
         vouch_adapter.log_row({"action_id": action_id, "action": action, "rule": "lead-next", "tool": call.tool, "harness": call.harness,
                                "reason": reason, "duration_s": round(time.monotonic() - started, 3)})
         return refusal
 
+    if call.tool == "delegate_task" and re.search(r"(?m)^Launch request: ", str(call.args.get("task", ""))):
+        try:
+            caller = os.environ.get("T3CODE_THREAD_ID")
+            if call.harness == "codex" and json.loads(raw).get("session_id"):
+                import caller_limits
+                caller = caller_limits.codex_thread_id(raw)
+            subprocess.run([os.path.expanduser("~/.local/bin/agent-host-sync"), "admit-lead", caller or ""],
+                           input=json.dumps(call.args).encode(), timeout=25, capture_output=True, check=True)
+        except (ImportError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+            return decision("refuse", "linked admission", "Lead reservation could not be confirmed. Check the host and the existing request before retrying.")
+        return decision("allow", "linked admission")
     picker = os.path.expanduser("~/.local/share/blood/bin/lead-next")
     command = shutil.which("lead-next")
     try:
@@ -440,7 +451,7 @@ def decide(harness, raw, updates):
         started = time.monotonic()
         action_id = str(uuid.uuid4())
         if call.tool in STARTS:
-            refusal = check_start(call, action_id, started)
+            refusal = check_start(call, action_id, started, raw)
             if refusal:
                 return refusal
         record = {"action_id": action_id, "rule": "assignment-level", "tool": call.tool, "harness": harness, "changes": []}

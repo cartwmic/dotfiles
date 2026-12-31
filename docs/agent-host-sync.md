@@ -34,7 +34,11 @@ The desktop sample was 9.13 GiB for 18 jobs and the host sample was 5.52 GiB for
 
 Only when memory blocks the desktop does the starter check the linked agent host. It checks the stop receipt, project, installed settings, programs, model, access and free memory on the node and in the pod. The pinned Coordinator uses the host’s coordinator workspace. A repository workspace must also match the clean checkout and commit. If no destination qualifies the item waits.
 
-The starting chat makes the native delegation using the exact call returned by the starter. The starter saves its request and destination in the existing dispatch record before returning that call. Repeating the starter checks the receipt on that host. An unconfirmed start remains reserved. Check the requesting chat and the host before clearing a reservation. A linked question keeps its reservation through the reply and the next spending reading.
+The Codex proxy reports unknown sign-in status even on successful turns. This provider must still be enabled, ready and offer the requested model. Other providers must confirm sign-in.
+
+The starting chat makes the native delegation using the exact call returned by the starter. The starter saves its request and destination in the existing dispatch record before returning that call. Before sending, the launch hook matches the caller, brief and target to the reservation. It checks the host again under the dispatch lock and admits the request once. A changed target, missing memory reading or expired allowance blocks the call. Repeating the starter checks the receipt on that host. An unconfirmed start remains reserved. Check the requesting chat and the host before clearing a reservation. A linked question keeps its reservation through the reply and the next spending reading.
+
+If the desktop reports a failed or interrupted run, the next scan checks whether the same run ended on the host. If the host cannot confirm it, check the remote thread before retrying. A board outage leaves a visible assignment warning. Spending records continue. Each retry reads the board first to avoid posting the assignment twice or reopening completed work.
 
 The fleet view lists every unconfirmed delegation with the request, starting chat, destination and time. The existing allowance scan includes each linked run once in the plan that ran it. It divides a shared meter increase by active time, so the amount for an individual job is an estimate.
 

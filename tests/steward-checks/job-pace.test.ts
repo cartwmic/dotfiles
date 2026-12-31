@@ -561,6 +561,8 @@ it("keeps a linked lead reserved through a question until the answer finishes th
   assert.deepEqual(receiptStatus([question]), { child: "lead", finishedAt: Infinity });
   assert.equal(receiptStatus([question, { ...answer, child: "other" }])?.finishedAt, Infinity);
   assert.equal(receiptStatus([question, { ...answer, status: "running" }])?.finishedAt, Infinity);
+  for (const status of ["failed", "interrupted", "cancelled"])
+    assert.deepEqual(receiptStatus([question, { ...answer, status, run: "last" }]), {child:"lead", finishedAt:Infinity, uncertain:"last"});
   assert.equal(receiptStatus([question, answer])?.finishedAt, Date.parse(time(0)));
   assert.equal(receiptStatus([question, { ...answer, matched: 1 }]), undefined);
 });

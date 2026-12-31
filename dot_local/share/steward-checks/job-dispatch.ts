@@ -1,6 +1,6 @@
 // Adapter shared by lead-next and the existing allowance scan. No worker or timer.
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, writeSync, unlinkSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type { SeatModels, LeadRotationEntry } from "../agent-harness/seats/load-seat-models.ts";
@@ -14,7 +14,7 @@ import type { HistoryLine } from "./burn-rate.ts";
 
 type Start = Commitment & {
   reviews?: string[];
-  link?: { parent: string; environmentId: string; projectId: string; assigned?: boolean };
+  link?: { parent: string; environmentId: string; projectId: string; assigned?: boolean; boardPending?: boolean; moved?: boolean; uncertain?: string; admission?: object };
   pending?: boolean;
   run: string;
   kind: string;
@@ -115,7 +115,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       }
       if (!history.length) return "Wait for measured use";
       const first = history.reduce((min, h) => Math.min(min, Date.parse(h.at)), Infinity);
-      state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
+      state.starts = state.starts.filter((s) => !s.reported || s.link?.boardPending || Date.parse(s.at) >= first);
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const sync = join(home, ".local/bin/agent-host-sync");
       const boardBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
@@ -127,27 +127,57 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (noted.code) errors.push("comment failed (exit " + noted.code + "): " + (noted.stderr || noted.stdout).trim());
         return errors.join("; ") || undefined;
       }
-      // A linked job has no local thread row. Only the requesting chat's
-      // delegation receipt can turn its reservation into a confirmed start.
+      async function reconcileBoard(s: Start) {
+        const link = s.link!;
+        const board = (args: string[]) => runCommandResult(boardBin, args, { timeout: 30000 });
+        const shown = await board(["show", s.item]);
+        if (shown.code) return false;
+        const item = JSON.parse(shown.stdout);
+        if (item.key !== s.item || !Array.isArray(item.comments)) return false;
+        const note = "Given to: " + s.id;
+        if (["completed", "cancelled"].includes(item.group) ||
+            item.comments.some((c: {text: string}) => c.text === note)) return true;
+        if (["backlog", "unstarted"].includes(item.group)) {
+          if (link.moved) return true;
+          if ((await board(["transition", s.item, "--state", "In Progress", "--group", "started"])).code) return false;
+        } else if (item.group !== "started") return false;
+        link.moved = true;
+        save();
+        return !(await board(["comment", s.item, "--text", note])).code;
+      }
       for (const s of state.starts) {
         if (!s.link) continue;
         const link = s.link;
         const receipt = linkedReceipt(db, link.parent, link.environmentId, s.run, groups);
-        if (s.reported || (args.length && (args[0] !== "--start" || args[1] !== s.item))) continue;
+        if (s.reported && receipt?.uncertain && receipt.child === s.id)
+          for (const turns of groups.values()) for (const t of turns) if (t.id === s.id) t.finished = true;
+        if (args.length && (args[0] !== "--start" || args[1] !== s.item)) continue;
         if (receipt && (!s.id || s.id === receipt.child)) {
           if (!s.id) {
             s.id = receipt.child;
             save();
             log("started", { item: s.item, id: s.id, startRun: s.run, environmentId: link.environmentId, account: s.key });
           }
-          if (!link.assigned) {
-            const error = await assign(s.item, s.id);
-            if (error) log("assignment-failed", { item: s.item, startRun: s.run, error });
-            else { link.assigned = true; save(); }
+          if (!s.reported && receipt.uncertain) {
+            link.uncertain = receipt.uncertain;
+            const check = await runCommandResult(sync, ["lead-ended", link.environmentId, s.id, receipt.uncertain], { timeout: 20000 });
+            if (!check.code && check.stdout.trim() === "ended") {
+              for (const turns of groups.values()) for (const t of turns) if (t.id === s.id) t.finished = true;
+              delete link.uncertain;
+            }
+            log("lead-status", { item: s.item, startRun: s.run, confirmed: !link.uncertain });
+            save();
+          } else if (!s.reported) delete link.uncertain;
+          if (!link.assigned && (!s.reported || link.boardPending)) {
+            try { link.assigned = await reconcileBoard(s); } catch { link.assigned = false; }
+            link.boardPending = !link.assigned;
+            if (!link.assigned) log("assignment-failed", { item: s.item, startRun: s.run });
+            save();
           }
         }
-        if (args[0] === "--start" && args[1] === s.item)
-          return s.id ? "Already started on agent-host. Check " + s.id : "Unconfirmed start on agent-host. Check request " + s.run + ". Do not start another copy.";
+        if (!s.reported && args[0] === "--start" && args[1] === s.item)
+          return link.uncertain ? "Check the unresolved run " + link.uncertain + " on agent-host. Do not start another copy."
+            : s.id ? "Already started on agent-host. Check " + s.id : "Unconfirmed start on agent-host. Check request " + s.run + ". Do not start another copy.";
       }
       const measured = weekly.map(a => forecast(a, groups.get(account(a)) ?? [], history, now));
       const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
@@ -183,7 +213,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       // A launch sees a temporary reading. Only the scan that keeps that
       // reading can advance the account totals and settle a job.
       for (const s of args.length ? [] : state.starts) {
-        if (s.reported || !s.id || (s.link && !s.link.assigned)) continue;
+        if (s.reported || !s.id) continue;
         // Save each observed charge once, before its reading ages out.
         const totals = (s.totals ??= {});
         const used = activity.filter((a) => a.turns.some((t) => t.id === s.id));
@@ -465,7 +495,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (kind === "lead" && (existsSync(sync) || existsSync(join(home, ".config/agent-harness/agent-host-follow")))) {
           const pending = state.starts.filter(s => !s.reported);
           const request = {
-            caller, projectId: project, provider: selected.instanceId, model: selected.model, revision: status?.revision,
+            caller, item, run, projectId: project, provider: selected.instanceId, model: selected.model, revision: status?.revision,
             localOnly: existsSync(localOnly),
             pretendFull: process.env.LEAD_NEXT_FULL_ONCE === item,
             local: pending.filter(s => !s.link && (!s.id || ![...groups.values()].some(ts => ts.some(t => t.id === s.id)))).length,
@@ -479,7 +509,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
               && typeof route.environmentId === "string" && route.environmentId
               && typeof route.projectId === "string" && route.projectId
               && status?.confirmed && Number.isSafeInteger(status.revision)) {
-            start.link = { parent: caller, environmentId: route.environmentId, projectId: route.projectId };
+            start.link = { parent: caller, environmentId: route.environmentId, projectId: route.projectId, admission: { ...request, expires: Math.min(chosen.expires, ...measured.filter(m => reviewAccounts?.includes(m.key)).map(m => m.expires)) } };
           } else if (route.destination !== "local") return waitForStops("Wait. " + (route.wait || "No confirmed destination."));
         }
         const modelArgs = [
@@ -507,6 +537,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const preMark = start.link
           ? await runCommandResult(sync, ["lead-rank", start.link.environmentId, item!, String(rank), String(top)], { timeout: 30000 })
           : await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
+        if (preMark.code) log("rank-failed", { item, startRun: run, environmentId: start.link?.environmentId, code: preMark.code });
         if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
         const latest = await readStops();
         if (!latest) return waitForStops();
@@ -519,16 +550,18 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         // Save before sending. A lost reply must not cause a duplicate start.
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);
-        save();
         if (start.link) {
           const target = { environmentId: start.link.environmentId, projectId: start.link.projectId,
             providerInstanceId: selected.instanceId, model: selected.model,
             options: Object.fromEntries(selected.options.map(o => [o.id, o.value])) };
           const task = text.replace("\nJob: " + item + "\n", "\nJob: " + item + "\nLaunch request: " + run + "\n");
           const call = { clientRequestId: run, target, task, mode: "async" };
+          Object.assign(start.link.admission!, { target, digest: createHash("sha256").update(task).digest("hex") });
+          save();
           log("reserved", { item, environmentId: target.environmentId, projectId: target.projectId });
           return "Call delegate_task once now with this exact JSON. Repeat the same lead-next command to check receipt, even if the reply was lost. Do not send a second request or start locally.\n" + JSON.stringify(call);
         }
+        save();
         const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });
         if (result.code) {
           // An accepted start can outlive the CLI. Check what T3 recorded

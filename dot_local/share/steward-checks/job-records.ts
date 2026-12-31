@@ -73,8 +73,6 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
   return groups;
 }
 
-// A question ends a delegated turn, not the job. Follow the same remote
-// thread through the answer and keep the reservation until its last result.
 export function linkedReceipt(db: DatabaseSync, parent: string, environment: string, request: string, groups: Map<string, Turn[]>) {
   const rows = db.prepare(`SELECT json_extract(payload_json,'$.remoteChild.threadId') AS child,
     json_extract(payload_json,'$.remoteChild.runId') AS run,
@@ -100,6 +98,8 @@ export function receiptStatus(rows: Record<string, unknown>[]) {
   const child = matches[0]!.child;
   const last = rows.findLast(row => row.child === child)!;
   const ended = (last.status === "completed" && !last.question) || (last.status === "cancelled" && last.stopped === 1);
+  if (!ended && ["failed", "interrupted", "cancelled"].includes(String(last.status)) && typeof last.run === "string")
+    return { child, finishedAt: Infinity, uncertain: last.run };
   return { child, finishedAt: ended && typeof last.completed === "string" ? Date.parse(last.completed) : Infinity };
 }
 

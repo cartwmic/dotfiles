@@ -619,6 +619,90 @@ class Placement(unittest.TestCase):
         import runpy
         self.sync = runpy.run_path(str(SYNC))
 
+    def test_desktop_ceiling_and_independent_pod_and_node_limits(self):
+        gib = 2**30
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "pressure").mkdir()
+            for name, value in {"memory.current": 13*gib, "memory.high": 16*gib, "memory.max": 20*gib,
+                                "memory.pressure": "full avg60=0", "pressure/memory": "full avg60=0",
+                                "meminfo": "MemAvailable: 2097152 kB"}.items():
+                (root / name).write_text(str(value))
+            def room(reserve=gib, desktop=False):
+                return self.sync["memory_room"](root, reserve, desktop, proc=root)
+            self.assertTrue(room(gib-1, desktop=True))
+            self.assertFalse(room(desktop=True))
+            self.assertTrue(room())
+            (root / "meminfo").write_text("MemAvailable: 1048576 kB")
+            self.assertFalse(room())
+            (root / "meminfo").write_text("MemAvailable: 2097152 kB")
+            (root / "memory.high").write_text(str(14*gib))
+            self.assertFalse(room())
+            (root / "memory.high").write_text("max")
+            for source in ("pressure/memory", "memory.pressure"):
+                (root / source).write_text("full avg60=5")
+                self.assertFalse(room())
+                (root / source).write_text("full avg60=0")
+
+    def test_placement_requires_a_clean_matching_host_project_and_commit(self):
+        import t3_store
+        project = self.sync["lead_project"]
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            root = home / "git/dotfiles"
+            root.mkdir(parents=True)
+            git(root, "init", "-q")
+            git(root, "commit", "--allow-empty", "-m", "base")
+            request = dict(project="dotfiles", commit=git(root, "rev-parse", "HEAD"))
+            for auto in (1, 0):
+                t3_store.add(home / ".t3", "projection_projects", project_id=str(auto), workspace_root=str(root),
+                             archived_at=None, deleted_at=None, auto_pull=auto)
+            self.assertEqual(project(home, request), {"projectId":"0"})
+            self.assertEqual(project(home, dict(request, commit="older")), {"wait":"project revision"})
+            self.assertEqual(project(home, dict(request, project="other")), {"wait":"project"})
+            (root / "dirty").touch()
+            self.assertEqual(project(home, request), {"wait":"project revision"})
+
+    def test_admission_rechecks_the_reserved_host_and_consumes_the_call_once(self):
+        import hashlib
+        reserve, confirm = self.sync["reserved_call"], self.sync["confirm_destination"]
+        target = dict(environmentId="host", projectId="there")
+        call = dict(clientRequestId="run", task="brief", target=target, mode="async")
+        request = dict(target=target, digest=hashlib.sha256(b"brief").hexdigest(), expires=2)
+        link = dict(parent="caller", admission=request, **target)
+        start = dict(run="run", id="", link=link)
+        answer = dict(destination="agent-host", **target)
+        for route in (dict(wait="host memory"), dict(answer, projectId="changed"), dict(answer, environmentId="other")):
+            with self.assertRaises(self.sync["NotNow"]):
+                confirm(link, route, False, 1)
+        for caller, args in (("wrong", call), ("caller", dict(call, task="changed")), ("caller", dict(call, target={}))):
+            with self.assertRaises(self.sync["NotNow"]):
+                reserve(start, caller, args)
+        for local, now in ((True, 1), (False, 2)):
+            with self.assertRaises(self.sync["NotNow"]):
+                confirm(link, answer, local, now)
+        self.assertEqual(reserve(start, "caller", call), request)
+        confirm(link, answer, False, 1)
+        with self.assertRaises(self.sync["NotNow"]):
+            reserve(start, "caller", call)
+
+    def test_failed_receipt_needs_the_same_final_run_on_the_host(self):
+        import sqlite3
+        import t3_store
+        from contextlib import closing
+        ended = self.sync["ended_run"]
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            t3_store.add(home, "orchestration_v2_projection_runs", thread_id="child", run_id="run",
+                         status="interrupted", requested_at=1, completed_at=2)
+            with closing(sqlite3.connect(home / "userdata/statev2.sqlite")) as db:
+                self.assertTrue(ended(db, "child", "run"))
+                self.assertFalse(ended(db, "wrong", "run"))
+                t3_store.add(home, "orchestration_v2_projection_runs", thread_id="child", run_id="next",
+                             status="running", requested_at=3, completed_at=None)
+                self.assertFalse(ended(db, "child", "run"))
+                self.assertFalse(ended(db, "child", "next"))
+
     def test_memory_limits_include_the_next_start_and_pending_reservations(self):
         fits = self.sync["fits"]
         self.assertTrue(fits("full avg10=0 avg60=4.99 avg300=0", 12, 13, 14, 0))
@@ -661,6 +745,9 @@ class Placement(unittest.TestCase):
         ready = self.sync["model_ready"]
         cache = dict(enabled=True, status="ready", auth=dict(status="authenticated"), models=[dict(slug="model")])
         self.assertTrue(ready(cache, "a", "model"))
+        proxy = dict(cache, auth=dict(status="unknown"))
+        self.assertTrue(ready(proxy, "codex", "model"))
+        self.assertFalse(ready(proxy, "a", "model"))
         self.assertFalse(ready(cache, "a", "missing"))
         self.assertFalse(ready(dict(cache, enabled=False), "a", "model"))
         self.assertFalse(ready(dict(cache, auth=dict(status="unauthenticated")), "a", "model"))

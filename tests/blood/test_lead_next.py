@@ -418,9 +418,12 @@ if [ "$1" = list ]; then echo '{"off":false,"paces":[],"stopped_plans":[]}'; exi
         self.assertFalse((self.dir / "received").exists())
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
-        # The caller can lose the result of a native delegation. Repeating
-        # --start must only inspect that parent's receipt on the chosen host.
         sync = _write_fake_bin(self.dir / ".local/bin/agent-host-sync", """
+if test "$1" = admit-lead; then
+  cat > "$HOME/admission"
+  test "$2" = parent && test -f "$HOME/admit"
+  exit $?
+fi
 if test "$1" = lead-rank; then
   test ! -e "$HOME/rank-error" || exit 1
   echo "$*" > "$HOME/linked-rank"
@@ -460,6 +463,14 @@ cat "$HOME/route"
         reservation = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         self.assertEqual(reservation["run"], call["clientRequestId"])
         self.assertEqual(reservation["link"]["environmentId"], "other")
+        for allowed in (False, True):
+            if allowed:
+                (self.dir / "admit").touch()
+            payload = dict(tool_name="mcp__t3_code_direct__delegate_task", tool_input=call)
+            hook = subprocess.run([sys.executable, "-I", str(hooks/"t3_text_gate.py"), "--harness", "codex"],
+                                  env={**os.environ, **env}, input=json.dumps(payload), text=True, capture_output=True)
+            self.assertEqual(hook.returncode, 10 if allowed else 2, hook.stderr)
+            self.assertEqual(json.loads((self.dir / "admission").read_text()), call)
         route.write_text(json.dumps(dict(destination="local")))
         for parent, host in [("wrong", "other"), ("parent", "wrong"), ("parent", "other")]:
             t3_store.add(self.t3_home, "orchestration_v2_projection_subagents", thread_id=parent, origin="app_owned",
@@ -782,6 +793,38 @@ fi
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
         self.assertEqual(outcomes.count("started"),11)
         self.assertEqual(outcomes.count("refused"),1)
+
+        env["LEAD_NEXT_PLANE_BIN"] = str(self.plane_bin)
+        self.plane_bin.write_text("""#!/bin/sh
+echo "$1" >> "$HOME/assignment-log"
+case "$1" in
+ show) cat "$HOME/board" ;;
+ transition) echo '{"key":"JOB-3","group":"started","comments":[]}' > "$HOME/board" ;;
+ comment) echo '{"key":"JOB-3","group":"started","comments":[{"text":"Given to: child"}]}' > "$HOME/board"; exit 1 ;;
+esac
+""")
+        (self.dir / "board").write_text(json.dumps(dict(key="JOB-3", group="unstarted", comments=[])))
+        _write_fake_bin(sync, 'test "$1" = lead-ended && test -e "$HOME/confirmed" && echo ended')
+        entry = dict(key="codex", kind="lead", at=at(-110), cost=2, id="", run="retry", item="JOB-3",
+                     link=dict(parent="parent", environmentId="other"))
+        path = meters / "dispatch.json"
+        path.write_text(json.dumps(dict(since=at(-240), starts=[entry])))
+        t3_store.add(self.t3_home, "orchestration_v2_projection_subagents", thread_id="parent", origin="app_owned",
+                     payload_json=json.dumps(dict(prompt="Job: JOB-3\nLaunch request: retry\nWork", status="failed",
+                         startedAt=at(-110), completedAt=at(-10), providerInstanceId="codex", executedModel="example",
+                         remoteChild=dict(environmentId="other", threadId="child", runId="failed-run"))))
+        scan(21)
+        saved = json.loads(path.read_text())["starts"][0]
+        self.assertTrue(saved["link"]["boardPending"])
+        self.assertIn("codex", saved["totals"])
+        self.assertFalse(saved.get("reported"))
+        self.assertEqual(saved["link"]["uncertain"], "failed-run")
+        (self.dir / "confirmed").touch()
+        scan(22)
+        saved = json.loads(path.read_text())["starts"][0]
+        self.assertTrue(saved["reported"])
+        self.assertTrue(saved["link"]["assigned"])
+        self.assertEqual((self.dir / "assignment-log").read_text().splitlines(), ["show", "transition", "comment", "show"])
 
     def test_shared_titles_previous_lead_and_utc(self):
         self._add_thread("first", "claudeAgent", "2026-12-22T01:00:00Z", "2026-12-23T01:00:00Z", title="JOB-3")

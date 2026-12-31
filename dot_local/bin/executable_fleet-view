@@ -733,7 +733,14 @@ def unconfirmed_leads():
     path = state_dir().parent / "steward-checks/allowances/dispatch.json"
     try:
         starts = json.loads(path.read_text(encoding="utf-8"))["starts"]
-        return [
+        warnings = []
+        for s in starts:
+            link = s.get("link") or {}
+            if link.get("uncertain") and not s.get("reported"):
+                warnings.append(f"{s['item']} needs host confirmation for run {link['uncertain']} on {link['environmentId']}. Check {s['id']} before retrying.")
+            if link.get("boardPending"):
+                warnings.append(f"{s['item']} needs a board update for {s['id']}. Check the assignment before changing it.")
+        return warnings + [
             f"{s['item']} has no confirmed start on the agent host since {s['at']}. "
             f"Check request {s['run']} in {s['link']['parent']} and on {s['link']['environmentId']}. "
             "Repeat the original lead-next command to check the receipt. Do not send another delegation."
