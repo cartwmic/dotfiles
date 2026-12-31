@@ -261,6 +261,13 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                             emit([[]])
                         if "check-runs" in route:
                             emit([{"check_runs": []}])
+                    if data["fault"] == "unprotected-late-source":
+                        if "/statuses?" in route:
+                            if data.get("reviewed") and head == data["8"]["head"]["sha"]:
+                                emit([[{"context": "source-only", "state": "success"}]])
+                            emit([[]])
+                        if "check-runs" in route:
+                            emit([{"check_runs": []}])
                     if data["fault"] in ("unprotected-late-failure", "unprotected-late-pending"):
                         if "/statuses?" in route:
                             if head == data.get("reviewed"):

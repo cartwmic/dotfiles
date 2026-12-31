@@ -796,6 +796,18 @@ await reject('unprotected-empty',/Timed out waiting for integration CI/,[7,8]);
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
 """,repo='cartwmic/scratch')
 
+    def test_premerge_requires_late_source_status_on_the_combined_commit(self):
+        self.journey(r"""
+declareNoCI();
+await reject('unprotected-late-source',/Not finished yet: commit status source-only/,[7,8]);
+const events=calls();
+const published=events.findIndex(a=>a.includes('context=land/reviewed'));
+assert(published>=0);
+assert(events.slice(0,published).some(a=>a[1]?.includes(member+'/statuses?')));
+assert(events.slice(published+1).some(a=>a[1]?.includes(member+'/statuses?')));
+assert(!events.some(a=>a[1]==='merge'));
+""",repo='cartwmic/scratch')
+
     def test_integration_only_status_arriving_during_premerge(self):
         self.journey(r"""
 declareNoCI();
