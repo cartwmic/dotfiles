@@ -26,7 +26,6 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
-| `urgent` | Set this top-level field to `true` for a time-sensitive decision so it appears first with other urgent questions. Leave it `false` for routine questions. Put any deadline in `digest.context` in Pacific time. |
 | `digest` | For an owner question, put `question` and `context` inside `digest`. Put `approve`, `reject` and `recommendation` alongside it. Older requests without a digest keep their original hash. |
 | `small` | Only for a small repair of our own tests or agent set-up, or an update of an outside library that closes known security flaws, that the owner would not notice and that one step undoes: `{"reason": "why the owner would not notice it", "repaired": "what was repaired, in one plain sentence"}`. Leave it out otherwise |
 
@@ -68,6 +67,13 @@ For a formatted request, changing the question, context, either consequence
 or the recommendation changes the approval key. Run `change intent <file> --ask`
 again for the revised request. Editing only the four story fields leaves
 the key unchanged. Reusing a key leaves the existing card as it was.
+
+When opening a new question, set the top-level `urgent` field to `true` for
+a time-sensitive decision or leave it `false` for a routine one. Put any
+deadline in `digest.context` in Pacific time. Changing only `urgent` leaves
+the approval key unchanged. Asking again returns the same card with its
+original priority. If an open question becomes urgent, tell the Coordinator,
+who tells Main. Do not open a second question.
 
 Before opening a new card, `change intent <file> --ask` runs a fresh reader
 (`workflow_clients/words_check.py`) that reads the board item's `Said:` T3

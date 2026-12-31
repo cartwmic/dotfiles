@@ -732,6 +732,20 @@ class WordsCheckOnTheCard(Base):
         for part in ("Correction. Original: Earlier wording.", "Missing: Unpriced work.", "An extra fact.", self.sent()["story"]["happened"]):
             self.assertIn(part, record)
 
+    def test_changing_only_urgency_reuses_the_open_routine_question(self):
+        first, _, _ = self.request(urgent=False)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        original = self.sent()
+        self.assertFalse(original["urgent"])
+        self.calls.unlink()
+        card = {"runId": "routine", "request": {"data": original}}
+        again, path, _ = self.request(urgent=True, cards=[card])
+        self.assertEqual(again.returncode, 0, again.stderr)
+        record = json.loads(path.read_text())
+        self.assertEqual("land-intent-" + record["sha256"], original["key"])
+        self.assertEqual(record["card"], "routine")
+        self.assertEqual(self.starts(), [])
+
     def test_build_deadline_goes_ahead_of_routine_questions(self):
         path = self.tmp / "build.json"
         guide = subprocess.run(["node", str(CHANGE), "intent", str(path)], env=self.env,
