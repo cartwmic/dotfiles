@@ -770,14 +770,24 @@ for (const sha of [head,member]) {
 }
 const polls=events.flatMap((a,i)=>a[1]?.includes(target+'/statuses?')?[i]:[]);
 const published=events.findIndex(a=>a[1]?.endsWith('statuses/'+target));
-assert.equal(polls.length,4,JSON.stringify(events));
-assert(polls.at(-1)<published);
+assert.equal(polls.filter(i=>i<published).length,4,JSON.stringify(events));
+assert(polls.at(-1)>published && polls.at(-1)<events.findIndex(a=>a[1]==='merge'));
 process.env.MERGE_GATE_WAIT_MS='1';
 for (const [fault,reason] of [['unprotected-active',/Timed out waiting for integration CI/],
                               ['unprotected-404',/gh api failed/],
                               ['unprotected-incomplete',/Incomplete GitHub Actions workflow list/]]) {
  await reject(fault,reason,[7,8]);
  assert(!calls().some(a=>a.includes('context=land/reviewed')));
+}
+""",repo='cartwmic/scratch')
+
+    def test_integration_only_status_arriving_during_premerge(self):
+        self.journey(r"""
+for (const [fault,reason] of [['unprotected-late-failure',/Failed commit status external/],
+                              ['unprotected-late-pending',/Not finished yet: commit status external/]]) {
+ await reject(fault,reason,[7,8]);
+ assert(calls().some(a=>a.includes('context=land/reviewed')));
+ assert(!calls().some(a=>a[1]==='merge'));
 }
 """,repo='cartwmic/scratch')
 

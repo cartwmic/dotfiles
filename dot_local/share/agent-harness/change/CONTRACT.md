@@ -601,6 +601,8 @@ happens in two rare cases:
    On a combined GitHub commit with no results and no checks expected from
    the source changes, skip the wait only if a complete workflow listing
    confirms none are active. Refuse the merge if that lookup fails.
+   Recheck unprotected GitHub integration commits at the end of premerge.
+   A newly pending, missing or failing check prevents the merge.
 4. Stop if T3 ended this run or the run lost a PR. Then publish
    `land/reviewed=success` on the target head. It says only that the review is
    complete, and it stays when a later check stops the merge.

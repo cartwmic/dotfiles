@@ -100,6 +100,9 @@ export function clients(p: Payload) {
     for (const before of all) await about(before.pr, pin(before.pr).then(after => {
       if (before.head !== after.head || before.body !== after.body || before.title !== after.title) throw Error("PR changed. Restart land " + before.pr);
     }));
+    if (!required && all.length > pins.length && f.forge === "github") {
+      await io.ci(target, required, pins, 0);
+    }
   };
   const merge = async (target: Pin, combined: Combined, pins: Pin[], override: Override, personal: boolean, hold: (sending: object, beforeSend?: () => Promise<void>) => Promise<void>) => {
     if (override && (p.repo !== override.repo || target.pr !== override.pr || target.head !== override.head)) {
@@ -417,7 +420,7 @@ workflow("land", {
       const merged = await check("merge", "merge", () => io.merge(target, combined, pins, override, personal, hold));
       return { merged, mergedPr: target.pr, pins: pins.map(item => noteOf(p.repo, item)), override, start };
     }).catch(async error => {
-      if (!p.ready || !error.red) throw error;
+      if (!p.ready || !error.red || error.stage !== "compose") throw error;
       throw Object.assign(error, { pr: await culprit(pins, required), message: (pins.length > 1 ? "The tests fail when it is added to the others. " : "") + error.message });
     });
   };
