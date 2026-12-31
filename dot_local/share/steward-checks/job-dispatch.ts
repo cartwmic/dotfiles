@@ -14,7 +14,7 @@ import type { HistoryLine } from "./burn-rate.ts";
 
 type Start = Commitment & {
   reviews?: string[];
-  link?: { parent: string; environmentId: string; projectId: string; completed?: boolean; uncertain?: string; unclear?: string; admission?: object };
+  link?: { parent: string; environmentId: string; projectId: string; briefHash?: string; through?: number; plans?: string[]; completed?: boolean; uncertain?: string; unclear?: string; admission?: object };
   pending?: boolean;
   run: string;
   kind: string;
@@ -115,7 +115,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       }
       if (!history.length) return "Wait for measured use";
       const first = history.reduce((min, h) => Math.min(min, Date.parse(h.at)), Infinity);
-      state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
+      state.starts = state.starts.filter((s) => !s.reported || (s.link?.through ?? Date.parse(s.at)) >= first);
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const sync = join(home, ".local/bin/agent-host-sync");
       const boardBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
@@ -127,11 +127,13 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (noted.code) errors.push("comment failed (exit " + noted.code + "): " + (noted.stderr || noted.stdout).trim());
         return errors.join("; ") || undefined;
       }
-      const measured = weekly.map(a => forecast(a, groups.get(account(a)) ?? [], history, now));
+      const brief = args[0] === "--start" || args[0] === "--player" ? readFileSync(args[2]!, "utf8").trim() : "";
+      const briefHash = createHash("sha256").update(brief).digest("hex");
       for (const s of state.starts) {
         if (!s.link) continue;
         if (s.reported) {
-          if (s.link.completed && args[0] === "--start" && args[1] === s.item)
+          if (s.link.completed && args[0] === "--start" && args[1] === s.item &&
+              s.link.parent === process.env.T3CODE_THREAD_ID && s.link.briefHash === briefHash)
             return "Already completed on agent-host. Check " + s.id + ". Do not start another copy.";
           continue;
         }
@@ -145,6 +147,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             s.id = receipt.child;
             log("started", { item: s.item, id: s.id, startRun: s.run, environmentId: link.environmentId, account: s.key });
           }
+          link.plans = [...new Set([s.key, ...receipt.plans])];
           link.unclear = receipt.unclear;
           link.uncertain = receipt.uncertain;
           if (!args.length && !link.unclear) {
@@ -156,11 +159,12 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
                 delete link.uncertain;
               }
             }
-            const meter = measured.find(a => a.key === s.key);
-            if (meter && meter.at > end && !link.uncertain) {
+            const reading = Math.min(...link.plans.map(key => Date.parse(weekly.find(a => account(a) === key)?.readingAt ?? "")));
+            if (reading > end && !link.uncertain) {
+              link.through = end;
               s.reported = true;
               link.completed = receipt.completed;
-              log("linked-finished", { item: s.item, id: s.id, startRun: s.run, account: s.key, reading: meter.at });
+              log("linked-finished", { item: s.item, id: s.id, startRun: s.run, account: s.key, reading });
             }
           }
         }
@@ -171,6 +175,12 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             + (check ? " (" + check + ")" : "") + ". Check the original chat and host. Do not start another copy. Read the plan meter again before the next start.";
         }
       }
+      const measured = weekly.map(a => {
+        const key = account(a);
+        const linked = state.starts.flatMap(s => s.link && (s.key === key || s.link.plans?.includes(key) || s.link.unclear)
+          ? [{ start: Date.parse(s.at), end: s.link.through ?? Infinity }] : []);
+        return forecast(a, groups.get(key) ?? [], history, now, linked);
+      });
       const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
       async function readStops() {
         try {
@@ -333,6 +343,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           otherPoints: a.other,
           unlabelled: outside.filter((j) => j.turn.kind === "other").length,
           measured: a.measured,
+          sharedPoints: a.sharedPoints,
         };
       });
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
@@ -352,7 +363,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: overPacePlans.has(account(row)) || (!!a && a.recent > a.rate) });
       }
       if (args.length) {
-        const [, item, path, ...rest] = args;
+        const [, item, , ...rest] = args;
         let top = false;
         for (let i = 0; i < rest.length; i++) {
           if (rest[i] === "--top") {
@@ -361,7 +372,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             throw Error("Unknown option: " + rest[i]);
           }
         }
-        const brief = readFileSync(path!, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
         function wait(statuses: Status[] = []) {
@@ -502,7 +512,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
               && typeof route.environmentId === "string" && route.environmentId
               && typeof route.projectId === "string" && route.projectId
               && status?.confirmed && Number.isSafeInteger(status.revision)) {
-            start.link = { parent: caller, environmentId: route.environmentId, projectId: route.projectId, admission: { ...request, top, expires: Math.min(chosen.expires, ...measured.filter(m => reviewAccounts?.includes(m.key)).map(m => m.expires)) } };
+            start.link = { briefHash, parent: caller, environmentId: route.environmentId, projectId: route.projectId, admission: { ...request, top, expires: Math.min(chosen.expires, ...measured.filter(m => reviewAccounts?.includes(m.key)).map(m => m.expires)) } };
           } else if (route.destination !== "local") return waitForStops("Wait. " + (route.wait || "No confirmed destination."));
         }
         const modelArgs = [
@@ -552,7 +562,15 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           Object.assign(start.link.admission!, { target, digest: createHash("sha256").update(task).digest("hex") });
           save();
           log("reserved", { item, environmentId: target.environmentId, projectId: target.projectId });
-          return "The agent host has room. The starting chat must call delegate_task once with this JSON and update the board. Read the plan meter again before the next start. Repeating lead-next checks desktop records only. If the reply is missing, check the original chat and the host. Do not start another copy.\n" + JSON.stringify(call);
+          return [
+            "The agent host has room. The starting chat must call delegate_task once with this JSON and update the board.",
+            `If the reply is lost, match Launch request: ${run} in ${caller} to one child on ${target.environmentId}. Repeating lead-next checks desktop records only.`,
+            "Read that child on that host with t3_thread_read. Verify its opening request and job. If missing or conflicting, stop and report the uncertainty. Do not start another copy.",
+            `Read plane-item show ${item} before and after each write. If still open and unassigned, move it to In Progress. Stop on a conflicting assignment.`,
+            `Add only missing comments: Given to: <confirmed child> and, after completion, Result ${run}: <child and verified final result>. If a write loses its reply, reread before doing anything else.`,
+            "Read the plan meter again before the next start.",
+            JSON.stringify(call),
+          ].join("\n");
         }
         save();
         const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });

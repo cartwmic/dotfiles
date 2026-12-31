@@ -7,6 +7,7 @@ Runs against the compiled binary when Blood + Clang 16+ are available (the CI `b
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -465,6 +466,7 @@ cat "$HOME/route"
         self.assertIn("Job: JOB-1", call["task"])
         reservation = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         self.assertEqual(reservation["run"], call["clientRequestId"])
+        self.assertEqual(reservation["link"]["briefHash"], hashlib.sha256(brief.read_text().strip().encode()).hexdigest())
         self.assertEqual(reservation["link"]["environmentId"], "other")
         fake_sync = sync.read_text()
         shutil.copyfile(REPO / "dot_local/bin/executable_agent-host-sync", sync)
@@ -876,7 +878,7 @@ fi
             self.assertFalse(saved.get("totals"))
             self.assertEqual(saved["id"], child)
 
-        mixed = dict(entry, item="JOB-1", run="mixed", link=dict(parent="mixed-parent", environmentId="other"))
+        mixed = dict(entry, item="JOB-1", run="mixed", link=dict(parent="parent", environmentId="other", briefHash=hashlib.sha256(brief.read_text().strip().encode()).hexdigest()))
         path.write_text(json.dumps(dict(since=at(-240), starts=[mixed])))
         def part(run, begin, end):
             return dict(status="completed", startedAt=at(begin), completedAt=at(end), providerInstanceId="codex",
@@ -886,7 +888,7 @@ fi
         reply = dict(part("reply", -70, 25), prompt="answer")
         table = "orchestration_v2_projection_subagents"
         for record in (question, reply):
-            t3_store.add(self.t3_home, table, thread_id="mixed-parent", origin="app_owned", payload_json=json.dumps(record))
+            t3_store.add(self.t3_home, table, thread_id="parent", origin="app_owned", payload_json=json.dumps(record))
         scan(26)
         held = json.loads(path.read_text())["starts"][0]
         self.assertIn("model", held["link"]["unclear"])
@@ -904,11 +906,20 @@ fi
         scan(29)
         closed = json.loads(path.read_text())["starts"][0]
         self.assertTrue(closed["reported"])
+        summaries = [r["accounts"] for r in map(json.loads, self.workflows_log.read_text().splitlines())
+                     if r["outcome"] == "measured"]
+        for accounts_seen in summaries[-2:]:
+            self.assertGreaterEqual(next(a["sharedPoints"] for a in accounts_seen if a["account"] == "codex"), 1)
         self.assertNotIn("totals", closed)
         finishes = [r for r in map(json.loads, self.workflows_log.read_text().splitlines())
                     if r.get("startRun") == "mixed" and r["outcome"] == "linked-finished"]
         self.assertEqual(len(finishes), 1)
         self.assertIn("Already completed on agent-host", start().stdout)
+        brief.write_text("New assignment on the reopened item")
+        before = self.plane_calls.read_text()
+        reopened = start()
+        self.assertNotIn("Already completed", reopened.stdout)
+        self.assertNotEqual(before, self.plane_calls.read_text(), reopened.stderr + reopened.stdout)
 
     def test_shared_titles_previous_lead_and_utc(self):
         self._add_thread("first", "claudeAgent", "2026-12-22T01:00:00Z", "2026-12-23T01:00:00Z", title="JOB-3")

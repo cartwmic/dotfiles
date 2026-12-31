@@ -576,3 +576,21 @@ it("requires complete receipts without assigning the meter to individual linked 
     assert.equal(missingRunDetails([first, last], "lead"), undefined);
   }
 });
+
+it("keeps shared meter jumps out of local prices even across flat readings", () => {
+  const linked = [{ start: now - 1.8 * hour, end: now - 1.5 * hour }];
+  const flat = history.map((h, i) => i === 1 ? { ...h, usedPercent: 38 } : h);
+  for (const turns of [[], [done]]) {
+    const shared = forecast(row, turns, flat, now, linked);
+    assert.equal(shared.sharedPoints, 2);
+    assert.equal(shared.measured, 2);
+    assert.equal(shared.price, 0);
+    assert.equal(shared.estimates.lead, null);
+    assert.deepEqual(shared.jobs.get("done")?.charges ?? [], []);
+  }
+  const clean = forecast(row, [done], history, now, linked);
+  assert.equal(clean.sharedPoints, 1);
+  assert.equal(clean.jobs.get("done")!.points, 1);
+  assert.equal(clean.estimates.lead, null);
+  assert.equal(clean.price, 1 / hour);
+});

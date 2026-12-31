@@ -1688,6 +1688,11 @@ class InFlightCLI(FleetCase):
         result(sender=COORDINATOR, prompt=f"Answer {key[:-1]}b card Main: yes")
         result(prompt=f"Answer {key[:-1]}c card {'1'*32}: withdrawn")
         self.assertEqual(self.view().count("No answer sent yet."), 1)
+        receipt = self.state / "held-questions/answered" / fs.question_id(("host", "job"), key[:-1]+"d", "parent")
+        receipt.parent.mkdir(parents=True)
+        receipt.touch()
+        self.assertNotIn("No answer sent yet.", self.view())
+        receipt.unlink()
         result(status="cancelled", completedAt="2027-01-01T00:00:00Z")
         self.assertNotIn("No answer sent yet.", self.view())
 

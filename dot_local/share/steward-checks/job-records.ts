@@ -90,7 +90,9 @@ export function linkedReceipt(db: DatabaseSync, parent: string, environment: str
   if (!receipt) return;
   const unclear = missingRunDetails(rows, receipt.child);
   const last = rows.findLast(row => row.child === receipt.child)!;
-  return { ...receipt, unclear, completed: last.status === "completed", completedAt: Date.parse(String(last.completed)) };
+  const plans = rows.filter(row => row.child === receipt.child && row.provider && row.model)
+    .map(row => pool(String(row.provider), String(row.model)));
+  return { ...receipt, plans, unclear, completed: last.status === "completed", completedAt: Date.parse(String(last.completed)) };
 }
 
 export function receiptStatus(rows: Record<string, unknown>[]) {

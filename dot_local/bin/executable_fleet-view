@@ -808,7 +808,7 @@ def read_t3(now, errors, closed_since=None):
     cutoff, until = last_day(now)
     try:
         db = fs.read_threads_db(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), now, cutoff,
-                                coordinator_id=coordinator_id or None, steward_ids=steward_ids, until=until, closed_since=closed_since)
+                                state=state_dir(), coordinator_id=coordinator_id or None, steward_ids=steward_ids, until=until, closed_since=closed_since)
     except Exception as error:  # a missing file, a locked or changed database: all mean the same to the reader
         errors["threads"] = "statev2.sqlite: %s" % one_line(error, 200)
         return NO_DB

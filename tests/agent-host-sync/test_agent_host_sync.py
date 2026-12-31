@@ -846,6 +846,38 @@ sys.exit(1)  # accepted, but the caller did not receive confirmation
         pace.write_text("#!/bin/sh\necho '" + json.dumps(data) + "'\n")
         pace.chmod(0o755)
 
+    def test_direct_answer_requires_the_right_sender_host_job_and_request(self):
+        import sqlite3
+        import sqlite_fixture
+        self.file.unlink()
+        self.holds("held_threads")
+        key = self.question()
+        def reply(sender, env="desktop", job="job", request=key):
+            with sqlite3.connect(self.there / ".t3/userdata/statev2.sqlite") as db:
+                sqlite_fixture.add_message(db, job, sender+env+job+request, "user", "2026-12-30T12:01:00Z",
+                    f"Answer {request} card Main: green", linkedSender=dict(threadId=sender, environmentId=env))
+        reply("other")
+        reply("parent", env="other")
+        reply("parent", job="different")
+        reply("parent", request="linked-" + "b"*32)
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertTrue(self.messages.exists())
+        reply("the-coordinator")
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertEqual([r["waiting"] for r in self.log() if r["action"] == "questions" and "waiting" in r], [1, 0])
+
+    def test_direct_answer_before_hold_prevents_a_notice(self):
+        import sqlite3
+        import sqlite_fixture
+        self.file.unlink()
+        self.holds("held_threads")
+        key = self.question()
+        with sqlite3.connect(self.there / ".t3/userdata/statev2.sqlite") as db:
+            sqlite_fixture.add_message(db, "job", "m", "user", "2026-12-30T12:01:00Z",
+                f"Answer {key} card {'a'*32}: green", linkedSender=dict(threadId="parent", environmentId="desktop"))
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertFalse(self.messages.exists())
+
     def test_hold_before_question_without_a_queued_turn_or_spare_plan(self):
         self.file.unlink()
         self.holds("held_threads")

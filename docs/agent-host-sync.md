@@ -42,6 +42,10 @@ A definite refusal before sending releases the unused reservation under the disp
 
 The fleet view shows an unconfirmed reservation as unclear from the time it was saved. There is no automatic retry or expiry. Once a desktop receipt identifies the child, the same reservation belongs to that child. A linked question keeps the reservation until the reply finishes. A missing model or time keeps it open. After a failed or interrupted receipt, the allowance scan checks that the same run ended on the host.
 
+If the reply is missing, match the launch request in the starting chat to one child in the selected environment. Read that child there. Its first message must match both the request and the item. Stop on a mismatch. Read the board before and after each write. Move an open unassigned item to In Progress, record `Given to: <child>` and then `Result <request>: <child and verified final result>` once completed. Skip entries already present. A lost write reply requires another read. A completed start blocks a repeat from the same chat with the same item and trimmed brief. A changed brief goes through the usual board checks.
+
+The scan records a meter increase as `sharedPoints` if a linked start overlaps the interval since the last increase, including flat readings. It counts the increase once in the plan total and excludes it from local job charges and price estimates. Local jobs crossing that interval are incomplete samples.
+
 ### Known limits
 
 - Read the plan meter again before the next start. Spending is measured for the plan as a whole. There is no separate charge estimate for an individual remote lead after it runs. The reservation lasts until the final receipt is complete and the plan has a newer reading.
@@ -58,7 +62,7 @@ When a linked job returns a question and its starting chat is held or stopped, t
 
 Keep the original reply address. On the desktop, use `t3 workflow show <run id> --json` and read the result of `log-answered` for that card. Wait for an actual answer or withdrawal. Check the original job before sending, even if the starting chat is still held. Use the exact answer and the original request id. A notice receipt does not mean the answer arrived.
 
-The desktop supports one pinned Coordinator. Hold changes and blocked turns trigger `agent-host-sync questions`. The ten-minute notice pass retries unconfirmed sends. Before sending, the desktop checks the fleet view’s records for an answer or cancellation and checks the hold again. A receipt under `agent-ops/held-questions` prevents a second notice for the same question even after release and another hold. A pending notice stays bound to the pinned chat. See `agent-host-sync.jsonl` for attempts and failures. Revert the change and apply the previous version to return to manual checks in the fleet view.
+The desktop supports one pinned Coordinator. Hold changes and blocked turns trigger `agent-host-sync questions`. The ten-minute notice pass retries unconfirmed sends. The scan checks desktop records for answers and cancellations. For unresolved requests it checks the linked job for a direct reply from the starting chat or pinned Coordinator on this desktop. A match saves only a receipt under `held-questions/answered` and clears the fleet warning. If the host cannot be checked, the question stays visible. The desktop checks the hold again before sending. A receipt under `agent-ops/held-questions` prevents a second notice for the same question even after release and another hold. A pending notice stays bound to the pinned chat. See `agent-host-sync.jsonl` for attempts and failures. Revert the change and apply the previous version to return to manual checks in the fleet view.
 
 ## Comparing
 
