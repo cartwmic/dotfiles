@@ -51,6 +51,8 @@ ALLOWLIST = {
     "dot_local/share/agent-harness/seats/lead.md": "rendered personal lead instructions consult the local answer record",
     "dot_local/share/agent-harness/rules/seats/main.md": "personal main instructions keep sitting answers on the coordinator computer",
     "dot_local/share/agent-harness/seats/main.md": "rendered personal main instructions keep sitting answers local",
+    "dot_local/share/agent-harness/rules/canonical/skills/main-inbox/SKILL.md": "personal Main inbox skill reads the local Standing Rules list in owner-calls.md read-only",
+    "dot_local/share/agent-harness/canonical/skills/main-inbox/SKILL.md": "rendered personal Main inbox skill reads the local Standing Rules list in owner-calls.md read-only",
     "dot_t3/workflows/review.ts": "review prompt names the local answer record when available and forbids exporting it",
     "dot_local/share/agent-harness/rules/seats/coordinator.md": "source of the personal playbook that names its own hand-over note",
     "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
