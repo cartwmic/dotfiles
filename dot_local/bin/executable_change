@@ -225,14 +225,15 @@ function priorityFlag(previous, flag) {
   return flag.endsWith("-urgent");
 }
 async function launch() {
+  const usage = "Use land to merge every change that is ready, land --look to see which those are, land <pr> [--objection-urgent | --objection-routine] for one change as an exception, or land --override <card-id>";
   const override = arg === "--override" ? rest[0] : "", plain = arg === undefined || arg === "--look";
   if (!(override || plain || /^[1-9]\d*$/.test(arg)) || (plain && rest.length)) {
-    throw Error("Use land to merge every change that is ready, land --look to see which those are, land <pr> for one change as an exception, or land --override <card-id>");
+    throw Error(usage);
   }
   let objectionUrgent;
   for (const flag of rest.slice(override ? 1 : 0)) {
     if (flag !== "--objection-urgent" && flag !== "--objection-routine")
-      throw Error("Use land <pr> [--objection-urgent | --objection-routine]");
+      throw Error(usage);
     objectionUrgent = priorityFlag(objectionUrgent, flag);
   }
   const repo = here();
