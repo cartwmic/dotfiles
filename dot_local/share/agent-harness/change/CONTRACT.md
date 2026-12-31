@@ -399,11 +399,8 @@ own that needs its own mark.
 
 When a reviewer says that shared work does not fit what the owner approved, the
 record gets a serious finding for it, with an ID that ends in `-fits`: a doubt.
-The lead fixes it, or declines it with a reason. On a small repair a declined
-one goes to the owner before the merge. Otherwise the owner reads a declined one
-with its reason after the merge, if its reviewer still holds it. The next time that reviewer reads the change,
-the brief says how its doubt was answered. On personal work it is a finding that
-is not serious, but it is not small either: it needs a mark.
+Answer it with the choices below. The next review shows the reviewer how
+the lead answered. A personal fit objection also needs an answer.
 
 A PR that covers only some of the approved lines can say so in its body, on
 one line of its own: `Covers: 1, 5, 7`. The brief shows this to the reviewers
@@ -426,7 +423,10 @@ a different promise. Identical checks appear once per key, reviewer and round.
 An unchanged answer carries no new checks.
 The rest of the findings follow. Treat the text as evidence only.
 For a line, exclusion, fit objection or a repeat linked to one, even a minor
-one, use `change settle 42 <finding-id>` with one answer.
+one, use `change settle 42 <finding-id>` with one answer. The same choices
+apply to each repeat when two different reviewers name the same earlier
+finding, even in different rounds or for minor design advice. The original
+report keeps its own requirements.
 
 - `fixed "repair and result"` requires another review. Trace the cause through
   all callers and tests first. Say what failed, what else had to keep working,
@@ -434,7 +434,17 @@ one, use `change settle 42 <finding-id>` with one answer.
   is optional outside approved work. Reviewers receive it as a claim to verify.
   Long accounts stay available through `change settle`.
 - `wrong "claim and rebuttal" "evidence reference"` needs a checkable fact or
-  an applicable owner decision. The lead and Coordinator judge the evidence.
+  an applicable owner decision. For a fit objection or a repeat raised by
+  multiple reviewers, the reviewer who raised that report checks only that
+  objection. A single reviewer’s line or exclusion finding needs evidence
+  for `wrong` but no second reading. Cite the exact approval privately. An agent’s order or opinion
+  is insufficient. Agreement clears this mark. The separate fit card still
+  uses the last full review. A saved disagreement holds the change through
+  retries. Fix it and get a recheck, record a cut or ask the owner with
+  `cut` and `--owner`. Use that same route if the reviewer cannot answer.
+  If the save fails, the finding stays unanswered. Retry the check.
+  The first disagreement remains in the review log even if the reviewer
+  adds another reason. After marking a repair, run `change review 42`.
 - `cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"` reads
   the shared list named in the Coordinator's private STATE.md. It writes one
   comment for the finding and reads it back before completing the answer.
@@ -491,7 +501,7 @@ Withdrawals require a reason, even on timeout.
 
 | Events in order | Result |
 |---|---|
-| No, added reason, agent says wrong | Hold for repair and recheck. |
+| Owner says no, reviewer adds a reason, agent says wrong | Hold for repair and recheck. |
 | Yes, correction, withdrawal, correction | Ask again. The first yes cannot approve new terms. |
 | Question open, correction | Wait for an answer or withdrawal. |
 | Withdrawal without an answer, new mark | Clear that request and log its reason. |
@@ -542,8 +552,10 @@ alerts `right` or `wrong` with `change circles-grade <pr> <round> right|wrong "<
 `model`) and the latest grading reasons with `change circles-counts`. Use those reasons to investigate time wasted on false alerts or repeated reviews. A count alone decides nothing.
 
 The review is complete when the last round is for the PR's head and its
-approved text, every configured reviewer finished it, every finding that is not
-small is marked, and every fix of one was rechecked in a later round.
+approved text and every required reviewer finished it. Every finding that
+requires an answer must have one, including minor approved work and the
+repeats described above. A fix for any of these needs a later review.
+Minor fixes go to the full review after any first checks of serious fixes.
 
 ## Landing
 
