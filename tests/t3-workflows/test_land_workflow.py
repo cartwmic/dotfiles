@@ -796,6 +796,20 @@ await reject('unprotected-empty',/Timed out waiting for integration CI/,[7,8]);
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
 """,repo='cartwmic/scratch')
 
+    def test_listed_repository_requires_explicit_no_ci(self):
+        self.journey(r"""
+data.base=commit('new-main',base,{'unrelated':'new file'});
+process.env.MERGE_GATE_POLL_MS='1';
+for (const field of ["", ", 'no_ci': False", ", 'no_ci': 'false'"]) {
+ fs.writeFileSync(path.join(bin,'ci-main-status'),
+  "def repos(): return {'sample': {'github': '"+repo+"'"+field+"}, 'other': {'github': 'other/repo', 'no_ci': True}}\n");
+ data.polls=0;
+ await reject('unprotected-third-failure',/Failed commit status external/,[7]);
+ assert.equal(JSON.parse(fs.readFileSync(file('snapshot'))).polls,3);
+ assert(!calls().some(a=>a.includes('context=land/reviewed')));
+}
+""",repo='cartwmic/scratch')
+
     def test_premerge_requires_late_source_status_on_the_combined_commit(self):
         self.journey(r"""
 declareNoCI();
