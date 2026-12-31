@@ -53,6 +53,13 @@ pub struct StoppedPlan {
     pub desktop_chose: bool = false
 }
 
+/// The message that brought a chat its last accepted release.
+@derive(std.Json)
+pub struct ReceivedRelease {
+    pub thread: str
+    pub message_id: str
+}
+
 @derive(std.Json)
 pub struct HoldQueue {
     pub revision: u64 = 0
@@ -69,6 +76,7 @@ pub struct HoldQueue {
     pub held_threads: Vec<str> = []
     pub next_seq: u64 = 1
     pub held: Vec<HeldChat> = []
+    pub received: Vec<ReceivedRelease> = []
     pub stopped_plans: Vec<StoppedPlan> = []
     pub alerted_top_plans: Vec<str> = []
     pub notified_top_plans: Vec<str> = []

@@ -1259,6 +1259,61 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(final["held_threads"], [])
                 self.assertEqual(final["held"], [])
 
+    def test_a_released_google_turn_can_use_a_helper_but_the_release_works_once(self):
+        tid = "uses-helper"
+        self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
+        self.assertEqual(self.run_cli("mark", tid, "--rank", "1").returncode, 0)
+        queue = self.state_dir / "queue.json"
+        queue.parent.mkdir(exist_ok=True)
+        queue.write_text(json.dumps({"held": [], "stopped_plans": [
+            {"plan": "antigravity", "stopped_at": "2026-12-28T06:00:00Z"}]}))
+        lead, helper = self.dir / "lead.jsonl", self.dir / "helper.jsonl"
+
+        def steps(transcript, *rows):
+            transcript.write_text("".join(json.dumps({"type": kind, "content": text}) + "\n" for kind, text in rows))
+
+        def start_turn(name, text, second):
+            t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="message-" + name,
+                         thread_id=tid, role="user", created_at=f"2026-12-28T06:00:{second}Z",
+                         payload_json=json.dumps({"text": text}))
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", run_id="run-" + name, thread_id=tid,
+                         provider_instance_id="antigravity", requested_at=f"2026-12-28T06:00:{second}Z",
+                         completed_at=None, status="running",
+                         payload_json=json.dumps({"startedAt": f"2026-12-28T06:00:{second}Z", "userMessageId": "message-" + name}))
+
+        def hook(transcript, **payload):
+            result = self.run_cli("hook", "antigravity", stdin=json.dumps({
+                "invocationNum": 0, "transcriptPath": str(transcript), **payload}), extra_env={"T3CODE_THREAD_ID": tid})
+            outcome = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"]
+            return json.loads(result.stdout).get("terminationBehavior", "starts"), outcome
+
+        steps(lead, ("USER_INPUT", "older order"), ("PLANNER_RESPONSE", "older reply"))
+        self.assertEqual(hook(lead, lastUserInput="order")[0], "terminate")
+        released = self.run_cli("release-next", "gemini")
+        self.assertEqual(released.returncode, 0, released.stderr)
+        body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        start_turn("first", body, 10)
+        self.assertEqual(hook(lead, lastUserInput=body), ("starts", "pass-release"))
+        # Google names no input for a helper, so its order is read from the lead's running turn: the release text.
+        self.assertEqual(hook(helper), ("starts", "pass-reactive-wakeup"))
+        steps(helper, ("SYSTEM_MESSAGE", None))
+        self.assertEqual(hook(helper), ("starts", "pass-reactive-wakeup"))
+        # The helper's end wakes the lead, whose turn still runs, with the same input.
+        steps(lead, ("USER_INPUT", body), ("PLANNER_RESPONSE", "Waiting for the helper."))
+        self.assertEqual(hook(lead, lastUserInput=body), ("starts", "pass-reactive-wakeup"))
+        # A stop still holds both.
+        before_stop = queue.read_text()
+        stop = {"plan": "antigravity", "stopped_at": "2026-12-28T06:00:15Z"}
+        queue.write_text(json.dumps({**json.loads(before_stop), "stopped_plans": [stop]}))
+        self.assertEqual(hook(helper)[0], "terminate")
+        self.assertEqual(hook(lead, lastUserInput=body)[0], "terminate")
+        queue.write_text(before_stop)
+        # The same release sent again is another message in another turn.
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "run-first",
+                        status="completed", completed_at="2026-12-28T06:00:20Z")
+        start_turn("second", body, 30)
+        self.assertEqual(hook(lead, lastUserInput=body), ("terminate", "blocked-release"))
+
     def test_unreadable_release_warning_for_each_provider(self):
         for provider, driver in (("codex", "codex"), ("claude", "claudeAgent"), ("antigravity", "antigravity")):
             with self.subTest(provider=provider):

@@ -1434,7 +1434,12 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
                 return 0
             }
-            if last_step != "USER_INPUT" && !blocked && (!release || (repeated && !pending)) {
+            // A helper has no input of its own here, so its prompt is the release its lead received.
+            let received = false
+            for r in q_stop.received {
+                if r.thread == thread_id && r.message_id == latest_msg.message_id { received = matching }
+            }
+            if last_step != "USER_INPUT" && !blocked && (!release || received || (repeated && !pending)) {
                 let step_label = if last_step.is_empty() { "unreadable" } else { last_step.clone() }
                 append_log(paths, LogRow {
                     utc, action: "hook", outcome: "pass-reactive-wakeup", harness: .Some(harness.clone()),
@@ -1561,6 +1566,11 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                     if find_held(queue.held.view_of(), thread_id) is .Some(extra) {
                         output = format_hook_pass_with_context(harness, format_carryover_context(extra))
                         queue.held = prune_sent_messages(queue.held, thread_id, queue.next_seq)
+                    }
+                    if strip_t3_wrapper(latest_msg.text) == strip_t3_wrapper(prompt) {
+                        let received: Vec<ReceivedRelease> = [ReceivedRelease { thread: thread_id.clone(), message_id: latest_msg.message_id.clone() }]
+                        for r in queue.received { if r.thread != thread_id { received.push(r.clone()) } }
+                        queue.received = received
                     }
                     accepted = write_queue(paths, queue)
                 }
