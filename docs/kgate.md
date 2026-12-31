@@ -723,8 +723,15 @@ whether this repeat hangs.
 
 The runner skips a slot during the desktop backup, active cluster backups
 (including any active job in the `rustic` namespace),
-the weekly failover check or another running or waiting test. It checks again during the run and stops its own worker if a
-regular job arrives. Before disconnecting, the desktop asks the worker to
+or the weekly failover check. Ordinary tests can run alongside it. It
+checks again during the run and yields when a test needs space on its
+machine. A split worker that must use a different machine does not count.
+The guard leaves one shared slot and enough CPU quota for one job on the
+largest eligible worker, counting its own request before starting. A remote
+quota refusal creates no pod, so this can skip a slot even before a job
+arrives. The journal names a waiting pod before reporting low quota.
+It records the stop time and, when available, the pod or local ticket. Compare it with the worker start in that job’s log.
+Before disconnecting, the desktop asks the worker to
 stop the tests and send any remaining failures. Interrupted tests do not
 count as hangs when the worker yields. A lost connection can prevent the
 last failures from reaching the desktop.
