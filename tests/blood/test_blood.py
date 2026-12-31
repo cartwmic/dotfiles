@@ -443,6 +443,7 @@ class PinAndChangedTests(unittest.TestCase):
             "dot_local/share/steward-checks/job-records.ts",
             "dot_local/share/agent-harness/hooks/t3_text_gate.py",
             "tests/blood/smoke/smoke.blood",
+            "scripts/mini-worker/job.blood",
             "scripts/blood.py",
             "scripts/blood-changed.py",
             "scripts/ci-install-tool.sh",
@@ -1478,6 +1479,7 @@ printf "LN=%s\\n" "$ln_out"
         r_ok = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "check"], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertIn("smoke binary verified: blood-smoke ok", r_ok.stdout)
+        self.assertIn("checking scripts/mini-worker", r_ok.stdout)
 
         crash_blood = exe(
             self.tmp / "crash-blood",

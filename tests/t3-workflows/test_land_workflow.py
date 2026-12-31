@@ -334,7 +334,7 @@ async function going(name,payload,id){
  return out;
 }
 // Where a kill can cut land off: before this gh call, counted from the start, or right after it.
-const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],'last-pin':['pulls/7',6],'last-look':['/issues/7/',3],merge:['commits/main',3],sent:['merge',1,true]};
+const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],'last-pin':['pulls/7',1,false,'/issues/7/'],'last-look':['/issues/7/',3],merge:['commits/main',3],sent:['merge',1,true]};
 // Start a run that stops at this step or reviewer, as T3 then lists it. `resume` lets it go on from there.
 // Inside land's one step the stop is a gh or t3 call that never answers, unless `answer` lets it: what a killed T3 leaves.
 async function stopAt(name,workflow,prs=[7],extra={}){
@@ -346,10 +346,10 @@ async function stopAt(name,workflow,prs=[7],extra={}){
 async function pauseAt(name,workflow,prs,extra){
  flush(); script.replayJournal=null;
  if(workflow==='land'&&cuts[name]){
-  const id='cut-'+(++seq), [text,count,after]=cuts[name];
+  const id='cut-'+(++seq), [text,count,after,following]=cuts[name];
   const payload={project:'p',projectPath,repo,change_id:id,notifyThreadId:'lead-thread',prs,heads:heads(prs),override:'',...(prs.length>1&&{ready:true}),...extra};
   fs.writeFileSync(file('calls'),''); fs.rmSync(file('held'),{force:true});
-  fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after}));
+  fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after,following}));
   const rest=going('land',payload,id); standing.push(rest);
   let watch;
   const reached=new Promise(done=>{
@@ -457,6 +457,148 @@ const run=()=>{ const {prs,heads,ready}=started(); return land('',prs,'',{change
 
     def journey(self, code, repo="cartwmic/dotfiles", *, prove_intent=False):
         self.assertTrue(run_harness(self._testMethodName, f"const landRepo='{repo}', proveIntent={str(prove_intent).lower()};\n" + SETUP + code + END)["ok"])
+
+    def test_release_requires_ci_ok_from_the_cancelled_mac_suite(self):
+        self.journey(r"""
+const releaseGate=require(path.join(clients,'land-ready.ts')).landReady({repo, projectPath});
+const releasePin={pr:7,head};
+reviewed(7);
+data.macSuite=71; flush();
+publishCheck();
+await assert.rejects(releaseGate.ci(releasePin,null,[releasePin],0),/mise-tests/);
+data.macSuite=72; flush();
+assert.throws(publishCheck,/mise-tests/);
+data.macSuite=71; data.macResult='failure'; flush();
+assert.throws(publishCheck,/mise-tests/);
+""")
+
+    def test_private_mac_verdict(self):
+        self.journey(r"""
+const owner={id:8123}, source={full_name:repo,owner};
+const merge=git('commit-tree',git('rev-parse',head+'^{tree}'),'-p',base,'-p',head,'-m','merge');
+git('push','-q','origin',merge+':refs/pull/7/merge');
+Object.assign(data[7],{number:7,user:owner,merge_commit_sha:merge,base:{ref:'main',repo:source,sha:base},
+ head:{ref:'price',repo:source,sha:head}});
+const run={id:33,run_number:91,run_attempt:2,path:'.github/workflows/ci.yml',event:'pull_request',head_sha:head,
+ head_branch:'price',head_repository:source,actor:owner,triggering_actor:owner,status:'in_progress',
+ pull_requests:[{number:7,base:{sha:base},head:{sha:head}}]};
+const job={id:44,name:'mise-tests',run_id:33,run_attempt:2,head_sha:head,status:'queued',conclusion:null,
+ labels:['macos-15-intel'],runner_id:0,runner_name:'',runner_group_id:0,runner_group_name:'',steps:[],
+ created_at:'2020-12-28T18:59:07Z',completed_at:'2020-12-28T19:14:09Z'};
+data.mini={repository:source,account:owner.id,run,job};
+const worker=path.join(bin,'mini-worker');
+let target=7;
+const invoke=(exit=0,extra='')=>{
+ flush();
+ for(const name of ['ran','sent','pending'])fs.rmSync(file(name),{force:true});
+ fs.writeFileSync(worker,'#!/bin/sh\nset -eu\ntest -z "${GH_TOKEN:-}${OPENROUTER_API_KEY:-}" || exit 9\nif test "$1" = check-origin; then test ! -f bad-origin; exit; fi\necho "$@" > ran\n'+extra+'\necho "mini complete $2 $MINI_CONTEXT $MINI_PENDING_ID"\nexit '+exit+'\n',{mode:0o755});
+ return require('node:child_process').spawnSync(process.execPath,['--experimental-strip-types',path.join(clients,'land-ready.ts'),'mini-test',String(target)],
+ {cwd:projectPath,encoding:'utf8',env:{...process.env,GH_TOKEN:'fixture'}});
+};
+const refused=(match)=>{
+ const r=invoke(); assert.notEqual(r.status,0,r.stdout); assert.match(r.stderr,match);
+ assert(!fs.existsSync(file('ran')) && !fs.existsSync(file('sent')));
+};
+refused(/no review/);
+reviewed(7);
+fs.writeFileSync(file('bad-origin'),'');
+refused(/trusted dotfiles/);
+assert(!fs.existsSync(file('pending')));
+fs.unlinkSync(file('bad-origin'));
+refused(/15 minutes/);
+assert(!fs.existsSync(file('pending')));
+Object.assign(job,{status:'completed',conclusion:'success'}); refused(/15 minutes/);
+job.conclusion='failure'; refused(/15 minutes/);
+job.conclusion='cancelled';
+data.mini.external=true; refused(/15 minutes/); data.mini.external=false;
+job.steps=[{}]; refused(/15 minutes/); job.steps=[];
+data.mini.account=1; refused(/owner/); data.mini.account=owner.id;
+data.mini.repository={...source,full_name:'other/dotfiles'}; refused(/owner/);
+for (const id of [null,0,-1,1.5,'8123',8124]) {
+ data.mini.repository={...source,owner:{id}}; refused(/owner/);
+}
+data.mini.repository=source;
+data[7].head.repo={full_name:'fork/dotfiles',owner}; refused(/same-repo/); data[7].head.repo=source;
+data[7].merge_commit_sha=member; refused(/merge/i); data[7].merge_commit_sha=merge;
+job.run_attempt=1; refused(/job/i); job.run_attempt=2;
+job.runner_id=12; refused(/15 minutes/); job.runner_id=0;
+const created=job.created_at; job.created_at=new Date().toISOString(); refused(/15 minutes/); job.created_at=created;
+data.mini.statuses=[{context:'mini/mise-tests/33/2'}]; refused(/already/); data.mini.statuses=[];
+const aggregate={name:'ci-ok',run_id:33,run_attempt:2,head_sha:head,status:'completed',conclusion:'timed_out'};
+data.mini.aggregate=[aggregate]; refused(/ci-ok/);
+data.mini.aggregate=[]; run.status='completed'; refused(/ci-ok/);
+run.status='in_progress';
+data.mini.aggregate=[{...aggregate,status:'in_progress',conclusion:null}];
+const expired=invoke(0,"sed 's/\"in_progress\"/\"completed\"/g' snapshot > closed && mv closed snapshot");
+assert.notEqual(expired.status,0);
+assert.match(expired.stderr,/ci-ok/);
+assert.equal(sentState(),'error');
+function sentState(){return JSON.parse(fs.readFileSync(file('sent'))).state;}
+for(const fake of ["exit 0", "echo mini complete wrong; exit 0"]) {
+ const incomplete=invoke(0,fake);
+ assert.notEqual(incomplete.status,0);
+ assert.equal(sentState(),'error');
+}
+const ok=invoke();
+assert.equal(ok.status,0,ok.stderr);
+assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+merge+' '+base);
+const sent=()=>JSON.parse(fs.readFileSync(file('sent')));
+assert.deepEqual(sent(),{creator:owner,state:'success',context:'mini/mise-tests/33/2',description:'reviewed '+merge+' job 44'});
+const auto=require(path.join(clients,'land-ready.ts')).landReady({repo,projectPath});
+const watch=(wait)=>auto.ci({pr:7,head},{names:['ci-ok'],strict:true},[],wait);
+for(const name of ['ran','sent','pending'])fs.rmSync(file(name),{force:true});
+data.mini.watch=true; flush();
+await assert.rejects(watch(0),/Not finished/);
+assert(!fs.existsSync(file('pending')));
+await watch(30000);
+assert.equal(sent().state,'success');
+assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+merge+' '+base);
+const previous={...sent(),state:'failure',context:'mini/mise-tests/33/1',description:'reviewed '+merge+' job 11'};
+data.mini.history={[merge]:[previous]}; flush();
+await assert.rejects(watch(0),/Mini tests failed.*new commit.*new merge/);
+data[7].merge_commit_sha=git('commit-tree',git('rev-parse',head+'^{tree}'),'-p',member,'-p',head,'-m','new merge');
+flush();
+await watch(0);
+data[7].merge_commit_sha=merge;
+data.mini.watch=false;
+refused(/Mini tests failed.*new commit.*new merge/);
+data.mini.history={[merge]:[{...previous,state:'error'}]};
+assert.equal(invoke().status,0);
+delete data.mini.history;
+assert.match(invoke(1).stderr,/Mini tests failed/); assert.equal(sent().state,'failure');
+job.completed_at='2020-12-28T19:13:59Z'; refused(/15 minutes/);
+job.completed_at='2020-12-28T19:14:07Z';
+assert.equal(invoke().status,0);
+assert.notEqual(invoke(2).status,0); assert.equal(sent().state,'error');
+const unreviewed=invoke(0,"sed 's/\"price\"/\"renamed\"/g' snapshot > changed && mv changed snapshot");
+assert.notEqual(unreviewed.status,0);
+assert.equal(sent().state,'error');
+const moved=invoke(0,"sed 's/\"run_attempt\":2/\"run_attempt\":3/g' snapshot > moved && mv moved snapshot");
+assert.notEqual(moved.status,0); assert.equal(sent().state,'error');
+
+// A combined PR has no review record of its own. Its members do.
+target=9;
+Object.assign(data[8],{number:8,user:owner,head:{ref:'additional',sha:member,repo:source},base:data[7].base});
+const tree=git('merge-tree','--write-tree',head,member);
+const combined=git('commit-tree',tree,'-p',head,'-p',member,'-m','Compose #8');
+const tested=git('commit-tree',tree,'-p',base,'-p',combined,'-m','merge');
+git('push','-q','origin',combined+':refs/heads/land/example',tested+':refs/pull/9/merge');
+const members='Integrates #7 at '+head+'\nIntegrates #8 at '+member;
+data[9]={...data[7],number:9,head:{ref:'land/example',sha:combined,repo:source},
+ merge_commit_sha:tested,body:members+'\n\n'+record.plane};
+Object.assign(run,{head_sha:combined,head_branch:'land/example',pull_requests:[{number:9,base:{sha:base},head:{sha:combined}}]});
+job.head_sha=combined; data.mini.aggregate[0].head_sha=combined;
+refused(/no review/);
+reviewed(8);
+const batch=invoke();
+assert.equal(batch.status,0,batch.stderr);
+assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+tested+' '+base);
+data[9].body='Integrates #7 at '+head+'\n\n'+record.plane;
+refused(/tree|combined/i);
+data[9].body=members.replace(member,base)+'\n\n'+record.plane;
+refused(/head|member/i);
+
+""")
 
     def test_stop_observes_a_marker_already_written_before_watch(self):
         self.journey(r"""

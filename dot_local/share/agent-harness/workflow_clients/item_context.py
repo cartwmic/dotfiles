@@ -1742,6 +1742,16 @@ def _index_cached_plane_refs(items_map: dict) -> tuple[dict[str, list[str]], dic
     return card_run_to_keys, url_to_keys
 
 
+def decision_context(shot):
+    active = {}
+    for need in (shot.get("answer_context") or []) + (shot.get("needs") or []):
+        if not isinstance(need, dict) or not need.get("n"):
+            continue
+        if need.get("board_keys") or need["n"] not in active:
+            active[need["n"]] = need
+    return list(active.values())
+
+
 def save_active_decisions_to_cache(
     cache_path: Path,
     prev_shot: dict | None,
@@ -1755,9 +1765,7 @@ def save_active_decisions_to_cache(
     allowed_projects = set((cache.get("projects") or {}).keys()) or None
     card_run_to_keys, url_to_keys = _index_cached_plane_refs(cache.get("items") or {})
     decisions: list[dict] = []
-    for sn in prev_shot.get("needs") or []:
-        if not isinstance(sn, dict) or not sn.get("n"):
-            continue
+    for sn in decision_context(prev_shot):
         s_num = int(sn["n"])
         # Prefer board_keys saved directly on the check-in need (works even after the card closes!)
         s_ks: list[str] = [str(k) for k in (sn.get("board_keys") or []) if k]
