@@ -129,11 +129,15 @@ def _names_card(subject: str, rendered: str) -> bool:
     if _EXPLICIT_CARD_LABEL_RE.match(subject):
         return True
     title = owner_facing_card_text(rendered).partition("\n")[0]
-    words = _subject_words(title)
-    summary = _subject_words(subject)
-    if len(summary) == 1:
-        return summary[0] in words
-    return bool(set(pairwise(words)).intersection(pairwise(summary)))
+    title_words = _subject_words(title)
+    if set(pairwise(title_words)).intersection(pairwise(_subject_words(subject))):
+        return True
+    subject = re.sub(r"^(?:\*\*)?\w+:(?:\*\*)?\s+", "", subject)
+    for clause in re.split(r"[:—–]|\s+-\s+", subject):
+        words = _subject_words(clause)
+        if words and words[0] in title_words:
+            return True
+    return False
 
 
 def _expand_num_list(snippet: str, allowed: set[int]) -> set[int]:
@@ -243,11 +247,10 @@ def extract_open_numbers_with_ambiguous(
     return sorted(found), sorted(ambiguous_low)
 
 
-_NUMBERED_BODY = re.compile(
+_NUMBERED_LINE = re.compile(
     r"^[ \t]*(?:#{1,4}[ \t]+|[-*][ \t]+)?(?:\*\*)?"
-    r"(?:(?:Question|Card|Request|Approval|Gate)[ \t]+)?#?(\d+)"
-    r"(?:[.:)](?:[ \t]+(?:Question|Card|Request|Approval|Gate)\b[^\n]*?\*\*)?)?"
-    r"(?:\*\*)?\s+",
+    r"(?:(?:Question|Card|Item|Request|Approval|Gate|Number)[ \t]+)?#?(\d+)"
+    r"[.:)]?(?:\*\*)?(?=\s|$)",
     re.M | re.I,
 )
 
@@ -255,14 +258,23 @@ _NUMBERED_BODY = re.compile(
 def _misnumbered_cards(reply: str, cards: dict[int, str]) -> set[int]:
     bodies = {n: normalize_ws(owner_facing_card_text(card)) for n, card in cards.items()}
     wrong = set()
-    for marker in _NUMBERED_BODY.finditer(reply):
+    for marker in _NUMBERED_LINE.finditer(reply):
         n = int(marker[1])
-        following = normalize_ws(owner_facing_card_text(reply[marker.end():]))
-        if bodies.get(n) and following.startswith(bodies[n]):
-            continue
-        for actual, body in bodies.items():
-            if body and following.startswith(body):
-                wrong.add(n if n in cards else actual)
+        rest = reply[marker.end():]
+        heading, _, below = rest.partition("\n")
+        candidates = [rest] if heading.strip() else []
+        if below:
+            candidates.append(below)
+        for candidate in candidates:
+            candidate = candidate.lstrip()
+            if _NUMBERED_LINE.match(candidate):
+                break
+            text = normalize_ws(owner_facing_card_text(candidate))
+            matches = {key for key, body in bodies.items() if body and text.startswith(body)}
+            if matches:
+                if n not in matches:
+                    wrong.update({n} if n in cards else matches)
+                break
     return wrong
 
 

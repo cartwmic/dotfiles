@@ -112,7 +112,7 @@ class MainReplyGuardPureTests(unittest.TestCase):
     def test_numbered_steps_and_headings_need_more_than_one_shared_word(self) -> None:
         cards = {1: CARD_1_RENDERED, 2: "**2. Question**\nGet a phone notice when a question is waiting"}
         for prefix in ("", "## "):
-            for step in ("2. **Phone:** allow notifications.", "2. Locking the phone"):
+            for step in ("2. **Phone:** allow notifications.", "2. Phone: allow notifications.", "2. Locking the phone"):
                 with self.subTest(prefix=prefix, step=step):
                     self.assertEqual(g.find_missing_cards(prefix + step, cards)[1], [])
             for number, summary in ((1, "Indoor freezer sensor — battery dead."), (2, "Phone notice (still waiting)"), (2, "Phone notice, still waiting")):
@@ -126,13 +126,14 @@ class MainReplyGuardPureTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 self.assertEqual(g.find_missing_cards(prefix + report, cards)[1], [2])
                 self.assertEqual(g.find_missing_cards(prefix + phone, cards)[1], [])
+        self.assertEqual(g.find_missing_cards("2. Locking the phone\n\n" + cards[7], cards)[1], [])
         swapped = f"**2. Question**\n{report}\n\n**7. Question**\n{phone}"
         self.assertEqual(g.find_missing_cards(swapped, cards)[1], [2, 7])
         self.assertEqual(g.find_missing_cards("\n\n".join(cards.values()), cards)[1], [])
 
     def test_swapped_rendered_questions_with_writer_notes_and_plain_headings(self) -> None:
         cards = {201: CARD_201_RENDERED, 202: CARD_202_RENDERED}
-        for header in ("**{}. Question, 2 days old**", "Question {}", "## Question {}", "- **{}:**"):
+        for header in ("**{}. Question, 2 days old**", "Question {}", "## Question {}", "- **{}:**", "Item {}", "## {}. A short topic", "**{}. A short topic**"):
             for marker in ("[VERBATIM — copy word for word]\n", "[WRITE NEW]\n", ""):
                 with self.subTest(header=header, marker=marker):
                     def pair(a, b):
@@ -152,6 +153,13 @@ class MainReplyGuardPureTests(unittest.TestCase):
         cards = {1: CARD_1_RENDERED, 11: "**11. Question**\nShould we keep the nightly job?\nDetails"}
         for prefix in ("", "## "):
             for n, subject in ((11, "Nightly?"), (11, "Keep it — nightly job"), (1, "Still open: indoor freezer")):
+                with self.subTest(prefix=prefix, subject=subject):
+                    self.assertEqual(g.find_missing_cards(f"{prefix}{n}. {subject}", cards)[1], [n])
+
+    def test_numbered_subjects_with_status_still_need_the_question(self) -> None:
+        cards = {1: CARD_1_RENDERED, 2: "**2. Question**\nGet a phone notice when a question is waiting"}
+        for prefix in ("", "## "):
+            for n, subject in ((2, "Enable phone notice"), (2, "Notice still pending"), (1, "Freezer battery dead"), (2, "Still waiting: notice")):
                 with self.subTest(prefix=prefix, subject=subject):
                     self.assertEqual(g.find_missing_cards(f"{prefix}{n}. {subject}", cards)[1], [n])
 
