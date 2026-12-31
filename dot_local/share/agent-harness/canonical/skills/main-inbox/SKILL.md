@@ -1,6 +1,6 @@
 ---
 name: main-inbox
-description: In Main only, use for every check-in, inbox or status question including "catch me up", "what’s in flight?", "what’s moving?", "what needs me?", "what’s open?", "anything new?" and "status?". Also use for more detail, numbered replies, decisions, gates, the board page, sharing or opening a Shartifacts page with the voice assistant, and forwarding answers when the inbox is off.
+description: In Main only, use for every check-in, inbox or status question including "catch me up", "what’s in flight?", "what’s moving?", "what needs me?", "what’s open?", "anything new?" and "status?". Also use for showing standing rules ("what rules do I have?", "show my standing rules"), more detail, numbered replies, decisions, gates, the board page, sharing or opening a Shartifacts page with the voice assistant, and forwarding answers when the inbox is off.
 ---
 
 # Main inbox

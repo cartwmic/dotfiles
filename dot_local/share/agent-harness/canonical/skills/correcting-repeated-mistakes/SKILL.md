@@ -1,6 +1,6 @@
 ---
 name: correcting-repeated-mistakes
-description: Use to retro your own failure, miss or bug, whether a code change or a process went wrong, when one serious failure or incident needs a retro, when the same correction or review finding comes up a second time, when a finding is labelled repeat or follow-on, or when a rule is already written down and agents still break it. Traces the failure to a mechanism you can change, names its class, climbs to the larger pattern, generalizes a stack-wide rule for a brand-new repo, proposes both a local fix across the enforcement pyramid (paired with a paved road) and the stack-wide rule, runs a dual-answer blind pass, proves the fix on the real failure, and records what now enforces it. Not for a trivial one-off bug; fix that and move on.
+description: Use to retro your own failure, miss or bug, whether a code change or a process went wrong, when one serious failure or incident needs a retro, when the same correction or review finding comes up a second time, when a finding is labelled repeat or follow-on, when a rule is already written down and agents still break it, or when the owner states a lasting preference about how the stack should work. Traces the failure to a mechanism you can change, names its class, climbs to the larger pattern, generalizes a stack-wide rule for a brand-new repo, proposes both a local fix across the enforcement pyramid (paired with a paved road) and the stack-wide rule, runs a dual-answer blind pass, proves the fix on the real failure, and records what now enforces it (with a short path for new owner preferences). Not for a trivial one-off bug; fix that and move on.
 ---
 
 # Correcting repeated mistakes
@@ -44,7 +44,7 @@ Use this when the owner states a standing preference about how the stack should 
    - **Code (Tier 1) by default** when changing an existing tool makes the right way the normal path with no extra refusal check.
    - **Refusal check (Tiers 2–3)** only when a real case already hurt the owner (paired with a paved road).
    - **Written rule (Tier 4)** only for judgment calls code cannot make.
-3. **Short path:** For a straightforward Tier 1 or prose preference, skip the pattern climb (Step 2) and blind pass (Step 4). Still prove it on the installed tool (Step 5), delete any replaced prose in the same change, update the `## Standing Rules` list in private `owner-calls.md` (Step 6), and include one short finish line for the catch-up (`"held by code, old note removed"` or `"kept as a written rule because it needs judgment"`). Ship pure internal-tooling changes under small repairs without a second card; still open a card if it changes what the owner sees, weakens safety or proof, costs money, or touches the work computer.
+3. **Short path:** For a straightforward Tier 1 or prose preference, skip the pattern climb (Step 2) and blind pass (Step 4). Still prove it on the installed tool (Step 5), delete any replaced prose in the same change, update the `## Standing Rules` list in private `owner-calls.md` (Step 6), and include one short finish line for the catch-up (`"held by code, old note removed"`, `"held by a check, old note removed"`, or `"kept as a written rule because it needs judgment"`). Ship pure internal-tooling changes under small repairs without a second card; still open a card if it changes what the owner sees, weakens safety or proof, costs money, or touches the work computer.
 
 ## 2. Climb to the pattern above the class
 
@@ -97,7 +97,7 @@ If your session cannot start subagents, do the pass yourself as a separate writt
 
 ## 5. Prove it
 
-If the fix removed the step or made the right way the normal one, repeat what led to the past failure and show that it now ends right. No refusal is needed.
+If the fix removed the step or made the right way the normal one (or on the short path for a new owner preference), run the real path on the installed tool and show that it now behaves as intended. No refusal or past failure is needed.
 
 For each new check, show it fails on the real past failure and passes now: rerun the old commit, or a copy of the bad code. Run it the way the repo's gate runs it (CI, kgate or whatever the repo uses). A check you only saw pass is not proven.
 
@@ -117,7 +117,7 @@ One entry per class, keeping **Local fix** and **Stack-wide rule** distinct:
 - The pattern or patterns above it, where the evidence stops, and a table of one fix per tier for each pattern.
 - **Local fix:** what was removed or made the normal way. Where a check was needed: the chosen gate and why higher tiers did not work, the repo’s paved road (or why this is a pure ban), and the exact steering error.
 - **Stack-wide rule:** the invariant, where it belongs in the design, skill or harness, and how it works in a brand-new repo (or why the cause is strictly local).
-- **Blind-pass comparison:** both independent answers compared against yours, omissions resolved, and what changed (or state that nothing changed).
+- **Blind-pass comparison:** both independent answers compared against yours, omissions resolved, and what changed (or state that nothing changed). Omit on the short path for a new owner preference.
 - The proof from Step 5.
 
 One missing answer or an unexplained exception requires revision.
