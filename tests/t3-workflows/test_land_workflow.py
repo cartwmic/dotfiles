@@ -2508,7 +2508,8 @@ cli('settle','7','1-'+first.name+'-1','fixed');
 data[7]=pin(commit('again',data[7].head.sha,{'price.py':"print('a   b')\n"}));
 says=()=>{ process.env.SEAT_MODELS_PATH=path.join(scratchHome,'gone.json'); return {}; };
 const stopped=await review(); same(stopped.outcome,'refused'); same(stopped.agents.length,1);
-assert(stopped.sends.at(-1).body.includes('First look: passed by '+first.name+'. ')); assert.match(stopped.sends.at(-1).body,/[^.]\. The other reviewers were not started, so nothing is still running\./);
+assert(stopped.summary.startsWith('First look: passed by '+first.name+'. seat models file '+process.env.SEAT_MODELS_PATH+' is missing'),stopped.summary);
+assert(stopped.summary.endsWith('. The other reviewers were not started, so nothing is still running.')); assert(stopped.sends.at(-1).body.includes(stopped.summary));
 """)
 
     def test_retry_uses_the_chat_that_answered_and_resumes_the_whole_review(self):
