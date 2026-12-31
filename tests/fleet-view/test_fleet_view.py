@@ -504,6 +504,22 @@ class CheckIn(FleetCase):
         self.assertIn("questions and requests, threads and jobs", text)
         self.assertIsNone(self.rows()[-1]["needs"])
 
+    def test_partial_refresh_keeps_previous_questions_and_never_gives_a_total(self):
+        self.busy_day()
+        self.view()
+        original = self.view("--batch", "2")
+        self.oi["json"] = {"exit": 2, "stdout": "[]", "stderr": "open-items: Gate table missing: /x\n"}
+        missing = self.run_view("--questions-only")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("who must answer", missing.stderr)
+        self.assertFalse(missing.stdout)
+        self.assertEqual(self.view("--batch", "2"), original)
+        self.oi["json"] = {"stdout": "[]"}
+        locked = self.run_view("--questions-only", FLEET_VIEW_T3_DB=str(self.dir / "missing"))
+        self.assertNotEqual(locked.returncode, 0)
+        self.assertIn("threads and jobs", locked.stderr)
+        self.assertEqual(self.view("--batch", "2"), original)
+
     def test_a_missing_gate_table_is_said_and_its_gates_need_you(self):
         self.oi["json"] = {"exit": 2, "stdout": json.dumps([gate_entry("r-g", "ask", "Which hose?", mover="unknown")]), "stderr": "open-items: Gate table missing: /x\n"}
         text = self.view()
@@ -1763,6 +1779,12 @@ class InFlightCLI(FleetCase):
         self.assertIn(f"Question from job job on host, passed to parent, since {NOW}. No answer sent yet.", report)
         self.assertNotIn("private text", report)
         self.assertEqual(self.rows()[-1]["linked_questions"], 4)
+        refresh = self.view("--questions-only")
+        self.assertEqual(refresh.count("No answer sent yet."), 4)
+        self.assertNotIn("private text", refresh)
+        batch = self.view("--batch", "3")
+        self.assertIn("4 questions without cards", batch)
+        self.assertNotIn("linked-", batch)
         result(prompt=answer)
         result(sender=COORDINATOR, prompt=f"Answer {key[:-1]}b card Main: yes")
         result(prompt=f"Answer {key[:-1]}c card {'1'*32}: withdrawn")

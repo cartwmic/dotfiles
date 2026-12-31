@@ -1466,7 +1466,7 @@ DEFAULT_RUNNING_GROUPS = frozenset({
 })
 
 
-def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sections=False, use_memo=True):
+def check_in(now, row, start, save_shown=True, *, questions_only=False, include_chat=False, all_sections=False, use_memo=True):
     thread = row["thread"]
     since = fs.parse_time(start)
     if start is not None and (since is None or since > now):
@@ -1476,7 +1476,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     prev_shot = None
     prev_shot_utc = None
     prev_shot_since = None
-    if main:
+    if main or questions_only:
         try:
             prev_shot = load_shot()
             prev_shot_utc = fs.parse_time(prev_shot.get("unread_utc", prev_shot.get("utc")))
@@ -1487,7 +1487,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             pass
     compact = main and since is None
     saved = fs.utc_stamp(since) if since else None
-    if main:
+    if main and not questions_only:
         try:
             talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, since=since)
         except Exception as error:
@@ -1496,12 +1496,12 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     since = since or context
     explicit_since = fs.parse_time(start) if start is not None else None
     unread_since = explicit_since if explicit_since is not None else (prev_shot_since or prev_shot_utc)
-    pending_queue, pending_news = read_saved_news_snapshot(thread) if main else (None, None)
+    pending_queue, pending_news = read_saved_news_snapshot(thread) if main and not questions_only else (None, None)
     effective_save_shown = save_shown and os.environ.get("FLEET_VIEW_SAVE_SHOWN", "1") != "0"
 
     # Save previous check-in's decision numbers (using saved board_keys) BEFORE running unread sync in parallel with gather()
     pre_context_error = None
-    if main and ic is not None and prev_shot is not None:
+    if main and not questions_only and ic is not None and prev_shot is not None:
         pre_context_error = ic.save_active_decisions_to_cache(
             state_dir() / "plane-context-cache.json",
             prev_shot,
@@ -1512,7 +1512,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     effective_all = bool(all_sections or not main)
     # Overlap gather() and unread-results sync+render in parallel!
     with ThreadPoolExecutor(max_workers=2) as par:
-        gather_fut = par.submit(gather, now, context)
+        gather_fut = par.submit(gather_cards_only, now) if questions_only else par.submit(gather, now, context)
         unread_fut = par.submit(
             read_unread_results,
             thread, unread_since, now,
@@ -1520,7 +1520,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             notices_file=pending_queue if (pending_queue is not None and pending_news) else None,
             check_in_id=row["id"],
             save_shown=effective_save_shown,
-        ) if main else None
+        ) if main and not questions_only else None
         data = gather_fut.result()
         unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx, unread_sync_locked, pending_bg_msgs = (
             unread_fut.result() if unread_fut is not None else ([], None, set(), set(), None, False, 0)
@@ -1540,6 +1540,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         pass
     except (ValueError, OSError):
         errors["background"] = "Could not read older card paragraphs."
+    missing = [UNREAD[key] for key in ("open_items", "gate_table", "threads", "some_threads") if key in errors]
+    if questions_only and missing:
+        row["errors"] = errors
+        raise Failure("Could not read " + ", ".join(missing) + ". Refresh the questions before showing a batch.")
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
     ctx_bundle = None
@@ -1615,6 +1619,19 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             need["owner"] = resolve_need_owner(need, data.get("handoffs"), thread_titles, plane_items_map)
         if pre_context_error:
             errors["owner_context"] = pre_context_error
+    linked = data["db"].get("linked_questions", [])
+    if questions_only:
+        previous = prev_shot or {}
+        prior = ic.decision_context(previous) if ic else previous.get("needs", [])
+        answer_context = [{k: q.get(k) for k in ("n", "runId", "board_keys", "text", "question", "links")}
+                          for q in prior]
+        lines = check_in_lines(needs, len(needs), {"since": None}, [], now)
+        save_shot({"id": row["id"], "utc": fs.utc_stamp(now), "needs": needs,
+                   "since": saved, "unread_utc": fs.utc_stamp(prev_shot_utc) if prev_shot_utc else None,
+                   "answer_context": answer_context, "linked_count": len(linked)})
+        print_lines(lines + linked + ["", "End of the material."])
+        row.update(outcome="ok", count=len(needs), linked_questions=len(linked), errors=errors)
+        return 0
     coordinator_id, _ = fs.coordinator_thread_id(state_dir())
     steward_ids, _ = fs.load_steward_ids(state_dir())
     in_flight = fs.build_in_flight(
@@ -1807,7 +1824,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
-    lines += data["db"].get("linked_questions", [])
+    lines += linked
     if main or thread == "cli":
         entry, read_error = last_allowances(state_dir() / "workflows.jsonl")
         row["pace_scan"] = entry.get("checkedAt") or entry.get("utc")
@@ -1851,7 +1868,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                 ))
                 for need in needs
             ]
-        current_shot = {"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": details}
+        current_shot = {"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": details, "linked_count": len(linked), "missing_sources": missing}
         try:
             staged_name, staged_path = stage_shot(current_shot)
         except Failure:
@@ -1891,17 +1908,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     return 0
 
 
-def questions_only(now, row):
-    needs = _prepare_numbered_cards(now)
-    previous = load_shot() if shot_path().exists() else {}
-    lines = check_in_lines(needs, len(needs), {"since": None}, [], now)
-    save_shot({"id": row["id"], "utc": fs.utc_stamp(now), "needs": needs,
-               "since": previous.get("since"), "unread_utc": previous.get("unread_utc", previous.get("utc"))})
-    print_lines(lines)
-    row.update(outcome="ok", count=len(needs))
-    return 0
-
-
 def ordered_questions(needs, deadlines):
     return sorted(needs, key=lambda q: (not q.get("urgent"), q["n"] not in deadlines, deadlines.get(q["n"])))
 
@@ -1917,6 +1923,8 @@ def shown_questions(args, row):
         lines = ["Which question and choice did you mean?"]
         remaining = 0
     else:
+        if shot.get("missing_sources"):
+            raise Failure("Could not read " + ", ".join(shot["missing_sources"]) + ". Refresh questions before showing a batch.")
         if args.batch < 1:
             raise Failure("give a positive batch size")
         shown = set(args.shown)
@@ -1932,16 +1940,19 @@ def shown_questions(args, row):
         remaining = len(pending) - len(selected)
         row.update(shown=sorted(shown), deadlines={str(n): fs.utc_stamp(t) for n, t in deadlines.items()})
         lines = []
-    if not selected:
-        raise Failure("no questions left in this check-in")
+    linked_count = 0 if args.clarify else shot.get("linked_count", 0)
     for question in selected:
         if lines:
             lines.append("")
         lines.extend(need_lines(question, fs.parse_time(shot["utc"]), expand_cached=True, for_reader=True))
     if remaining:
         lines.extend(["", f"{remaining} more waiting. Say “next” or “all” to see them."])
-    print_lines(lines)
-    row.update(outcome="ok", numbers=[q["n"] for q in selected], remaining=remaining)
+    if linked_count:
+        if lines:
+            lines.append("")
+        lines.append("1 question without a card is waiting." if linked_count == 1 else f"{linked_count} questions without cards are waiting.")
+    print_lines(lines or ["No questions left in this check-in."])
+    row.update(outcome="ok", numbers=[q["n"] for q in selected], remaining=remaining, linked_questions=linked_count)
     return 0
 
 
@@ -2351,7 +2362,7 @@ def main(argv=None):
         if args.mode == "questions-only":
             if args.no_save_shown or os.environ.get("FLEET_VIEW_SAVE_SHOWN") == "0":
                 raise Failure("saving must be enabled for --questions-only")
-            return finish(questions_only(now, row))
+            return finish(check_in(now, row, None, questions_only=True))
         if args.mode == "cards-json":
             return finish(cards_json_cmd(now, row))
         if args.item is not None:
