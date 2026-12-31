@@ -688,16 +688,15 @@ same(saved.message, 'Job: job\nSeat: as remote\n' + answer, 'line ends, quotes a
         scenario("decision-linked-reply", r"""
 fresh();
 const child = 'mcp:launch:remote', parent = 'mcp:launch:parent';
+const payload = {remoteChild: {label:'agent-host', environmentId:'other-home', threadId:child}};
 makeT3Db(recordDb, {
   threads: [{id:parent,payload:{createdBy:'agent'}}],
-  subagents: [{thread:parent,id:'one',status:'completed'}, {thread:parent,id:'two',status:'completed'}],
+  subagents: ['one','two'].map(id => ({thread:parent,id,status:'completed',payload})),
 });
-const address = JSON.stringify({ remoteChild: {label:'agent-host', environmentId:'other-home', threadId:child} });
-execFileSync('sqlite3', [recordDb, "ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN payload_json TEXT; UPDATE orchestration_v2_projection_subagents SET payload_json=" + sqlq(address)]);
 const started = await sim.start('k1', base({replyThreadId:child, urgent:true}));
 const [q] = sim.questions('decision');
 same([q.request.data.replyThreadId,q.request.data.urgent,q.request.choices.map(c=>c.value)], [child,true,['pick','merge','dismissed','other']], 'one unchanged question');
-execFileSync('sqlite3', [recordDb, "UPDATE orchestration_v2_projection_subagents SET payload_json='{}'"]);
+makeT3Db(recordDb, {});
 await sim.signal(started.runId,q.name,'one',JSON.stringify({choice:'pick'}));
 await sim.signal(started.runId,q.name,'one',JSON.stringify({choice:'pick'}));
 same([toThread(parent).length,toThread(child).length,besides('coord-thread').length,toThread(MAIN).length],[1,0,0,0],'only original parent receives a forwarding request');
