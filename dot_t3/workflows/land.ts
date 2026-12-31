@@ -18,7 +18,7 @@ type Payload = {
   repo: string; project: string; projectPath: string; prs: number[]; heads: string[]; override: string; change_id: string;
   // Plain `land`: these are all the PRs that were ready. It asks the owner nothing, and leaves out a PR that breaks the batch.
   ready?: boolean;
-  quotes?: Record<string, string>;
+  quotes?: { spend?: string; "one-way-door"?: string };
   notifyThreadId?: string;
 };
 // What the steps after the merge need of a PR, as it was when the merge was sent.
@@ -323,7 +323,9 @@ workflow("land", {
     repo: Schema.String, project: Schema.String, projectPath: Schema.String,
     prs: Schema.Array(Schema.Number), heads: Schema.Array(Schema.String), override: Schema.String, change_id: Schema.String,
     notifyThreadId: Schema.optionalKey(Schema.String), ready: Schema.optionalKey(Schema.Boolean),
-    quotes: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+    quotes: Schema.optionalKey(Schema.Struct({
+      spend: Schema.optionalKey(Schema.String), "one-way-door": Schema.optionalKey(Schema.String),
+    })),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
   // T3 runs onEnd only when a run actually terminates (cancelled/failed), never
