@@ -54,6 +54,7 @@ for word in "$@"; do
 done
 if [ "$sub" = apply ] && [ -n "${SHIM_NOOP_APPLY:-}" ]; then exit 0; fi
 if [ "$sub" = diff ] && [ -n "${SHIM_STOP_ON_DIFF:-}" ]; then : > "$SHIM_STOP_ON_DIFF"; fi
+if [ "$sub" = diff ] && [ -n "${SHIM_INTERRUPT_DIFF:-}" ]; then echo partial; kill -TERM "$PPID"; exit 1; fi
 exec "$CHEZMOI_REAL" "$@"
 """
 
@@ -503,6 +504,363 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual((said["outcome"], said["requested"], said["left"], said["paths"]), ("untested", [".a"], ["~/10_mark.sh"], []))
 
     # --- what it applies --------------------------------------------------------------------------------------------------------------------
+
+    def installer(self):
+        checkout = self.home / ".local/share/chezmoi"
+        checkout.parent.mkdir(parents=True, exist_ok=True)
+        checkout.symlink_to(self.src)
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.holds = self.state / "install-holds"
+        self.holds.write_text(".b\n10_mark.sh\ngenerated\n")
+        (self.home / "generated").write_text("protected")
+        self.install("t3", "#!/bin/sh\necho 'old completed land'\n")
+        self.install("dotfiles-apply", f'#!/bin/sh\nexec python3 "{SCRIPT}" "$@"\n')
+        verify = self.home / ".local/user_scripts/verify_dotfiles.sh"
+        verify.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / "dot_local/user_scripts/executable_verify_dotfiles.sh", verify)
+        verify.chmod(0o755)
+        self.write("dot_a", "two\n")
+        self.write("dot_b", "two\n")
+        self.write("run_onchange_after_10_mark.sh", '#!/bin/sh\necho changed > "$HOME/script-ran"\necho replaced > "$HOME/generated"\n')
+        change = self.commit("new files and script")
+        self.set_green(change)
+        self.env.update(XDG_CONFIG_HOME=str(self.home / ".config"), XDG_DATA_HOME=str(self.home / ".local/share"))
+        config = self.home / ".config/chezmoi/chezmoi.yaml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.symlink_to(self.cfg)
+        self.env.update(SKIP="", RUN="", FIRST="", SAVE="", UNDO_ROOT=str(self.tmp / "undo"))
+        self.receipts = self.home / "tmp/apply-example"
+        return ["bash", str(ROOT / "scripts/install-any.sh"), "example", change]
+
+    def test_installer_does_not_write_a_later_version_of_the_previewed_file(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, capture_output=True, check=True)
+        self.assertIn("two", (self.receipts / "diff.txt").read_text())
+        self.write("dot_a", "three\n")
+        expected = self.rev(cmd[-1] + "^{tree}", self.author)
+        self.set_green(self.commit("later change to the same file"))
+        selected = self.rev("HEAD^{tree}", self.author)
+        result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(self.read(".a"), "one\n", result.stdout + result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.rev("HEAD"), self.base)
+        self.assertIn(expected, result.stdout)
+        self.assertIn(selected, result.stdout)
+        self.assertIn("Preview again", result.stdout)
+        self.assertEqual(self.log()[-1]["outcome"], "preview-changed")
+        cmd[-1] = self.rev("HEAD", self.author)
+        duplicate = subprocess.run(cmd, env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(duplicate.returncode, 0, duplicate.stdout)
+        self.assertIn("fresh name", duplicate.stdout)
+        self.assertIn("fresh name", result.stdout)
+        cmd[-2] = "retry"
+        subprocess.run(cmd, env=self.env, capture_output=True, check=True)
+        subprocess.run(cmd + ["go"], env=self.env, capture_output=True, check=True)
+        self.assertEqual(self.read(".a"), "three\n")
+        self.assertIn("two", (self.receipts / "diff.txt").read_text())
+        self.assertIn("three", (self.home / "tmp/apply-retry/diff.txt").read_text())
+        self.assertEqual(len(list((self.tmp / "undo").glob("*/restore.sh"))), 2)
+
+    def test_cannot_request_an_automatic_script_as_a_named_target(self):
+        cmd = self.installer()
+        self.write("run_after_20_always.sh", '#!/bin/sh\necho ran > "$HOME/always-ran"\n')
+        cmd[-1] = self.commit("automatic script without a trigger")
+        self.set_green(cmd[-1])
+        env = {**self.env, "SKIP": "all", "RUN": "20_always.sh"}
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if result.returncode == 0:
+            result = subprocess.run(cmd + ["go"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("20_always.sh", result.stdout)
+        self.assertFalse((self.home / "always-ran").exists())
+        self.assertEqual(self.rev("HEAD"), self.base)
+
+    def test_previewed_script_can_run_alone_after_wait(self):
+        cmd = self.installer()
+        self.holds.write_text(".b\n")
+        env = {**self.env, "SKIP": "all", "RUN": "10_mark.sh", "SAVE": str(self.home / "generated")}
+        preview = subprocess.run(cmd, env=env, capture_output=True, check=True, text=True)
+        self.assertIn("selected script: 10_mark.sh", preview.stdout)
+        wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
+        for install in (cmd + ["go"], wait):
+            refused = subprocess.run(install, env={**env, "SAVE": ""}, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertEqual(self.read("generated"), "protected")
+            self.assertFalse((self.home / "script-ran").exists())
+        result = subprocess.run(wait, env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.read("script-ran"), "changed\n")
+        self.assertEqual(self.read("generated"), "replaced\n")
+        self.assertEqual((self.read(".a"), self.read(".b")), ("one\n", "one\n"))
+
+        undo, = (self.tmp / "undo").glob("*/restore.sh")
+        subprocess.run(["bash", undo], env=self.env, check=True, capture_output=True)
+        self.assertEqual(self.read("generated"), "protected")
+        records = [json.loads(line) for line in (undo.parent / "actions.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["action"], r["exit"]) for r in records], [("backup", 0), ("restore", 0)])
+
+    def test_install_cannot_add_or_drop_a_previewed_script(self):
+        cmd = self.installer()
+        self.holds.write_text(".b\n")
+        wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
+        for before, after in (("", "10_mark.sh"), ("10_mark.sh", "")):
+            subprocess.run(cmd, env={**self.env, "RUN": before}, check=True, capture_output=True)
+            for install in (cmd + ["go"], wait):
+                result = subprocess.run(install, env={**self.env, "RUN": after}, capture_output=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(b"preview", result.stdout + result.stderr)
+                self.assertEqual(self.read(".a"), "one\n")
+                self.assertFalse((self.home / "script-ran").exists())
+                self.assertEqual(self.rev("HEAD"), self.base)
+
+    def test_install_first_file_then_requested_script(self):
+        cmd = self.installer()
+        self.holds.write_text(".b\n")
+        env = {**self.env, "FIRST": ".a", "RUN": "10_mark.sh"}
+        subprocess.run(cmd, env=env, check=True, capture_output=True)
+        result = subprocess.run(cmd + ["go"], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.read(".a"), "two\n")
+        self.assertEqual(self.read("script-ran"), "changed\n")
+        self.assertEqual(self.read(".b"), "one\n")
+
+    def test_held_automatic_script_stops_before_first_file(self):
+        cmd = self.installer()
+        target = self.author / "dot_local/share/plane-shared/server.py"
+        target.parent.mkdir(parents=True)
+        target.write_text("serve\n")
+        self.write("run_after_95_plane_shared.sh", '#!/bin/sh\necho ran >> "$HOME/automatic"\n')
+        cmd[-1] = self.commit("automatic script")
+        self.set_green(cmd[-1])
+        self.holds.write_text(".b\n10_mark.sh\n95_plane_shared.sh\n")
+        env = {**self.env, "FIRST": ".local/share/plane-shared/server.py"}
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if result.returncode == 0:
+            result = subprocess.run(cmd + ["go"], env=env, capture_output=True, text=True)
+        self.assertFalse((self.home / "automatic").exists(), result.stdout + result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("95_plane_shared.sh", result.stdout)
+        self.assertFalse((self.home / ".local/share/plane-shared/server.py").exists())
+
+    def test_early_preview_failure_keeps_reason(self):
+        cmd = self.installer()
+        cmd[-1] = "no-such-revision"
+        result = subprocess.run(cmd, env=self.env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(list(self.receipts.glob("new*")))
+        record = json.loads((self.receipts / "actions.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(record["step"], "archive")
+        self.assertEqual(record["revision"], cmd[-1])
+        self.assertEqual(record["exit"], result.returncode)
+
+    def test_restore_keeps_other_files_beside_saved_paths(self):
+        self.installer()
+        folder = self.home / "saved"
+        folder.mkdir()
+        file = self.home / "file"
+        file.write_text("old")
+        (folder / "item").write_text("old")
+        siblings = [self.home / name for name in ("saved.undo-old", "saved.undo-tmp", "file.undo-tmp")]
+        for sibling in siblings:
+            sibling.write_text("unrelated")
+        subprocess.run(["bash", str(ROOT / "scripts/undo-point.sh"), "snapshot", self.src, folder, file],
+                       env=self.env, check=True, capture_output=True)
+        file.write_text("new")
+        (folder / "item").write_text("new")
+        subprocess.run(["bash", self.tmp / "undo/snapshot/restore.sh"], env=self.env, check=True, capture_output=True)
+        self.assertEqual(file.read_text(), "old")
+        self.assertEqual((folder / "item").read_text(), "old")
+        for sibling in siblings:
+            self.assertEqual(sibling.read_text(), "unrelated")
+
+    def test_held_files_cannot_hide_a_verifier_that_never_ran(self):
+        cmd = self.installer()
+        verifier = self.home / ".local/user_scripts/verify_dotfiles.sh"
+        for name, replacement in (("missing", None), ("silent", "#!/bin/sh\nexit 1\n"),
+                                  ("empty-success", "#!/bin/sh\nexit 0\n")):
+            with self.subTest(name=name):
+                cmd[-2] = name
+                self.write("dot_a", name + "\n")
+                cmd[-1] = self.commit(name)
+                self.set_green(cmd[-1])
+                if replacement is None:
+                    verifier.unlink()
+                else:
+                    verifier.write_text(replacement)
+                    verifier.chmod(0o755)
+                subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+                result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True, text=True)
+                receipts = self.home / ("tmp/apply-" + name)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("Only explicitly pending", result.stdout)
+                if replacement is None:
+                    self.assertEqual(self.read(".a"), "one\n")
+                    self.assertEqual(self.rev("HEAD"), self.base)
+                record = json.loads((receipts / "actions.jsonl").read_text().splitlines()[-1])
+                self.assertEqual((record["step"], record["exit"]), ("verify", result.returncode))
+                self.assertFalse((receipts / "end.txt").exists())
+                self.assertEqual(self.read(".b"), "one\n")
+
+    def test_install_records_workflow_blocker_and_lookup_failure(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        for response, expected in (("exit 1", "lookup failed"), ("echo job123 running review", "job123 running review")):
+            self.install("t3", "#!/bin/sh\n" + response + "\n")
+            result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            record = json.loads((self.receipts / "actions.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(record["detail"], expected)
+            self.assertEqual(self.read(".a"), "one\n")
+
+    def test_install_after_releasing_holds_keeps_clean_verification(self):
+        cmd = self.installer()
+        self.holds.write_text("")
+        env = {**self.env, "RUN": "10_mark.sh", "SAVE": str(self.home / "generated")}
+        subprocess.run(cmd, env=env, check=True, capture_output=True)
+        result = subprocess.run(cmd + ["go"], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "two\n"))
+        self.assertEqual(self.read("generated"), "replaced\n")
+        self.assertEqual(self.chezmoi("status", "--exclude=scripts").stdout, "")
+        verification = (self.receipts / "verify.txt").read_text().splitlines()
+        self.assertIn("[verify_dotfiles] PASS", verification)
+        self.assertNotIn("Only explicitly pending paths differ", verification)
+        record = json.loads((self.receipts / "actions.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((record["action"], record["step"], record["exit"]), ("install", "verify", 0))
+        self.assertFalse(list(self.receipts.glob("new*")))
+
+    def test_combined_install_keeps_holds_receipts_and_undo(self):
+        cmd = self.installer()
+        preview = subprocess.run(cmd, env=self.env, capture_output=True, text=True)
+        self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
+        self.assertFalse(list(self.receipts.glob("new*")))
+        self.assertIn("left pending: .b", preview.stdout)
+        self.assertIn("held: generated", preview.stdout.splitlines())
+        self.assertIn("10_mark.sh", preview.stdout)
+        self.assertEqual((self.receipts / "list.txt").read_text()[3:].strip(), ".a")
+        self.assertIn("two", (self.receipts / "diff.txt").read_text())
+        saved = {f: (self.receipts / f).read_bytes() for f in ("list.txt", "diff.txt")}
+        applied = subprocess.run(cmd + ["go"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
+        self.assertFalse((self.home / "script-ran").exists())
+        self.assertEqual(self.read("generated"), "protected")
+        for name, data in saved.items():
+            self.assertEqual((self.receipts / name).read_bytes(), data)
+        verification = (self.receipts / "verify.txt").read_text()
+        self.assertIn("[verify_dotfiles] FAIL: managed files differ", verification)
+        self.assertIn("Only explicitly pending paths differ", verification)
+        self.assertIn(".b", (self.receipts / "remaining.txt").read_text())
+        self.assertFalse(list(self.receipts.glob("new*")))
+        undo, = (self.tmp / "undo").glob("*/restore.sh")
+        subprocess.run(["bash", str(undo)], env=self.env, check=True, capture_output=True)
+        self.assertEqual(self.read(".a"), "one\n")
+        self.assertEqual(self.rev("HEAD"), self.base)
+
+    def test_interrupted_replacement_keeps_the_installable_preview(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        saved = {f: (self.receipts / f).read_bytes() for f in ("diff.txt", "list.txt")}
+        self.assertIn(b"two", saved["diff.txt"])
+        interrupted = subprocess.run(cmd, env={**self.env, "SHIM_INTERRUPT_DIFF": "1"}, capture_output=True)
+        self.assertEqual(interrupted.returncode, -15)
+        self.assertFalse(list(self.receipts.glob("new*")))
+        wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
+        subprocess.run(wait, env=self.env, check=True, capture_output=True, timeout=15)
+        self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
+        for name, data in saved.items():
+            self.assertEqual((self.receipts / name).read_bytes(), data)
+
+    def test_incomplete_preview_publication_cannot_be_installed(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        diff = self.receipts / "diff.txt"
+        diff.unlink()
+        diff.mkdir()
+        failed = subprocess.run(cmd, env=self.env, capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+        diff.rmdir()
+        refused = subprocess.run(cmd + ["go"], env=self.env, capture_output=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self.read(".a"), "one\n")
+        self.assertEqual(self.rev("HEAD"), self.base)
+
+    def test_undo_restores_link_and_removes_new_file(self):
+        self.installer()
+        link = self.home / "link"
+        link.symlink_to(".a")
+        new = self.home / "new"
+        subprocess.run(["bash", str(ROOT / "scripts/undo-point.sh"), "snapshot", self.src, link, new],
+                       env=self.env, check=True, capture_output=True)
+        duplicate = subprocess.run(["bash", str(ROOT / "scripts/undo-point.sh"), "snapshot", self.src, link, new],
+                                   env=self.env, capture_output=True)
+        self.assertNotEqual(duplicate.returncode, 0)
+        records = (self.tmp / "undo/snapshot/actions.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(row)["exit"] for row in records], [0, duplicate.returncode])
+        link.unlink()
+        link.symlink_to(".b")
+        new.write_text("added")
+        subprocess.run(["bash", self.tmp / "undo/snapshot/restore.sh"], env=self.env, check=True, capture_output=True)
+        self.assertEqual(os.readlink(link), ".a")
+        self.assertFalse(new.exists())
+
+    def test_waiting_installer_rechecks_holds(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        self.holds.write_text(".b\n10_mark.sh\ngenerated\n.a\n")
+        wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
+        refused = subprocess.run(wait, env=self.env, capture_output=True, timeout=15)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self.read(".a"), "one\n")
+        self.holds.write_text(".b\n10_mark.sh\ngenerated\n")
+        subprocess.run(wait, env=self.env, capture_output=True, check=True, timeout=15)
+        self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
+
+        records = [json.loads(line) for line in (self.receipts / "actions.jsonl").read_text().splitlines()]
+        refused = [r for r in records if r["action"] == "install" and r["exit"]]
+        self.assertEqual([r["detail"] for r in refused], ["holds"])
+
+    def test_explicit_request_cannot_run_held_generator(self):
+        cmd = self.installer()
+        env = {**self.env, "RUN": "10_mark.sh"}
+        for args in (cmd, cmd + ["go"]):
+            result = subprocess.run(args, env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("10_mark.sh is held", result.stdout)
+            self.assertEqual(self.read("generated"), "protected")
+            self.assertFalse((self.home / "script-ran").exists())
+            self.assertEqual(self.rev("HEAD"), self.base)
+
+    def test_held_script_and_failed_install_leave_no_copy(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        for extra in ({"FIRST": ".b"}, {"RUN": "10_mark.sh"}):
+            result = subprocess.run(cmd + ["go"], env={**self.env, **extra}, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(list(self.receipts.glob("new*")))
+            self.assertEqual(self.rev("HEAD"), self.base)
+        self.set_green(self.base)
+        result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not approve", (self.receipts / "apply.txt").read_text())
+        record = json.loads((self.receipts / "actions.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((record["action"], record["step"], record["exit"]), ("install", "apply", result.returncode))
+        self.assertEqual(record["revision"], cmd[-1])
+        self.assertEqual(self.rev("HEAD"), self.base)
+        self.assertEqual(self.read(".a"), "one\n")
+        self.assertFalse(list(self.receipts.glob("new*")))
+
+    def test_interrupted_install_cleans_its_own_copy(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        self.install("t3", '#!/bin/sh\nkill -TERM "$PPID"\n')
+        result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, -15)
+        record = json.loads((self.receipts / "actions.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(record["exit"], 143)
+        self.assertFalse(list(self.receipts.glob("new*")))
+        self.assertTrue((self.receipts / "list.txt").exists())
+        self.assertEqual(self.rev("HEAD"), self.base)
 
     def test_named_paths_only_and_it_stops_on_anything_else_pending(self):
         self.write("dot_a", "two\n")
