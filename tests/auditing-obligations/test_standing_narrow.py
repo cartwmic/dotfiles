@@ -121,13 +121,30 @@ class PureNarrowCoreTest(unittest.TestCase):
         self.assertEqual(v_w[0]["verdict"], "GATED")
         self.assertIn("withdrawn card, not finished:", v_w[0]["evidence"])
 
-        comments = {"TASK-123": [{"created_at": "2030-05-01T13:30:00Z", "text": "No comparable new seven-day count or proof survived."}]}
-        plan_c = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-01T14:00:00.000Z", thread_of=tmap, today="2030-05-01", item_comments=comments)
-        self.assertEqual(plan_c["counts"]["to_check"], 1)
-        bundle_c = sn.render_narrow_bundle(plan_c["to_check"], board, "/tmp/b", "4", "2030-05-01T14:00:00.000Z")
-        self.assertIn("NEWEST STATUS COMMENTS (tracked item only)", bundle_c["request_files"]["O1"])
-        self.assertIn("No comparable new seven-day count", bundle_c["request_files"]["O1"])
-        self.assertNotIn("No comparable new seven-day count", bundle_c["board_files"]["TASK-123"])
+        changed = [{**board[0], "updated_at": "2030-05-01T13:30:00Z"}]
+        plan_c = sn.build_narrow_plan(reg, changed, [], [], cache1, "2030-05-01T14:00:00.000Z", thread_of=tmap)
+        self.assertEqual(plan_c["to_check"][0]["status_since"], {"TASK-123": "2030-05-01T10:00:00.000Z"})
+
+    def test_open_followup_cannot_close_on_an_old_completed_task(self):
+        row = make_reg_row("O1", "Extend TASK-1 with daily exports", "Daily exports")
+        board = [{"key": "TASK-1", "group": "completed", "updated_at": "2030-04-01T10:00:00Z", "text": "Finished when: export"},
+                 {"key": "TASK-2", "group": "started", "text": "Finished when: daily exports"}]
+        end = "2030-05-01T10:00:00.000Z"
+        plan = sn.build_narrow_plan([row], board, [], [], {}, end)
+        rows, _, _, errors = sn.merge_narrow_verdicts(plan, [
+            {"id": "O1", "verdict": "DONE", "item": "TASK-2", "evidence": "TASK-2 extends TASK-1."}
+        ], board, {}, "1", end)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows[0]["verdict"], "GATED")
+
+    def test_another_question_on_the_same_item_does_not_hide_a_withdrawal(self):
+        board = [{"key": "TASK-7", "group": "started", "text": "Finished when: daily exports"}]
+        row = make_reg_row("O1", "Daily exports TASK-7", "Daily exports")
+        end = "2030-05-01T11:00:00.000Z"
+        title = "Daily exports " * 25 + "with receipts"
+        plan = sn.build_narrow_plan([row], board, [{"run_id": "other", "item": "TASK-7"}], [], {}, end,
+                                    withdrawn_cards=[{"run_id": "earlier", "item": "TASK-7", "title": title}])
+        self.assertIn(title, plan["to_check"][0]["withdrawn_cards"])
 
     def test_transcript_identity_and_order(self):
         tid = "standalone-cursor-123"
@@ -366,7 +383,7 @@ class PureNarrowCoreTest(unittest.TestCase):
             {"key": "TASK-11", "title": "Nightly backup retention schedule", "state": "In Progress", "group": "started", "text": "Finished when: Keep 14 nightly backups."},
         ]
         plan_two = sn.build_narrow_plan(reg, two_backup_board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
-        _, cache_two, _, probs_two = sn.merge_narrow_verdicts(
+        rows_two, cache_two, _, probs_two = sn.merge_narrow_verdicts(
             plan_two,
             [{"id": "O1", "verdict": "RULE", "item": "TASK-10", "evidence": "stands as a rule at TASK-10: ask before restoring nightly backup."}],
             two_backup_board,
@@ -375,6 +392,12 @@ class PureNarrowCoreTest(unittest.TestCase):
             "2030-05-01T10:00:00.000Z",
         )
         self.assertEqual(probs_two, [])
+        self.assertEqual(rows_two[0]["verdict"], "GATED")
+        for extra in ({"watchdog_status": {"gaps": ["TASK-10"]}},
+                      {"answers": [{"thread_id": "t-main", "time": "2030-05-01T10:30:00Z", "text": "Automatic nightly backup restore enabled."}]}):
+            plan = sn.build_narrow_plan(reg, two_backup_board, [], extra.pop("answers", []), cache_two,
+                                        "2030-05-01T11:00:00.000Z", thread_of={"O1": "t-main"}, **extra)
+            self.assertEqual(plan["counts"]["to_check"], 1)
         plan_two_unchanged = sn.build_narrow_plan([], two_backup_board, [], [], cache_two, "2030-05-01T11:00:00.000Z")
         self.assertEqual(plan_two_unchanged["counts"]["rules_reopened"], 0)
         plan_two_reextracted = sn.build_narrow_plan(reg, two_backup_board, [], [], cache_two, "2030-05-01T11:00:00.000Z", thread_of={"O1": "t-main"})
@@ -746,11 +769,31 @@ class RealCallerJourneyTest(unittest.TestCase):
             "import json, sys\n"
             f"data = json.load(open({str(self.board_data)!r}))\n"
             f"with open({str(self.call_log)!r}, 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
-            "print(json.dumps(data['items']))\n",
+            "print(json.dumps(data['show'] if sys.argv[1]=='show' else data['items']))\n",
             encoding="utf-8",
         )
         os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
         return str(script)
+
+    def test_withdrawn_card_and_other_waiting_card_keep_board_only_request_tracked(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
+            "key": "TASK-7", "title": "Send reports", "group": "started", "state": "In Progress",
+            "text": "Finished when: send reports every day."}])}
+        self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
+        self.add_card("gone", "2030-05-01T09:15:00.000Z", {"item": "TASK-7", "decision": "Approve daily reports?"}, status="cancelled")
+        self.add_card("waiting", "2030-05-01T09:25:00.000Z", {"item": "TASK-7", "decision": "Change the icon?"})
+        run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3199", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(run.stdout)["out"])
+        row = make_reg_row("O1", "Send daily reports TASK-7", "Daily reports", "2030-05-01T09:00:00Z", "ask", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertIn("withdrawn card gone", (out / "narrow/requests/O1.md").read_text())
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report."}) + "\n")
+        self.assertEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
+        self.assertEqual(stand("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z", env=env).returncode, 0)
+        self.assertIn("\ttracked\t", (STATE / "standing/open.tsv").read_text())
+        self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
 
     def test_unmatched_correction_gets_a_new_read_after_a_later_report(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
@@ -1232,6 +1275,39 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertFalse(qinfo["wake"])
         self.assertIn("without starting a model", qinfo["text"])
         self.assertIn("window_end=2030-05-02T10:00:00.000Z", (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines()[0])
+
+        scans = Path(support.STATE) / "agent-ops/workflows.jsonl"
+        scans.parent.mkdir(exist_ok=True)
+        self.addCleanup(scans.unlink, missing_ok=True)
+        scans.write_text("".join(json.dumps({"action": "watchdog-requests", "outcome": outcome,
+            "utc": f"2030-05-02T10:{minute}:00Z", "gaps": gaps}) + "\n"
+            for minute, outcome, gaps in [("10", "ok", []), ("20", "ok", ["TASK-2"]), ("30", "unavailable", [])]))
+        wake = stand("inputs", "--now", "2030-05-02T10:35:00Z", "--run-id", "3100", "--t3-home", str(self.t3), env=env)
+        self.assertTrue(json.loads(wake.stdout)["wake"])
+        stalled = Path(json.loads(wake.stdout)["out"])
+        self.assertEqual(stand("carry", "--out", str(stalled), env=env).returncode, 0)
+        shutil.copyfile(stalled / "carry.tsv", stalled / "OBLIGATIONS.tsv")
+        prepared = stand("prepare", "--out", str(stalled), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertEqual(log_rows("standing-prepare")[-1]["watchdog_scan"], "2030-05-02T10:20:00Z")
+        self.assertEqual(json.loads((stalled / "narrow-plan.json").read_text())["watchdog_gaps"], ["TASK-2"])
+        scans.write_text("")
+        updated = [{**items[0], "updated_at": "2030-05-02T10:25:00Z"}, *items[1:]]
+        self.board_data.write_text(json.dumps({"items": updated, "show": {}}))
+        wake = stand("inputs", "--now", "2030-05-02T10:40:00Z", "--run-id", "3101", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(wake.stdout)["out"])
+        self.assertEqual(stand("carry", "--out", str(out), env=env).returncode, 0)
+        shutil.copyfile(out / "carry.tsv", out / "OBLIGATIONS.tsv")
+        args = ("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3))
+        self.assertNotEqual(stand(*args, env=env).returncode, 0)
+        comments = [{"created_at": f"2030-05-02T10:{minute}:00Z", "text": text}
+                    for minute, text in [("20", "details " * 110 + "missing receipt"), ("21", "note"), ("22", "handoff"), ("55", "future")]]
+        self.board_data.write_text(json.dumps({"items": updated, "show": {"comments": comments}}))
+        read = stand(*args, env=env)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual(json.loads(read.stdout)["status_comments"]["TASK-1"], comments[:3])
+        self.assertFalse(any("missing receipt" in path.read_text() for path in out.rglob("*") if path.is_file()))
+        self.assertEqual(log_rows("standing-prepare")[-1]["status_comments"], 3)
 
         items_edited = [dict(it) for it in items]
         items_edited[0]["text"] = "Finished when: Export job runs silently without alerting owner."
