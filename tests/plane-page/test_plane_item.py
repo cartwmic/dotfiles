@@ -6,6 +6,7 @@ point the 1Password helper at a stub.
 
 Run directly: python3 tests/plane-page/test_plane_item.py
 """
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -61,6 +62,13 @@ class FakePlane(BaseHTTPRequestHandler):
         state = self.server.state
         parsed = urllib.parse.urlparse(self.path)
         state["requests"].append((method, parsed.path))
+        if "writer" in state and (parsed.path.endswith("/AGENT-1/") or method == "PATCH"):
+            with state["writer"].open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    state["unprotected"].append(method)
+                except BlockingIOError:
+                    pass
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
         if parsed.path.startswith("/api/v1/workspaces/personal/work-items/WORK-") and not state.get("legacy"):
@@ -252,11 +260,23 @@ class PlaneItemTests(unittest.TestCase):
         self.assertTrue(json.loads(read().stdout)[0]["working"])
         t3_store.finish_workflow(store, "w")
         self.assertFalse(json.loads(read().stdout)[0]["working"])
+        if Path("/proc/self/stat").exists():
+            wake = root / "run-and-wake"
+            wake.mkdir()
+            entry = dict(event="start", job="install", thread="mcp:lead", cmd=["dotfiles-apply", "--contains", "a"*40],
+                         pid=os.getpid(), pid_start=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+            log = wake / "log.jsonl"
+            log.write_text(json.dumps(entry) + "\n")
+            self.assertTrue(json.loads(read().stdout)[0]["working"])
+            log.write_text(json.dumps(dict(entry, pid_start="0")) + "\n")
+            self.assertFalse(json.loads(read().stdout)[0]["working"])
+        self.state.update(writer=self.log.with_name("plane-item.lock"), unprotected=[])
         def write(label):
             return inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([dict(key="AGENT-1", label=label)]), env=env)
         for label in names[:4]:
             self.assertEqual(write(label).returncode, 0)
             self.assertEqual(item["labels"], [str(names.index(label)), "4"])
+        self.assertEqual(self.state["unprotected"], [])
         self.assertNotEqual(write(names[4]).returncode, 0)
         self.state["fail_patch"] = True
         self.assertNotEqual(write("Working now").returncode, 0)

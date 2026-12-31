@@ -109,7 +109,7 @@ priv fn command(program: str, args: [str], limit_ns: u64) -> str needs { std.sys
 priv fn read_jobs(p: Paths, checked: str, full: bool, run: str) -> Vec<Job> needs { std.sys.Process } fails { Bad } {
     let since = try { check_from(checked)? } catch { std.Malformed { .. } => fail Bad { detail: "Plane named no readable time" } }
     let args: Vec<str> = ["list", BOARD, "--activity", "--json", "--reader-run", run.clone()]
-    if full { args.push("--leads"); args.push("--priorities-since"); args.push(since) }
+    if full { args.push("--priorities-since"); args.push(since) }
     let text = command(p.plane_item, args, FULL_NS)?
     let jobs = try { std.json.decode<Vec<Job>>(text)? } catch { std.json.Bad { .. } => fail Bad { detail: "the board list is not readable" } }
     if jobs.is_empty() { fail Bad { detail: "the board list is empty" } }
@@ -288,14 +288,14 @@ priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, 
             let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
         }
         if should_tell_stale(state, now_ms) {
-            let text = "URGENT: Plane could not be read in full for 30 minutes ($why). The last order stays in force for what could not be read; a priority changed since then has no effect yet.\nJob: checks"
+            let text = "URGENT: Plane updates have been incomplete for 30 minutes ($why). Check the affected jobs. A failed label write does not undo a priority update.\nJob: checks"
             if send("python3", ["-IB", p.notice.clone(), "coordinator", "now"], text) {
                 state.told_stale = true
                 row.told = 1
                 let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
             }
         }
-        std.sys.Stdio.eprintln("plane-order: the last order stays in force: $why")
+        std.sys.Stdio.eprintln("plane-order: update incomplete: $why")
     }
     row.duration_ms = started.timer.elapsed_ms()
     append(p.log, row)

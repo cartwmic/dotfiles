@@ -1251,6 +1251,26 @@ def running_work():
     return turns, jobs, workflows
 
 
+def linked_processes(root):
+    for path in (root / "kgate/active").glob("*.json"):
+        try:
+            entry = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        yield entry["pid"], entry["start"], entry.get("thread")
+    log = root / "run-and-wake/log.jsonl"
+    if log.exists():
+        with log.open("rb") as stream:
+            for line in stream:
+                if b"dotfiles-apply" not in line and b"kgate" not in line:
+                    continue
+                entry = json.loads(line)
+                cmd = entry.get("cmd")
+                if (entry.get("event") == "start" and entry.get("pid") and cmd
+                        and Path(cmd[0]).name in ("dotfiles-apply", "kgate")):
+                    yield entry["pid"], entry.get("pid_start"), entry.get("thread")
+
+
 def active_jobs(rows, work, extra, notify):
     root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     turns, jobs, workflows = work
@@ -1260,7 +1280,8 @@ def active_jobs(rows, work, extra, notify):
         if row["group"] not in ("completed", "cancelled"):
             keys.add(row["key"])
             if row.get("lead"):
-                leads.setdefault(row["lead"].rstrip(",.;)"), set()).add(row["key"])
+                for alias in thread_aliases(row["lead"].rstrip(",.;)")):
+                    leads.setdefault(alias, set()).add(row["key"])
     active, unknown = set(), set()
     for thread, turn, _ in turns:
         key = jobs.get(turn)
@@ -1272,18 +1293,17 @@ def active_jobs(rows, work, extra, notify):
             active.update(leads[thread])
         else:
             unknown.add(thread)
-    for path in (root / "kgate/active").glob("*.json"):
+    for pid, start, thread in linked_processes(root):
         try:
-            entry = json.loads(path.read_text())
-            proc = Path("/proc") / str(int(entry["pid"])) / "stat"
-            if proc.read_text().rsplit(")", 1)[1].split()[19] == str(entry["start"]):
-                thread = entry.get("thread")
-                if len(leads.get(thread, ())) == 1:
-                    active.update(leads[thread])
-                elif thread:
-                    unknown.add(thread)
+            proc = Path("/proc") / str(int(pid)) / "stat"
+            fields = proc.read_text().rsplit(")", 1)[1].split()
         except (FileNotFoundError, ProcessLookupError):
             continue
+        if fields[0] != "Z" and fields[19] == str(start):
+            if len(leads.get(thread, ())) == 1:
+                active.update(leads[thread])
+            elif thread:
+                unknown.add(thread)
     changes = set()
     for raw, in workflows:
         data = json.loads(raw)
@@ -1330,7 +1350,7 @@ def write_activity(plane, project, changes, extra):
         if new != old:
             plane.change(project_id, item["id"], {"labels": sorted(new)})
             extra["changed"].append(key)
-    with ThreadPoolExecutor(3) as pool:
+    with one_writer(), ThreadPoolExecutor(3) as pool:
         list(pool.map(write, changes))
 
 
@@ -1875,7 +1895,10 @@ def main(argv=None):
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         if args.command != "activity" and not getattr(args, "activity", False):
             raise
-        error, code = "activity failed (" + type(exc).__name__ + ")", 1
+        source = Path(exc.filename).name if isinstance(exc, OSError) and exc.filename else ""
+        if isinstance(exc, subprocess.SubprocessError):
+            source = "task-cost" if "task-cost" in getattr(exc, "cmd", ()) else "notice delivery"
+        error, code = "activity failed (" + type(exc).__name__ + ") " + source, 1
     except Usage as exc:
         error, code = str(exc), 2
     except NotFound as exc:

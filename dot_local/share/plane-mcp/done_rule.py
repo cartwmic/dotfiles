@@ -3,6 +3,9 @@
 Both ways the Plane tools are served use it: `plane-mcp` runs this file as a private copy on stdin, and the shared copy (../plane-shared/server.py) takes `plane_tools` from it.
 """
 import asyncio
+import fcntl
+import os
+from pathlib import Path
 
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
@@ -24,6 +27,14 @@ class DoneRule(Middleware):
         given = context.message.arguments or {}
         if context.message.name in WRITES and given.get("state") and await asyncio.to_thread(group_of, given.get("project_id"), given["state"]) in ("completed", "cancelled"):
             raise ToolError(REFUSED)
+        if (context.message.name == "manage_work_item_label" or
+                context.message.name in WRITES and (given.get("action") == "manage_label" or given.get("labels") is not None)):
+            root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+            lock = root / "agent-harness/plane-item.lock"
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            with lock.open("a") as handle:
+                await asyncio.to_thread(fcntl.flock, handle, fcntl.LOCK_EX)
+                return await call_next(context)
         return await call_next(context)
 
 

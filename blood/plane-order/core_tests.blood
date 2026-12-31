@@ -204,6 +204,7 @@ test "one activity per job, from current facts only" {
     assert activity([j.clone()], [])[0].label == "Waiting"
     j.lead = "lead"
     assert activity([j.clone()], ["lead"])[0].label == "Paused"
+    assert activity([j.clone()], ["mcp:lead"])[0].label == "Paused"
     j.working = true
     assert activity([j.clone()], ["lead"])[0].label == "Working now"
     j.labels = [PASS_LABEL, "Working now"]

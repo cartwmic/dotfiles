@@ -321,10 +321,16 @@ pub struct Activity {
 
 pub fn activity(jobs: [Job], paused: Vec<str>) -> Vec<Activity> {
     let changes: Vec<Activity> = []
+    let held: Vec<str> = []
+    for id in paused {
+        held.push(id.clone())
+        if id.starts_with("mcp:") { held.push(id[4..id.len()].clone()) }
+        else { held.push("mcp:$id") }
+    }
     for j in jobs {
         let label = if !is_open(j) { "" }
             else if j.working { "Working now" }
-            else if !j.lead.is_empty() && paused.contains(j.lead) { "Paused" }
+            else if !j.lead.is_empty() && held.contains(j.lead) { "Paused" }
             else if j.waiting { "Waiting" }
             else if j.lead.is_empty() && (j.group == "backlog" || j.group == "unstarted") { "Not started" }
             else { "" }

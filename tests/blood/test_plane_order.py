@@ -83,6 +83,7 @@ class PlaneOrder(unittest.TestCase):
         self.jobs[0]["working"] = False
         self.assertEqual(read()["JOB-1"], "Paused")
         self.script("pace-check", 'echo \'{"held":[{"thread":"mcp:a"}]}\'')
+        self.jobs[0]["lead"] = "a"
         self.assertEqual(read()["JOB-1"], "Paused")
         self.script("pace-check", 'echo \'{"held":[]}\'')
         (self.dir / "deny").touch()
@@ -209,7 +210,7 @@ class PlaneOrder(unittest.TestCase):
             self.run_it()
         calls = (self.dir / "calls").read_text().splitlines()
         self.assertEqual(len([c for c in calls if "--newest" in c]), 3)
-        self.assertEqual(len([c for c in calls if "--leads" in c]), 1)
+        self.assertEqual(len([c for c in calls if "--priorities-since" in c]), 1)
 
     def test_without_plane_the_last_order_holds(self):
         self.run_it()
@@ -235,6 +236,15 @@ class PlaneOrder(unittest.TestCase):
         self.jobs[0].update(priority="urgent", history_failed=True)
         self.newest = "2026-12-30T10:06:00Z"
         self.half_an_hour()
+        self.jobs[0].update(history_failed=False, working=True)
+        self.newest = "2026-12-30T11:00:00Z"
+        self.run_it()
+        (self.dir / "warned").unlink()
+        self.script("plane-item", 'case "$1" in activity) exit 1;; list) case "$*" in *--newest*) cat "$D/newest";; *) cat "$D/board";; esac;; esac')
+        self.half_an_hour()
+        warning = (self.dir / "warned").read_text()
+        self.assertIn("activity labels", warning)
+        self.assertNotIn("has no effect", warning)
 
     def half_an_hour(self, **board):
         self.run_it(**board)

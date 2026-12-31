@@ -26,7 +26,7 @@ The Coordinator links a lead with a `Given to: THREAD` comment. A lead records `
 
 Raise the priority in Plane to move a job up in the order. This does not yet start it, end a hold or reserve a place. Progress steps and automatic switching come later.
 
-If a source cannot be read, the previous view stays. A refused write can leave some labels stale until the next successful run. Plane replaces all labels at once, so a simultaneous label edit can conflict.
+If a source cannot be read, the previous view stays. A refused write can leave some labels stale until the next successful run. The local connector and timer share a lock. Plane replaces all labels at once, so a simultaneous edit in the web interface can still conflict.
 
 Commands: `plane-order show` prints the order and when Plane was last read.
 
