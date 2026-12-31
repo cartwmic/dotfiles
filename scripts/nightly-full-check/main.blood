@@ -89,6 +89,7 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
     match out.status {
         .Code { code } if code == 0 && !out.timed_out => {
             std.sys.Fs.write_atomic(finished_day, std.bytes.of_str(now[0].clone()).view_of())?
+            std.sys.Stdio.eprintln("nightly date=${now[0]} slot=${now[1]} outcome=pass")
             0
         },
         .Code { code } if code == 75 && !out.timed_out => {
@@ -99,6 +100,7 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
             std.sys.Stdio.eprintln(out.stderr)
             let result = checked("plane-item", ["nightly", "AGENT", "--log", log, "--revision", head])?
             std.sys.Fs.write_atomic(finished_day, std.bytes.of_str(now[0].clone()).view_of())?
+            std.sys.Stdio.eprintln("nightly date=${now[0]} slot=${now[1]} outcome=reported-failure")
             std.sys.Stdio.eprintln(result)
             1
         }
@@ -120,7 +122,7 @@ test "only the nine approved minutes" {
     assert slot("05:15") && slot("05:30") && slot("05:45")
     assert slot("06:00") && slot("06:15") && slot("06:30")
     assert slot("06:45") && slot("07:00") && slot("07:15")
-    assert !slot("00:15") && !slot("07:30") && !slot("02:25") && !slot("12:15")
+    assert !slot("00:15") && !slot("03:00") && !slot("07:30") && !slot("02:25") && !slot("12:15")
 }
 
 test "fourteen nights unless an early catch was confirmed" {

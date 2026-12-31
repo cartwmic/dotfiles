@@ -93,27 +93,45 @@ if [ "$OUTCOME" = long ]; then touch "$HOME/finished"; exit 1; fi
 if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
 exit "$OUTCOME"''')
             exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
-            exe(root / "systemctl", 'echo "$@" >>"$HOME/calls"')
+            manager = shutil.which("systemctl")
+            exe(root / "systemctl", """echo "$@" >>"$HOME/calls"
+test "$*" = "--user disable --now nightly-full-check.timer" || exit 2
+if test -n "$MANAGER"; then
+    exec "$MANAGER" --root "$HOME" disable "$4"
+fi""")
             def run(day, slot="05:30", outcome="busy", expected=0):
-                env = dict(os.environ, HOME=tmp, TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY=day, SLOT=slot, OUTCOME=outcome)
+                env = dict(os.environ, HOME=tmp, TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY=day,
+                           SLOT=slot, OUTCOME=outcome, MANAGER=manager or "")
                 result = subprocess.run([binary], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 return result.stderr
-            for slot in ("00:15", "02:25", "05:00", "07:30"):
+            for slot in ("00:15", "02:25", "03:00", "05:00", "07:30"):
                 run("2027-01-03", slot)
             self.assertFalse((root / "calls").exists())
             for day, outcome in (("2027-01-03", "0"), ("2027-01-04", "1")):
                 self.assertIn("not run: backup", run(day, "05:15"))
-                run(day, "05:30", outcome, expected=int(outcome))
+                log = run(day, "05:30", outcome, expected=int(outcome))
+                status = "pass" if outcome == "0" else "reported-failure"
+                self.assertIn(f"nightly date={day} slot=05:30 outcome={status}", log)
                 for slot in self.slots[2:]:
                     self.assertIn(f"not run: {day} {slot} already completed", run(day, slot, "0"))
             state = root / ".local/state/nightly-full-check"
             self.assertEqual((state / "until").read_text(), "2027-01-17")
+            if manager:
+                timer = "nightly-full-check.timer"
+                units = root / "etc/systemd/system"
+                units.mkdir(parents=True)
+                shutil.copyfile(ROOT / "dot_config/systemd/user" / timer, units / timer)
+                subprocess.run([manager, "--root", tmp, "enable", timer], check=True)
+                enabled = units / "timers.target.wants" / timer
+                self.assertTrue(enabled.is_symlink())
             (state / "confirmed").write_text("early catch: AGENT-N")
             run("2027-01-17")
             self.assertEqual((root / "calls").read_text().splitlines(),
                              ["2027-01-03 05:15", "2027-01-03 05:30",
                               "2027-01-04 05:15", "2027-01-04 05:30", "reported", "--user disable --now nightly-full-check.timer"])
+            if manager:
+                self.assertFalse(enabled.is_symlink())
             (state / "confirmed").write_text("early catch: AGENT-123")
             run("2027-01-17")
             self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 05:30")

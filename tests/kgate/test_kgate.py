@@ -7744,7 +7744,9 @@ case "$last" in
     if test -e "$HOME/started"; then
       echo '{"items":[{"status":{"phase":"Pending"},"metadata":{"name":"ordinary"}}]}'
     else echo '{"items":[]}'; fi ;;
-  *'get cronjobs'*) echo 'failover-check failover-check ' ;;
+  *'get cronjobs'*) test "${last%"$SCHEDULES"}" != "$last" || exit 2
+    echo 'failover-check failover-check '
+    echo "$SCHEDULE" ;;
   *'get jobs'*) test "${last%"$JOBS"}" != "$last" || exit 2
     cat "$HOME/active" ;;
   *'get --raw'*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
@@ -7757,6 +7759,9 @@ esac
                 (root / f).chmod(0o755)
             env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", PATH=tmp + ":" + os.environ["PATH"])
             log = root / "job.log"
+            env["SCHEDULES"] = shlex.join([
+                "get", "cronjobs", "-A", "-o",
+                r"jsonpath={range .items[*]}{.metadata.namespace}{' '}{.metadata.name}{' '}{.status.active[*].name}{'\n'}{end}"])
             env["JOBS"] = shlex.join(["get", "jobs", "-n", "rustic", "-o",
                                       r"jsonpath={range .items[*]}{.status.active}{'\n'}{end}"])
             def attempt():
@@ -7766,6 +7771,12 @@ esac
                 return result
 
             active = root / "active"
+            active.write_text("0\n")
+            for schedule in ("rustic manual-copy running", "db hourly-backup running", "ops failover-check running"):
+                env["SCHEDULE"] = schedule
+                self.assertIn("maintenance or backup", attempt().stderr)
+                self.assertFalse((root / "started").exists())
+            env["SCHEDULE"] = "other ordinary running"
             active.write_text("0\n1\n")
             self.assertIn("maintenance or backup", attempt().stderr)
             self.assertFalse((root / "started").exists())
@@ -8048,13 +8059,13 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertEqual(set(records), {"Node first failure", "Node still waiting"})
             self.assertEqual(records["Node still waiting"], "running load the profile")
 
-    def room(self, fan="20", backup="inactive", pods=(), pid=None, schedules=b"failover-check failover-check ", rustic_jobs=b""):
+    def room(self, fan="20", backup="inactive", pods=(), pid=None, schedules=b"failover-check failover-check "):
         cluster = mock.Mock()
         def read(args, timeout):
             if args[1] == "cronjobs":
                 return subprocess.CompletedProcess(args, 0, schedules)
             if args[1] == "jobs":
-                return subprocess.CompletedProcess(args, 0, rustic_jobs)
+                return subprocess.CompletedProcess(args, 0, b"")
             payload = ({"items": list(pods)} if args[1] == "pods" else
                        {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}})
             return subprocess.CompletedProcess(args, 0, json.dumps(payload))
@@ -8070,7 +8081,6 @@ for case in ('test_failure', 'test_a', 'test_b'):
         self.assertTrue(self.room(backup="activating"))
         for jobs in (b"", b"failover-check failover-check active", b"failover-check failover-check \ndb db-backup active", b"failover-check failover-check \nrustic rustic-sample-restore active"):
             self.assertTrue(self.room(schedules=jobs))
-        self.assertTrue(self.room(rustic_jobs=b"1\n"))
         pod = {"metadata": {"name": "kgate-123-45"}, "status": {"phase": "Pending"}}
         self.assertIsNone(self.room(pods=[pod], pid=45))
         self.assertTrue(self.room(pods=[pod], pid=46))
