@@ -1344,7 +1344,11 @@ def put_back(plane, item_ref, priority, wrong):
     project_id, item = plane.lookup(item_ref)
     if (item.get("priority") or "none") != wrong:
         raise Failure("%s has another priority by now, so nothing was put back" % item_ref)
-    last = (priority_events(plane, project_id, item, agents_ids(plane, project_id))["events"] or [{}])[-1]
+    events = priority_events(plane, project_id, item, agents_ids(plane, project_id))["events"]
+    chosen = [e["to"] for e in events if e["by"] == "owner"]
+    if chosen and chosen[-1] != priority:
+        raise Failure("the owner has chosen %s for %s by now, so nothing was put back" % (chosen[-1], item_ref))
+    last = (events or [{}])[-1]
     at = last["at"] if (last.get("to"), last.get("by")) == (wrong, "agents") else None  # else no agent changed it after the owner's word: that word was noted but never carried out
     happened = "An agent changed the priority the owner had set from %s to %s. It is %s again." % (priority, wrong, priority) if at else "The owner chose %s, and Plane had not saved it. It is %s now." % (priority, priority)
     note = plane.add_comment(project_id, item["id"], comment_to_html("%s Ask the owner before changing it, then use: plane-item priority %s --set PRIORITY --said MESSAGE" % (happened, canonical(item_ref))))

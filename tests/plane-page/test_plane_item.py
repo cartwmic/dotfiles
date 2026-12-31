@@ -283,6 +283,14 @@ class PlaneItemTests(unittest.TestCase):
             self.assertEqual(inproc.run(SCRIPT, *command, env=self.env()).returncode, 1)
             self.assertEqual(self.state["comments"]["item-1"], [])
 
+    def test_a_put_back_never_overrides_a_newer_choice_of_the_owner(self):
+        self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
+        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-02T10:00:00Z", "old_value": "none", "new_value": "urgent", "actor": "u-owner"}, {"field": "priority", "created_at": "2027-01-02T11:00:00Z", "old_value": "urgent", "new_value": "low", "actor": "u-agents"}]
+        # The program has judged the board; then the owner chooses the low one on the board page.
+        self.state["comments"]["item-1"] = [{"id": "c-0", "created_at": "2027-01-02T11:01:00Z", "comment_html": "<p>Later: owner's choice, 2 January 2027, on the board page. Priority for the owner: low.</p>"}]
+        done = inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "urgent", "--from", "low", env=self.env())
+        self.assertEqual((done.returncode, self.state["patches"], len(self.state["comments"]["item-1"])), (1, [], 1), done.stdout)
+
     def test_a_choice_that_was_never_saved_is_carried_out_and_blames_nobody(self):
         home = Path(self.tmp.name) / ".t3"
         t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id="earlier writer", type="dynamic_tool", status="completed", updated_at="2027-01-02T10:00:00Z", payload_json=json.dumps({"input": {"action": "update", "workitem_id": "item-1", "priority": "low"}}))
