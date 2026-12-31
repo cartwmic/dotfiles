@@ -39,11 +39,7 @@ cap=${QMD_REFRESH_LOG_MAX_BYTES:-2097152}
 refresh=${QMD_REFRESH_BIN:-$HOME/.local/bin/qmd-refresh}
 case $keep$cap in ''|*[!0-9]*) echo "$prog: QMD_REFRESH_LOG_DAYS and QMD_REFRESH_LOG_MAX_BYTES must be whole numbers" >&2; exit 2 ;; esac
 
-mkdir -p "$logdir"
-log=$logdir/qmd-refresh-${QMD_REFRESH_LOG_DATE:-$(date +%Y-%m-%d)}.log
-find "$logdir" -maxdepth 1 -type f -name 'qmd-refresh-*.log' -mtime "+$keep" -exec rm -f {} + 2>/dev/null || :
 size() { if [ -f "$1" ]; then wc -c < "$1" | tr -d ' '; else echo 0; fi; }
-[ ! -f "$logdir/launchd.log" ] || [ "$(size "$logdir/launchd.log")" -le "$cap" ] || : > "$logdir/launchd.log"
 # say LINE: append one line to the day log only if the file stays within the cap.
 say() {
     n=$(printf '%s\n' "$1" | wc -c | tr -d ' ')
@@ -51,6 +47,18 @@ say() {
 }
 
 stamp() { date +%Y-%m-%dT%H:%M:%S%z; }
+stop_setup() {
+    trap '' TERM INT HUP
+    mkdir -p "$logdir"
+    log=$logdir/qmd-refresh-${QMD_REFRESH_LOG_DATE:-$(date +%Y-%m-%d)}.log
+    say "== $(stamp) end rc=143 during setup"
+    exit 143
+}
+trap stop_setup TERM INT HUP
+mkdir -p "$logdir"
+log=$logdir/qmd-refresh-${QMD_REFRESH_LOG_DATE:-$(date +%Y-%m-%d)}.log
+find "$logdir" -maxdepth 1 -type f -name 'qmd-refresh-*.log' -mtime "+$keep" -exec rm -f {} + 2>/dev/null || :
+[ ! -f "$logdir/launchd.log" ] || [ "$(size "$logdir/launchd.log")" -le "$cap" ] || : > "$logdir/launchd.log"
 started=$(stamp)
 t0=$(date +%s)
 
@@ -64,8 +72,9 @@ if ! command -v perl >/dev/null 2>&1; then
     PATH="${0%/*}:$PATH" exec agent-refuse "$prog" helper-missing 127 "perl not found"
 fi
 
+tmp=
+trap 'if [ -n "$tmp" ]; then rm -rf "$tmp"; fi' EXIT
 tmp=$(mktemp -d "$logdir/.run.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
 mkfifo "$tmp/fifo"
 # The output is filtered as it arrives, and at most the room left in today's file (less 512 bytes for the start, end and cut lines)
 # is kept; the rest is still read, so qmd-refresh never blocks on a full pipe. LC_ALL=C: awk counts bytes, and the progress-bar

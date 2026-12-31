@@ -12,6 +12,7 @@ Run: python3 -m unittest discover -s tests/le-verify-clean
 """
 import glob
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -255,7 +256,9 @@ wait
 """)
         wrapper.chmod(0o755)
         runner = self.tmp / "verify"
-        runner.write_text(SCRIPT.read_text().replace("VPID=$!", "read -r ready < ready\nkill -TERM $$\nVPID=$!"))
+        source, count = re.subn(r"(?m)^(?=[ \t]*\w+=\$!)", "read -r ready < ready\nkill -TERM $$\n", SCRIPT.read_text())
+        self.assertEqual(count, 1)
+        runner.write_text(source)
         done = subprocess.run(["sh", str(runner), str(self.run_dir), "verify.json"], env=self.env,
                               capture_output=True, text=True, timeout=20)
         self.assertEqual(done.returncode, 143, done.stderr)

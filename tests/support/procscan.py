@@ -58,7 +58,7 @@ def with_environment(item):
     return [pid for pid in _pids() if want in _read(pid, "environ").split(b"\0")]
 
 
-def stop_at_launch(root, command, wait_for_stop=False, first_arg=None):
+def stop_at_launch(root, command, wait_for_stop=False, first_arg=None, sig=signal.SIGTERM):
     """Signal the caller on return from the selected real Popen, before assignment."""
     hook = root / "launch-hook"
     hook.mkdir()
@@ -79,7 +79,9 @@ def on_return(frame, event, arg):
         if not os.WIFSTOPPED(status):
             raise RuntimeError(status)
         os.kill(child.pid, signal.SIGCONT)
-    signal.raise_signal(signal.SIGTERM)
+    with open({str(hook / "pid")!r}, "w") as out:
+        print(child.pid, file=out)
+    signal.raise_signal({int(sig)})
 
 sys.setprofile(on_return)
 """)

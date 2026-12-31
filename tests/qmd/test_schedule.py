@@ -675,13 +675,30 @@ exec /usr/bin/perl "$@"
         with self.assertRaises(ProcessLookupError):
             os.killpg(p.pid, 0)
 
+    def test_stop_during_pipe_setup(self):
+        shim = self.root / "mkfifo"
+        for target in ("$PPID", "0"):
+            with self.subTest(target=target):
+                shim.write_text(f'#!/bin/sh\nkill -TERM {target}\nexec {shutil.which("mkfifo", path=SYS)} "$@"\n')
+                shim.chmod(0o755)
+                p = self.popen("--wait", "3600", PATH=str(self.root) + ":" + self.env["PATH"])
+                p.communicate(timeout=20)
+                self.assertEqual(p.returncode, 143)
+                self.assert_group_gone(p)
+                self.assertFalse((self.fake / "args").exists())
+                self.assertIn("rc=143", self.day)
+                self.assertEqual(list(self.logs.glob(".run.*")), [])
+                for log in self.logs.glob("*.log"):
+                    log.unlink()
+
     def test_group_stop_before_the_output_reader_is_ready(self):
         runner = self.root / "scheduled"
         source = RUNNER.read_text()
-        reader = "trap '' TERM INT HUP\nQMD_END="
-        self.assertIn(reader, source)
-        source = source.replace(reader, "kill -TERM 0\n" + reader)
-        runner.write_text(source.replace("fpid=$!", 'fpid=$!\nwait "$fpid" || :'))
+        source, count = re.subn(r"(?m)^([ \t]*\()", r"\1 kill -TERM 0;", source)
+        self.assertEqual(count, 1)
+        source, count = re.subn(r"(?m)^(\).*&[ \t]*)$", r'\1\nwait "$!" || :', source)
+        self.assertEqual(count, 1)
+        runner.write_text(source)
         p = self.popen("--wait", "3600", runner=runner)
         p.communicate(timeout=20)
         self.assertEqual(p.returncode, 143)
@@ -695,7 +712,7 @@ exec /usr/bin/perl "$@"
         runner = self.root / "scheduled"
         source = RUNNER.read_text()
         pause = 'read -r ready < "$FAKE/armed"\nkill -TERM "$$"\n'
-        held, count = re.subn(r"(?m)^(?= *pid=\$!)", lambda _: pause, source)
+        held, count = re.subn(r"(?m)^(.*\$refresh.*&[ \t]*\n)", lambda m: m[1] + pause, source)
         self.assertEqual(count, 1)
         runner.write_text(held)
         p = self.popen("--wait", "3600", runner=runner, FAKE_TERM_WAIT="1", FAKE_TERM_RC="42")

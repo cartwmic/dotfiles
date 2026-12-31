@@ -7782,6 +7782,23 @@ esac
             self.assertFalse((root / "started").exists())
             self.assertEqual(log.read_text(), "")
             active.write_text("0\n")
+            from procscan import stop_at_launch
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(sig=sig):
+                    case = root / sig.name
+                    case.mkdir()
+                    hook = stop_at_launch(case, sys.executable, first_arg=os.path.abspath(SCRIPT), sig=sig)
+                    pid = case / "launch-hook/pid"
+                    try:
+                        with mock.patch.dict(env, hook):
+                            attempt()
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(pid.read_text()), 0)
+                    except BaseException:
+                        if pid.exists():
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(int(pid.read_text()), signal.SIGKILL)
+                        raise
             result = attempt()
             self.assertTrue((root / "started").exists())
             self.assertIn("another pod", result.stderr)
