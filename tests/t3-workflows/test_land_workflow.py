@@ -290,7 +290,8 @@ const marked=(kind,extra={},finding={})=>r=>R.addMark(withFinding(finding)(r),'1
 const doubt=seat=>'1-'+seat.name+'-fits';
 const doubted=(...rows)=>r=>rows.reduce((all,[seat,kind])=>{
  const next=R.addReview(all,1,answerOf(seat,{fits:false,fitsReason:seat.name+' misses line 2.'}),[]);
- return kind?R.addMark(next,doubt(seat),mark(kind)):next;
+ const confirmation={reviewer:seat.name,model:seat.model,agreed:true,reason:'Evidence verified'};
+ return kind?R.addMark(next,doubt(seat),mark(kind,kind==='declined'?{confirmation}:{})):next;
 },r);
 const openDoubt=(id,why)=>'one reviewer says #7 does not fit ('+why+'). Run change settle 7 '+id+' with fixed, wrong or cut';
 // What a reviewer says: by default a row for every key it was asked for and no finding.
@@ -1953,6 +1954,29 @@ assert.equal(told(await review(),second),no);
 const last=await merges(); assert(!fs.existsSync(file('decision')));
 // Both took their doubts back: Main hears nothing, and the Coordinator only how many the lead had declined.
 same(last.sends.map(s=>s.thread),['coord-thread']); assert.match(last.sends[0].body,/pull\/7\.\n#7: 3 solved doubts about the fit left out\. Read with: change settle 7$/);
+""")
+
+    def test_saved_dismissal_needs_the_original_reviewers_confirmation(self):
+        self.cut_journey(r"""
+reviewed(7,doubted([first]));
+const fit=doubt(first);
+const legacy=who=>addEntry(repo,7,()=>({type:'mark',id:who,mark:mark('declined')}));
+legacy(fit);
+await reject('',/change settle 7 .*wrong/,[7],'',{change:null});
+assert.match(cli('settle','7'),/change settle 7 .*wrong/);
+cli('settle','7',fit,'wrong','Risk approved','owner decision');
+assert.equal(readRecord(repo,7).marks[fit].confirmation.agreed,true);
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+reviewed(7,withFinding());
+addEntry(repo,7,()=>({type:'round',head,fork:base,intent:record.sha256,run:'again'}));
+for(const seat of [first,second]) addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(seat),findings:[note({key:id})]}));
+for(const seat of [first,second]) legacy('2-'+seat.name+'-1');
+for(const seat of [first,second]) {
+ const who='2-'+seat.name+'-1';
+ await reject('',new RegExp('change settle 7 '+who+' wrong'),[7],'',{change:null});
+ cli('settle','7',who,'wrong','Risk approved','owner decision');
+}
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
     def test_failed_save_and_expanded_objection(self):
@@ -4572,7 +4596,10 @@ for(const key of ['line-1','exclusion-1','fits']){
  same(left(rec),[id+' is not marked']);
  assert.throws(()=>R.addMark(rec,id,{...mark('declined'),proof:''}),/evidence/);
  assert.throws(()=>R.addMark(rec,id,mark('follow-up')),/cut/);
- same(left(R.addMark(rec,id,mark('declined'))),[]);
+ const declined=R.addMark(rec,id,mark('declined'));
+ if(key==='fits') assert.match(left(declined)[0],/Ask astra once/);
+ else same(left(declined),[]);
+ same(left(R.addMark(rec,id,{...mark('declined'),confirmation:{reviewer:a.name,model:a.model,agreed:true,reason:'Checked'}})),[]);
  const fixed=R.addMark(rec,id,mark('fixed','Restored spacing'));
  same(left(fixed),[id+' is marked fixed but not rechecked']);
  const repeat=R.addReview(R.newRound(fixed,at('b')),2,done(a),[{...found,key:id}]);
@@ -4606,7 +4633,8 @@ same(open(R.addReview(R.newRound(tried,at('b')),2,done(a,{kind:'fixes'}),[{...fo
 // Nobody said that a misfit on personal work is small.
 const misfit={key:'fits',where:'',breaks:'It does not fit the approved request: no.',serious:false};
 same(left(with_(found,misfit)),['1-astra-2 is not marked']);
-same(left(R.addMark(with_(misfit),'1-astra-1',mark('declined'))),[]);
+assert.match(left(R.addMark(with_(misfit),'1-astra-1',mark('declined')))[0],/Ask astra once/);
+same(left(R.addMark(with_(misfit),'1-astra-1',{...mark('declined'),confirmation:{reviewer:a.name,model:a.model,agreed:true,reason:'Checked'}})),[]);
 // A small repeat of a serious one, and a small word that its fix failed, are serious.
 const fixed=R.newRound(R.addMark(with_(risk),'1-astra-1',mark('fixed','')),at('b'));
 for(const item of [found,{...found,key:'1-astra-1',breaks:'It still does.'}]) same(open(R.addReview(fixed,2,done(a,{kind:'fixes'}),[item]),'b','text',[a]),['2-astra-1 is not marked']);

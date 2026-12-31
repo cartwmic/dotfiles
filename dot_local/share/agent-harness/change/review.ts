@@ -291,12 +291,14 @@ function disagreement(record: ReviewRecord, id: string) {
 
 export function answerProblem(item: Finding, answer: Omit<Mark, "round">, record?: ReviewRecord, mode: "save" | "read" = "read"): string {
   if (answer.mark === "declined" && record?.refusals?.[item.id]) return disagreement(record, item.id);
-  if (!approvedLine(item) && !answer.confirmation && !answer.cut && "round" in answer) return "";
   if (!approvedFinding(item)) return "";
   if (!answer.reason.trim()) return "Give a reason for " + item.id;
   if (answer.mark === "fixed") return "";
   if (answer.mark === "declined") {
     const check = answer.confirmation;
+    if (mode === "read" && needsConfirmation(item) && !check && !answer.card)
+      return "Ask " + item.reviewer + " once with change settle " + (record?.pr ?? "<pr>") + " " + item.id +
+        " wrong 'claim and rebuttal' 'evidence reference'";
     if (check && (check.reviewer !== item.reviewer || (record && check.model !== record.rounds[item.round - 1].reviewers.find(r => r.name === item.reviewer)?.model)))
       return "Confirmation must come from the original reviewer";
     if (mode === "read" && check && check.agreed !== true)
