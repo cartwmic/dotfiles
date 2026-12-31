@@ -1807,6 +1807,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
+    lines += data["db"].get("linked_questions", [])
     if main or thread == "cli":
         entry, read_error = last_allowances(state_dir() / "workflows.jsonl")
         row["pace_scan"] = entry.get("checkedAt") or entry.get("utc")
@@ -1825,6 +1826,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                groups={k: len(v) for k, v in groups.items()},
                in_flight={k: len(in_flight[k]) for k in ("running", "waiting", "held", "resting")},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None,
+               linked_questions=len(data["db"].get("linked_questions", [])) if "threads" not in errors else None,
                db_ms=data["db"]["elapsed_ms"],
                owner_context_ms=(ctx_bundle or {}).get("elapsed_ms"),
                memo_hits=memo_stats["hits"],
@@ -2254,6 +2256,7 @@ def main(argv=None):
             return finish(1, outcome="failed", error=str(error)[:300])
 
     parser = Parser(prog="fleet-view", description="Live material for one check-in.")
+    parser.epilog = "To clear a linked question, send the answer (including a withdrawal) with its request id or cancel the job."
     parser.log_usage = lambda message: finish(
         2, outcome="usage-error", error="unrecognized arguments" if message.startswith("unrecognized arguments") else message[:300])
     mode = parser.add_mutually_exclusive_group()
