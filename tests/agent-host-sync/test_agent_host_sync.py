@@ -686,6 +686,36 @@ class Placement(unittest.TestCase):
         with self.assertRaises(self.sync["NotNow"]):
             reserve(start, "caller", call)
 
+    def test_send_uses_current_pace_and_only_an_authorized_override(self):
+        check = self.sync["check_budget"]
+        request = dict(revision=3, top=False, expires=10)
+        start = dict(key="codex", link=dict(admission=request))
+        reading = dict(revision=3, confirmed_revision=3, agent_host="confirmed", stopped_plans=[],
+                       off=False, paces=[dict(plan="codex", over_pace=False)])
+        check(start, reading, 1)
+        reading["paces"][0]["over_pace"] = True
+        with self.assertRaises(self.sync["RefusedBeforeSend"]):
+            check(start, reading, 2)
+        request["top"] = True
+        check(start, reading, 2)
+        for change in (dict(revision=4), dict(stopped_plans=[dict(plan="codex")])):
+            with self.assertRaises(self.sync["RefusedBeforeSend"]):
+                check(start, dict(reading, **change), 2)
+        with self.assertRaises(self.sync["RefusedBeforeSend"]):
+            check(start, reading, 10)
+        for change in (dict(paces=[]), dict(confirmed_revision=2), dict(agent_host="unknown"),
+                       dict(paces=[dict(plan="codex", over_pace=None)])):
+            with self.assertRaises(self.sync["NotNow"]) as caught:
+                check(start, dict(reading, **change), 2)
+            self.assertNotIsInstance(caught.exception, self.sync["RefusedBeforeSend"])
+
+    def test_unreachable_host_is_not_a_confirmed_refusal(self):
+        link = dict(environmentId="host", projectId="project", admission=dict(expires=10))
+        with self.assertRaises(self.sync["NotNow"]) as caught:
+            self.sync["confirm_destination"](link, dict(wait="host unavailable"), False, 1)
+        self.assertNotIsInstance(caught.exception, self.sync["RefusedBeforeSend"])
+        self.assertNotIn("sent", link)
+
     def test_failed_receipt_needs_the_same_final_run_on_the_host(self):
         import sqlite3
         import t3_store

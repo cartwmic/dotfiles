@@ -85,11 +85,11 @@ export function linkedReceipt(db: DatabaseSync, parent: string, environment: str
     instr(char(10) || json_extract(payload_json,'$.result'),char(10) || 'Linked question ') AS question
     FROM orchestration_v2_projection_subagents WHERE thread_id=? AND origin='app_owned'
     AND json_extract(payload_json,'$.remoteChild.environmentId')=?
-    AND json_extract(payload_json,'$.remoteChild.runId') IS NOT NULL
     ORDER BY json_extract(payload_json,'$.startedAt'),rowid`).all("\nLaunch request: " + request + "\n", parent, environment);
   const receipt = receiptStatus(rows);
-  if (receipt) includeLinkedTurns(groups, rows, receipt);
-  return receipt;
+  if (!receipt) return;
+  const unclear = includeLinkedTurns(groups, rows, receipt);
+  return { ...receipt, unclear };
 }
 
 export function receiptStatus(rows: Record<string, unknown>[]) {
@@ -104,16 +104,28 @@ export function receiptStatus(rows: Record<string, unknown>[]) {
 }
 
 export function includeLinkedTurns(groups: Map<string, Turn[]>, rows: Record<string, unknown>[], receipt: {child: string; finishedAt: number}) {
+  let unclear: string | undefined;
   const seen = new Set([...groups.values()].flatMap(turns => turns.map(t => t.turnId)));
   for (const r of rows) {
-    if (r.child !== receipt.child || typeof r.run !== "string" || seen.has(r.run)) continue;
+    if (r.child !== receipt.child) continue;
+    if (typeof r.run !== "string" || !r.run) { unclear = "missing run"; continue; }
+    if (seen.has(r.run)) continue;
     const start = Date.parse(String(r.started));
     const end = r.completed ? Date.parse(String(r.completed)) : null;
-    if (!Number.isFinite(start) || (end !== null && !(end >= start)) || !r.provider || !r.model) continue;
+    if (typeof r.provider !== "string" || !r.provider.trim() || typeof r.model !== "string" || !r.model.trim()) {
+      unclear = "missing provider or model for " + r.run;
+      continue;
+    }
+    if (!Number.isFinite(start) || (end !== null && !(end >= start)) ||
+        (end === null && ["completed", "failed", "interrupted", "cancelled"].includes(String(r.status)))) {
+      unclear = "missing or invalid timing for " + r.run;
+      continue;
+    }
     const key = pool(String(r.provider), String(r.model));
     const turns = groups.get(key) ?? [];
     turns.push({ id: receipt.child, turnId: r.run, kind: "lead", start, end, finished: Number.isFinite(receipt.finishedAt) });
     groups.set(key, turns);
     seen.add(r.run);
   }
+  return unclear;
 }

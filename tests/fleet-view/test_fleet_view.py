@@ -1654,6 +1654,13 @@ class InFlightCLI(FleetCase):
         report = self.view()
         self.assertIn("needs host confirmation for run their-run", report)
         self.assertIn("needs a board update for received", report)
+        for reason in ("missing provider or model for run", "missing or conflicting receipt"):
+            start["link"].update(unclear=reason)
+            path.write_text(json.dumps(dict(starts=[dict(start, id="received")])))
+            report = self.view()
+            self.assertIn(reason, report)
+            self.assertIn("Check received and request request in caller", report)
+            self.assertIn("Do not start another copy", report)
 
 
     """End-to-end fleet-view check-in renders # In flight with all four buckets and degrades gracefully on pace-check failure."""

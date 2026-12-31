@@ -463,6 +463,40 @@ cat "$HOME/route"
         reservation = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         self.assertEqual(reservation["run"], call["clientRequestId"])
         self.assertEqual(reservation["link"]["environmentId"], "other")
+        fake_sync = sync.read_text()
+        shutil.copyfile(REPO / "dot_local/bin/executable_agent-host-sync", sync)
+        pace = share / "blood/bin/pace-check"
+        _write_fake_bin(pace, 'cat "$HOME/current-pace"')
+        def gate(args):
+            payload = dict(tool_name="mcp__t3_code_direct__delegate_task", tool_input=args)
+            return subprocess.run([sys.executable, "-I", str(hooks/"t3_text_gate.py"), "--harness", "codex"],
+                                  env={**os.environ, **env}, input=json.dumps(payload), text=True, capture_output=True)
+        dispatch = meters / "dispatch.json"
+        stripped = dict(call, task=brief.read_text())
+        self.assertEqual(gate(stripped).returncode, 2)
+        self.assertEqual(gate(dict(stripped, task="Work")).returncode, 2)
+        self.assertEqual(json.loads(dispatch.read_text())["starts"][-1], reservation)
+        reading = dict(revision=3, confirmed_revision=3, agent_host="confirmed", off=False, stopped_plans=[],
+                       paces=[dict(plan=reservation["key"], over_pace=True)])
+        (self.dir / "current-pace").write_text(json.dumps(reading))
+        self.assertEqual(gate(call).returncode, 2)
+        self.assertEqual(json.loads(dispatch.read_text())["starts"], [])
+        sync.write_text(fake_sync)
+        renewed = start()
+        old = call
+        call = json.loads(renewed.stdout.splitlines()[-1])
+        self.assertNotEqual(call["clientRequestId"], old["clientRequestId"])
+        shutil.copyfile(REPO / "dot_local/bin/executable_agent-host-sync", sync)
+        self.assertEqual(gate(old).returncode, 2)
+        self.assertEqual(json.loads(dispatch.read_text())["starts"][-1]["run"], call["clientRequestId"])
+        state = json.loads(dispatch.read_text())
+        state["starts"][-1]["link"]["admission"]["expires"] = 1
+        dispatch.write_text(json.dumps(state))
+        self.assertEqual(gate(call).returncode, 2)
+        self.assertEqual(json.loads(dispatch.read_text())["starts"], [])
+        sync.write_text(fake_sync)
+        call = json.loads(start().stdout.splitlines()[-1])
+        pace.unlink()
         for allowed in (False, True):
             if allowed:
                 (self.dir / "admit").touch()
@@ -480,7 +514,7 @@ cat "$HOME/route"
             self.assertIn("Already started" if (parent, host) == ("parent", "other") else "Unconfirmed start",
                           receipt.stdout, receipt.stderr)
             self.assertNotIn("delegate_task", receipt.stdout)
-        self.assertEqual(len((self.dir / "probes").read_text().splitlines()), 4)
+        self.assertEqual(len((self.dir / "probes").read_text().splitlines()), 6)
         self.assertFalse((self.dir / "received").exists())
         self.assertEqual(json.loads((meters / "dispatch.json").read_text())["starts"][-1]["id"], "linked")
         (meters / "dispatch.json").unlink()
@@ -825,6 +859,22 @@ esac
         self.assertTrue(saved["reported"])
         self.assertTrue(saved["link"]["assigned"])
         self.assertEqual((self.dir / "assignment-log").read_text().splitlines(), ["show", "transition", "comment", "show"])
+
+        for status in ("failed", "completed"):
+            child = "unknown-" + status
+            entry = dict(key="codex", kind="lead", at=at(-110), cost=2, id="", run=child, item="JOB-4",
+                         link=dict(parent="parent", environmentId="other", assigned=True))
+            path.write_text(json.dumps(dict(since=at(-240), starts=[entry])))
+            t3_store.add(self.t3_home, "orchestration_v2_projection_subagents", thread_id="parent", origin="app_owned",
+                         payload_json=json.dumps(dict(prompt=f"Job: JOB-4\nLaunch request: {child}\nWork", status=status,
+                             startedAt=at(-110), completedAt=at(-10), providerInstanceId="codex",
+                             remoteChild=dict(environmentId="other", threadId=child, runId=child))))
+            scan(23)
+            saved = json.loads(path.read_text())["starts"][0]
+            self.assertFalse(saved.get("reported"))
+            self.assertIn("model", saved["link"]["unclear"])
+            self.assertFalse(saved.get("totals"))
+            self.assertEqual(saved["id"], child)
 
     def test_shared_titles_previous_lead_and_utc(self):
         self._add_thread("first", "claudeAgent", "2026-12-22T01:00:00Z", "2026-12-23T01:00:00Z", title="JOB-3")

@@ -403,14 +403,22 @@ def check_start(call, action_id, started, raw):
                                "reason": reason, "duration_s": round(time.monotonic() - started, 3)})
         return refusal
 
-    if call.tool == "delegate_task" and re.search(r"(?m)^Launch request: ", str(call.args.get("task", ""))):
+    task = str(call.args.get("task", ""))
+    if call.tool == "delegate_task" and (
+            str(call.args.get("clientRequestId", "")).startswith("lead-next-")
+            or re.search(r"(?m)^Launch request: ", task)
+            or (isinstance(call.args.get("target"), dict) and call.args["target"].get("environmentId")
+                and re.match(r"(?i)\s*seat: lead\b", task))):
         try:
             caller = os.environ.get("T3CODE_THREAD_ID")
             if call.harness == "codex" and json.loads(raw).get("session_id"):
                 import caller_limits
                 caller = caller_limits.codex_thread_id(raw)
-            subprocess.run([os.path.expanduser("~/.local/bin/agent-host-sync"), "admit-lead", caller or ""],
-                           input=json.dumps(call.args).encode(), timeout=25, capture_output=True, check=True)
+            result = subprocess.run([os.path.expanduser("~/.local/bin/agent-host-sync"), "admit-lead", caller or ""],
+                           input=json.dumps(call.args).encode(), timeout=28, capture_output=True)
+            if result.returncode == 3 and result.stdout.strip() == b"released":
+                return decision("refuse", "unused reservation released", "No lead was sent. Repeat lead-next with a fresh allowance and host check.")
+            result.check_returncode()
         except (ImportError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
             return decision("refuse", "linked admission", "Lead reservation could not be confirmed. Check the host and the existing request before retrying.")
         return decision("allow", "linked admission")

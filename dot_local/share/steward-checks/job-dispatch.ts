@@ -14,7 +14,7 @@ import type { HistoryLine } from "./burn-rate.ts";
 
 type Start = Commitment & {
   reviews?: string[];
-  link?: { parent: string; environmentId: string; projectId: string; assigned?: boolean; boardPending?: boolean; moved?: boolean; uncertain?: string; admission?: object };
+  link?: { parent: string; environmentId: string; projectId: string; assigned?: boolean; boardPending?: boolean; moved?: boolean; uncertain?: string; unclear?: string; admission?: object };
   pending?: boolean;
   run: string;
   kind: string;
@@ -82,7 +82,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
   const lock = join(dir, "dispatch.lock");
   const file = join(dir, "dispatch.json");
   const utc = new Date(now).toISOString();
-  const run = randomUUID();
+  const run = (args[0] === "--start" ? "lead-next-" : "") + randomUUID();
   const log = jobLog(!!args.length, run, now);
   if (args[0] !== "--review" && existsSync(join(dir, "manual"))) return "Manual starts enabled";
   const defaults = join(home, ".local/share/agent-harness/seats/lead-defaults.json");
@@ -152,6 +152,15 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (s.reported && receipt?.uncertain && receipt.child === s.id)
           for (const turns of groups.values()) for (const t of turns) if (t.id === s.id) t.finished = true;
         if (args.length && (args[0] !== "--start" || args[1] !== s.item)) continue;
+        if (!s.reported) {
+          const unclear = !receipt || (s.id && receipt.child !== s.id)
+            ? (s.id ? "missing or conflicting receipt" : undefined) : receipt.unclear;
+          if (link.unclear !== unclear) {
+            link.unclear = unclear;
+            save();
+            log("lead-record", { item: s.item, startRun: s.run, reason: unclear ?? "restored" });
+          }
+        }
         if (receipt && (!s.id || s.id === receipt.child)) {
           if (!s.id) {
             s.id = receipt.child;
@@ -176,7 +185,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           }
         }
         if (!s.reported && args[0] === "--start" && args[1] === s.item)
-          return link.uncertain ? "Check the unresolved run " + link.uncertain + " on agent-host. Do not start another copy."
+          return link.unclear ? "Already started or unclear on agent-host. Check " + s.id + " for " + link.unclear + ". Do not start another copy."
+            : link.uncertain ? "Check the unresolved run " + link.uncertain + " on agent-host. Do not start another copy."
             : s.id ? "Already started on agent-host. Check " + s.id : "Unconfirmed start on agent-host. Check request " + s.run + ". Do not start another copy.";
       }
       const measured = weekly.map(a => forecast(a, groups.get(account(a)) ?? [], history, now));
@@ -231,6 +241,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           total.partial ||= job.partial;
           if (!job.turn.end || a.reflectedAt < job.turn.end) final = false;
         }
+        if (s.link?.unclear || s.link?.uncertain || (s.link && !used.length)) continue;
         if (
           used.length
             ? used.some((a) => a.turns.some((t) => t.id === s.id && !t.finished))
@@ -509,7 +520,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
               && typeof route.environmentId === "string" && route.environmentId
               && typeof route.projectId === "string" && route.projectId
               && status?.confirmed && Number.isSafeInteger(status.revision)) {
-            start.link = { parent: caller, environmentId: route.environmentId, projectId: route.projectId, admission: { ...request, expires: Math.min(chosen.expires, ...measured.filter(m => reviewAccounts?.includes(m.key)).map(m => m.expires)) } };
+            start.link = { parent: caller, environmentId: route.environmentId, projectId: route.projectId, admission: { ...request, top, expires: Math.min(chosen.expires, ...measured.filter(m => reviewAccounts?.includes(m.key)).map(m => m.expires)) } };
           } else if (route.destination !== "local") return waitForStops("Wait. " + (route.wait || "No confirmed destination."));
         }
         const modelArgs = [

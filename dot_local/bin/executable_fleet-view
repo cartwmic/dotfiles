@@ -736,6 +736,8 @@ def unconfirmed_leads():
         warnings = []
         for s in starts:
             link = s.get("link") or {}
+            if link.get("unclear") and not s.get("reported"):
+                warnings.append(f"{s['item']} is unclear on {link['environmentId']}: {link['unclear']}. Check {s['id']} and request {s['run']} in {link['parent']}. Do not start another copy.")
             if link.get("uncertain") and not s.get("reported"):
                 warnings.append(f"{s['item']} needs host confirmation for run {link['uncertain']} on {link['environmentId']}. Check {s['id']} before retrying.")
             if link.get("boardPending"):

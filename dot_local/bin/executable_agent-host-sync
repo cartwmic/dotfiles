@@ -466,7 +466,6 @@ def stop_received(queue, target, revision):
 
 
 def lead_target(request):
-    """Read the actual project and model on the host before offering a delegation."""
     home = Path(HOME)
     queue = load(home / ".local/state/pace-check/queue.json")
     if (queue["desktop_revision"] != request["revision"] or queue["desktop_draining"]
@@ -558,11 +557,43 @@ def reserved_call(start, caller, call):
 
 def confirm_destination(link, route, local_only, now):
     request = link["admission"]
+    if local_only or (request["expires"] is not None and now >= request["expires"]):
+        raise RefusedBeforeSend("local only or expired")
+    if route.get("wait") in ("host memory", "host stops", "project revision", "host model", "host out of step", "no matching project"):
+        raise RefusedBeforeSend(route["wait"])
     if (route.get("destination") != "agent-host" or route.get("environmentId") != link["environmentId"]
-            or route.get("projectId") != link["projectId"] or local_only
-            or (request["expires"] is not None and now >= request["expires"])):
+            or route.get("projectId") != link["projectId"]):
         raise NotNow(route.get("wait", "admission changed"))
     link["sent"] = True
+
+
+class RefusedBeforeSend(NotNow):
+    pass
+
+
+def check_budget(start, reading, now):
+    request = start["link"]["admission"]
+    if request["expires"] is not None and now >= request["expires"]:
+        raise RefusedBeforeSend("allowance expired")
+    if type(reading["revision"]) is not int or not isinstance(reading["stopped_plans"], list):
+        raise NotNow("unknown stops")
+    if reading["revision"] != request["revision"] or reading["stopped_plans"]:
+        raise RefusedBeforeSend("stop state changed")
+    if reading["agent_host"] != "confirmed" or reading["confirmed_revision"] != request["revision"]:
+        raise NotNow("unconfirmed stop receipt")
+    if reading["off"] is True:
+        return
+    values = [p["over_pace"] for p in reading["paces"] if p["plan"] == start["key"]]
+    if reading["off"] is not False or len(values) != 1 or type(values[0]) is not bool:
+        raise NotNow("unknown pace")
+    if values[0] and request["top"] is not True:
+        raise RefusedBeforeSend("over pace")
+
+
+def save_dispatch(root, state):
+    with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as out:
+        json.dump(state, out)
+    os.replace(out.name, root / "dispatch.json")
 
 
 def admit_lead(caller, call):
@@ -573,12 +604,20 @@ def admit_lead(caller, call):
         state = load(path)
         start, = [s for s in state["starts"] if s["run"] == call["clientRequestId"]]
         request = reserved_call(start, caller, call)
-        pending = sum(1 for s in state["starts"] if s.get("link") and not s["id"] and not s.get("reported"))
-        route = placement(dict(request, remote=pending - 1, pretendFull=True))
-        confirm_destination(start["link"], route, (root / "local-only").exists(), time.time() * 1000)
-        with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as out:
-            json.dump(state, out)
-        os.replace(out.name, path)
+        def current_budget():
+            result = run(Path(HOME, ".local/share/blood/bin/pace-check"), "list", "--json", timeout=5, check=True)
+            check_budget(start, json.loads(result.stdout), time.time() * 1000)
+        try:
+            current_budget()
+            pending = sum(1 for s in state["starts"] if s.get("link") and not s["id"] and not s.get("reported"))
+            route = placement(dict(request, remote=pending - 1, pretendFull=True))
+            current_budget()
+            confirm_destination(start["link"], route, (root / "local-only").exists(), time.time() * 1000)
+        except RefusedBeforeSend:
+            state["starts"].remove(start)
+            save_dispatch(root, state)
+            raise
+        save_dispatch(root, state)
 
 
 def ended_run(db, child, run_id):
@@ -845,6 +884,10 @@ def main(argv):
             call = json.load(sys.stdin)
             request = call["clientRequestId"]
             admit_lead(argv[1], call)
+        except RefusedBeforeSend as error:
+            log(began, "admit-lead", request=request, outcome="released", reason=str(error))
+            print("released")
+            return 3
         except REPORT_ERRORS as error:
             log(began, "admit-lead", request=request, outcome="held", reason=str(error) if isinstance(error, NotNow) else type(error).__name__)
             return 1
@@ -878,12 +921,20 @@ def main(argv):
         return 0
     if len(argv) == 2 and argv[0] == "placement":
         began = time.time()
+        request = {}
         try:
-            request = json.loads(argv[1])
+            parsed = json.loads(argv[1])
+            if not isinstance(parsed, dict):
+                raise ValueError
+            request = parsed
             answer = placement(request)
         except REPORT_ERRORS as error:
-            request = {}
             answer = {"wait": str(error) if isinstance(error, NotNow) else type(error).__name__}
+            import traceback
+            frame = traceback.extract_tb(error.__traceback__)
+            step = next((f for f in reversed(frame) if f.filename == __file__), frame[-1])
+            log(began, "placement-error", item=request.get("item"), request=request.get("run"), step=step.name,
+                line=step.lineno, reading=Path(error.filename).name if isinstance(error, OSError) and error.filename else None)
         log(began, "placement", item=request.get("item"), request=request.get("run"), **answer)
         print(json.dumps(answer))
         return 0

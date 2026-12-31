@@ -582,3 +582,15 @@ it("counts a linked run once on its executed plan and shares a meter change with
   includeLinkedTurns(groups, [{...remote, run:"reply", provider:"antigravity", model:"claude-example"}], receipt);
   assert.equal(groups.get("antigravity/Claude and GPT")?.length, 1);
 });
+
+it("keeps incomplete linked accounting visible even when another run has a model", async () => {
+  const { includeLinkedTurns } = await import("../../dot_local/share/steward-checks/job-records.ts");
+  const receipt = {child:"lead", finishedAt:now};
+  const first = {child:"lead", run:"first", provider:"codex", model:"example", started:time(-2), completed:time(-1)};
+  for (const bad of [{model:null}, {provider:""}, {started:null}, {completed:null}, {run:null}]) {
+    const groups = new Map<string, Turn[]>();
+    const last = {...first, status:"completed", run:"last", started:time(-1), completed:time(0), ...bad};
+    assert.match(includeLinkedTurns(groups, [first, last], receipt)!, /missing/);
+    assert.equal(groups.get("codex")!.length, 1);
+  }
+});
