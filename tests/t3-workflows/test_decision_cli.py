@@ -838,23 +838,24 @@ const questions={};
 for(const [name,card] of Object.entries(cards)){
  fresh();
  await sim.start(card.key,card);
- questions[name]=sim.questions('decision')[0].request.data;
+ const request=sim.questions('decision')[0].request;
+ questions[name]={...request,choices:request.choices.map(c=>c.value),choiceDetails:request.choices};
 }
 fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify(questions));
 """)
-            def need(key, data, time):
+            def need(key, request, time):
                 return fleet["need_of"](entry(dict(name="decision", kind="decision", runId=key, askedAt=time,
-                                                   request=dict(data=data)), None))
-            for name, data in json.loads(capture.read_text()).items():
+                                                   request=request), None))
+            for name, request in json.loads(capture.read_text()).items():
                 with self.subTest(name=name, urgent=urgent):
                     expected = not urgent if name in changed else urgent or name in ("correction", "repair")
-                    older = need("older", dict(data, key="older", urgent=False), "2027-01-01T12:00:00Z")
+                    older = need("older", dict(request, data=dict(request["data"], key="older", urgent=False)), "2027-01-01T12:00:00Z")
                     release = name in ("purchase", "irreversible", "both")
                     if release and not urgent:
                         self.assertNotIn("urgent", cards[name])
                     else:
                         self.assertIs(cards[name].get("urgent"), urgent if name == "correction" else expected)
-                    current = need(name, data, "2027-01-01T13:00:00Z")
+                    current = need(name, request, "2027-01-01T13:00:00Z")
                     self.assertIs(current["urgent"], expected)
                     self.assertEqual(fleet["order_needs"]([older, current])[0]["runId"], name if expected else "older")
                     shown = "\n".join(fleet["need_lines"](dict(current, n=1), fleet["fs"].parse_time("2027-01-01T14:00:00Z")))
@@ -862,6 +863,15 @@ fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify(questions))
                         self.assertNotIn("readerText", cards[name])
                         self.assertIn(cards[name]["background"], shown)
                         self.assertNotIn("urgent", shown.splitlines()[0])
+                        if urgent:
+                            competing = dict(older, urgent=True)
+                            self.assertEqual(fleet["order_needs"]([competing, current])[0]["runId"], name)
+                        for choice in cards[name]["choices"]:
+                            self.assertIn(choice["value"] + ": " + choice["description"], shown)
+                        now = fleet["fs"].parse_time("2027-01-01T14:00:00Z")
+                        material = "\n".join(fleet["check_in_lines"]([dict(current, n=1)], 1, dict(since=None), [], now))
+                        self.assertIn(shown, material)
+                        self.assertEqual("Keep this urgent permission first" in material.split(shown)[0], urgent)
                         continue
                     self.assertIn(cards[name]["readerText"], shown)
                     self.assertEqual("urgent" in shown.splitlines()[0], expected)

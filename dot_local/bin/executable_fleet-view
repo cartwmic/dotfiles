@@ -432,9 +432,13 @@ def showable(need):
     return is_plain(need["text"]) and is_plain(need["rec"])
 
 
+def urgent_permission(need):
+    return need.get("reserved_release") and need.get("urgent")
+
+
 def order_needs(needs):
-    """Those that can be shown first, by kind and then age."""
-    return sorted(needs, key=lambda n: (not n.get("urgent"), not showable(n), KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
+    """Urgent permissions first, then other urgent questions, then routine ones."""
+    return sorted(needs, key=lambda n: (not urgent_permission(n), not n.get("urgent"), not showable(n), KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
 
 
 def pr_field(body, name):
@@ -756,7 +760,9 @@ def check_in_lines(needs, needs_count, talk, merged, now, unread_lines=None, *, 
            "Chat material from: %s. Judge from the chat what the owner has read or reacted to." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
-        if saved_question(need) and need.get("today"):
+        if urgent_permission(need):
+            out += ["", "Timing for Main (do not paste): Keep this urgent permission first, ahead of dated routine questions. Leave its wording unchanged."]
+        elif saved_question(need) and need.get("today"):
             out += ["", "Timing for Main (do not paste): " + need["today"]]
         out += [""] + need_lines(need, now)
     if unread_lines:
