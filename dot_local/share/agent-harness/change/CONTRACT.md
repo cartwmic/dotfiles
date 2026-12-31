@@ -35,7 +35,10 @@ It is refused when `reason` or `repaired` is empty, together with `exceptions`
 or `--ask`, and on a path listed in `shared_paths`. `land` saves `repaired` from
 the request for his next catch-up, where it stays until he has acknowledged it.
 A cut of a small repair always goes to the owner. The reviewers get both
-sentences and the list of what is never small. One of them who says it does not
+sentences and the list of what is never small (a cut, weaker safety or proof,
+money, access, sign-ins, data, privacy, any other security change, a changed
+promise, anything the owner would notice, anything not one-step reversible, or
+touching the work computer in a new way). One of them who says it does not
 fit is enough: the lead repairs that, or `land` asks the owner. If the repair
 turns out differently, correct the request, run `change intent` and
 `change brief` again and put the two lines that changed in the PR body. That
