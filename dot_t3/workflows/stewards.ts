@@ -503,7 +503,7 @@ const RETRO_FINDING_RULE =
   "Report to the Coordinator only. Never address the owner, ask for a decision or ask anyone to act on the owner’s behalf. " +
   "Read ~/.local/share/coordinator-workspace/owner-calls.md locally each run. Use the latest answer only for the decision it covers. Never quote or forward the private record. " +
   "Keep each finding, its evidence and useful fixes. Silently omit declined proposals throughout, including the summary. If you cannot read the answers, say so and report evidence only. " +
-  "Line 1 summarizes the findings. Line 2 gives a compatible fix if there is one, otherwise the evidence. " +
+  "Line 1 summarizes the findings in one plain sentence. Line 2 gives a compatible fix if there is one, otherwise the evidence. " +
   "Before reporting a problem as open, check the current state on that computer with a read-only test or a later run. Give the evidence, which check you used, when it ran and its result. If you cannot check, say what is unknown. " +
   "If the behavior could be intentional, say ‘may be on purpose’ and name where the setting or text is recorded.";
 const OWN_FINDING_NEEDS = "It needs you to find out why, and to get the missing part checked or accept the gap.";
@@ -731,7 +731,7 @@ const STEWARDS: StewardSpec[] = [
       "Daily look-back of repeated failures and agent work friction: read the page of repeated failures named below, plus ~/.local/state/agent-ops/*.jsonl, all local session records since the last completed review (including work after yesterday's morning run and any gap after a failed run), and ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. " +
       "Also read the closing notes of finished work: the rows with stage `closeout` in ~/.local/state/agent-harness/agent-reports.jsonl whose message does not end in `: none`. Report such a note only when another note or a failure in the logs says the same, and name both. " +
       "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
-      "This workflow adds to your reply which computers were read and what is missing there: do not write that yourself. With no patterns, the status is `healthy`.",
+      "The workflow adds page news and computer coverage. Do not repeat them. With no patterns, the status is `healthy`.",
     mondayTask:
       "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's, including patterns on the page of repeated failures.",
   },

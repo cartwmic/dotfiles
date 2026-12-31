@@ -208,6 +208,7 @@ console.log(JSON.stringify({ ok: true }));
 LIST = r"""
 runScenario(async () => {
 const { linkedComputers } = lookBack;
+same(lookBack.mistakeEvidence({ what: "build failed", recent: true, count: 3, where: "build.log", fix: "restore build" }), "- build failed (recent, 3 times; build.log)", "remote evidence excludes the unchecked fix");
 const row = (name, more = {}) => JSON.stringify({ id: `id-${name}`, name, folder: '/f', ...more });
 const read = (text) => { try { return linkedComputers(text).map((c) => c.name); } catch (err) { return err.message; } };
 const list = (...rows) => `version: 1\nlook_back_computers:\n${rows.map((r) => `  - ${r}\n`).join('')}schedules:\n  a:\n    enabled: true\n`;
