@@ -463,6 +463,11 @@ workflow("review", {
     } else firstNote = "First look: only " + names + " read the repair, and did not accept it yet. " + alone;
   }
   const { item, at, round, start, reviewers, refused, jobs, left } = ran;
+  if (!once.first) {
+    // A retry of a full review: its first look passed in the round before.
+    const record = readRecord(p.repo, p.pr), before = record?.rounds[round - 2];
+    if (before?.head === at.head && firstLookPassed(record!, round - 1)) firstNote = "First look: passed by " + before.required!.map(({ name }) => name).join(" and ") + ".";
+  }
   let { circlesLogged, earlyCircles } = ran;
 
   let circles = "";
