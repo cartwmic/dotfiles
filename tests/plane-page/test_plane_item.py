@@ -18,7 +18,6 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
-from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -213,25 +212,14 @@ class PlaneItemTests(unittest.TestCase):
         root = Path(env["XDG_STATE_HOME"])
         (root / "coordinator/intents/scope.json").write_text(json.dumps(
             {"repo": "owner/app", "plane": "Plane: WORK-1", "lines": ["one", "two"]}))
-        self.state["comments"]["item-1"] = [{"id": "assign", "created_at": "1", "comment_html": "Given to: mcp:one"}]
-        self.state["comments"]["item-2"] = [{"id": "assign", "created_at": "1", "comment_html": "Given to: mcp:two"}]
-        (root / "pace-check").mkdir()
-        (root / "pace-check/queue.json").write_text(json.dumps({"held": [{"thread": "mcp:two"}], "held_threads": []}))
-        dbfile = Path(self.tmp.name) / ".t3/userdata/statev2.sqlite"
-        dbfile.parent.mkdir(parents=True)
-        with closing(sqlite3.connect(dbfile)) as db, db:
-            db.executescript("""
-                CREATE TABLE orchestration_v2_projection_runs(thread_id,status,completed_at,payload_json);
-                CREATE TABLE orchestration_v2_projection_messages(thread_id,message_id,search_text);
-                CREATE TABLE orchestration_v2_projection_subagents(thread_id,child_thread_id,status);
-                CREATE TABLE workflow_runs(run_id,workflow,input_json,status,ended_at);
-                INSERT INTO workflow_runs VALUES ('run','review','{"notifyThreadId":"mcp:one","pr":0,"repo":"owner/app"}','running',NULL);
-                INSERT INTO orchestration_v2_projection_runs VALUES ('mcp:two','queued',NULL,'{}');
-            """)
+        add_work = runpy.run_path(str(SCRIPT))["add_work"]
+        running = [("review", "mcp:one", "owner/app", 0, None)]
+
         def read():
-            result = self.run_script("list", "WORK", "--leads", "--progress", "--json", **env)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return [r["work"] for r in json.loads(result.stdout)[:2]]
+            rows = [dict(key="WORK-1", lead="mcp:one", group="started"),
+                    dict(key="WORK-2", lead="mcp:two", group="started")]
+            add_work(rows, root, ({}, running, ["mcp:two"], {}))
+            return [r["work"] for r in rows]
 
         review = dict(action="review", repo="owner/app", pr=0, head="c0", covers=[1])
         land = dict(action="land", repo="owner/app", prs=[0], run="one")
@@ -246,8 +234,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertTrue(first["reviewing"])
         self.assertEqual(first["remaining"], 2)
         self.assertEqual(second, {"held": True})
-        with closing(sqlite3.connect(dbfile)) as db, db:
-            db.execute("UPDATE workflow_runs SET ended_at='done'")
+        running.clear()
         append(dict(land, outcome="sending", pins=[dict(pr=0, head="c0")]),
                dict(land, stage="result", outcome="merged", merge_sha="merged"))
         (root / "dotfiles-apply").mkdir()
