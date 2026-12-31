@@ -949,6 +949,13 @@ priv fn prune_sent_messages(xs: Vec<HeldChat>, thread_id: str, max_sent_seq: u64
 // A run may start and still be refused. Only hook receipt consumes messages.
 priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, sqlite.SqlShim } {
     let changed = false
+    if !effective_stops(q).is_empty() {
+        let ids: Vec<str> = []
+        for h in q.held { ids.push(h.thread.clone()) }
+        for id in ids {
+            if !inherit_stop(paths, mut q, id) { return false }
+        }
+    }
     let next_held: Vec<HeldChat> = []
     for h in q.held {
         let hc_cur = h.clone()
@@ -2208,7 +2215,8 @@ priv fn bridge_chats(paths: Paths, plan: str, exempt: [str]) -> Result<Vec<str>,
     .Ok(ids)
 }
 
-priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: bool, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: bool, now: std.time.Timestamp, timer: std.time.Timer) -> Option<u64> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let revision: u64 = 0
     let utc = std.time.format_rfc3339(now)
     if acquire_lock(paths) is .Some(lk) {
         match read_queue_strict(paths) {
@@ -2225,7 +2233,7 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
                         row.plan = .Some(plan.clone())
                         append_log(paths, row)
                         std.sys.Stdio.eprintln("Stop replaced during discovery")
-                        return 1
+                        return .None
                     }
                     members = old.threads.clone()
                 } else if capture {
@@ -2234,7 +2242,7 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
                     row.plan = .Some(plan.clone())
                     append_log(paths, row)
                     std.sys.Stdio.eprintln("Stop released during discovery")
-                    return 1
+                    return .None
                 }
                 for id in ids { if !members.contains(id) { members.push(id.clone()) } }
                 next_stopped.push(StoppedPlan { threads: members.clone(), plan: plan.clone(), stopped_at: utc.clone(), reason: reason.clone() })
@@ -2243,6 +2251,7 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
                     q.revision += 1u64
                     if q.pending_choice is .Some(request) && request.offer.plan == plan { q.pending_choice = .None }
                 }
+                revision = q.revision
                 let saved = write_queue(paths, q)
                 std.sys.Fs.Lock.release(move lk)
                 if !saved {
@@ -2251,7 +2260,7 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
                     row.error = .Some("failed to write queue.json")
                     append_log(paths, row)
                     std.sys.Stdio.eprintln("pace-check stop: failed to save stop hold to ${paths.queue_file}")
-                    return 1
+                    return .None
                 }
             }
             .Err(err) => {
@@ -2261,7 +2270,7 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
                 row.error = .Some(err.clone())
                 append_log(paths, row)
                 std.sys.Stdio.eprintln("pace-check stop: $err")
-                return 1
+                return .None
             }
         }
     } else {
@@ -2270,10 +2279,10 @@ priv fn save_stop(paths: Paths, plan: str, reason: str, ids: [str], capture: boo
         row.error = .Some("queue lock timeout")
         append_log(paths, row)
         std.sys.Stdio.eprintln("pace-check stop: could not acquire queue lock")
-        return 1
+        return .None
     }
 
-    0
+    .Some(revision)
 }
 
 @derive(std.Json)
@@ -2349,7 +2358,7 @@ priv fn cmd_push_watch(paths: Paths, plan: str, timer: std.time.Timer) -> u8 nee
             if weekly_refilled(previous, used, reset, next_reset) {
                 let reason = "refill-$started"
                 let empty: Vec<str> = []
-                let saved = save_stop(paths, plan, reason, empty.view_of(), false, now, timer) == 0
+                let saved = save_stop(paths, plan, reason, empty.view_of(), false, now, timer).is_some()
                 let coord = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
                 row.outcome = if saved { "awaiting-stop" } else { "hold-failed" }
                 append_log(paths, row)
@@ -2397,6 +2406,9 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     }
     let plan = canonical_plan_arg(args[1])
     if !valid_plan(plan) {
+        let row = simple_log(std.time.format_rfc3339(now), "stop", "unknown-plan", timer.elapsed_ms())
+        row.plan = .Some(plan.clone())
+        append_log(paths, row)
         std.sys.Stdio.eprintln("Unknown stop plan: $plan")
         return 2
     }
@@ -2433,25 +2445,25 @@ priv fn cmd_stop(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: s
     if !caller.is_empty() { exempt_threads.push(caller) }
 
     let empty: Vec<str> = []
-    if save_stop(paths, plan, reason, empty.view_of(), false, now, timer) != 0 { return 1 }
-    interrupt_plan(paths, plan, reason, exempt_threads, 0, now, timer)
+    let .Some(revision) = save_stop(paths, plan, reason, empty.view_of(), false, now, timer) else { return 1 }
+    interrupt_plan(paths, plan, reason, exempt_threads, revision, false, now, timer)
 }
 
-priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec<str>, desktop_revision: u64, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec<str>, revision: u64, receiver: bool, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     let utc = std.time.format_rfc3339(now)
     let stopped_threads: Vec<str> = []
     let failed_ids: Vec<str> = []
     let failed_hosts: u64 = 0u64
     let failed_threads: u64 = 0u64
 
-    if desktop_revision == 0 && !sync_holds(paths, timer) {
+    if !receiver && !sync_holds(paths, timer) {
         failed_hosts += 1u64
         failed_ids.push("agent-host:hold-unconfirmed")
     }
-    let scope = if desktop_revision != 0 || !follows_desktop() { "Other computers were not touched." } else if failed_hosts == 0 { "Agent host confirmed." } else { "Agent host unconfirmed." }
+    let scope = if receiver || !follows_desktop() { "Other computers were not touched." } else if failed_hosts == 0 { "Agent host confirmed." } else { "Agent host unconfirmed." }
     let queues_held: u64 = 0u64
     let hosts_ok: u64 = 0u64
-    if desktop_revision != 0 || env_or("T3_ACP_MCP_NODE", "").is_empty() {
+    if receiver || env_or("T3_ACP_MCP_NODE", "").is_empty() {
         match query_active_runs_for_plan(paths, plan, exempt_threads.view_of()) {
             .Err(err) => {
                 failed_hosts += 1u64
@@ -2471,12 +2483,12 @@ priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec
                     commands.push("{\"type\":\"run.interrupt\",\"commandId\":${std.json.encode(cid)},\"threadId\":${std.json.encode(run.thread_id)},\"runId\":${std.json.encode(run.run_id)},\"reason\":${std.json.encode(reason)},\"holdQueue\":false}")
                     active.push(run.thread_id.clone())
                 }
-                if desktop_revision != 0 {
-                    if !capture_desktop(paths, desktop_revision, plan, targets.view_of()) { return 1 }
-                } else if save_stop(paths, plan, reason, targets.view_of(), true, now, timer) != 0 { return 1 }
+                if receiver {
+                    if !capture_desktop(paths, revision, plan, targets.view_of()) { return 1 }
+                } else if save_stop(paths, plan, reason, targets.view_of(), true, now, timer).is_none() { return 1 }
                 let joined = std.text.join(commands, ",")
                 let batch = "[$joined]"
-                if active.is_empty() && desktop_revision != 0 {
+                if active.is_empty() && receiver {
                     hosts_ok += 1u64
                 } else if dispatch_ws_commands(paths, batch) is .Some(results) && results.len() == active.len() {
                     hosts_ok += 1u64
@@ -2499,7 +2511,7 @@ priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec
             .Ok(ids) => { hosts_ok += 1u64; ids }
             .Err(err) => { failed_hosts += 1u64; failed_ids.push(err); [] }
         }
-        if save_stop(paths, plan, reason, matched_tids.view_of(), true, now, timer) != 0 { return 1 }
+        if save_stop(paths, plan, reason, matched_tids.view_of(), true, now, timer).is_none() { return 1 }
         for tid in matched_tids {
             let etid = std.json.encode(tid)
             if acp_mcp_call("t3_thread_interrupt", "{\"threadId\":$etid,\"stop\":false,\"reason\":${std.json.encode(reason)}}").is_some() {
@@ -2511,12 +2523,12 @@ priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec
         }
     }
 
-    let (rw_stopped, rw_failed) = stop_plan_run_and_wake(paths, plan, stopped_threads.view_of(), exempt_threads.view_of(), desktop_revision != 0, mut failed_ids)
+    let (rw_stopped, rw_failed) = stop_plan_run_and_wake(paths, plan, stopped_threads.view_of(), exempt_threads.view_of(), receiver, mut failed_ids)
     let deadline = timer.elapsed_ms() + 5000u64
 
     loop {
         let pending: Vec<str> = []
-        if desktop_revision == 0 && !env_or("T3_ACP_MCP_NODE", "").is_empty() {
+        if !receiver && !env_or("T3_ACP_MCP_NODE", "").is_empty() {
             match bridge_chats(paths, plan, exempt_threads.view_of()) {
                 .Ok(ids) => { pending = ids }
                 .Err(err) => {
@@ -2557,7 +2569,6 @@ priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec
     let elapsed = timer.elapsed_ms()
     let row = simple_log(utc, "stop", if failed_hosts > 0u64 || failed_threads > 0u64 { "chats-not-stopped" } else if total_failures == 0u64 { "ok" } else { "partial" }, elapsed)
     row.plan = .Some(plan.clone())
-    let revision = if desktop_revision != 0 { desktop_revision } else { match read_queue_strict(paths) { .Ok(q) => q.revision, .Err(_) => 0u64 } }
     row.detail = .Some("revision=$revision threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits hosts=$hosts_ok unscoped waits excluded")
     if total_failures > 0u64 {
         let joined_fails = std.text.join(failed_ids, ",")
@@ -2570,7 +2581,7 @@ priv fn interrupt_plan(paths: Paths, plan: str, reason: str, exempt_threads: Vec
         std.sys.Stdio.eprintln("pace-check stop: $problem for $plan in ${elapsed}ms (stopped threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits; failed hosts=$failed_hosts threads=$failed_threads run_and_wake=$rw_failed items=$joined_fails). Programs outside T3 were not stopped. This includes unscoped background waits. $scope Local hold active on this host.")
         return 1
     }
-    if desktop_revision != 0 { return 0 }
+    if receiver { return 0 }
     let _ = try { std.sys.Stdio.write_out("Stopped $plan here in ${elapsed}ms (threads=${stopped_threads.len()} queues=$queues_held run_and_wake=$waits hosts=$hosts_ok). Programs outside T3 were not stopped. This includes unscoped background waits. $scope Local hold active on this host until `pace-check release-next $plan`.\n")?; true } catch { std.sys.IoError { .. } => false }
     0
 }
@@ -2641,15 +2652,24 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
     if acquire_lock(paths) is .Some(lk) {
         match read_queue_strict(paths) {
             .Ok(q) => {
-                let _ = reconcile_held_locked(paths, mut q, now_ms)
+                if !reconcile_held_locked(paths, mut q, now_ms) {
+                    std.sys.Fs.Lock.release(move lk)
+                    let row = simple_log(utc, "release-next", "reconcile-failed", timer.elapsed_ms())
+                    row.plan = .Some(plan.clone())
+                    append_log(paths, row)
+                    std.sys.Stdio.eprintln("Cannot verify held chats. Check the queue and T3 connection before releasing.")
+                    return 1
+                }
                 let next_stopped: Vec<StoppedPlan> = []
+                let members: Vec<str> = []
                 for sp in q.stopped_plans {
                     if sp.plan != plan { next_stopped.push(sp.clone()) }
+                    else { members = sp.threads.clone() }
                 }
                 let attempt = simple_log(utc, "release-next", "requested", timer.elapsed_ms())
                 attempt.plan = .Some(plan.clone())
                 attempt.detail = .Some("revision=${q.revision}")
-                if desktop_holds(q, plan) {
+                if desktop_holds(q, plan) || (q.pending_choice.is_none() && pending_stop(q, plan)) {
                     attempt.outcome = "held-on-desktop"
                     append_log(paths, attempt)
                     std.sys.Fs.Lock.release(move lk)
@@ -2686,8 +2706,8 @@ priv fn cmd_release_next(paths: Paths, args: Vec<str>, now: std.time.Timestamp, 
                     attempt.thread = next_tid.clone()
                     append_log(paths, attempt)
                     offer.rank = candidate_rank(ranks, next_tid)
+                    q.pending_choice = .Some(ReleaseRequest { offer: offer.clone(), local: next_tid.clone(), since: utc.clone(), threads: members })
                     reserve_waiters(mut q, plan)
-                    q.pending_choice = .Some(ReleaseRequest { offer: offer.clone(), local: next_tid.clone(), since: utc.clone() })
                 }
                 let saved = write_queue(paths, q)
                 std.sys.Fs.Lock.release(move lk)
@@ -2808,6 +2828,7 @@ priv fn cmd_list(paths: Paths, as_json: bool, now: std.time.Timestamp) -> u8 nee
         }
     }
     let agent_host = if !follows_desktop() { "disabled" }
+        else if queue.pending_choice.is_some() && queue.revision != queue.confirmed_revision { "holds unconfirmed, release unconfirmed" }
         else if queue.pending_choice.is_some() { "release unconfirmed" }
         else if queue.revision != queue.confirmed_revision || (queue.revision == 0 && !queue.stopped_plans.is_empty()) { "holds unconfirmed" }
         else if queue.revision == 0 { "no requests" }

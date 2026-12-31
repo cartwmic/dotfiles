@@ -63,6 +63,7 @@ pub struct HoldQueue {
     pub desktop_choice_revision: u64 = 0
     pub desktop_revision: u64 = 0
     pub desktop_draining: Vec<str> = []
+    pub desktop_pending: Vec<StoppedPlan> = []
     pub desktop_stops: Vec<StoppedPlan> = []
     pub held_threads: Vec<str> = []
     pub next_seq: u64 = 1
@@ -554,14 +555,20 @@ pub fn stopped_chat_ids(q: HoldQueue) -> Vec<str> {
 
 pub fn release_advice(q: HoldQueue, plan: str, id: str) -> str {
     let steps: Vec<str> = []
+    let seen: Vec<str> = []
     for sp in effective_stops(q) {
         if sp.plan == plan || sp.threads.contains(id) {
+            if pending_stop(q, sp.plan) {
+                return "pace-check list --json and wait for the pending release on the desktop. Do not request another release"
+            }
+            if seen.contains(sp.plan) { continue }
+            seen.push(sp.plan.clone())
             let arg = if sp.plan.contains(" ") { "\"${sp.plan}\"" } else { sp.plan.clone() }
             let where = if sp.reason == "stopped on desktop" { " on the desktop" } else { "" }
             steps.push("pace-check release-next $arg$where")
         }
     }
-    if q.ranked_waiters.contains(id) {
+    if steps.is_empty() && q.ranked_waiters.contains(id) {
         let arg = if plan.contains(" ") { "\"$plan\"" } else { plan.clone() }
         steps.push("pace-check release-next $arg on the desktop")
     }

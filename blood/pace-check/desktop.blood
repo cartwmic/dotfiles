@@ -12,11 +12,18 @@ pub fn accepts_holds(previous: Option<DesktopHolds>, incoming: DesktopHolds) -> 
     incoming.revision > old.revision || (incoming.revision == old.revision && incoming.choice_revision == old.choice_revision && std.json.encode(incoming.plans) == std.json.encode(old.plans))
 }
 
+priv fn pending_stop(q: HoldQueue, plan: str) -> bool {
+    if q.pending_choice is .Some(req) && req.offer.plan == plan { return true }
+    for sp in q.desktop_pending { if sp.plan == plan { return true } }
+    false
+}
+
 pub fn effective_stops(q: HoldQueue) -> Vec<StoppedPlan> {
     let all = q.stopped_plans.clone()
     for sp in q.desktop_stops { all.push(sp.clone()) }
+    for sp in q.desktop_pending { all.push(sp.clone()) }
     if q.pending_choice is .Some(request) {
-        all.push(StoppedPlan { plan: request.offer.plan.clone(), stopped_at: request.since.clone(), reason: "release unconfirmed" })
+        all.push(StoppedPlan { threads: request.threads.clone(), plan: request.offer.plan.clone(), stopped_at: request.since.clone(), reason: "release unconfirmed" })
     }
     all
 }
@@ -53,12 +60,20 @@ priv fn apply_holds(paths: Paths, raw: str, now: std.time.Timestamp, timer: std.
             let stops: Vec<StoppedPlan> = []
             for name in incoming.plans {
                 let hold = StoppedPlan { plan: name.clone(), stopped_at: std.time.format_rfc3339(now), reason: "stopped on desktop" }
+                for prior in q.desktop_pending { if prior.plan == name { hold.threads = prior.threads.clone() } }
                 for prior in q.desktop_stops { if prior.plan == name { hold = prior.clone() } }
                 stops.push(hold)
             }
             let previous = q.desktop_stops.clone()
             let exempt: Vec<str> = []
-            // A delayed removal must never delay a new stop on a different plan.
+            let pending: Vec<StoppedPlan> = []
+            for sp in q.desktop_pending {
+                if incoming.choice_revision == q.desktop_choice_revision && !incoming.plans.contains(sp.plan) {
+                    pending.push(sp.clone())
+                } else {
+                    reserve_members(mut q, sp.plan, sp.threads.view_of())
+                }
+            }
             q.desktop_draining = []
             for sp in previous {
                 if incoming.plans.contains(sp.plan) { continue }
@@ -72,7 +87,12 @@ priv fn apply_holds(paths: Paths, raw: str, now: std.time.Timestamp, timer: std.
                     }
                 }
                 if waiting.is_empty() {
-                    reserve_waiters(mut q, sp.plan)
+                    reserve_members(mut q, sp.plan, sp.threads.view_of())
+                    if incoming.choice_revision != 0 {
+                        let hold = sp.clone()
+                        hold.reason = "release unconfirmed"
+                        pending.push(hold)
+                    }
                 } else {
                     stops.push(sp.clone())
                     q.desktop_draining.push(sp.plan.clone())
@@ -83,6 +103,7 @@ priv fn apply_holds(paths: Paths, raw: str, now: std.time.Timestamp, timer: std.
                     append_log(paths, row)
                 }
             }
+            q.desktop_pending = pending
             q.desktop_stops = stops
             q.desktop_revision = incoming.revision
             q.desktop_choice_revision = incoming.choice_revision
@@ -94,7 +115,7 @@ priv fn apply_holds(paths: Paths, raw: str, now: std.time.Timestamp, timer: std.
     let confirmed = true
     let exempt: Vec<str> = []
     for name in incoming.plans {
-        if interrupt_plan(paths, name, "stopped on desktop", exempt, incoming.revision, now, timer) != 0 { confirmed = false }
+        if interrupt_plan(paths, name, "stopped on desktop", exempt, incoming.revision, true, now, timer) != 0 { confirmed = false }
     }
     let .Ok(current) = read_queue_strict(paths) else { return false }
     confirmed && current.desktop_revision == incoming.revision && current.desktop_draining.is_empty()
@@ -202,9 +223,15 @@ priv fn inherit_members(original: [StoppedPlan], plans: [str], id: str) -> Vec<S
 }
 
 priv fn inherit_stop(paths: Paths, mut q: HoldQueue, id: str) -> bool needs { sqlite.SqlShim } {
-    if (q.desktop_stops.is_empty() && q.stopped_plans.is_empty()) || id.is_empty() { return true }
+    if effective_stops(q).is_empty() || id.is_empty() { return true }
     let .Ok(plans) = helper_plans(paths, id) else { return false }
     if !plans.is_empty() {
+        q.desktop_pending = inherit_members(q.desktop_pending.view_of(), plans.view_of(), id)
+        if q.pending_choice is .Some(req) && plans.contains(req.offer.plan) && !req.threads.contains(id) {
+            let next = req.clone()
+            next.threads.push(id.clone())
+            q.pending_choice = .Some(next)
+        }
         q.desktop_stops = inherit_members(q.desktop_stops.view_of(), plans.view_of(), id)
         q.stopped_plans = inherit_members(q.stopped_plans.view_of(), plans.view_of(), id)
     }
@@ -212,8 +239,16 @@ priv fn inherit_stop(paths: Paths, mut q: HoldQueue, id: str) -> bool needs { sq
 }
 
 priv fn reserve_waiters(mut q: HoldQueue, plan: str) {
+    let members: Vec<str> = []
+    for sp in effective_stops(q) {
+        if sp.plan == plan { for id in sp.threads { members.push(id.clone()) } }
+    }
+    reserve_members(mut q, plan, members.view_of())
+}
+
+priv fn reserve_members(mut q: HoldQueue, plan: str, members: [str]) {
     for chat in q.held {
-        if chat.plan == plan && !q.held_threads.contains(chat.thread) && chat.pending_nonce.is_empty() && !q.ranked_waiters.contains(chat.thread) {
+        if (chat.plan == plan || str_in(members, chat.thread)) && !q.held_threads.contains(chat.thread) && chat.pending_nonce.is_empty() && !q.ranked_waiters.contains(chat.thread) {
             q.ranked_waiters.push(chat.thread.clone())
         }
     }
@@ -230,6 +265,7 @@ pub struct ReleaseRequest {
     pub offer: ReleaseOffer
     pub local: Option<str>
     pub since: str
+    pub threads: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -263,7 +299,6 @@ priv fn select_release(paths: Paths, mut q: HoldQueue, offer: ReleaseOffer, now:
     if q.release_choice is .Some(old) && old.offer.revision == offer.revision {
         if std.json.encode(old.offer) != std.json.encode(offer) { return .None }
         if old.confirmed { return .Some(old.clone()) }
-        // Retry only the original saved message, never a later turn in this chat.
         let retry = old.clone()
         if !reconcile_held_locked(paths, mut q, ts_ms(now)) { return .None }
         if find_held(q.held.view_of(), retry.remote) is .Some(chat) {
@@ -280,6 +315,9 @@ priv fn select_release(paths: Paths, mut q: HoldQueue, offer: ReleaseOffer, now:
         return .Some(retry)
     }
     if !reconcile_held_locked(paths, mut q, ts_ms(now)) || plan_has_pending_release(q, offer.plan) { return .None }
+    let pending = q.desktop_pending.clone()
+    for sp in pending { reserve_members(mut q, sp.plan, sp.threads.view_of()) }
+    q.desktop_pending = []
     let ranks = read_ranks(paths)
     let best = ranked_candidate(q, ranks, offer.plan)
     let remote = ""
@@ -358,8 +396,8 @@ priv fn finish_choice(paths: Paths, request: ReleaseRequest, now: std.time.Times
     let .Some(lock) = acquire_lock(paths) else { row.duration_ms = timer.elapsed_ms(); append_log(paths, row); return 1 }
     let claimed = false
     if read_queue_strict(paths) is .Ok(q) && q.revision == q.confirmed_revision && q.pending_choice is .Some(current) && current.offer.revision == offer.revision {
-        q.pending_choice = .None
         reserve_waiters(mut q, offer.plan)
+        q.pending_choice = .None
         claimed = write_queue(paths, q)
     }
     std.sys.Fs.Lock.release(move lock)
