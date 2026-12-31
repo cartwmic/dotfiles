@@ -504,6 +504,89 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
 
     # --- what it applies --------------------------------------------------------------------------------------------------------------------
 
+    def installer(self):
+        checkout = self.home / ".local/share/chezmoi"
+        checkout.parent.mkdir(parents=True, exist_ok=True)
+        checkout.symlink_to(self.src)
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.holds = self.state / "install-holds"
+        self.holds.write_text(".b\n10_mark.sh\n")
+        self.install("t3", "#!/bin/sh\necho 'old completed land'\n")
+        self.install("dotfiles-apply", f'#!/bin/sh\nexec python3 "{SCRIPT}" "$@"\n')
+        verify = self.home / ".local/user_scripts/verify_dotfiles.sh"
+        verify.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / "dot_local/user_scripts/executable_verify_dotfiles.sh", verify)
+        verify.chmod(0o755)
+        self.write("dot_a", "two\n")
+        self.write("dot_b", "two\n")
+        self.write("run_onchange_after_10_mark.sh", '#!/bin/sh\necho changed > "$HOME/script-ran"\n')
+        change = self.commit("new files and script")
+        self.set_green(change)
+        self.env.update(XDG_CONFIG_HOME=str(self.home / ".config"), XDG_DATA_HOME=str(self.home / ".local/share"))
+        config = self.home / ".config/chezmoi/chezmoi.yaml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.symlink_to(self.cfg)
+        self.env.update(SKIP="", RUN="", FIRST="", SAVE="", UNDO_ROOT=str(self.tmp / "undo"))
+        self.receipts = self.home / "tmp/apply-example"
+        return ["bash", str(ROOT / "scripts/install-any.sh"), "example", change]
+
+    def test_combined_install_keeps_holds_receipts_and_undo(self):
+        cmd = self.installer()
+        preview = subprocess.run(cmd, env=self.env, capture_output=True, text=True)
+        self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
+        self.assertFalse(list(self.receipts.glob("new*")))
+        self.assertIn("left pending: .b", preview.stdout)
+        self.assertIn("10_mark.sh", preview.stdout)
+        self.assertEqual((self.receipts / "list.txt").read_text()[3:].strip(), ".a")
+        self.assertIn("two", (self.receipts / "diff.txt").read_text())
+        applied = subprocess.run(cmd + ["go"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
+        self.assertFalse((self.home / "script-ran").exists())
+        self.assertTrue((self.receipts / "verify.txt").exists())
+        self.assertFalse(list(self.receipts.glob("new*")))
+        undo, = (self.tmp / "undo").glob("*/restore.sh")
+        subprocess.run(["bash", str(undo)], env=self.env, check=True, capture_output=True)
+        self.assertEqual(self.read(".a"), "one\n")
+        self.assertEqual(self.rev("HEAD"), self.base)
+
+    def test_waiting_installer_rechecks_holds(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        self.install("date", '#!/bin/sh\nif [ "$2" = +%M ]; then echo 01; else exec /bin/date "$@"; fi\n')
+        self.holds.write_text(".b\n10_mark.sh\n.a\n")
+        wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
+        refused = subprocess.run(wait, env=self.env, capture_output=True, timeout=15)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self.read(".a"), "one\n")
+        self.holds.write_text(".b\n10_mark.sh\n")
+        subprocess.run(wait, env=self.env, capture_output=True, check=True, timeout=15)
+        self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
+
+    def test_held_script_and_failed_install_leave_no_copy(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        for extra in ({"FIRST": ".b"}, {"RUN": "10_mark.sh"}):
+            result = subprocess.run(cmd + ["go"], env={**self.env, **extra}, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(list(self.receipts.glob("new*")))
+            self.assertEqual(self.rev("HEAD"), self.base)
+        self.set_green(self.base)
+        result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((self.receipts / "apply.txt").exists())
+        self.assertFalse(list(self.receipts.glob("new*")))
+
+    def test_interrupted_install_cleans_its_own_copy(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        self.install("t3", '#!/bin/sh\nkill -TERM "$PPID"\n')
+        result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, -15)
+        self.assertFalse(list(self.receipts.glob("new*")))
+        self.assertTrue((self.receipts / "list.txt").exists())
+        self.assertEqual(self.rev("HEAD"), self.base)
+
     def test_named_paths_only_and_it_stops_on_anything_else_pending(self):
         self.write("dot_a", "two\n")
         self.write("dot_b", "two\n")
