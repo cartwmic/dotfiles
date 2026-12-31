@@ -726,10 +726,11 @@ The runner skips a slot during the desktop backup, active cluster backups
 or the weekly failover check. Ordinary tests can run alongside it. It
 checks again during the run and yields when a test needs space on its
 machine. A split worker that must use a different machine does not count.
-The guard leaves one shared slot and one CPU of quota for ordinary work,
-counting its own request before starting. A larger job from another client
-can still wait for quota. The journal names the waiting pod or local ticket
-and the stop time. Compare it with the worker start in that job’s log.
+The guard leaves one shared slot and enough CPU quota for one job on the
+largest eligible worker, counting its own request before starting. A remote
+quota refusal creates no pod, so this can skip a slot even before a job
+arrives. The journal names a waiting pod before reporting low quota.
+It records the stop time and, when available, the pod or local ticket. Compare it with the worker start in that job’s log.
 Before disconnecting, the desktop asks the worker to
 stop the tests and send any remaining failures. Interrupted tests do not
 count as hangs when the worker yields. A lost connection can prevent the

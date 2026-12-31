@@ -8073,6 +8073,9 @@ for case in ('test_failure', 'test_a', 'test_b'):
     def room(self, fan="20", backup="inactive", pods=(), schedules=b"failover-check failover-check ", quotas=()):
         cluster = mock.Mock()
         def read(args, timeout):
+            if args[1] == "nodes":
+                node = {"metadata": {"labels": {K.NODE_LABEL: "yes"}}, "status": {"allocatable": {"cpu": "4"}}}
+                return subprocess.CompletedProcess(args, 0, json.dumps({"items": [node]}))
             if args[1] == "resourcequotas":
                 return subprocess.CompletedProcess(args, 0, json.dumps({"items": list(quotas)}))
             if args[1] == "cronjobs":
@@ -8124,7 +8127,7 @@ print('started')
                     self.assertEqual(job.stdout.readline().strip(), "waiting")
                     pod = {"metadata": {"name": "ordinary"}, "status": {"phase": "Pending", "conditions": [
                         {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "Insufficient cpu"}]}}
-                    reason = K.idle_capacity([], [pod], "here", starting=False)
+                    reason = K.idle_capacity([pod], "here")
                     self.assertEqual(reason, "pod waiting for room: ordinary")
                     (root / "nightly-stop").touch()
                     self.assertEqual(worker.result(timeout=10), 75)
@@ -8132,28 +8135,37 @@ print('started')
                     self.assertEqual(job.returncode, 0)
 
     def test_shared_quota_leaves_room_for_another_clients_job(self):
-        for key in ("requests.cpu", "requests.example/kgate-slot"):
+        nodes = [{"metadata": {"labels": {K.NODE_LABEL: label}}, "status": {"allocatable": {"cpu": cpu}}}
+                 for label, cpu in (("yes", "4"), ("last", "2"), ("disabled", "32"))]
+        for key, reserve in (("requests.cpu", 4), ("requests.example/kgate-slot", 1)):
             with self.subTest(key=key):
-                usage = {"hard": {key: "16"}, "used": {key: "9"}}
+                usage = {"hard": {key: "16"}, "used": {}}
                 quotas = [{"metadata": {"name": "kgate-cpu"}, "status": usage}]
-                self.assertIsNone(K.idle_capacity(quotas, [], "here", starting=True))
-                for used in (14, 15):
-                    usage["used"][key] = str(used)
-                    before = K.idle_capacity(quotas, [], "here", starting=True)
-                    self.assertEqual(before, None if used == 14 else "no spare quota for " + key)
-                    usage["used"][key] = str(used + 1)
-                    self.assertEqual(K.idle_capacity(quotas, [], "here", starting=False), before)
+                for free in (reserve + 1, reserve):
+                    usage["used"][key] = str(16 - free)
+                    before = K.idle_quota(quotas, nodes, starting=True)
+                    self.assertEqual(before, None if free > reserve else "no spare quota for " + key)
+                    usage["used"][key] = str(17 - free)
+                    self.assertEqual(K.idle_quota(quotas, nodes, starting=False), before)
+
+    def test_waiting_pod_is_named_even_when_quota_is_full(self):
+        key = "requests.example/kgate-slot"
+        quota = {"metadata": {"name": "kgate-cpu"}, "status": {"used": {key: "3"}, "hard": {key: "3"}}}
+        pod = {"metadata": {"name": "ordinary"}, "status": {"phase": "Pending", "conditions": [
+            {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "Insufficient memory"}]}}
+        self.assertEqual(self.room(quotas=[quota]), "no spare quota for " + key)
+        self.assertEqual(self.room(pods=[pod], quotas=[quota]), "pod waiting for room: ordinary")
 
     def test_waiting_sibling_needs_a_different_host(self):
         labels = {"kgate-workflow": "one"}
         running = {"metadata": {"labels": labels}, "status": {"phase": "Running"}, "spec": {"nodeName": "here"}}
         condition = {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "Insufficient cpu"}
         waiting = {"metadata": {"labels": labels, "name": "ordinary"}, "status": {"phase": "Pending", "conditions": [condition]}}
-        self.assertIsNone(K.idle_capacity([], [waiting, running], "here", starting=False))
+        self.assertIsNone(K.idle_capacity([waiting, running], "here"))
         running["spec"]["nodeName"] = "elsewhere"
-        self.assertEqual(K.idle_capacity([], [waiting, running], "here", starting=False), "pod waiting for room: ordinary")
+        self.assertEqual(K.idle_capacity([waiting, running], "here"), "pod waiting for room: ordinary")
         condition["message"] = "node affinity mismatch"
-        self.assertIsNone(K.idle_capacity([], [waiting], "here", starting=False))
+        self.assertIsNone(K.idle_capacity([waiting], "here"))
 
     def test_only_a_wait_for_space_on_this_machine_displaces_the_check(self):
         pod = {"metadata": {"name": "ordinary"}, "status": {"phase": "Pending"}}

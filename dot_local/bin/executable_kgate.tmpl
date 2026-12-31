@@ -5645,18 +5645,7 @@ def nodes_main(argv):
     return 0
 
 
-def idle_capacity(quotas, pods, node, starting):
-    """Leave one ordinary slot and CPU after counting the idle job exactly once."""
-    for quota in quotas:
-        if quota["metadata"]["name"] != "kgate-cpu":
-            continue
-        usage = quota["status"]
-        for key, limit in usage["hard"].items():
-            if key == "requests.cpu" or key.endswith("/kgate-slot"):
-                free = parse_qty(limit) - parse_qty(usage["used"][key])
-                if free < (2 if starting else 1):
-                    return "no spare quota for " + key
-
+def idle_capacity(pods, node):
     placed = {p["metadata"].get("labels", {}).get("kgate-workflow") for p in pods
               if p.get("spec", {}).get("nodeName") == node and p["status"]["phase"] in ("Pending", "Running")}
     for pod in pods:
@@ -5672,12 +5661,37 @@ def idle_capacity(quotas, pods, node, starting):
     return None
 
 
+def idle_quota(quotas, nodes, starting):
+    """Leave one place for a job that fits any eligible worker. Count our request once."""
+    for quota in quotas:
+        if quota["metadata"]["name"] != "kgate-cpu":
+            continue
+        usage = quota["status"]
+        largest = max(parse_qty(n["status"]["allocatable"]["cpu"]) for n in nodes
+                      if node_label(n) in ORDINARY + PINNABLE)
+        for key, limit in usage["hard"].items():
+            if key == "requests.cpu" or key.endswith("/kgate-slot"):
+                free = parse_qty(limit) - parse_qty(usage["used"][key])
+                reserve = largest if key == "requests.cpu" else 1
+                if free < reserve + int(starting):
+                    return "no spare quota for " + key
+    return None
+
+
 def idle_room(cluster, sensor, node, starting=True):
     """The scheduler checks CPU and memory requests. SCHED_IDLE yields CPU to running jobs."""
     backup = subprocess.run(["systemctl", "--user", "show", "mac-backup.service", "-p", "ActiveState", "--value"],
                             capture_output=True, text=True, timeout=4, check=True)
     if backup.stdout.strip() != "inactive":
         return "backup"
+    def read(args):
+        done = cluster.run(["get", *args], timeout=5)
+        done.check_returncode()
+        return json.loads(done.stdout)
+
+    reason = idle_capacity(read(["pods", "-o", "json"])["items"], node)
+    if reason:
+        return reason
     state = state_dir()
     for entry in active_entries(state):
         try:
@@ -5688,15 +5702,11 @@ def idle_room(cluster, sensor, node, starting=True):
         if ticket.get("quota") and holds_back(ticket, {"class": PRIORITY_CLASS}) and not client_gone(state, ticket):
             return "waiting for quota: " + entry["id"]
 
-    def read(args):
-        done = cluster.run(["get", *args], timeout=5)
-        done.check_returncode()
-        return json.loads(done.stdout)
-
-    reason = idle_capacity(read(["resourcequotas", "-o", "json"])["items"],
-                           read(["pods", "-o", "json"])["items"], node, starting)
-    if reason:
-        return reason
+    quotas = read(["resourcequotas", "-o", "json"])["items"]
+    if quotas:
+        reason = idle_quota(quotas, read(["nodes", "-o", "json"])["items"], starting)
+        if reason:
+            return reason
     columns = "jsonpath={range .items[*]}{.metadata.namespace}{' '}{.metadata.name}{' '}{.status.active[*].name}{'\\n'}{end}"
     jobs = cluster.run(["get", "cronjobs", "-A", "-o", columns], timeout=5)
     jobs.check_returncode()
