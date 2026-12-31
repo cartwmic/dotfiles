@@ -1091,6 +1091,12 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     const active = (await sqliteRows(bin, dbPath, ACTIVE_THREADS_SQL))[0] ?? {};
     const stalledNow = new Map<string, string>(stalled.map((r) => [`${r.thread_id}|${r.run_id}`, `stalled thread ${String(r.thread_id)} "${String(r.title ?? "")}": run ${r.run_status} with no update for ${r.age_min} min, no ask and no live child`]));
     const orphansNow = new Map<string, string>(orphans.map((r) => [String(r.subagent_id), `orphaned subagent ${String(r.subagent_id)} (${r.origin}) still running ${r.age_min} min after its last update; parent thread ${String(r.parent_thread_id)} has no open run`]));
+    const fleet = path.join(os.homedir(), ".local/bin/fleet-view");
+    if (fs.existsSync(fleet)) {
+      const result = await runCommandResult(fleet, ["--linked-questions"], { input: JSON.stringify([...held]), timeout: 10000, env: { ...process.env, FLEET_VIEW_T3_DB: dbPath } });
+      if (result.code !== 0) throw new Error("cannot check linked questions");
+      for (const line of result.stdout.trim().split("\n")) if (line) stalledNow.set(line, line);
+    }
     const stalledFresh = raiseFaults(alerted.threads, stalledNow); // `unavailable` is not in `stalledNow`, so a good read re-arms it
     const orphanFresh = raiseFaults(alerted.orphans, orphansNow);
     alerted.threadFailStreak = 0; found.threadCheckStreak = 0; // every query above succeeded: a good read ends the streak

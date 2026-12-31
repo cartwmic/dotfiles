@@ -47,7 +47,7 @@ def _empty_db():
                    data->>'$.status' status, data->>'$.payload_json' payload_json
             FROM fixture_rows WHERE kind = 'turn_item';
         CREATE VIEW orchestration_v2_projection_subagents AS
-            SELECT data->>'$.thread_id' thread_id, data->>'$.child_thread_id' child_thread_id,
+            SELECT data->>'$.thread_id' thread_id, data->>'$.child_thread_id' child_thread_id, data->>'$.origin' origin,
                    data->>'$.status' status, data->>'$.updated_at' updated_at, data->>'$.payload_json' payload_json
             FROM fixture_rows WHERE kind = 'helper';
         CREATE VIEW orchestration_v2_projection_messages AS

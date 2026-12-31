@@ -312,6 +312,32 @@ class Open(Base):
     def open(self, stdin=json.dumps(PAYLOAD), env=None, real=False):
         return self.run_cmd(OPEN, stdin=stdin, env=env, real=real)
 
+    def test_linked_question_is_the_result_and_never_opens_on_the_host(self):
+        home = self.tmp / ".t3"
+        for thread in ("local", "job", "other"):
+            source = {} if thread == "local" else {"delegatedFrom": {"environmentId": "desktop", "threadId": "parent"}}
+            t3_store.add(home, "orchestration_v2_projection_threads", thread_id=thread, payload_json=json.dumps(source))
+        (home / "userdata/environment-id").write_text("host")
+        env = dict(STEWARD_HOSTNAME="agent-host", ASK_OWNER_T3_DB=str(home / "userdata/statev2.sqlite"))
+        def ask(job):
+            return self.run_cmd(OPEN, ["--separate"], stdin=json.dumps(dict(PAYLOAD, mainThreadId="wrong")),
+                                env=dict(env, T3CODE_THREAD_ID=job), real=True)
+        first = ask("job")
+        self.assertEqual(first.returncode, 1)
+        self.assertIn("End your turn", first.stderr)
+        instruction, raw = first.stdout.splitlines()
+        data = json.loads(raw)
+        self.assertEqual(data, dict(PAYLOAD, replyThreadId="parent", key=data["key"]))
+        self.assertIn("decision-open --separate", instruction)
+        self.assertIn("environmentId host, threadId job, clientRequestId " + data["key"], instruction)
+        self.assertEqual(first.stdout, ask("job").stdout)
+        self.assertNotEqual(data["key"], json.loads(ask("other").stdout.splitlines()[-1])["key"])
+        self.assertFalse(ask("unknown").stdout)
+        self.assertFalse(self.t3_calls())
+        self.assertEqual(self.open(raw, self.replies(json.dumps({"id":"card", "status":"running"}))).returncode, 0)
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][-1]), data)
+        self.assertEqual(self.open(env=dict(env, T3CODE_THREAD_ID="local", FAKE_REPLY='{"id":"local","status":"running"}')).returncode, 0)
+
     def test_missing_quote_does_not_prevent_opening_a_correction(self):
         card = dict(PAYLOAD, correction=True)
         result = self.open(stdin=json.dumps(card), env=self.replies(json.dumps({"id": "run-1", "status": "waiting"})))

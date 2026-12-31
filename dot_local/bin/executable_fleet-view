@@ -774,6 +774,27 @@ NO_DB = {"threads": [], "closed_leads": [], "active_runs": [], "running_threads"
          "decisions_ended": [], "last_messages": {}, "threads_error": None, "elapsed_ms": None}
 
 
+def linked_questions(held):
+    pending, sent = {}, set()
+    with fs.connect_ro(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB) as db:
+        for parent, raw, deleted in db.execute("""
+            SELECT s.thread_id, s.payload_json, t.thread_id IS NULL OR t.deleted_at IS NOT NULL
+            FROM orchestration_v2_projection_subagents s LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id=s.thread_id
+            WHERE s.origin='app_owned' AND s.child_thread_id IS NULL AND json_valid(s.payload_json)
+              AND json_type(s.payload_json, '$.remoteChild') = 'object'"""):
+            row = json.loads(raw)
+            child = row["remoteChild"]
+            route = parent, child.get("environmentId"), child.get("threadId")
+            answer = re.search(r"^Answer (linked-[0-9a-f]{32}) card (?:[0-9a-f]{32}|Main): .", row.get("prompt") or "", re.M)
+            if answer and child.get("runId"):
+                sent.add((*route, answer[1]))
+            question = re.search(r"^Linked question (linked-[0-9a-f]{32}) from ", row.get("result") or "", re.M)
+            if question and row.get("status") == "completed":
+                state = " (deleted)" if deleted else " (held)" if parent in held else ""
+                pending.setdefault((*route, question[1]), f"Question waiting since {row['completedAt']} from job {route[2]} on {route[1]}, starting chat {parent}{state}. Check {question[1]}.")
+    return [line for key, line in pending.items() if key not in sent]
+
+
 def read_t3(now, errors, closed_since=None):
     """T3's leads, runs and decisions. What could not be read goes into `errors`."""
     coordinator_id, coordinator_error = fs.coordinator_thread_id(state_dir())
@@ -1751,6 +1772,8 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
+    if "threads" not in errors:
+        lines += linked_questions({h["thread"] for h in (data.get("pace_check") or {}).get("held", [])})
     if main or thread == "cli":
         entry, read_error = last_allowances(state_dir() / "workflows.jsonl")
         row["pace_scan"] = entry.get("checkedAt") or entry.get("utc")
@@ -2181,6 +2204,10 @@ def main(argv=None):
         return code
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv == ["--linked-questions"]:
+        for line in linked_questions(set(json.load(sys.stdin))):
+            print(line)
+        return 0
     if raw_argv and raw_argv[0] == "cache-put":
         row["action"] = "cache-put"
         try:

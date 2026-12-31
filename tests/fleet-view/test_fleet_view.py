@@ -1640,6 +1640,23 @@ class Allowances(FleetCase):
 class InFlightCLI(FleetCase):
     """End-to-end fleet-view check-in renders # In flight with all four buckets and degrades gracefully on pace-check failure."""
 
+    def test_linked_question_waits_for_the_original_job_to_receive_the_answer(self):
+        key = "linked-" + "a" * 32
+        def result(host="host", **fields):
+            payload = dict(remoteChild=dict(environmentId=host, threadId="job", runId="run"),
+                           status="completed", completedAt=NOW, **fields)
+            row = dict(thread_id="parent", origin="app_owned", status="completed", payload_json=json.dumps(payload))
+            self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps(row),))
+            self.con.commit()
+        result(result=f"Linked question {key} from host job for parent. private text")
+        answer = f"Answer {key} card Main: private answer"
+        result("other", prompt=answer)
+        report = self.view()
+        self.assertIn(f"Question waiting since {NOW} from job job on host, starting chat parent (deleted)", report)
+        self.assertNotIn("private text", report)
+        result(prompt=answer)
+        self.assertNotIn("Question waiting since", self.view())
+
     def test_cli_renders_in_flight_and_never_marks_idle_open_chat_working(self):
         con = make_db(self.db)
         add_thread(con, "lead-run", "p-dot", "Build new thing (AGENT-736)", "codex", "2026-12-08T19:59:50Z", run_status="running")
