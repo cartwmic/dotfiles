@@ -2720,8 +2720,26 @@ const seen=await review();
 assert.equal(seen.outcome,'reviewed',JSON.stringify(seen.summary));
 for (const {brief} of seen.agents) {
  assert.match(brief,/The owner was not asked\. The lead says this is a small repair .*"It repairs one of our own tests\.".*Afterwards he reads only this: "Repaired the price test\."/);
+ assert.match(brief,/update of an outside library that closes known security flaws, that he would not notice and that one step undoes/);
+ assert.match(brief,/It is not small if he would notice it, if it is not one-step reversible, or if it cuts something, weakens safety or proof, costs money, touches access, sign-ins, data, privacy, or any other security behavior, changes a promise, or touches the work computer in a new way\./);
+ assert.match(brief,/Set fits to false if the diff changes anything beyond that narrow scope/);
  assert.doesNotMatch(brief,/Treat it as approved/);
 }
+const {card:_c,sha256:_s,...libRest}=record;
+fs.writeFileSync(file('intent.json'),JSON.stringify({...libRest,examples:['You type a price and its spaces stay.'],small:{reason:'Bumps an outside library lockfile to close a known CVE; unnoticeable and one-step reversible.',repaired:'Updated foo library to 1.2.4 to close CVE-2026-0001 — held by code.'}}));
+cli('intent','intent.json');
+cli('brief','intent.json');
+const libRequest=JSON.parse(fs.readFileSync(file('intent.json')));
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+libRequest.sha256);
+const libSeen=await review();
+assert.equal(libSeen.outcome,'reviewed',JSON.stringify(libSeen.summary));
+for (const {brief} of libSeen.agents) {
+ assert.match(brief,/Bumps an outside library lockfile to close a known CVE/);
+ assert.match(brief,/Updated foo library to 1\.2\.4 to close CVE-2026-0001 — held by code\./);
+ assert.match(brief,/Set fits to false if the diff changes anything beyond that narrow scope/);
+}
+small();
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256);
 reviewed(7,doubted([first,'declined']));
 await reject('',/Await owner decision fits,/,[7],'',{change:null});
 const ask=JSON.parse(fs.readFileSync(file('decision')));
