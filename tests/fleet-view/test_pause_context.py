@@ -28,3 +28,7 @@ class PauseContext(unittest.TestCase):
                 calls = len(server.calls)
                 ic.sync_plane_items({"AGENT-1"}, cache, index, priority_keys={"AGENT-1"})
                 self.assertEqual(len(server.calls), calls)
+
+
+if __name__ == "__main__":
+    unittest.main()
