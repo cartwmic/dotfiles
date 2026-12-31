@@ -2,7 +2,7 @@
 
 One ticket is one job. Each chat works on one ticket at a time. Several chats can work on it at once. Change the priority in Plane to move them together. Urgent comes first, then High, Medium, Low and finally jobs without a priority. The change takes effect at the next turn after a successful read. It never interrupts a turn. If you change your mind before the read, set the priority again in Plane. The latest owner choice wins, using the original message time for a relayed choice. Equal ranks keep queue order.
 
-The timer runs every minute. It checks assignments even when nothing changed on the board. It checks priority history after a board change and at least every ten minutes. If Plane or a history cannot be read, the previous order stays in force. Date waits and new assignments take effect on a successful read. A new chat without a saved rank can run before that read. After 30 minutes of incomplete updates the Coordinator gets a warning.
+The timer runs every minute. It checks assignments even when nothing changed on the board. It checks priority history after a board change and at least every ten minutes. If Plane or a history cannot be read, the previous order stays in force. Date waits and new assignments take effect on a successful read. Before a new chat has a saved rank, ordinary pacing lets it run even over pace. Manual holds and plan stops still apply. The last-place rule for unranked chats concerns release from a queue. After 30 minutes of incomplete updates the Coordinator gets a warning.
 
 ## Which job a chat works on
 
