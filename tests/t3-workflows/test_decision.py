@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import unittest
@@ -79,7 +80,7 @@ const fs = require('fs');
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   if (process.argv[2] === 'environment') {
-    console.log(JSON.stringify([{environmentId: 'other-home', status: 'reachable'}]));
+    console.log(JSON.stringify([{environmentId: 'other-home', status: process.env.TEST_LINK || 'reachable'}]));
     return;
   }
   const id = process.argv[4];
@@ -133,7 +134,7 @@ const strays = () => fs.readdirSync('/tmp').filter((f) => f.startsWith('decision
 const runRuleCommandStatus = (command, refuse = false) => {
   fs.writeFileSync(rlog, '');
   const before = strays();
-  const env = { ...process.env, PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0', DECISION_T3_BIN: path.join(rdir, 't3'), OPEN_ITEMS_BIN: openItemsStub, DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
+  const env = { ...process.env, STEWARD_HOSTNAME: 'desktop', PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0', DECISION_T3_BIN: path.join(rdir, 't3'), OPEN_ITEMS_BIN: openItemsStub, DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
   delete env.T3CODE_CLI_PATH;
   const res = require('node:child_process').spawnSync('bash', ['-c', `${command}\necho "STILL-OPEN:$?"`], { encoding: 'utf8', env });
   const after = strays();
@@ -693,25 +694,60 @@ same(saved.message, 'Job: job\nSeat: as remote\n' + answer, 'line ends, quotes a
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
         t3_store.add(home, "orchestration_v2_projection_threads", thread_id="mcp:launch:parent",
-                     payload_json=json.dumps({"createdBy": "agent"}), archived_at=None, deleted_at=None)
+                     payload_json=json.dumps({"createdBy": "user"}), archived_at=None, deleted_at=None)
         address = {"label": "agent-host", "environmentId": "other-home", "threadId": "mcp:launch:remote"}
         for task in ("one", "two"):
             t3_store.add(home, "orchestration_v2_projection_subagents", subagent_id=task, thread_id="mcp:launch:parent",
-                         origin="app_owned", child_thread_id=None, payload_json=json.dumps({"remoteChild": address}))
+                         origin="app_owned", child_thread_id=None, started_at="2020-01-01T00:00:00Z", payload_json=json.dumps({"remoteChild": address}))
+        t3_store.add(home, "orchestration_v2_projection_runs", thread_id="other", completed_at=None, status="running")
+        t3_store.add(home, "orchestration_v2_projection_messages", thread_id="other", role="user", payload_json="{}")
+        received = home / "received"
+        shutil.copytree(home / "userdata", received / "userdata")
+        message = "Job: TEST-1\nSeat: as mcp:launch:remote\nDecision k1: pick.\n(answered by Decision inbox: test)"
+        t3_store.add(received, "orchestration_v2_projection_subagents", subagent_id="receipt", thread_id="mcp:launch:parent",
+                     origin="app_owned", child_thread_id=None, started_at="2099-01-01T00:00:00Z", payload_json=json.dumps({"remoteChild": dict(address, runId="run"), "prompt": message}))
         scenario("decision-linked-reply", r"""
 fresh();
 const child = 'mcp:launch:remote', parent = 'mcp:launch:parent';
 process.env.ASK_OWNER_T3_DB = linkedDb;
-const started = await sim.start('k1', base({replyThreadId:child, urgent:true}));
+const started = await sim.start('k1', base({replyThreadId:child, urgent:true, item:'TEST-1'}));
 const [q] = sim.questions('decision');
 same([q.request.data.replyThreadId,q.request.data.urgent,q.request.choices.map(c=>c.value)], [child,true,['pick','merge','dismissed','other']], 'one unchanged question');
-process.env.ASK_OWNER_T3_DB = recordDb;
+process.env.TEST_LINK = 'offline';
+T3.sleep = (name, duration) => mkYieldable(() => {
+  same(duration,'10 minutes','durable pause');
+  if(name === 'linked-reconnect-0') {
+    same(toThread(parent).length,0,'no forwarding while offline');
+    delete process.env.TEST_LINK;
+  } else if(name === 'linked-reconnect-1') {
+    same(toThread(parent).length,1,'queued is still pending');
+    process.env.ASK_OWNER_T3_DB = path.resolve(linkedDb,'../../received/userdata/statev2.sqlite');
+  } else fail(name);
+});
 await sim.signal(started.runId,q.name,'one',JSON.stringify({choice:'pick'}));
 await sim.signal(started.runId,q.name,'one',JSON.stringify({choice:'pick'}));
 same([toThread(parent).length,toThread(child).length,besides('coord-thread').length,toThread(MAIN).length],[1,0,0,0],'only original parent receives a forwarding request');
 const args = JSON.parse(toThread(parent)[0].stdin.split('\n').at(-1));
 same([args.environmentId,args.threadId,args.clientRequestId],['other-home',child,'decision-'+started.runId],'stable linked address and request');
 if(!args.message.endsWith("Decision k1: pick."+BY)) fail(args.message);
+same(script.journal.reply,{ok:true,release:true},'board released only after receipt');
+fresh();
+process.env.ASK_OWNER_T3_DB = linkedDb;
+script.store.set('decision-inbox','off');
+await sim.start('k1',base({replyThreadId:child}));
+const notice = toThread(MAIN)[0].stdin;
+if(!notice.includes('other-home') || !notice.includes(child) || notice.includes('t3 thread send')) fail(notice);
+fresh();
+process.env.ASK_OWNER_T3_DB = linkedDb;
+setFail([parent]);
+const lost = await sim.start('k1',base({replyThreadId:child, item:'TEST-1'}));
+T3.sleep = name => mkYieldable(() => {
+  if(name === 'linked-reconnect-1') throw new Suspended(name);
+});
+try { await sim.signal(lost.runId,'decision','two',JSON.stringify({choice:'pick'})); }
+catch(e) { if(!e.suspended) throw e; }
+same([besides('coord-thread').length,toThread(child).length,toThread(MAIN).length,sim.result(lost.runId)],[1,0,0,null],'one warning, no reroute or release');
+if(besides('coord-thread')[0].stdin.includes('pick')) fail('answer leaked');
 """, prefix="const linkedDb = " + json.dumps(str(home / "userdata/statev2.sqlite")) + ";\n")
 
     def test_forward_gate_routes_sends_or_fails_a_folded_card_answer_by_code(self):

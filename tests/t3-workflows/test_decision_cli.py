@@ -332,7 +332,7 @@ class Open(Base):
         relay.unlink()
         lost = self.open(env=env)
         self.assertEqual((lost.returncode, lost.stdout), (1, ""))
-        self.assertEqual([r["outcome"] for r in self.records()], ["waiting-for-parent"] * 3)
+        self.assertEqual([r["outcome"] for r in self.records()], ["request-prepared", "request-prepared", "parent-unverified"])
         self.assertFalse(self.t3_calls())
         local = self.open(env=dict(env, T3CODE_THREAD_ID="local"))
         self.assertEqual(local.returncode, 0, local.stderr)

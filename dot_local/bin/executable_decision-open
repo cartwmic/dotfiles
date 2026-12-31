@@ -372,7 +372,7 @@ def return_question(call, parent, thread, payload, separate, send_with_missing):
     print("Waiting for the original chat. No question opened here. Call t3_thread_send once with the following JSON. "
           "If sending fails, report the error and keep the job waiting. Never open a local copy.", file=sys.stderr)
     print(json.dumps(request, ensure_ascii=False))
-    return call.finish(EXIT_ERROR, "waiting-for-parent")
+    return call.finish(EXIT_ERROR, "request-prepared")
 
 
 def do_open(call, separate=False, send_with_missing=False):
@@ -406,9 +406,10 @@ def do_open(call, separate=False, send_with_missing=False):
     thread = os.environ.get("T3CODE_THREAD_ID", "")
     try:
         parent = linked_parent(thread)
-    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, AttributeError) as error:
+        call.rec.update(detail=type(error).__name__, errno=getattr(error, "errno", None))
         print("Waiting. Cannot verify the original chat. No question was opened.", file=sys.stderr)
-        return call.finish(EXIT_ERROR, "waiting-for-parent")
+        return call.finish(EXIT_ERROR, "parent-unverified")
     if parent:
         return return_question(call, parent, thread, payload, separate, send_with_missing)
     story_obj = card_story.extract_story(payload)

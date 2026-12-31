@@ -28,7 +28,7 @@
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, bareId, collectNotices, deliverToThread, jobAt, linkedAnswer, linkedAvailable, linkedReply, makeAskOwner, messageRecord, stageRows, THREAD_ID_SHAPE } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, deliverToThread, jobAt, linkedAnswer, linkedAvailable, linkedDispatch, linkedReceipt, linkedReply, makeAskOwner, messageRecord, stageRows, THREAD_ID_SHAPE } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
@@ -225,7 +225,7 @@ export function newCardText(p: { key: string; runId: string; decision: string; r
 }
 
 /** The question as one chat message for Main (the off switch), with the command that forwards Main's answer to the reply thread. */
-export function offNoticeText(p: { key: string; decision: string; recommendation: string; background?: string; missing?: string; replyThreadId: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }): string {
+export function offNoticeText(p: { linkedSend?: string; key: string; decision: string; recommendation: string; background?: string; missing?: string; replyThreadId: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }): string {
   const missing = String(p.missing ?? "").replace(/\s+/g, " ").trim();
   const lines = [
     `Decision needed [${p.key}] (reply thread: ${p.replyThreadId || "none"}): ${p.decision} Recommendation: ${p.recommendation}`,
@@ -234,7 +234,9 @@ export function offNoticeText(p: { key: string; decision: string; recommendation
     ...p.links.map((l) => `Link — ${l.label}: ${l.url}`),
     `Choices: ${choicesLine(p.choices)}`,
   ];
-  if (p.replyThreadId !== "") {
+  if (p.linkedSend) {
+    lines.push("Answer here in chat. Replace the choice and reason in this linked request. Keep the destination and request id unchanged.", p.linkedSend);
+  } else if (p.replyThreadId !== "") {
     lines.push(
       `Answer here in chat. Then forward your answer to the reply thread with: t3 thread send ${p.replyThreadId} - <<'DECISION_MSG_END'`,
       `Decision ${p.key}: <choice>. <reason>`,
@@ -341,13 +343,15 @@ workflow(
         "off-notice",
         { returns: Schema.Struct({ delivered: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
-          const text = offNoticeText({ key, decision, recommendation: payload.recommendation, ...(noticeBackground ? { background: noticeBackground } : {}), ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
+          const linked = yield* Effect.promise(() => linkedReply(runCommand, replyThreadId));
+          const linkedSend = linked ? linkedAnswer(linked, runId, `Decision ${key}: <choice>. <reason>\n(answered by Main)`, job ?? key) : undefined;
+          const text = offNoticeText({ linkedSend, key, decision, recommendation: payload.recommendation, ...(noticeBackground ? { background: noticeBackground } : {}), ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
           const res = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, text, false, job));
           const delivered = res.state === "delivered";
           row({ outcome: "off", delivered, detail: res.detail });
           if (!delivered && replyThreadId !== "") {
             // Main could not be reached: say so to the reply thread. A failure here is only logged.
-            const told = yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, `Decision ${key} could not reach Main (the inbox is off): ${payload.decision}`, false, job));
+            const told = yield* Effect.promise(() => deliverToThread(runCommand, linked?.parent ?? replyThreadId, `Decision ${key} could not reach Main (the inbox is off): ${payload.decision}`, false, job));
             if (told.state !== "delivered") row({ outcome: "off-notice-undelivered", detail: told.detail });
           }
           return { delivered, detail: res.detail };
@@ -433,20 +437,40 @@ workflow(
 
     const linked = opened.linked;
     if (linked) {
-      const request = linkedAnswer(linked, runId, given.text, job ?? jobAt(linked.child, opened.startedAtMs));
+      const assignment = job ?? jobAt(linked.child, opened.startedAtMs);
+      const dispatch = linkedDispatch(linked, runId, given.text, assignment);
+      let warned = false;
+      let queued = false;
       for (let attempt = 0; ; attempt++) {
-        const forwarded = yield* step(
-          "linked-reply-" + attempt,
-          { returns: Schema.Boolean },
+        const receipt = yield* step(
+          "linked-receipt-" + attempt,
+          { returns: Schema.Struct({ detail: Schema.String, warned: Schema.Boolean }) },
           Effect.gen(function* () {
-            const reachable = yield* Effect.promise(() => linkedAvailable(runCommand, linked));
-            const sent = reachable && (yield* Effect.promise(() => deliverToThread(runCommand, linked.parent, request, true, job)));
-            const delivered = sent && sent.state === "delivered";
-            row({ stage: "reply", outcome: delivered ? "sent" : "linked-pending", thread: linked.child, parent: linked.parent, environment: linked.environment, attempt });
-            return delivered;
+            const started = Date.now();
+            let detail = yield* Effect.promise(() => linkedReceipt(runCommand, linked, dispatch.message, opened.startedAtMs));
+            let failure = "";
+            if (detail === "missing" || (detail === "busy" && !queued)) {
+              if (yield* Effect.promise(() => linkedAvailable(runCommand, linked))) {
+                const request = linkedAnswer(linked, runId, given.text, assignment, attempt);
+                const sent = yield* Effect.promise(() => deliverToThread(runCommand, linked.parent, request, true, job));
+                failure = sent.detail;
+                detail = sent.state === "delivered" ? "parent-queued" : "parent-" + sent.state;
+              } else detail = "link-unavailable";
+            }
+            let notified = warned;
+            if (!warned && thread.threadId && ["parent-absent", "parent-unknown", "unreadable"].includes(detail)) {
+              const warning = `Decision ${key} is saved but delivery to ${linked.child} is pending (${detail}). Check the original parent ${linked.parent} and its connection to ${linked.environment}. The workflow retries automatically. Do not forward the answer or start another job.`;
+              const notice = yield* Effect.promise(() => deliverToThread(runCommand, thread.threadId, warning, true, job));
+              notified = notice.state === "delivered";
+            }
+            row({ stage: "reply", outcome: detail === "received" ? "delivered" : "linked-pending", detail, failure, notified,
+              thread: linked.child, parent: linked.parent, environment: linked.environment, attempt, durationMs: Date.now() - started });
+            return { detail, warned: notified };
           }),
         );
-        if (forwarded) break;
+        if (receipt.detail === "received") break;
+        warned = receipt.warned;
+        queued = queued || receipt.detail === "parent-queued";
         yield* T3.sleep("linked-reconnect-" + attempt, "10 minutes");
       }
     }
@@ -455,7 +479,7 @@ workflow(
       "reply",
       { returns: Schema.Struct({ ok: Schema.Boolean, release: Schema.optionalKey(Schema.Boolean), forwarder: Schema.optionalKey(Schema.String), recipient: Schema.optionalKey(Schema.String) }) },
       Effect.gen(function* () {
-        if (linked) return { ok: false, forwarder: linked.parent, recipient: linked.child };
+        if (linked) return { ok: true, release: given.release };
         const opening = `Decision ${key} is answered, but it ${replyThreadId === "" ? "has no thread to go to" : `was not confirmed in thread ${replyThreadId}`}`;
         // The Coordinator hears it, or Main when the send to the Coordinator failed: two threads told to pass it on would resume the lead twice.
         const others = [...new Set([thread.threadId, mainThreadId])].filter((id) => id !== "" && bareId(id) !== bareId(replyThreadId));
