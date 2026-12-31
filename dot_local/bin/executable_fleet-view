@@ -693,7 +693,7 @@ def need_lines(need, now, *, expand_cached=False, for_reader=False):
         out.append("Opened: %d %s" % (asked_u.day, asked_u.strftime("%b")))
     if need.get("owner"):
         out.append("After your answer: %s" % need["owner"])
-    if need.get("context_lines"):
+    if need.get("context_lines") and not for_reader:
         out += [""] + list(need["context_lines"])
     answers = ["- %s%s%s" % (c.get("value"), ": " + flat(c["description"]) if c.get("description") else "", " (needs a reason)" if c.get("requireReason") else "")
                for c in need["choices"]]
@@ -1479,7 +1479,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     if main:
         try:
             prev_shot = load_shot()
-            prev_shot_utc = fs.parse_time(prev_shot.get("utc"))
+            prev_shot_utc = fs.parse_time(prev_shot.get("unread_utc", prev_shot.get("utc")))
             prev_shot_since = fs.parse_time(prev_shot.get("since"))
             if since is None:
                 since = prev_shot_since
@@ -1891,6 +1891,17 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     return 0
 
 
+def questions_only(now, row):
+    needs = _prepare_numbered_cards(now)
+    previous = load_shot() if shot_path().exists() else {}
+    lines = check_in_lines(needs, len(needs), {"since": None}, [], now)
+    save_shot({"id": row["id"], "utc": fs.utc_stamp(now), "needs": needs,
+               "since": previous.get("since"), "unread_utc": previous.get("unread_utc", previous.get("utc"))})
+    print_lines(lines)
+    row.update(outcome="ok", count=len(needs))
+    return 0
+
+
 def ordered_questions(needs, deadlines):
     return sorted(needs, key=lambda q: (not q.get("urgent"), q["n"] not in deadlines, deadlines.get(q["n"])))
 
@@ -1906,8 +1917,9 @@ def shown_questions(args, row):
         lines = ["Which question and choice did you mean?"]
         remaining = 0
     else:
-        if args.batch < 1 or args.skip < 0:
-            raise Failure("give a positive batch size and a nonnegative count to skip")
+        if args.batch < 1:
+            raise Failure("give a positive batch size")
+        shown = set(args.shown)
         deadlines = {}
         for spec in args.due:
             key, _, stamp = spec.partition("=")
@@ -1915,10 +1927,10 @@ def shown_questions(args, row):
             if not key.isdecimal() or int(key) not in numbered or int(key) in deadlines or when is None:
                 raise Failure("use --due NUMBER=ISO_TIME once per dated question from this check-in")
             deadlines[int(key)] = when
-        ordered = ordered_questions(shot["needs"], deadlines)
-        selected = ordered[args.skip:args.skip + args.batch]
-        remaining = len(ordered) - args.skip - len(selected)
-        row.update(skip=args.skip, deadlines={str(n): fs.utc_stamp(t) for n, t in deadlines.items()})
+        pending = [q for q in shot["needs"] if q["n"] not in shown]
+        selected = ordered_questions(pending, deadlines)[:args.batch]
+        remaining = len(pending) - len(selected)
+        row.update(shown=sorted(shown), deadlines={str(n): fs.utc_stamp(t) for n, t in deadlines.items()})
         lines = []
     if not selected:
         raise Failure("no questions left in this check-in")
@@ -2306,7 +2318,8 @@ def main(argv=None):
     mode.add_argument("--batch", type=int, metavar="COUNT", help="print a batch from this thread's check-in in deadline order")
     mode.add_argument("--clarify", type=int, nargs="+", metavar="N", help="ask about the listed questions in full, in posted order")
     parser.add_argument("--due", action="append", default=[], metavar="N=ISO_TIME", help="current deadline for a question in --batch")
-    parser.add_argument("--skip", type=int, default=0, help="number already printed from the same ordered check-in")
+    parser.add_argument("--shown", type=int, nargs="+", default=[], help="fixed question numbers already posted in this catch-up")
+    mode.add_argument("--questions-only", dest="mode", action="store_const", const="questions-only", help="refresh questions without replacing the numbered unread results")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
     mode.add_argument("--card", type=int, metavar="N", help="print open question N finished (story, choices, advice) under its fixed number, ready to paste")
     mode.add_argument("--cards-json", dest="mode", action="store_const", const="cards-json", help="print all currently numbered open questions as JSON in one pass")
@@ -2328,13 +2341,17 @@ def main(argv=None):
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
         row["utc"] = fs.utc_stamp(now)
-        if args.batch is None and (args.due or args.skip):
-            raise Failure("--due and --skip require --batch")
+        if args.batch is None and (args.due or args.shown):
+            raise Failure("--due and --shown require --batch")
         if args.batch is not None or args.clarify:
             row["action"] = "batch" if args.batch is not None else "clarify"
             return finish(shown_questions(args, row))
         if args.card is not None:
             return finish(card_cmd(now, row, args.card))
+        if args.mode == "questions-only":
+            if args.no_save_shown or os.environ.get("FLEET_VIEW_SAVE_SHOWN") == "0":
+                raise Failure("saving must be enabled for --questions-only")
+            return finish(questions_only(now, row))
         if args.mode == "cards-json":
             return finish(cards_json_cmd(now, row))
         if args.item is not None:

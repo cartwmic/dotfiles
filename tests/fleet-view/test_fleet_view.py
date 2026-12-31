@@ -390,6 +390,26 @@ class CheckIn(FleetCase):
         self.assertEqual(lines[1:9], ["1. Water the beds.", "", "Repository: someone/garden", "Needs your yes for: spend, work-machine", "", "→ No recommendation yet.",
                                       "Also: Plan:", "- Delete the old hose."])
 
+    def test_reader_views_leave_private_context_in_the_material(self):
+        self.busy_day()
+        self.assertIn("Owner context", self.view())
+        card = self.view("--card", "201").strip()
+        for args in (("--batch", "7"), ("--clarify", "201")):
+            text = self.view(*args)
+            self.assertNotIn("Owner context", text)
+            self.assertIn(card, text)
+        self.assertIn("Owner context", self.view("--item", "201"))
+
+    def test_deadline_change_does_not_skip_unseen_questions(self):
+        self.busy_day()
+        self.view()
+        first = self.view("--batch", "1", "--due", "201=2027-01-02")
+        self.assertIn("Start the pump", first)
+        following = self.view("--batch", "1", "--shown", "201", "--due", "202=2027-01-01", "--due", "201=2027-01-02")
+        self.assertIn("Paint the shed", following)
+        self.assertNotIn("Start the pump", following)
+        self.assertIn("5 more", following)
+
     def test_first_batch_and_clarification_keep_urgency_and_every_choice(self):
         def question(key, urgent):
             body = f"**Repair {key}?**\n\nThe switch failed.\n\n- **Yes:** Repair now.\n- **No:** Wait.\n- **Advice:** Repair.\n\n[Full record](https://example.org/{key})"
@@ -406,7 +426,7 @@ class CheckIn(FleetCase):
         self.assertNotIn("Repair pump?", text)
         self.assertIn("1 more", text)
         self.assertEqual(self.view("--batch", "3", *args), text)
-        last = self.view("--batch", "3", "--skip", "3", *args)
+        last = self.view("--batch", "3", "--shown", ids["lamp"], ids["fan"], ids["shed"], *args)
         self.assertIn(cards[0]["readerText"], last)
         self.assertNotIn("more waiting", last)
         self.assertEqual(self.rows()[-1]["numbers"], [int(ids["pump"])])
@@ -749,6 +769,11 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         self.assertIn("Slow starts report", first)
 
         saved_before_bg = json.loads((self.state / "unread-results.json").read_text())["last_shown"]["thread-main"]
+        self.oi["json"]["stdout"] = json.dumps([card_entry("fresh", "Replace the pump?")])
+        self.assertIn("Replace the pump?", self.view("--questions-only", **env))
+        self.assertIn("Replace the pump?", self.view("--batch", "1", **env))
+        self.assertEqual(saved_before_bg, json.loads((self.state / "unread-results.json").read_text())["last_shown"]["thread-main"])
+        self.oi["json"]["stdout"] = "[]"
         bg = self.view("--no-save-shown", "--since", hours_ago(3), **env)
         self.assertIn("What is TextFold", bg)
         saved_after_bg = json.loads((self.state / "unread-results.json").read_text())["last_shown"]["thread-main"]
