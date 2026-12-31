@@ -109,6 +109,27 @@ class MainReplyGuardPureTests(unittest.TestCase):
             with self.subTest(reply=reply):
                 self.assertEqual(g.find_missing_cards(reply, cards)[1], [2])
 
+    def test_numbered_steps_and_headings_need_more_than_one_shared_word(self) -> None:
+        cards = {1: CARD_1_RENDERED, 2: "**2. Question**\nGet a phone notice when a question is waiting"}
+        for prefix in ("", "## "):
+            for step in ("2. **Phone:** allow notifications.", "2. Locking the phone"):
+                with self.subTest(prefix=prefix, step=step):
+                    self.assertEqual(g.find_missing_cards(prefix + step, cards)[1], [])
+            for number, summary in ((1, "Indoor freezer sensor — battery dead."), (2, "Phone notice (still waiting)"), (2, "Phone notice, still waiting")):
+                with self.subTest(prefix=prefix, summary=summary):
+                    self.assertEqual(g.find_missing_cards(f"{prefix}{number}. {summary}", cards)[1], [number])
+
+    def test_a_number_must_match_the_question_below_it(self) -> None:
+        cards = {2: "**2. Question**\nSend a phone notice?\nYes or no", 7: "**7. Question**\nSend the report?\nSend or wait"}
+        phone, report = map(g.owner_facing_card_text, cards.values())
+        for prefix in ("2. ", "## 2.\n", "**2. Question**  \n", "Question 2: "):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(g.find_missing_cards(prefix + report, cards)[1], [2])
+                self.assertEqual(g.find_missing_cards(prefix + phone, cards)[1], [])
+        swapped = f"**2. Question**\n{report}\n\n**7. Question**\n{phone}"
+        self.assertEqual(g.find_missing_cards(swapped, cards)[1], [2, 7])
+        self.assertEqual(g.find_missing_cards("\n\n".join(cards.values()), cards)[1], [])
+
     def test_extract_numbers_lists_ranges_legacy_and_201_plus(self) -> None:
         rendered = {
             1: CARD_1_RENDERED,
