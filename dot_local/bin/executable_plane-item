@@ -614,7 +614,7 @@ def named_tasks(plane, project_id, item_ref, states, parts, texts):
         if found["state"] == "completed":
             found["closed_with"] = next((text for text in (plain_text(c.get("comment_html")) for c in reversed(plane.comments(project, item["id"]))) if text.startswith(FINISHED)), "")
         return key, found
-    with ThreadPoolExecutor(HANDOFF_READER) as pool:
+    with ThreadPoolExecutor(4) as pool:
         return {key: found for key, found in pool.map(read, keys) if found}
 
 
@@ -1213,17 +1213,18 @@ def release_answers(rows):
     return apply_delivered(rows, delivered)
 
 
-def current_handoff(cached, row):
+def current_handoff(cached, row, *, lead_only=False):
     return (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
-            and cached.get("reader") == HANDOFF_READER and cached.get("key") == row["key"]
+            and (cached.get("reader") == HANDOFF_READER or (lead_only and cached.get("reader") == 4))
+            and cached.get("key") == row["key"]
             and isinstance(cached.get("request"), bool) and isinstance(cached.get("handoff"), str)
             and cached.get("words") and "lead" in cached and "wake_id" in cached)
 
 
-def read_handoffs(plane, project_id, rows, prior, entries=None, activity=False):
+def read_handoffs(plane, project_id, rows, prior, entries=None, activity=False, *, lead_only=False):
     def read(row):
         cached = prior.get(row["key"], {})
-        if not (activity and cached.get("released")) and current_handoff(cached, row):
+        if not (activity and cached.get("released")) and current_handoff(cached, row, lead_only=lead_only):
             return cached.copy()
         entry = entries[row["key"]] if entries is not None else plane.lookup(row["key"])[1]
         fields, _ = plane.assignment(project_id, entry)
@@ -1298,6 +1299,8 @@ def running_work(rows, held):
         today = datetime.now(timezone.utc).date().isoformat()
         since = min([today] + [day for _, _, day in turns if day])
         query = ["task-cost", "--board-turns", "--since", since, "--until", today]
+        for _, turn, _ in turns:
+            query.extend(["--turn-id", turn])
         for thread in held:
             query.extend(["--held-thread", thread])
         result = subprocess.run(query, input=json.dumps(board),
@@ -1703,7 +1706,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
     with ThreadPoolExecutor(3) as pool:
         states_f = pool.submit(plane.states, project_id)
         fields = {"fields": "sequence_id,state,updated_at,created_at"} if (prior is not None and not snapshot) else {}
-        if activity and prior is None and not snapshot and not comments_since:
+        if leads and prior is None and not snapshot and not comments_since:
             fields = {"per_page": 1000, "fields": "id,sequence_id,name,state,labels,priority,created_at,created_by,updated_at,start_date,target_date,description_html,sort_order"}
         labels_f = pool.submit(plane.labels, project_id) if prior is None else None
         entries = list(plane.pages(project_id, "issues", **fields))
@@ -1752,11 +1755,13 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
         except (OSError, ValueError):
             cached = {}
         active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
+        lead_only = not activity and not priorities_since
         if priorities_since and progress is not None:
             add_priority_histories(plane, project_id, rows, by_key, priorities_since, cached, progress)
             priorities_since = None
         external = {}
-        for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key, activity), strict=True):
+        handoffs = read_handoffs(plane, project_id, active, cached, by_key, activity, lead_only=lead_only)
+        for row, info in zip(active, handoffs, strict=True):
             row["handoff"] = info["handoff"]
             if activity:
                 row["assignments"] = info.get("assignments", [])

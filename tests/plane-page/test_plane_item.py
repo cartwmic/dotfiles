@@ -385,6 +385,32 @@ class PlaneItemTests(unittest.TestCase):
                                              created_at="2026-12-30T20:05:00Z", actor="u-owner"))
         self.assertEqual(read(), "high")
 
+    def test_starter_reuses_unchanged_leads_during_reader_upgrade(self):
+        self.state.update(items=items(3))
+        for item in self.state["items"]:
+            item.update(updated_at="2026-12-30T18:00:00Z", description_html="<p>Job</p>")
+        self.state["comments"]["item-1"] = [dict(id="first", created_at="01", comment_html="<p>Given to: active</p>")]
+        initial = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        prior = {r["key"]: dict(r, reader=4) for r in json.loads(initial.stdout)}
+        for row in prior.values():
+            for field in ("assignments", "priority_notes", "pause_note"):
+                row.pop(field, None)
+        prior["WORK-3"]["reader"] = 999
+        path = Path(self.tmp.name) / "agent-ops/watchdog-alerted.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"handoffs": prior}))
+        self.state["items"][1]["updated_at"] = "2026-12-30T18:01:00Z"
+        self.state["comments"]["item-2"] = [dict(id="second", created_at="02", comment_html="<p>Given to: new</p>")]
+        self.state["requests"].clear()
+        result = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads", "--include-backlog",
+                                 XDG_STATE_HOME=self.tmp.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["lead"] for r in json.loads(result.stdout)][:2], ["active", "new"])
+        self.assertCountEqual([url.split("/")[-3] for _, url in self.state["requests"] if url.endswith("/comments/")],
+                              ["item-2", "item-3"])
+        refreshed = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input=json.dumps(prior), env=self.env())
+        self.assertEqual(json.loads(refreshed.stdout)[0]["assignments"], [["01", "active"]])
+
     def test_history_reuses_current_handoffs_only_without_priority_notes(self):
         self.state.update(items=items(3))
         for item in self.state["items"]:
