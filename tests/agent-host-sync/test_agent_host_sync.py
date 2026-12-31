@@ -613,6 +613,236 @@ print(s.set_chosen({"sidebarAutoSettleAfterDays": 5}))"""
         self.assertEqual((self.head(self.there), self.rules_there()), (mine, "one\n"))
 
 
+class RelayReports(World):
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, str(ROOT / "tests/fleet-view"))
+        import sqlite_fixture
+        source = Path(".local/share/agent-harness/workflow_clients/fleet_sources.py")
+        (self.here / source).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / "dot_local/share/agent-harness/workflow_clients/fleet_sources.py", self.here / source)
+        self.report = "one line\n" + "long report " * 100 + "\nlast line"
+        self.nonce = "11111111-1111-4111-8111-111111111111"
+        self.file = self.there / ".local/state/agent-ops/relay-reports" / (self.nonce + ".json")
+        self.row = dict(thread="the-coordinator", environment="desktop", relay="relay", nonce=self.nonce,
+                        sentAt="2026-12-30T15:02:47.181Z", text=self.report, state="unconfirmed",
+                        message=self.report + "\nJob: checks\nSeat: as the-coordinator")
+        dump(self.file, self.row)
+        for home, name in [(self.here, "desktop"), (self.there, "pod")]:
+            (home / ".t3/userdata/environment-id").write_text(name)
+            sqlite_fixture.make_db(home / ".t3/userdata/statev2.sqlite").close()
+        self.messages = self.w / "messages"
+        (self.w / "bin/t3").write_text("""#!/usr/bin/env python3
+import json,os,sqlite3,sys
+from pathlib import Path
+sys.path.insert(0, %r)
+import sqlite_fixture
+if sys.argv[1:3] == ['environment','list']:
+    print('[{"label":"agent-host","environmentId":"pod"}]')
+    sys.exit()
+assert sys.argv[1:] == ['thread','send','the-coordinator','-']
+text = sys.stdin.read()
+with open(Path(os.environ['WORLD'])/'messages','a') as f:
+    f.write(text+'\\n')
+with sqlite3.connect(Path.home()/'.t3/userdata/statev2.sqlite') as db:
+    sqlite_fixture.add_message(db,'the-coordinator','m','user','2099-01-01T00:00:00Z',text)
+sys.exit(1)  # accepted, but the caller did not receive confirmation
+""" % str(ROOT / 'tests/fleet-view'))
+
+    def tick(self):
+        return self.run_here(sys.executable, ROOT / "dot_local/share/agent-harness/workflow_clients/notice_delivery.py", "tick")
+
+    def question(self, answer=False, cancelled=False, parent="parent"):
+        import sqlite3
+        key = "linked-" + "a"*32
+        child = dict(threadId="job", environmentId="pod", runId="run", stoppedThere=cancelled)
+        payload = dict(remoteChild=child, completedAt="2026-12-30T12:00:00Z" if not cancelled else "2026-12-30T13:00:00Z",
+                       status="cancelled" if cancelled else "completed")
+        if answer:
+            payload["prompt"] = f"Answer {key} card Main: private answer"
+        elif not cancelled:
+            payload["result"] = f"Linked question {key} from pod job for parent. private contents"
+        row = dict(thread_id=parent, origin="app_owned", status=payload["status"], payload_json=json.dumps(payload))
+        with sqlite3.connect(self.here / ".t3/userdata/statev2.sqlite") as db:
+            db.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps(row),))
+        return key
+
+    def holds(self, field=None):
+        pace = self.here / ".local/share/blood/bin/pace-check"
+        pace.parent.mkdir(parents=True, exist_ok=True)
+        data = dict(held=[], held_threads=[], stopped_threads=[], paces=[])
+        if field:
+            data[field] = [{"thread": "parent"}] if field == "held" else ["mcp:parent"]
+        pace.write_text("#!/bin/sh\necho '" + json.dumps(data) + "'\n")
+        pace.chmod(0o755)
+
+    def test_hold_before_question_without_a_queued_turn_or_spare_plan(self):
+        self.file.unlink()
+        self.holds("held_threads")
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertFalse(self.messages.exists())
+        key = self.question()
+        for _ in range(2):
+            self.assertEqual(self.tick().returncode, 0)
+        text = self.messages.read_text()
+        self.assertEqual(text.count(key), 1)
+        for word in ("minutes", "parent", "job", "pod", "withdrawal"):
+            self.assertIn(word, text)
+        self.assertNotIn("private contents", text)
+        self.holds()
+        self.tick()
+        self.holds("held")
+        self.tick()
+        self.assertEqual(self.messages.read_text().count(key), 1)
+
+    def test_question_before_stop_and_answer_before_retry(self):
+        self.file.unlink()
+        self.holds()
+        self.question()
+        self.tick()
+        self.assertFalse(self.messages.exists())
+        self.holds("stopped_threads")
+        t3 = self.w / "bin/t3"
+        script = t3.read_text()
+        t3.write_text("#!/bin/sh\nexit 1\n")
+        self.tick()
+        self.assertEqual(len([r for r in self.log() if r["outcome"] == "held-question"]), 1)
+        self.question(answer=True, parent="the-coordinator")
+        t3.write_text(script)
+        self.tick()
+        self.assertFalse(self.messages.exists())
+
+    def test_receipt_survives_answer_release_and_another_hold(self):
+        self.file.unlink()
+        self.holds("held_threads")
+        key = self.question()
+        self.assertEqual(self.tick().returncode, 0)
+        self.question(answer=True, parent="the-coordinator")
+        self.holds()
+        self.assertEqual(self.tick().returncode, 0)
+        self.holds("held")
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertEqual(self.messages.read_text().count(key), 1)
+        self.assertEqual([r["waiting"] for r in self.log() if r["action"] == "questions"], [1, 0, 0])
+
+    def test_answer_before_first_scan_needs_no_notice(self):
+        self.file.unlink()
+        self.question()
+        self.holds("stopped_threads")
+        self.question(answer=True)
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertFalse(self.messages.exists())
+
+    def test_failed_question_delivery_rechecks_and_recovers_once(self):
+        self.file.unlink()
+        self.holds("held")
+        key = self.question()
+        t3 = self.w / "bin/t3"
+        script = t3.read_text()
+        t3.write_text("#!/bin/sh\nexit 1\n")
+        self.tick()
+        t3.write_text(script)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.messages.read_text().count(key), 1)
+        self.assertEqual([r["received"] for r in self.log() if r["outcome"] == "held-question"], [False, True])
+
+    def test_the_desktop_recovers_the_whole_report_once_after_a_failed_relay(self):
+        (self.w / "mode").write_text("down")
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertFalse(self.messages.exists())
+        self.assertTrue(self.file.exists())
+        (self.w / "mode").unlink()
+        (self.here / ".config/agent-harness/agent-host-follow").write_text("off\n")
+        done = self.tick()
+        self.assertEqual(done.returncode, 0, done.stderr + str(self.log()))
+        self.assertFalse(self.file.exists())
+        self.assertEqual(self.messages.read_text(), self.report + "\n\nLate report written at " + self.row["sentAt"] + "\nJob: checks\nSeat: as the-coordinator\n")
+        dump(self.file, self.row)  # a lost acknowledgement leaves the same report
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertEqual(self.messages.read_text().count(self.report), 1)
+        self.assertFalse(self.file.exists())
+
+    def test_retry_only_the_same_thread_with_the_suggested_prefix(self):
+        t3 = self.w / "bin/t3"
+        t3.write_text(t3.read_text().replace("assert sys.argv[1:] == ['thread','send','the-coordinator','-']", """
+if sys.argv[3] == 'the-coordinator':
+    print('Unknown thread. Did you mean `mcp:the-coordinator`?', file=sys.stderr)
+    sys.exit(1)
+assert sys.argv[3] == 'mcp:the-coordinator'
+"""))
+        self.assertEqual(self.tick().returncode, 0, self.log())
+        self.assertFalse(self.file.exists())
+        self.assertTrue(self.messages.read_text().startswith(self.report))
+        dump(self.file, self.row)
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertEqual(self.messages.read_text().count(self.report), 1)
+        self.assertEqual([r["target"] for r in self.log() if r["outcome"] == "retry"],
+                         ["the-coordinator", "mcp:the-coordinator"])
+
+    def test_a_suggestion_for_another_chat_never_gets_the_report(self):
+        t3 = self.w / "bin/t3"
+        t3.write_text(t3.read_text().replace("assert sys.argv[1:] == ['thread','send','the-coordinator','-']", """
+if sys.argv[3] == 'the-coordinator':
+    print('Unknown thread. Did you mean `mcp:another`?', file=sys.stderr)
+    sys.exit(1)
+"""))
+        self.assertEqual(self.tick().returncode, 1)
+        self.assertTrue(self.file.exists())
+        self.assertFalse(self.messages.exists())
+        self.assertEqual([r["target"] for r in self.log() if r["outcome"] == "retry"], ["the-coordinator"])
+
+    def test_unreadable_and_wrong_destination_do_not_block_other_reports_or_each_others_warnings(self):
+        broken = self.file.with_name("0" * 36 + ".json")
+        broken.write_text("{")
+        dump(self.file, dict(self.row, thread="mcp:the-coordinator"))
+        self.assertEqual(self.tick().returncode, 1)
+        self.assertFalse(self.file.exists())
+        self.assertIn(self.report, self.messages.read_text())
+        self.assertIn(broken.stem, self.messages.read_text())
+        dump(self.file, dict(self.row, thread="wrong"))
+        self.assertEqual(self.tick().returncode, 1)
+        self.assertEqual(self.tick().returncode, 1)
+        self.assertEqual(self.messages.read_text().count("could not confirm"), 2)
+        self.assertIn(self.nonce, self.messages.read_text())
+        self.assertTrue(broken.exists() and self.file.exists())
+        self.assertEqual(len([r for r in self.log() if r["outcome"] == "warning"]), 2)
+
+    def test_an_unconfirmed_send_does_not_block_another_report(self):
+        nonce = "0" * 36
+        failed = self.file.with_name(nonce + ".json")
+        dump(failed, dict(self.row, nonce=nonce, message="missing report", text="missing report"))
+        t3 = self.w / "bin/t3"
+        t3.write_text(t3.read_text().replace("text = sys.stdin.read()", "text = sys.stdin.read()\nif 'missing report' in text: sys.exit(9)"))
+        self.assertEqual(self.tick().returncode, 1)
+        self.assertTrue(failed.exists())
+        self.assertFalse(self.file.exists())
+        self.assertIn(self.report, self.messages.read_text())
+        self.assertIn("exit 9", self.messages.read_text())
+
+    def test_an_in_progress_send_is_left_alone(self):
+        dump(self.file, dict(self.row, state="sending", sentAt="2099-01-01T00:00:00Z"))
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertFalse(self.messages.exists())
+        self.assertTrue(self.file.exists())
+
+    def test_a_queued_turn_is_not_sent_again_even_when_overdue(self):
+        import sqlite3
+        import sqlite_fixture
+        with sqlite3.connect(self.there / ".t3/userdata/statev2.sqlite") as db:
+            sqlite_fixture.add_message(db, "relay", "m", "user", self.row["sentAt"], "pending\nNONCE: " + self.nonce + "\n")
+        self.assertNotEqual(self.tick().returncode, 0)
+        self.assertIn("could not confirm", self.messages.read_text())
+        self.assertNotIn(self.report, self.messages.read_text())
+        self.assertTrue(self.file.exists())
+
+    def test_a_changed_destination_cannot_receive_the_report(self):
+        dump(self.file, dict(self.row, environment="another"))
+        self.assertNotEqual(self.tick().returncode, 0)
+        self.assertNotIn(self.report, self.messages.read_text())
+        self.assertTrue(self.file.exists())
+
+
 class Comparing(World):
     def test_two_equal_computers(self):
         code, row = self.compare()

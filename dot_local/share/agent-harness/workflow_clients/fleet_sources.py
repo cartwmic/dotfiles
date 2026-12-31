@@ -515,7 +515,7 @@ def _thread_dict(thread_id, title, updated_at, payload, workspace_root, status, 
 LAND_INTENT = re.compile(r"land-intent-([0-9a-f]{64})")
 
 
-def linked_questions(con, coordinator_id):
+def open_linked_questions(con, coordinator_id):
     waiting, sent, cancelled = {}, set(), {}
     for parent, raw in con.execute("""
         SELECT thread_id, payload_json FROM orchestration_v2_projection_subagents
@@ -533,12 +533,15 @@ def linked_questions(con, coordinator_id):
         question = re.search(r"^Linked question (linked-[0-9a-f]{32}) from ", str(row.get("result") or ""), re.M)
         if question and row.get("status") == "completed":
             waiting.setdefault((job, question[1], parent), when)
-    lines = []
     for (job, key, parent), when in waiting.items():
         if (job, key, parent) in sent or (job, key, coordinator_id) in sent or (when and cancelled.get(job, "") > when):
             continue
-        lines.append(f"Question from job {job[1]} on {job[0]}, passed to {parent}, since {when}. No answer sent yet. {key}")
-    return lines
+        yield job, key, parent, when
+
+
+def linked_questions(con, coordinator_id):
+    return [f"Question from job {job[1]} on {job[0]}, passed to {parent}, since {when}. No answer sent yet. {key}"
+            for job, key, parent, when in open_linked_questions(con, coordinator_id)]
 
 
 def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):

@@ -403,12 +403,18 @@ def measure():
 def main(args):
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
-    if args == ['tick'] and not INTERVAL.exists():
-        return 0
-    ok = deliver(args)
-    if args == ['tick'] and INTERVAL.exists():
+    if args != ['tick']:
+        return 0 if deliver(args) else 1
+    ok = True
+    if INTERVAL.exists():
+        ok = deliver(args)
         measure()
-    return 0 if ok else 1
+    reports_ok = True
+    sync = Path.home()/'.local/bin/agent-host-sync'
+    if sync.is_file():
+        ok = subprocess.run([sync, 'questions']).returncode == 0 and ok
+        reports_ok = subprocess.run([sync, 'reports']).returncode == 0
+    return 0 if ok and reports_ok else 1
 
 
 if __name__ == '__main__':

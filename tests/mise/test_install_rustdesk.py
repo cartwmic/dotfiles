@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 TASK = tomllib.loads((ROOT / "dot_config/mise/config.toml").read_text())["tasks"]["install-rustdesk"]["run"]
 
 
-@unittest.skipUnless(shutil.which("jq") and not Path("/Applications/RustDesk.app").exists(), "jq is required; host must not have RustDesk.app")
+@unittest.skipUnless(shutil.which("jq"), "jq is required")
 class InstallRustdesk(unittest.TestCase):
-    def run_task(self, profile, system, *, pacman_has=None, yay=True):
+    def run_task(self, profile, system, *, pacman_has=None, yay=True, app_present=False):
         with tempfile.TemporaryDirectory(prefix="rustdesk-task-") as tmp:
             t = Path(tmp)
             bin_ = t / "bin"
@@ -34,7 +34,11 @@ class InstallRustdesk(unittest.TestCase):
             for name, body in scripts.items():
                 (bin_ / name).write_text(body)
                 (bin_ / name).chmod(0o755)
-            done = subprocess.run([str(bin_ / "sh"), "-c", TASK], env={"PATH": str(bin_), "T": str(t), "HOME": str(t)},
+            self.assertEqual(TASK.count('"/Applications/RustDesk.app"'), 1)
+            task = TASK.replace('"/Applications/RustDesk.app"', '"$T/RustDesk.app"')
+            if app_present:
+                (t / "RustDesk.app").mkdir()
+            done = subprocess.run([str(bin_ / "sh"), "-c", task], env={"PATH": str(bin_), "T": str(t), "HOME": str(t)},
                                   text=True, capture_output=True, timeout=30)
             calls = (t / "calls").read_text().splitlines() if (t / "calls").exists() else []
             return done, calls
@@ -59,6 +63,12 @@ class InstallRustdesk(unittest.TestCase):
         done, calls = self.run_task("axon-work-computer", "Darwin")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(calls, ["brew install --cask rustdesk"])
+
+    def test_work_mac_with_rustdesk_installed_does_nothing(self):
+        done, calls = self.run_task("axon-work-computer", "Darwin", app_present=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(calls, [])
+        self.assertIn("already installed", done.stdout)
 
     def test_work_linux_and_other_profiles_skip(self):
         for profile, system in (("axon-work-computer", "Linux"), ("termux", "Linux"), ("", "Darwin")):

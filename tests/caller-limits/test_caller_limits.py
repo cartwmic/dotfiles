@@ -335,6 +335,19 @@ class Relay(Home):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(line + "\n" for line in lines))
 
+    def test_shared_relay_uses_the_root_conversation_and_unknown_stays_refused(self):
+        self.write(self.homelab, {"projectIds": ["chat"]})
+        self.relay_file("mcp:relay", "env")
+        self.thread("mcp:relay", model=SCOUT_MODEL)
+        self.provider_thread("mcp:relay", "known", driver="antigravity", instance_id="antigravity")
+        for root in ("unknown", "known"):
+            for tool in (self.SEND[0], "mcp__t3-code__t3_submit_output"):
+                payload = json.dumps({"toolCall": {"name": tool, "args": self.SEND[1]}, "rootConversationId": root, "cwd": "/"})
+                result = self.run_command(self.in_scratch(command("antigravity")), "", payload,
+                                          GEMINI_HOME=AntigravityCallerLimits.PROFILE, T3CODE_HOME=str(self.home / ".t3"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("deny" in result.stdout, root == "unknown", (root, tool, result.stdout))
+
     def test_it_may_send_while_the_file_names_it(self):
         for relay in ("mcp:old", "mcp:new"):
             self.thread(relay, model=SCOUT_MODEL)

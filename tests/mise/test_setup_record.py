@@ -21,6 +21,7 @@ TOOLS = "sh bash env awk basename cat cut date dirname grep ls mkdir mkfifo mkte
 # Where the script looks for a mise that is not on PATH; a test must never start the machine's own.
 MACHINE_MISE = ("/opt/homebrew/bin/mise", "/usr/local/bin/mise")
 PROFILES = ("personal", "axon-work-computer")
+TEST_HOST = json.dumps({"chezmoi": {"hostname": "test-mac"}})
 
 FAKE_MISE = r"""#!/bin/sh
 task() {
@@ -56,7 +57,7 @@ class SetupRecordTest(unittest.TestCase):
             cfg = root / "chezmoi.yaml"
             cfg.write_text("data:\n  profile: %s\n" % profile)
             rendered = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
-                                       "execute-template"], input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
+                                       "execute-template", "--override-data", TEST_HOST], input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
             script = root / "script.sh"
             for path in MACHINE_MISE:
                 self.assertIn(path, rendered)
