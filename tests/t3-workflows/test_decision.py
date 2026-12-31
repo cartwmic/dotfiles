@@ -74,6 +74,10 @@ fs.writeFileSync(path.join(fdir, 't3'), `#!${process.execPath}
 const fs = require('fs');
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
+  if (process.argv[2] === 'environment') {
+    console.log(JSON.stringify([{environmentId: 'other-home', status: 'reachable'}]));
+    return;
+  }
   const id = process.argv[4];
   fs.appendFileSync(${JSON.stringify(flog)}, JSON.stringify({ id, args: process.argv.slice(2), stdin: inp }) + '\\n');
   if (JSON.parse(fs.readFileSync(${JSON.stringify(ffail)}, 'utf8')).includes(id)) { process.stderr.write('Thread ' + id + ' was not found.\\n'); process.exit(1); }
@@ -668,6 +672,40 @@ same(logRows().filter((x) => x.outcome === 'dup-refused' || x.outcome === 'refus
 
 
 class Decision(unittest.TestCase):
+    def test_linked_answer_preserves_the_decision_as_data(self):
+        scenario("decision-linked-body", r"""
+const { linkedAnswer } = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
+const route = {environment:'home', parent:'parent', child:'remote'};
+const answer = "Decision k1: other. " + OUT_NOTE + BY;
+const envelope = run => JSON.parse(linkedAnswer(route, run, answer, 'job').split('\n').at(-1));
+const saved = envelope('one');
+same(saved, envelope('one'), 'retry keeps the same send');
+if (saved.clientRequestId === envelope('two').clientRequestId) fail('different decisions shared a request');
+same(saved.message, 'Job: job\nSeat: as remote\n' + answer, 'line ends, quotes and answer source survive');
+""")
+
+    def test_linked_reply_stays_with_original_job(self):
+        scenario("decision-linked-reply", r"""
+fresh();
+const child = 'mcp:launch:remote', parent = 'mcp:launch:parent';
+makeT3Db(recordDb, {
+  threads: [{id:parent,payload:{createdBy:'agent'}}],
+  subagents: [{thread:parent,id:'one',status:'completed'}, {thread:parent,id:'two',status:'completed'}],
+});
+const address = JSON.stringify({ remoteChild: {label:'agent-host', environmentId:'other-home', threadId:child} });
+execFileSync('sqlite3', [recordDb, "ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN payload_json TEXT; UPDATE orchestration_v2_projection_subagents SET payload_json=" + sqlq(address)]);
+const started = await sim.start('k1', base({replyThreadId:child, urgent:true}));
+const [q] = sim.questions('decision');
+same([q.request.data.replyThreadId,q.request.data.urgent,q.request.choices.map(c=>c.value)], [child,true,['pick','merge','dismissed','other']], 'one unchanged question');
+execFileSync('sqlite3', [recordDb, "UPDATE orchestration_v2_projection_subagents SET payload_json='{}'"]);
+await sim.signal(started.runId,q.name,'one',JSON.stringify({choice:'pick'}));
+await sim.signal(started.runId,q.name,'one',JSON.stringify({choice:'pick'}));
+same([toThread(parent).length,toThread(child).length,besides('coord-thread').length,toThread(MAIN).length],[1,0,0,0],'only original parent receives a forwarding request');
+const args = JSON.parse(toThread(parent)[0].stdin.split('\n').at(-1));
+same([args.environmentId,args.threadId,args.clientRequestId],['other-home',child,'decision-'+started.runId],'stable linked address and request');
+if(!args.message.endsWith("Decision k1: pick."+BY)) fail(args.message);
+""")
+
     def test_forward_gate_routes_sends_or_fails_a_folded_card_answer_by_code(self):
         scenario("decision-forward-gate", FORWARD)
 

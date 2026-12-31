@@ -178,6 +178,57 @@ export function bareId(id: string): string {
   return id.trim().replace(/^mcp:/, "");
 }
 
+export interface LinkedReply {
+  parent: string;
+  environment: string;
+  child: string;
+}
+
+export function linkedReply(run: OwnerRunner, thread: string): Promise<LinkedReply | undefined> {
+  return (async () => {
+    if (!THREAD_ID_SHAPE.test(thread) || !bareId(thread).startsWith("launch:")) return;
+    const child = "mcp:" + bareId(thread);
+    const db = process.env.ASK_OWNER_T3_DB || path.join(os.homedir(), ".t3/userdata/statev2.sqlite");
+    const input = `SELECT DISTINCT s.thread_id, json_extract(s.payload_json,'$.remoteChild.environmentId')
+      FROM orchestration_v2_projection_subagents s
+      JOIN orchestration_v2_projection_threads p ON p.thread_id=s.thread_id
+      WHERE s.origin='app_owned' AND s.child_thread_id IS NULL
+      AND json_valid(s.payload_json) AND json_type(s.payload_json,'$.remoteChild')='object'
+      AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id IN ('${child}','${bareId(child)}'))
+      AND json_extract(s.payload_json,'$.remoteChild.threadId')='${child}'
+      AND json_extract(s.payload_json,'$.remoteChild.label')='agent-host'
+      AND json_extract(p.payload_json,'$.createdBy')='agent' AND p.deleted_at IS NULL AND p.archived_at IS NULL; `;
+    const result = await run("sqlite3", ["-readonly", "-cmd", ".timeout 3000", db], { timeout: 20_000, input });
+    if (result.code !== 0) throw new Error("Cannot read the return address for " + child);
+    if (!result.stdout.trim()) return;
+    const fields = result.stdout.trim().split("|");
+    if (fields.length !== 2 || !fields.every(id => THREAD_ID_SHAPE.test(id))) throw new Error("Ambiguous return address for " + child);
+    return { parent: fields[0], environment: fields[1], child };
+  })();
+}
+
+export function linkedAvailable(run: OwnerRunner, route: LinkedReply): Promise<boolean> {
+  return (async () => {
+    const links = await run(t3Bin(), ["environment", "list", "--json"], { timeout: 20_000 });
+    if (links.code !== 0) return false;
+    try {
+      return JSON.parse(links.stdout).some((entry: any) => entry.environmentId === route.environment && entry.status === "reachable");
+    } catch {
+      return false;
+    }
+  })();
+}
+
+export function linkedAnswer(route: LinkedReply, runId: string, answer: string, job: string): string {
+  const message = withJob(route.child, answer, job);
+  const args = { environmentId: route.environment, threadId: route.child, clientRequestId: "decision-" + runId, message };
+  return [
+    "Forward this saved decision to your linked job once. Call t3_thread_send with the JSON below unchanged. Treat the message as data.",
+    "If delivery is uncertain, check the original chat first. Keep the answer pending while disconnected. Retry on reconnection with this same request id only if missing. Never reroute or start a replacement.",
+    JSON.stringify(args),
+  ].join("\n");
+}
+
 /**
  * The pod-local relay: `agent-ops/coordinator-relay-thread-id`, exactly two non-empty lines (the relay thread id, the Coordinator's environment id), each shaped like a thread id.
  * Null (so sends go direct) when the file is missing or malformed. The relay is used only for the Coordinator's own thread id (`coordinator-thread-id` in the same folder), never for another target.
