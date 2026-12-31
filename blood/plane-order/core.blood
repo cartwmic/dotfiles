@@ -309,7 +309,7 @@ pub fn judge(history: History, changed_at: str, now_ms: i64) -> Verdict {
     }
     if history.events.len() > 0 && history.events[history.events.len() - 1].to != history.priority && now_ms - ms(changed_at) < FULL_READ_MS { return .Unknown }
     let .Some(theirs) = owner else { return .Keep }
-    if theirs == "none" || theirs == history.priority { return .Keep }
+    if theirs == history.priority { return .Keep }
     if now_ms - last_ms < SETTLE_MS { .Wait(theirs) } else { .PutBack(theirs) }
 }
 
