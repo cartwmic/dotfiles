@@ -512,3 +512,89 @@ test "last_input returns the latest user input across multiple turns" {
     assert last_input("not json USER_INPUT\n").is_none()
     assert last_input("").is_none()
 }
+
+test "only a newer desktop decision or an identical retry can change a hold" {
+    let stop = DesktopHolds { revision: 7, plans: ["codex"] }
+    assert accepts_holds(.None, stop)
+    assert accepts_holds(.Some(stop.clone()), stop)
+    assert !accepts_holds(.Some(stop.clone()), DesktopHolds { revision: 6, plans: [] })
+    assert !accepts_holds(.Some(stop.clone()), DesktopHolds { revision: 7, plans: [] })
+    assert accepts_holds(.Some(stop.clone()), DesktopHolds { revision: 8, plans: [] })
+    assert !accepts_holds(.None, DesktopHolds { revision: 0, plans: [] })
+    assert !accepts_holds(.None, DesktopHolds { revision: 1, plans: ["unknown"] })
+}
+
+test "only eligible waiters get a ranked reservation and pending plans stay stopped" {
+    let q = HoldQueue { held_threads: ["manual"], held: [] }
+    for id in ["manual", "eligible"] {
+        q.held.push(HeldChat { thread: id.clone(), plan: "codex", harness: "codex", held_since: "t", held_since_ms: 0, messages: [] })
+    }
+    reserve_waiters(mut q, "codex")
+    reserve_waiters(mut q, "codex")
+    assert q.ranked_waiters.len() == 1
+    assert q.ranked_waiters[0] == "eligible"
+    q.pending_choice = .Some(ReleaseRequest { offer: ReleaseOffer { revision: 4, plan: "codex", rank: 2 }, local: .Some("eligible"), since: "t" })
+    assert is_plan_stopped(q, "codex").is_some()
+    assert is_plan_stopped(q, "claudeAgent").is_none()
+}
+
+test "only matching ancestor plans inherit membership" {
+    let stops: Vec<StoppedPlan> = [StoppedPlan { plan: "codex", stopped_at: "t" }, StoppedPlan { plan: "antigravity", stopped_at: "t" }]
+    let ancestors: Vec<str> = ["codex"]
+    let result = inherit_members(stops.view_of(), ancestors.view_of(), "child")
+    assert result[0].threads.contains("child")
+    assert result[1].threads.is_empty()
+}
+
+priv fn waiting_chat(id: str, plan: str) -> HeldChat {
+    HeldChat { thread: id.clone(), plan: plan.clone(), harness: "codex", held_since: "t", held_since_ms: 0, messages: [] }
+}
+
+test "a saved helper on another plan stays held through the pending release and is then reserved" {
+    let q = HoldQueue { desktop_revision: 2, held: [waiting_chat("parent", "antigravity"), waiting_chat("saved", "codex"), waiting_chat("other", "codex")] }
+    q.desktop_pending = [StoppedPlan { plan: "antigravity", stopped_at: "t", reason: "release unconfirmed", threads: ["saved"] }]
+    assert thread_held(q, "saved")
+    assert !thread_held(q, "other")
+    let advice = release_advice(q, "codex", "saved")
+    assert advice.contains("wait for the pending release")
+    assert !advice.contains("release-next")
+    reserve_waiters(mut q, "antigravity")
+    assert q.ranked_waiters.contains("parent")
+    assert q.ranked_waiters.contains("saved")
+    assert !q.ranked_waiters.contains("other")
+}
+
+test "two stops of one plan need the local release first and the desktop release second" {
+    let ranks = RankStore { entries: [] }
+    let q = HoldQueue { desktop_revision: 1, held: [waiting_chat("waiting", "codex")] }
+    q.stopped_plans = [StoppedPlan { plan: "codex", stopped_at: "t", threads: ["child"] }]
+    q.desktop_stops = [StoppedPlan { plan: "codex", stopped_at: "t", reason: "stopped on desktop" }]
+    assert release_advice(q, "codex", "waiting").starts_with("pace-check release-next codex on this computer, then pace-check release-next codex on the desktop, then check")
+    assert desktop_decides(q, ranks, "codex")
+    assert clear_own_stop(mut q, "codex").is_some()
+    assert q.desktop_stops[0].threads.contains("child")
+    assert release_advice(q, "codex", "waiting").starts_with("pace-check release-next codex on the desktop, then check")
+    assert clear_own_stop(mut q, "codex").is_none()
+}
+
+test "a chat reserved by the desktop waits for it after the local stop is cleared" {
+    let ranks = RankStore { entries: [] }
+    let q = HoldQueue { desktop_revision: 2, held: [waiting_chat("waiting", "codex")] }
+    q.stopped_plans = [StoppedPlan { plan: "codex", stopped_at: "t" }]
+    assert !desktop_decides(q, ranks, "codex")
+    reserve_waiters(mut q, "codex")
+    assert desktop_decides(q, ranks, "codex")
+    assert release_advice(q, "codex", "waiting").starts_with("pace-check release-next codex on this computer, then pace-check release-next codex on the desktop, then check")
+    q.desktop_revision = 0
+    assert !desktop_decides(q, ranks, "codex")
+    assert !release_advice(q, "codex", "waiting").contains("desktop")
+}
+
+test "after a desktop choice the cleared local stop leaves every waiting chat to the desktop" {
+    let ranks = RankStore { entries: [RankEntry { thread: "late", rank: 1 }] }
+    let q = HoldQueue { desktop_revision: 2, held: [waiting_chat("waiting", "codex"), waiting_chat("late", "codex")], ranked_waiters: ["waiting"] }
+    q.stopped_plans = [StoppedPlan { plan: "codex", stopped_at: "t", desktop_chose: true }]
+    let _ = clear_own_stop(mut q, "codex")
+    assert desktop_decides(q, ranks, "codex")
+    assert q.ranked_waiters.contains("late")
+}

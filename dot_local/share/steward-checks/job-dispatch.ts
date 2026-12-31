@@ -118,20 +118,33 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const measured = weekly
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
-      // Query pace-check once so the reviewer picker and turn-start hook share the exact same pace function.
-      const paceBinForRead = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
-      const overPacePlans = new Set<string>();
-      if (existsSync(paceBinForRead)) {
-        const listed = await runCommandResult(paceBinForRead, ["list", "--json"], { timeout: 10000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-        if (!listed.code && listed.stdout.trim()) {
-          try {
-            const parsed = JSON.parse(listed.stdout) as { off?: boolean; paces?: { plan?: string; over_pace?: boolean }[] };
-            if (!parsed.off) {
-              for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
-            }
-          } catch {}
-        }
+      const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
+      async function readStops() {
+        try {
+          const listed = await runCommandResult(paceBin, ["list", "--json"], { timeout: 10000 });
+          if (listed.code || listed.timedOut) return null;
+          const parsed = JSON.parse(listed.stdout);
+          if (!Array.isArray(parsed?.stopped_plans) || typeof parsed.off !== "boolean") return null;
+          const stopped = new Set<string>();
+          for (const stop of parsed.stopped_plans) {
+            if (typeof stop?.plan !== "string" || !stop.plan.trim()) return null;
+            stopped.add(stop.plan);
+          }
+          const over = new Set<string>();
+          if (!parsed.off) {
+            for (const p of parsed.paces) if (p.over_pace && p.plan) over.add(p.plan);
+          }
+          return { stopped, over };
+        } catch { return null; }
       }
+      function waitForStops(reason = "Wait. Cannot verify stops.") {
+        log(args[0] === "--review" ? "review-wait" : "wait", { kind, item: args[1], reason });
+        return args[0] === "--review" ? JSON.stringify({ reason }) : reason;
+      }
+      const status = await readStops();
+      if (!status && args.length) return waitForStops();
+      const stoppedPlans = status?.stopped ?? new Set(measured.map(m => m.key));
+      const overPacePlans = status?.over ?? new Set<string>();
       fillEstimates(measured);
       const accounts = measured.filter((a) => groups.has(a.key) && roster.some((r) => pool(r.instanceId, r.model) === a.key));
       const activity = [...groups].map(([key, turns]) => ({ key, turns }));
@@ -187,7 +200,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         CASE WHEN workflow='review' THEN json_extract(input_json,'$.notifyThreadId') END AS lead,
         json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
         FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?`).get(args[1]!);
-      const reviewers = measured.filter(m => seats.reviewers.some(r => r.instanceId === m.key));
+      const reviewers = measured.filter(m => !stoppedPlans.has(m.key) && seats.reviewers.some(r => r.instanceId === m.key));
       const panels = state.panels ??= {};
       const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?
         AND status NOT IN ('completed','failed','cancelled')`);
@@ -211,7 +224,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           AND json_extract(payload_json,'$.startedAt') IS NOT NULL ORDER BY requested_at DESC LIMIT 1`).get(lead, utc);
         const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
         const prior: string[] = [];
-        const excluded = new Set<string>();
+        const excluded = new Set(stoppedPlans);
         for (let i = 2; i < args.length; i++) {
           if (args[i] === "--exclude" && i + 1 < args.length) {
             excluded.add(args[++i]!);
@@ -231,6 +244,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             "Wait for " + (rule === "three" ? "three" : "two") + " funded reviewer families",
             budgets: reviewBudgets(eligibleReviewers, writer, { changesPerHour, overPacePlans }) }) };
         if (plan) {
+          const latest = await readStops();
+          if (!latest) return waitForStops();
+          if (plan.accounts.some(key => latest.stopped.has(key))) return waitForStops("Wait. A reviewer plan stopped during selection.");
           panels[args[1]!] = plan.accounts;
           if (launch) delete launch.reviews;
           save();
@@ -267,10 +283,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
       const isTopStart = args.includes("--top");
-      const ready = available.filter(a => (isTopStart || !overPacePlans.has(a.key)) && choose([a], kind, plans));
+      const canStart = (key: string) => !stoppedPlans.has(key) && (isTopStart || !overPacePlans.has(key));
+      const ready = available.filter(a => canStart(a.key) && choose([a], kind, plans));
       const launchable = usable.filter(a => {
         const quote = a.estimates[kind];
-        return (isTopStart || !overPacePlans.has(a.key)) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
+        return canStart(a.key) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
       });
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
@@ -286,8 +303,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             throw Error("Unknown option: " + rest[i]);
           }
         }
-        const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
-        if (!existsSync(paceBin)) throw Error("pace-check binary missing at " + paceBin);
         const brief = readFileSync(path!, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
@@ -296,6 +311,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             const key = pool(r.instanceId, r.model);
             const a = accounts.find((f) => f.key === key);
             const name = (roster.some(other => other !== r && other.name === r.name) ? r.name + " (" + r.model + ")" : r.name) + ": ";
+            if (stoppedPlans.has(key)) return name + "stopped";
             if (!a) return name + (weekly.some((w) => account(w) === key) ? "no usage history yet" : "weekly reading failed");
             if (!(a.expires > now)) return name + "waiting for a fresh reset time";
             if (!a.usable) return name + "allowance exhausted";
@@ -408,7 +424,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           reviews: reviewAccounts,
           id: "",
         };
-        announce(start, selected.label, pick.quote.count, log);
         const modelArgs = [
           "--provider",
           selected.instanceId,
@@ -433,6 +448,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         // a rank-save failure stops before launching any worker (nothing running is ever cut).
         const preMark = await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
         if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
+        const latest = await readStops();
+        if (!latest) return waitForStops();
+        if (latest.stopped.has(pick.key) || reviewAccounts?.some(key => latest.stopped.has(key)))
+          return waitForStops("Wait. A plan stopped during lookup.");
+        announce(start, selected.label, pick.quote.count, log);
         // Save before sending. A lost reply must not cause a duplicate start.
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """agent-host-sync: keep the agent host (the T3 server in the cluster) the same as this computer. docs/agent-host-sync.md.
 
+    agent-host-sync pace JSON       deliver desktop holds and print the confirmed snapshot. Exit 1 if unconfirmed.
     agent-host-sync follow          update the agent host and the personal Mac mini from the last successful install. `dotfiles-apply` starts it; nothing waits for it.
     agent-host-sync compare         read both and print one JSON line. Exit 0 equal, 1 different, 2 could not read. Changes nothing.
     agent-host-sync compare --tell  the same, and on 1 or 2 one message to the Coordinator thread. main-audit.service runs it once a night.
@@ -411,6 +412,41 @@ def compare(telling):
     return {True: 0, False: 1, None: 2}[row["equal"]]
 
 
+def linked_agent_host():
+    if Path(HOME, ".config/agent-harness/agent-host-follow").read_text().strip() != "on":
+        raise NotNow("following is switched off")
+    links = json.loads(run("t3", "environment", "list", "--json", timeout=5, check=True).stdout)
+    target, = [row["environmentId"] for row in links if row["label"] == "agent-host"]
+    if not isinstance(target, str) or not target:
+        raise ValueError
+    return target
+
+
+def pace(raw):
+    began = time.time()
+    revision = None
+    try:
+        snapshot = json.loads(raw)
+        revision = snapshot["revision"]
+        if type(revision) is not int or revision < 1 or set(snapshot) - {"revision", "plans", "choice_revision"}:
+            raise ValueError
+        choice = snapshot.get("choice_revision", 0)
+        if type(choice) is not int or not 0 <= choice <= revision:
+            raise ValueError
+        if not isinstance(snapshot["plans"], list) or not all(isinstance(plan, str) for plan in snapshot["plans"]):
+            raise ValueError
+        target = linked_agent_host()
+        answer = on_agent_host(30, "there-pace", target, raw)
+        if answer["holds"] != snapshot or answer["environmentId"] != target:
+            raise ValueError
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, NotNow, subprocess.SubprocessError) as error:
+        log(began, "pace", outcome="unconfirmed", revision=revision if type(revision) is int else None, reason=type(error).__name__)
+        return 1
+    log(began, "pace", outcome="confirmed", revision=revision)
+    print(json.dumps(answer))
+    return 0
+
+
 def main(argv):
     if argv[:1] == ["follow"]:   # the dotfiles-apply that installs this version still adds the commit
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -421,10 +457,43 @@ def main(argv):
         return 0
     if argv in (["compare"], ["compare", "--tell"]):
         return compare("--tell" in argv)
-    if argv and argv[0] in ("there-apply", "there-look"):
+    if len(argv) == 2 and argv[0] == "pace":
+        return pace(argv[1])
+    if len(argv) == 3 and argv[0] == "choose-release":
+        began = time.time()
+        revision = None
+        try:
+            offer = json.loads(argv[2])
+            revision = offer["revision"]
+            if type(revision) is not int or revision < 1 or linked_agent_host() != argv[1]:
+                raise ValueError
+            answer = on_agent_host(30, "there-choose-release", *argv[1:])
+            choice = answer["choice"]
+            if answer["environmentId"] != argv[1] or choice["offer"] != offer or choice["confirmed"] is not True:
+                raise ValueError
+            log(began, "choose-release", outcome="confirmed", revision=revision, thread=choice["remote"])
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, NotNow, subprocess.SubprocessError) as error:
+            log(began, "choose-release", outcome="unconfirmed", revision=revision if type(revision) is int else None,
+                reason=type(error).__name__)
+            return 1
+        print(json.dumps(answer))
+        return 0
+    if argv and argv[0] in ("there-apply", "there-look", "there-pace", "there-choose-release"):
         print("started", flush=True)
         try:
-            answer = there_apply(*json.loads(argv[1])) if argv[0] == "there-apply" else there_look()
+            if argv[0] in ("there-pace", "there-choose-release"):
+                binary = os.path.join(HOME, ".local/share/blood/bin/pace-check")
+                environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
+                if not environment or environment != argv[1]:
+                    raise ValueError
+                if argv[0] == "there-choose-release":
+                    answer = {"environmentId": environment, "choice": json.loads(run(binary, "choose-release", argv[2], check=True).stdout)}
+                else:
+                    answer = {"environmentId": environment, "holds": json.loads(run(binary, "receive-holds", argv[2], check=True).stdout)}
+            elif argv[0] == "there-apply":
+                answer = there_apply(*json.loads(argv[1]))
+            else:
+                answer = there_look()
         except Exception as error:   # its kind only: its text can quote a file
             answer = {"error": type(error).__name__}
         print(json.dumps(answer))
