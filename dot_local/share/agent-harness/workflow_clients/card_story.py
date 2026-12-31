@@ -72,9 +72,24 @@ def _invalid_calendar_date(text: str) -> str | None:
     return None
 
 
+def outside_quote(text: str) -> tuple[str, str] | None:
+    if not text.lower().startswith("off-t3:"):
+        return None
+    source, _, quote = text[7:].partition("|")
+    source, quote = source.strip(), quote.strip()
+    if is_filler(source) or is_filler(quote) or re.search(r"t3(?:-citation|-thread)?:", text[7:], re.I):
+        raise ValueError("Use off-t3: <named source> | <exact words> only for words outside chat")
+    return source, quote
+
+
 def his_words_ok(text: str) -> bool:
     s = _clean_line(text)
     if not s:
+        return False
+    try:
+        if outside_quote(s):
+            return True
+    except ValueError:
         return False
     for pat in (NO_SAID_LOOKED_RE, ORIGIN_NOT_FOUND_RE):
         m = pat.match(s)
@@ -120,7 +135,7 @@ def story_problem(payload: dict, *, require_choices: bool = True) -> str | None:
     if not his_words_ok(story["his_words"]):
         return (
             'story field "his_words" must include the owner\'s words with a message link (t3-citation:// or t3-thread://), '
-            'or say "he has not said anything on this" / "Origin not found in the records, looked in <places>" after checking.'
+            'use "off-t3: <named source> | <exact words>", or say "he has not said anything on this" / "Origin not found in the records, looked in <places>" after checking.'
         )
     return None
 
@@ -352,6 +367,9 @@ def reader_text(payload: dict) -> str:
 
     question = sentence(digest.get("question", payload.get("decision")), "question")
     context = sentence(digest.get("context"), "background with the current situation and evidence")
+    citation = outside_quote(extract_story(payload)["his_words"])
+    if citation:
+        context += "\n\nSource outside chat: " + citation[0]
     labels = CHOICE_LABELS
     custom = digest.get("labels", {})
     if not isinstance(custom, dict) or custom.keys() & labels.keys():

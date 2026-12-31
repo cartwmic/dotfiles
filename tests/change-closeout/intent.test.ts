@@ -172,12 +172,18 @@ test("a request to the owner needs a recommendation and a first sentence of at m
     today: "No fix proved yet.",
   };
   const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, ...story, recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
-  for (const missing of [undefined, null, "", "  ", "two\nlines", 7]) assert.throws(ask(missing), /^Error: Add a recommendation: one plain sentence/, String(missing));
+  for (const missing of [undefined, null, "", "  ", "two\nlines", 7]) assert.throws(ask(missing), /^Error: Add a recommendation: plain advice on one line/, String(missing));
   const sentence = (length: number) => "1. " + "x".repeat(length - 1) + ". " + "Then more. ".repeat(30);
   const formatted = { ...INTENT, ...story, lines: [sentence(121)], recommendation: "Yes, to save time.",
     approve: "Allow refunds by text.", reject: "Keep refunds by mail.",
     digest: {question: "Allow refunds by text?", context: "Today you have to send a letter."} };
   checkAsk(formatted);
+  const external = { ...formatted, his_words: "off-t3: issue 4 | Allow refunds by text." };
+  checkAsk(external);
+  assert.notEqual(question(external).key, question(formatted).key);
+  for (const bad of ["issue 4", " | words", "issue 4 | ", "t3:thread/msg | words", "t3-thread://chat | words"]) {
+    assert.throws(() => checkAsk({ ...formatted, his_words: "off-t3: " + bad }), /his_words/);
+  }
   assert.equal(question(formatted).intent.lines[0], sentence(121));
   assert.notEqual(hashIntent(formatted), hashIntent({...formatted, recommendation: "No, keep the paper trail."}));
   assert.throws(() => checkAsk({...formatted, digest: {...formatted.digest, question: sentence(121)}}), /Shorten digest.question/);

@@ -1069,10 +1069,28 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
 
+    def test_external_quote_requires_the_matching_board_source_and_words(self):
+        for item, citation in [
+            ("", "GitHub issue #4 | External request."),
+            ("SHOP-7", "GitHub issue #4 | External request."),
+            ("SHOP-8", "GitHub issue #5 | External request."),
+            ("SHOP-8", "GitHub issue #4 | Different request."),
+        ]:
+            r = self.open(self.PLAN, item=item, links=[], story=dict(STORY, his_words="off-t3: " + citation))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertFalse(self.starts())
+        r = self.open(self.PLAN, item="Plane: SHOP-8", links=[],
+                      story=dict(STORY, his_words="off-t3: GitHub issue #4 | External request."))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Source outside chat: GitHub issue #4", self.sent()["readerText"])
+        self.assertIn("What is the effect?", r.stderr)
+
     def test_off_t3_still_checks_readability(self):
-        r, _, _ = self.request(plane="Plane: SHOP-8", lines=["1. External fix."], examples=["External fix works."])
+        r, _, _ = self.request(plane="Plane: SHOP-8", lines=["1. External fix."], examples=["External fix works."],
+                               story=dict(STORY, his_words="off-t3: GitHub issue #4 | External request."))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("missing", self.sent())
+        self.assertIn("Source outside chat: GitHub issue #4", self.sent()["readerText"])
         self.assertEqual(self.checks()[-1]["outcome"], "off_t3")
         self.assertIn("What is the effect?", r.stderr)
 

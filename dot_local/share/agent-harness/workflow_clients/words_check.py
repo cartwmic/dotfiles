@@ -588,13 +588,36 @@ def check_readability(body, rec):
     rec["duration_ms"] = int((time.monotonic() - started) * 1000)
 
 
-def prepare_card(payload, *, checked=False, preview=False, body=None):
+def verify_outside_quote(key, source, quote):
+    key = re.sub(r"^Plane:\s*", "", key or "", flags=re.I).strip().upper()
+    if not ITEM_KEY.fullmatch(key):
+        raise ValueError("Give the board item with Said: off-t3: " + source)
+    try:
+        item = load_plane_item(key)
+    except CheckError as exc:
+        raise ValueError("Check the source with plane-item show " + key) from exc
+    if item.get("messages") or item.get("off_t3") is not True:
+        raise ValueError("Use a chat message link unless the board lists only outside sources")
+    texts = [item.get("text") or item.get("description") or ""]
+    texts.extend(comment["text"] for comment in item.get("comments", []) if comment.get("text"))
+    for text in texts:
+        parts = re.split(r"^Said:[ \t]*(.*)$", text, flags=re.M | re.I)
+        for i in range(1, len(parts), 2):
+            if re.fullmatch(r"(?i:off-t3:)\s*" + re.escape(source), parts[i].strip()) and quote in " ".join(parts[i-1].split()):
+                return
+    raise ValueError("Use the exact words recorded before Said: off-t3: " + source + " on " + key)
+
+
+def prepare_card(payload, *, checked=False, preview=False, body=None, plane=None):
     """Use the same form from ordinary decisions, changes and landing questions."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import card_story
     body = body or card_story.reader_text(payload)
     if preview:
         return body
+    citation = card_story.outside_quote(card_story.extract_story(payload)["his_words"])
+    if citation:
+        verify_outside_quote(plane, *citation)
     receipt = {"QUESTION_SHA256": text_digest(body), "REQUEST_SHA256": text_digest(payload.get("reviewRequest") or payload["key"])}
     if not checked:
         rec = dict(ts=datetime.datetime.now(datetime.timezone.utc).isoformat(), caller="card",
@@ -627,7 +650,7 @@ def main(argv=None):
     if sys.argv[1:] == ["--prepare-card"]:
         try:
             data = json.load(sys.stdin)
-            print(prepare_card(data, checked=bool(data.get("reviewRequest")), preview=data.get("preview"), body=data.get("reviewedBody")))
+            print(prepare_card(data, plane=data.get("plane") or (data.get("intent") or {}).get("plane"), checked=bool(data.get("reviewRequest")), preview=data.get("preview"), body=data.get("reviewedBody")))
         except (ValueError, TypeError, KeyError, IndexError, OSError, subprocess.SubprocessError) as exc:
             print("Could not prepare the question: " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__), file=sys.stderr)
             return 2

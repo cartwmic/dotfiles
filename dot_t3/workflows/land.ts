@@ -30,12 +30,12 @@ export function clients(p: Payload) {
     const existing = await io.evidence("decision-key", request.key);
     if (existing) return existing.runId;
     const starter = readThreadId(p.notifyThreadId);
-    const { digest, ...data } = request;
+    const { digest, plane, ...data } = request;
     let readerText: string | undefined;
     if (digest) {
       const prepared = await runCommand("python3",
         ["-IB", path.join(io.harness, "workflow_clients/words_check.py"), "--prepare-card"],
-        { input: JSON.stringify(request), timeout: 180000, cwd: p.projectPath });
+        { input: JSON.stringify({ ...data, digest, plane }), timeout: 180000, cwd: p.projectPath });
       if (prepared.code !== 0 || !prepared.stdout.trim()) throw Error("Could not prepare the decision and its full record");
       readerText = prepared.stdout.trim();
       const hint = prepared.stderr.split("\n").find(line => line.startsWith("Reader suggestion: "));

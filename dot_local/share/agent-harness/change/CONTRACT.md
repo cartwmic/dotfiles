@@ -51,12 +51,18 @@ intent without it. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
 
 `--ask` also needs `recommendation` and the four structured story fields
-(`what`, `happened`, `his_words`, `today`). `recommendation` is one plain
-sentence that tells the owner what you advise and why, for example "Yes: the
+(`what`, `happened`, `his_words`, `today`). `recommendation` gives your advice and why on one line,
+preferably in one sentence, for example "Yes: the
 page gets shorter and one revert undoes it." `what` says what the thing is and
 does for the owner; `happened` says what happened and when (with real
 `YYYY-MM-DD` dates); `his_words` quotes the owner with a `t3-citation://` or
-`t3-thread://` message link, or says `"he has not said anything on this, looked in …"` (or
+`t3-thread://` message link. For words outside chat, use
+`off-t3: GitHub issue #4 | Keep my old files.` in `his_words`. Give the board key
+in `item` for ordinary questions and `plane` for changes. Record the exact words
+in the description or a comment before a line reading `Said: off-t3: GitHub issue #4`.
+The card shows “Source outside chat: GitHub issue #4”. Use the actual source
+name in both places. If the board links to chat, use the chat citation instead.
+When no words were found, write `"he has not said anything on this, looked in …"` (or
 `"Origin not found in the records, looked in …"`) after checking; `today` says
 what is true today. Keep the owner's words in `lines` verbatim, even when
 they start with a long sentence. Write the short question in `digest.question`.
@@ -65,8 +71,8 @@ Its first sentence can have up to 120 characters. Put the background in
 
 For a formatted request, changing the question, context, either consequence
 or the recommendation changes the approval key. Run `change intent <file> --ask`
-again for the revised request. Editing only the four story fields leaves
-the key unchanged. Reusing a key leaves the existing card as it was.
+again for the revised request. Changing an outside quotation or its source also changes the key.
+Other story edits leave the key unchanged. Reusing a key leaves the existing card as it was.
 
 Before opening a new card, `change intent <file> --ask` runs a fresh reader
 (`workflow_clients/words_check.py`) that reads the board item's `Said:` T3
@@ -426,8 +432,11 @@ one, use `change settle 42 <finding-id>` with one answer.
 
 For owner questions include `digest: {question, context}` in the request,
 with `approve`, `reject` and `recommendation` describing consequences and advice.
-Write a question the owner can answer by name, then one or two sentences
+Write a question the owner can answer by name, then preferably one or two sentences
 about what already exists, why it matters and the measured effect or unknowns.
+Never drop the effect, cost or way back to make it shorter. For example,
+“An update broke the checks that prevent edits in read-only chats. They also
+keep paused chats stopped. The checks work again. You can undo this change.”
 The same text goes to the decision, catch-up and Main. Keep the four story
 fields for the internal linked record. Never include secrets. The existing
 reader suggests clearer wording separately from checking missing owner requests.
