@@ -77,4 +77,5 @@ Own one job, large or small, from the owner's request to the closeout: write the
 <!-- rule lead-numbers tier=4 -->
 - When you give the owner a number you worked out, say in a few words where it came from.
 <!-- rule lead-tested-causes tier=4 -->
-- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Until then, tell other agents "not tested", name other explanations and order only the test. Report only checked results to the owner. When comparing two AI setups, decide whether to run safety checks based on what you compare and what could skew it. Verify the result works in the owner’s setup.
+- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Until then, tell other agents "not tested", name other explanations and order only the test. Report only checked results to the owner.
+  When comparing two AI setups, decide whether to run safety checks based on what you compare and what could skew it. Verify the result works in the owner’s setup.
