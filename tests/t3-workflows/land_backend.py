@@ -218,8 +218,13 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                         err_buf.write("gh: Not Found (HTTP 404)\n")
                         raise _Done(1)
                     pages = [{"workflows": [{"state": "disabled_manually"}]}]
-                    if data["fault"] == "unprotected-registering":
+                    if data["fault"] in ("unprotected-registering", "unprotected-active"):
                         pages.append({"workflows": [{"state": "active"}]})
+                    if data["fault"] == "unprotected-none":
+                        pages = [{"workflows": []}]
+                    total = sum(len(page["workflows"]) for page in pages)
+                    for page in pages:
+                        page["total_count"] = total + int(data["fault"] == "unprotected-incomplete")
                     emit(pages if "--paginate" in args and "--slurp" in args else pages[0])
                 if route.startswith("pulls?state=open&"):
                     assert "--paginate" in args and "--slurp" in args
@@ -246,7 +251,8 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                     emit({})
                 if route.startswith("commits/"):
                     head = route.split("/")[1]
-                    if data["fault"] in ("unprotected-empty", "unprotected-404", "unprotected-registering"):
+                    if data["fault"] in ("unprotected-empty", "unprotected-404", "unprotected-registering",
+                                         "unprotected-none", "unprotected-active", "unprotected-incomplete"):
                         if "/statuses?" in route:
                             emit([[]])
                         if "check-runs" in route and data["fault"] != "unprotected-registering":

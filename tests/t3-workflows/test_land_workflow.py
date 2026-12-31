@@ -773,8 +773,26 @@ const published=events.findIndex(a=>a[1]?.endsWith('statuses/'+target));
 assert.equal(polls.length,4,JSON.stringify(events));
 assert(polls.at(-1)<published);
 process.env.MERGE_GATE_WAIT_MS='1';
-await reject('unprotected-empty',/Timed out waiting for integration CI/,[7,8]);
-assert(!calls().some(a=>a.includes('context=land/reviewed')));
+for (const [fault,reason] of [['unprotected-active',/Timed out waiting for integration CI/],
+                              ['unprotected-404',/gh api failed/],
+                              ['unprotected-incomplete',/Incomplete GitHub Actions workflow list/]]) {
+ await reject(fault,reason,[7,8]);
+ assert(!calls().some(a=>a.includes('context=land/reviewed')));
+}
+""",repo='cartwmic/scratch')
+
+    def test_unprotected_integration_without_active_workflows(self):
+        self.journey(r"""
+data.base=commit('advanced-main',base,{'unrelated':'new file'});
+for (const [fault,prs] of [['unprotected-none',[7]],['unprotected-empty',[7,8]]]) {
+ const result=await land(fault,prs);
+ assert.equal(result.outcome,'merged',JSON.stringify(result));
+ const target=result.trace.find(r=>r.outcome==='tested').head;
+ assert(![head,member].includes(target));
+ const events=calls();
+ const lookup=events.findIndex(a=>a[1]?.includes('/actions/workflows'));
+ assert(lookup>=0 && lookup<events.findIndex(a=>a.includes('context=land/reviewed')));
+}
 """,repo='cartwmic/scratch')
 
     def test_land_skips_the_personal_wrapper_for_reads_and_writes(self):

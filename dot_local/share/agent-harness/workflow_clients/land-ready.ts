@@ -171,11 +171,17 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     const pages = await api("commits/" + head + "/check-runs?filter=latest&per_page=100", "--paginate", "--slurp");
     return pages.flatMap((page: any) => page.check_runs);
   };
-  const hasActiveWorkflows = async () => {
-    if ((await io.forge()).forge === "gitea") return false;
+  const hasActiveWorkflows = async (integration: boolean) => {
     const endpoint = "repos/" + p.repo + "/actions/workflows?per_page=100";
-    const pages = JSON.parse(await run("gh", ["api", endpoint, "--paginate", "--slurp"], "", "workflows"));
-    return pages !== null && pages.some((page: any) => page.workflows.some((w: any) => w.state === "active"));
+    const pages = JSON.parse(await run("gh", ["api", endpoint, "--paginate", "--slurp"], "", integration ? undefined : "workflows"));
+    if (!integration && pages === null) return false;
+    const workflows = pages.flatMap((page: any) => page.workflows);
+    if (integration) {
+      const states = ["active", "deleted", "disabled_fork", "disabled_inactivity", "disabled_manually"];
+      if (!pages.length || pages.some((page: any) => page.total_count !== workflows.length || !Array.isArray(page.workflows))
+          || workflows.some((w: any) => !states.includes(w.state))) throw Error("Incomplete GitHub Actions workflow list");
+    }
+    return workflows.some((w: any) => w.state === "active");
   };
   const signals = async (head: string, runs: any[]) => {
     const results: { name: string; state: string; optional?: boolean }[] = [];
@@ -247,12 +253,9 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
               throw Object.assign(Error("Gitea merge gate failed for #" + target.pr + " on " + target.head + (gate.out ? ": " + gate.out.slice(0, 200) : "")), { red: testFailed });
             }
           }
-        } else {
-          if (integration && !results.length && !expected.size) pending.push("integration CI");
-          if (!integration && !results.length) {
-            activeWorkflows ??= await hasActiveWorkflows();
-            if (activeWorkflows) pending.push("GitHub Actions checks");
-          }
+        } else if (!results.length && !expected.size) {
+          activeWorkflows ??= await hasActiveWorkflows(integration);
+          if (activeWorkflows) pending.push(integration ? "integration CI" : "GitHub Actions checks");
         }
       }
       for (const name of required?.names ?? []) {
