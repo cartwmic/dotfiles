@@ -633,7 +633,7 @@ def saved_question(need):
     return not need.get("is_gate") and bool(need.get("readerText"))
 
 
-def need_lines(need, now, *, expand_cached=False):
+def need_lines(need, now, *, expand_cached=False, for_reader=False):
     """Always include the full question. Saved wording is only a writing aid."""
     asked = fs.parse_time(need["askedAt"])
     age = ", %s old" % ago(now - asked) if asked else ""
@@ -649,7 +649,7 @@ def need_lines(need, now, *, expand_cached=False):
     saved = None if (expand_cached or has_story) else need.get("cached_text")
     suffix = " [WRITE NEW — save as === %s ===]" % tag if tag and not saved else ""
     out = [header + suffix]
-    if has_story and need.get("reserved_release"):
+    if has_story and need.get("reserved_release") and not for_reader:
         out.append("[VERBATIM — copy word for word]")
     if saved:
         out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
@@ -1891,6 +1891,48 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     return 0
 
 
+def ordered_questions(needs, deadlines):
+    return sorted(needs, key=lambda q: (not q.get("urgent"), q["n"] not in deadlines, deadlines.get(q["n"])))
+
+
+def shown_questions(args, row):
+    shot = load_shot()
+    row["check_in"] = shot["id"]
+    numbered = {q["n"]: q for q in shot["needs"]}
+    if args.clarify:
+        if len(set(args.clarify)) != len(args.clarify) or not numbered.keys() >= set(args.clarify):
+            raise Failure("give each question number from the posted check-in once")
+        selected = [numbered[n] for n in args.clarify]
+        lines = ["Which question and choice did you mean?"]
+        remaining = 0
+    else:
+        if args.batch < 1 or args.skip < 0:
+            raise Failure("give a positive batch size and a nonnegative count to skip")
+        deadlines = {}
+        for spec in args.due:
+            key, _, stamp = spec.partition("=")
+            when = fs.parse_time(stamp)
+            if not key.isdecimal() or int(key) not in numbered or int(key) in deadlines or when is None:
+                raise Failure("use --due NUMBER=ISO_TIME once per dated question from this check-in")
+            deadlines[int(key)] = when
+        ordered = ordered_questions(shot["needs"], deadlines)
+        selected = ordered[args.skip:args.skip + args.batch]
+        remaining = len(ordered) - args.skip - len(selected)
+        row.update(skip=args.skip, deadlines={str(n): fs.utc_stamp(t) for n, t in deadlines.items()})
+        lines = []
+    if not selected:
+        raise Failure("no questions left in this check-in")
+    for question in selected:
+        if lines:
+            lines.append("")
+        lines.extend(need_lines(question, fs.parse_time(shot["utc"]), expand_cached=True, for_reader=True))
+    if remaining:
+        lines.extend(["", f"{remaining} more waiting. Say “next” or “all” to see them."])
+    print_lines(lines)
+    row.update(outcome="ok", numbers=[q["n"] for q in selected], remaining=remaining)
+    return 0
+
+
 def item(now, row, n):
     shot = load_shot()
     row["check_in"] = shot["id"]
@@ -2261,6 +2303,10 @@ def main(argv=None):
         2, outcome="usage-error", error="unrecognized arguments" if message.startswith("unrecognized arguments") else message[:300])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--since", metavar="ISO_TIME", help="start of the last check-in that covered finished work, UTC unless an offset is given")
+    mode.add_argument("--batch", type=int, metavar="COUNT", help="print a batch from this thread's check-in in deadline order")
+    mode.add_argument("--clarify", type=int, nargs="+", metavar="N", help="ask about the listed questions in full, in posted order")
+    parser.add_argument("--due", action="append", default=[], metavar="N=ISO_TIME", help="current deadline for a question in --batch")
+    parser.add_argument("--skip", type=int, default=0, help="number already printed from the same ordered check-in")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
     mode.add_argument("--card", type=int, metavar="N", help="print open question N finished (story, choices, advice) under its fixed number, ready to paste")
     mode.add_argument("--cards-json", dest="mode", action="store_const", const="cards-json", help="print all currently numbered open questions as JSON in one pass")
@@ -2282,6 +2328,11 @@ def main(argv=None):
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
         row["utc"] = fs.utc_stamp(now)
+        if args.batch is None and (args.due or args.skip):
+            raise Failure("--due and --skip require --batch")
+        if args.batch is not None or args.clarify:
+            row["action"] = "batch" if args.batch is not None else "clarify"
+            return finish(shown_questions(args, row))
         if args.card is not None:
             return finish(card_cmd(now, row, args.card))
         if args.mode == "cards-json":

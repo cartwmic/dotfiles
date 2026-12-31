@@ -118,6 +118,11 @@ def view_of(**over):
 class Text(unittest.TestCase):
     """The rules of the text, on records in memory."""
 
+    def test_deadlines_break_ties_only_within_each_priority(self):
+        needs = [dict(n=n, urgent=n in (2, 4, 5, 6)) for n in range(1, 8)]
+        ordered = fleet_view.ordered_questions(needs, {2: THEN, 5: THEN, 3: THEN - timedelta(days=1)})
+        self.assertEqual([q["n"] for q in ordered], [2, 5, 4, 6, 3, 1, 7])
+
     def test_saved_correction_and_grouped_deadline(self):
         body = "**Release?**\n\nHold.\n- **Advice:** Wait\n[Full record](https://example.org)"
         card = dict(card_entry("c", "Old?"), readerText=body, urgent=True, story={"today":"Due Friday"})
@@ -384,6 +389,40 @@ class CheckIn(FleetCase):
         lines = fleet_view.need_lines({**fleet_view.need_of(old), "n": 1}, THEN)
         self.assertEqual(lines[1:9], ["1. Water the beds.", "", "Repository: someone/garden", "Needs your yes for: spend, work-machine", "", "→ No recommendation yet.",
                                       "Also: Plan:", "- Delete the old hose."])
+
+    def test_first_batch_and_clarification_keep_urgency_and_every_choice(self):
+        def question(key, urgent):
+            body = f"**Repair {key}?**\n\nThe switch failed.\n\n- **Yes:** Repair now.\n- **No:** Wait.\n- **Advice:** Repair.\n\n[Full record](https://example.org/{key})"
+            return dict(card_entry(key, body, recommendation="Repair."), readerText=body, urgent=urgent)
+        cards = [question("pump", False), question("fan", True), question("lamp", True), question("shed", True)]
+        self.oi["json"]["stdout"] = json.dumps(cards)
+        self.view()
+        ids = {c["runId"]: str(c["n"]) for c in json.loads(next((self.state / "check-ins").glob("*.json")).read_text())["needs"]}
+        args = ["--due", ids["pump"] + "=2027-01-01T08:00Z", "--due", ids["fan"] + "=2027-01-02T10:00Z",
+                "--due", ids["lamp"] + "=2027-01-02T01:00-08:00"]
+        text = self.view("--batch", "3", *args)
+        self.assertLess(text.index("Repair lamp?"), text.index("Repair fan?"))
+        self.assertLess(text.index("Repair fan?"), text.index("Repair shed?"))
+        self.assertNotIn("Repair pump?", text)
+        self.assertIn("1 more", text)
+        self.assertEqual(self.view("--batch", "3", *args), text)
+        last = self.view("--batch", "3", "--skip", "3", *args)
+        self.assertIn(cards[0]["readerText"], last)
+        self.assertNotIn("more waiting", last)
+        self.assertEqual(self.rows()[-1]["numbers"], [int(ids["pump"])])
+        reply = self.view("--clarify", ids["lamp"], ids["fan"])
+        self.assertLess(reply.index("Repair lamp?"), reply.index("Repair fan?"))
+        self.assertIn("Which", reply)
+        for c in cards[1:3]:
+            self.assertIn(c["readerText"], reply)
+            self.assertIn(c["readerText"], text)
+        self.assertNotIn("decision-answer", reply)
+        self.assertNotIn("Repair shed?", reply)
+        self.assertNotIn("Repair pump?", reply)
+        for invalid in (("--clarify", ids["lamp"], "999"), ("--batch", "0"), ("--batch", "2", "--due", ids["fan"] + "=bad")):
+            result = self.run_view(*invalid)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(result.stdout)
 
     def test_a_number_means_the_list_that_was_shown_also_after_a_new_question(self):
         self.busy_day()
