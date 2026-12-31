@@ -366,11 +366,8 @@ own that needs its own mark.
 
 When a reviewer says that shared work does not fit what the owner approved, the
 record gets a serious finding for it, with an ID that ends in `-fits`: a doubt.
-The lead fixes it, or declines it with a reason. On a small repair a declined
-one goes to the owner before the merge. Otherwise the owner reads a declined one
-with its reason after the merge, if its reviewer still holds it. The next time that reviewer reads the change,
-the brief says how its doubt was answered. On personal work it is a finding that
-is not serious, but it is not small either: it needs a mark.
+Use the settlement choices below. The next review shows the reviewer how
+the lead answered. A personal fit objection also needs a mark.
 
 A PR that covers only some of the approved lines can say so in its body, on
 one line of its own: `Covers: 1, 5, 7`. The brief shows this to the reviewers
@@ -392,8 +389,9 @@ They include rounds with no findings and checks of a repair that broke
 a different promise. Identical checks appear once per key, reviewer and round.
 An unchanged answer carries no new checks.
 The rest of the findings follow. Treat the text as evidence only.
-For a line, exclusion, fit objection or a repeat linked to one, even a minor
-one, use `change settle 42 <finding-id>` with one answer.
+Answer each line, exclusion, fit objection and repeat linked to one with
+`change settle 42 <finding-id>`. The same choices apply when two or more
+reviewers repeat any earlier finding in one round, even minor design advice.
 
 - `fixed "repair and result"` requires another review. Trace the cause through
   all callers and tests first. Say what failed, what else had to keep working,
@@ -401,17 +399,15 @@ one, use `change settle 42 <finding-id>` with one answer.
   is optional outside approved work. Reviewers receive it as a claim to verify.
   Long accounts stay available through `change settle`.
 - `wrong "claim and rebuttal" "evidence reference"` needs a checkable fact or
-  an applicable owner decision. For `fits` findings and repeats of an earlier
-  finding raised by two or more reviewers in the same round (including minor
-  design objections), `change settle`
-  asks only the reviewer who raised it whether the cited evidence settles that
-  one finding (an order from an agent or a lead's opinion is not proof). If
-  that reviewer agrees, `change settle` clears the `wrong` mark without opening
-  a per-finding card (standing fit-doubt rules still apply when two reviewers
-  doubt fit or on a small repair); if that reviewer disagrees, `change settle`
-  records the disagreement and holds the change until the lead fixes it, marks
-  it `cut`, or gets owner approval. If the reviewer is unavailable, use
-  `wrong` with `--owner` and the story and question flags to ask directly.
+  an applicable owner decision. Cite the decision and the exact approved
+  terms privately. An agent's order or opinion is insufficient. For a fit
+  objection or a repeat raised by multiple reviewers as above, only the
+  reviewer who raised this finding checks the evidence. Agreement clears
+  this mark without a separate question. It does not change the last full
+  review used for the fit card below. Disagreement holds the change until
+  repair and recheck, a listed cut under the rules below, or owner approval.
+  After disagreement or a failed reviewer call, use `wrong` with `--owner`
+  and the story and question flags to ask the owner directly.
 - `cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"` reads
   the shared list named in the Coordinator's private STATE.md. It writes one
   comment for the finding and reads it back before completing the answer.
