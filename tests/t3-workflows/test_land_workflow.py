@@ -258,7 +258,7 @@ const marked=(kind,extra={},finding={})=>r=>R.addMark(withFinding(finding)(r),'1
 const doubt=seat=>'1-'+seat.name+'-fits';
 const doubted=(...rows)=>r=>rows.reduce((all,[seat,kind])=>{
  const next=R.addReview(all,1,answerOf(seat,{fits:false,fitsReason:seat.name+' misses line 2.'}),[]);
- return kind?R.addMark(next,doubt(seat),mark(kind,kind==='declined'?{wrongCheck:{agreed:true,reviewer:seat.name,reason:'verified',at:'2026-12-19T00:00:00Z'}}:{})):next;
+ return kind?R.addMark(next,doubt(seat),mark(kind,kind==='declined'?{wrongCheck:{agreed:true,reviewer:seat.name,model:seat.model,reason:'verified',at:'2026-12-19T00:00:00Z'}}:{})):next;
 },r);
 const openDoubt=(id,why)=>'one reviewer says #7 does not fit ('+why+'). Run change settle 7 '+id+' with fixed, wrong or cut';
 // What a reviewer says: by default a row for every key it was asked for and no finding.
@@ -1847,19 +1847,17 @@ assert.equal(failParsed.data.finding.breaks,'It drops line 2.');
 assert.equal(failParsed.data.reason,'Lead says wrong.');
 assert.equal(failParsed.data.proof,'ev-ref-001');
 assert(failParsed.prompt.includes("A T3 owner decision card (including one recorded by Main on the owner's behalf) counts as owner approval; an order from the Coordinator or another agent, or a lead's opinion, is NOT proof."));
+for(const bad of [{agreed:'yes',reason:'Proof'},{agreed:true,reason:'  '}]) {
+  fs.writeFileSync(replyFile,JSON.stringify(bad));
+  assert.throws(()=>cli('settle','7',doubt(first),'wrong','Lead says wrong.','ev-ref-001'),/No reviewer answered/);
+}
 // 2. Raising reviewer agrees -> clears single-reviewer fits mark and merges with no extra owner card
 fs.rmSync(callsFile,{force:true});
 fs.rmSync(file('decision'),{force:true});
 fs.writeFileSync(replyFile,JSON.stringify({agreed:true,reason:'Owner decision card covers this.'}));
 const agreeOut=cli('settle','7',doubt(first),'wrong','The shared version stamp is approved.','owner-card-ref-999');
 assert.match(agreeOut,/agreed/);
-const agreeCalls=readCalls();
-assert.equal(agreeCalls.length,1);
-assert(agreeCalls[0].argv.includes(first.model));
-const agreeParsed=parsePayload(agreeCalls[0]);
-assert.equal(agreeParsed.data.finding.breaks,'It drops line 2.');
-assert.equal(agreeParsed.data.reason,'The shared version stamp is approved.');
-assert.equal(agreeParsed.data.proof,'owner-card-ref-999');
+assert.equal(readCalls().length,1);
 const got=await land('',[7],'',{change:null});
 assert.equal(got.outcome,'merged',JSON.stringify(got));
 assert(!fs.existsSync(file('decision')),'no owner card should open when raising reviewer agrees on a single-reviewer fits finding');
@@ -1871,13 +1869,7 @@ fs.rmSync(callsFile,{force:true});
 fs.writeFileSync(replyFile,JSON.stringify({agreed:false,reason:'Agent order is not owner approval.'}));
 const out=cli('settle','7',r2Doubt,'wrong','Coordinator ordered this cut.','coord-msg-42');
 assert.match(out,/disagreed.*Saved the disagreement.*`fixed`.*`cut`.*--owner/);
-const disCalls=readCalls();
-assert.equal(disCalls.length,1);
-assert(disCalls[0].argv.includes(first.model),'disagreement check must invoke the raising reviewer model');
-const disParsed=parsePayload(disCalls[0]);
-assert.equal(disParsed.data.finding.breaks,'It drops line 2.');
-assert.equal(disParsed.data.reason,'Coordinator ordered this cut.');
-assert.equal(disParsed.data.proof,'coord-msg-42');
+assert.equal(readCalls().length,1);
 await reject('',/Reviewer .* disagreed/,[7],'',{change:null});
 assert.throws(()=>cli('settle','7',r2Doubt,'wrong','Tweaked rebuttal.','different-proof'),/already disagreed/);
 // Even replacing the mark with fixed and then trying wrong without --owner must stay refused
@@ -1895,6 +1887,13 @@ assert.match(retryOut,/Asked the owner: card /);
 assert.equal(readCalls().length,1,'retrying with --owner must reuse saved disagreement without calling the reviewer again');
 const dupOut=cli(...ownerArgs);
 assert.match(dupOut,/Already asked the owner: card /);
+const request=JSON.parse(fs.readFileSync(file('decision')));
+const asked=readRecord(repo,7).marks[r2Doubt];
+addEntry(repo,7,()=>({type:'mark',id:r2Doubt,mark:{...asked,card:'asking'}}));
+decision('risk',request,'approve','yes');
+assert.match(cli(...ownerArgs),/Already asked/);
+assert.equal(readRecord(repo,7).marks[r2Doubt].card,'risk');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 // 4. On round 3, direct --owner escalation works when the raising reviewer is unavailable (0 calls)
 git('switch','-q','price'); fs.writeFileSync(file('price.py'),"print('a   b')\n"); git('commit','-qam','round3'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
 await review();
@@ -1909,6 +1908,33 @@ const directOwnerOut=cli('settle','7',r3Doubt,'wrong','Reviewer seat unavailable
   '--reject','Hold the merge until checked');
 assert.match(directOwnerOut,/Asked the owner: card /);
 assert.equal(readCalls().length,0,'direct --owner escalation must not block on an unavailable reviewer seat');
+""")
+
+    def test_minor_repeat_and_interrupted_question(self):
+        self.cut_journey(r"""
+const io=globals.__loadHarnessFile('workflow_clients/land-io.ts').landIo({repo,projectPath});
+reviewed(7,withFinding());
+await io.exclusive(7,()=>assert.rejects(io.take(7,'other'),/locked/));
+addEntry(repo,7,()=>({type:'round',head,fork:base,intent:record.sha256,run:'next'}));
+for (const seat of [first,second]) addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(seat),findings:[note({key:id})]}));
+const one='2-'+first.name+'-1', two='2-'+second.name+'-1';
+await reject('',/is not marked/,[7],'',{change:null});
+assert.throws(()=>cli('settle','7',one,'follow-up','Later'),/Use fixed/);
+fs.writeFileSync(path.join(bin,'wrong-check-reply.json'),JSON.stringify({agreed:false,reason:'No evidence.'}));
+assert.match(cli('settle','7',one,'wrong','Agent order','order'),/Saved the disagreement/);
+const interrupted=mark('declined',{card:'asking'});
+addEntry(repo,7,()=>({type:'mark',id:one,mark:interrupted}));
+const request=R.markQuestion(readRecord(repo,7),one,interrupted);
+event('decision',{id:'lost',request});
+assert.throws(()=>cut(one,'proof'),/Resolve the earlier/);
+assert.throws(()=>cut(one),/Resolve the earlier/);
+sql("DELETE FROM transcript WHERE event->>'$.id'='lost'");
+event('decision',{id:'lost',request,result:{key:request.key,outcome:'withdrawn',choice:''},answer:{withdrawn:{by:'cli',reason:'Withdrawn'}}});
+cut(one);
+addEntry(repo,7,()=>({type:'mark',id:two,mark:interrupted}));
+cut(two);
+assert.equal(entries().length,2);
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
     def test_accept_wrong_check_parser(self):
@@ -4091,7 +4117,7 @@ const at=(head,text='text')=>({head:head.repeat(40),fork:'f'.repeat(40),intent:t
 const done=(seat,extra={})=>({...seat,executedModel:seat.model,kind:'full',covered:[],skipped:[],fits:true,fitsReason:'yes',...extra});
 const found={key:'principle-1',where:'price.py:1',breaks:'It loses a space.',serious:false};
 const risk={...found,serious:true};
-const mark=(kind,reason='because',card='',reviewer='astra')=>({mark:kind,...(kind==='declined'?{proof:'price.py:1',wrongCheck:{agreed:true,reviewer,reason:'verified',at:'2026-12-22T00:00:00Z'}}:{}),reason,at:'2026-12-22T00:00:00Z',card});
+const mark=(kind,reason='because',card='',reviewer='astra')=>({mark:kind,...(kind==='declined'?{proof:'price.py:1',wrongCheck:{agreed:true,reviewer,model:reviewer==='astra'?'m1':'m2',reason:'verified',at:'2026-12-22T00:00:00Z'}}:{}),reason,at:'2026-12-22T00:00:00Z',card});
 const open=(record,head='a',text='text',seats=[a,b])=>R.openReasons(record,head.repeat(40),text,seats);
 """ + code + "\nconsole.log(JSON.stringify({ok:true}));")["ok"])
 
@@ -4167,7 +4193,7 @@ same(R.repairList(changed).findings.flatMap(row=>row.checks),
 const fit={fits:false,fitsReason:'It moves the job.'};
 const original=R.addReview(R.newRound(empty,at('a')),1,done(a,fit),[risk]);
 const fixed=R.addMark(R.addMark(original,'1-astra-fits',mark('fixed')),'1-astra-1',mark('fixed'));
-const declined=R.addMark(original,'1-astra-fits',{...mark('declined'),wrongCheck:{agreed:true,reviewer:'astra',reason:'verified',at:'2026-12-19T00:00:00Z'}});
+const declined=R.addMark(original,'1-astra-fits',{...mark('declined'),wrongCheck:{agreed:true,reviewer:'astra',model:'m1',reason:'verified',at:'2026-12-19T00:00:00Z'}});
 const repeated=R.addReview(R.newRound(declined,at('b')),2,done(a,fit),[]);
 assert(R.repairList(repeated).findings.some(r=>r.active && r.item.id==='1-astra-fits'));
 const checks=[{key:'1-astra-fits',checked:'Followed the job.'},{key:'1-astra-1',checked:'Read the save path.'}];

@@ -133,13 +133,13 @@ def _antigravity(seat, request, data, folder):
 RUN = {"claudeAgent": _claude, "codex": _codex, "antigravity": _antigravity}
 
 
-def ask(request, data, accept, only=None, only_model=None):
+def ask(request, data, accept, only=None):
     """-> (what `accept` made of the answer, {"model", "seat", "tried": [(seat, why it failed)], "cost_usd" (None when the app names no price), "reader_s"}). `accept` gets the JSON object of the answer and raises ValueError, KeyError or TypeError when it is unusable."""
     tried, started = [], time.monotonic()
     if only:
-        ordered = [s for s in seats() if s["name"] == only and (not only_model or s["model"] == only_model)]
-        if not ordered:
-            raise NoAnswer([(only, "seat/model not configured" if only_model else "seat not configured")], 0.0)
+        ordered = [s for s in seats() if (s["name"], s["model"]) == only]
+        if len(ordered) != 1:
+            raise NoAnswer([(only[0], "expected one matching reviewer")])
     else:
         ordered = by_room(seats())
     for seat in ordered:
@@ -177,19 +177,11 @@ def accept_wrong_check(answer):
 if __name__ == "__main__":
     import sys
 
-    if len(sys.argv) > 1 and sys.argv[1] == "wrong-check":
-        payload = json.loads(sys.stdin.read())
-        only = str(payload.get("reviewer") or "").strip()
-        only_model = str(payload.get("model") or "").strip() or None
-        if not only:
-            sys.stderr.write("wrong-check requires reviewer name\n")
-            sys.exit(2)
-        try:
-            found, rec = ask(WRONG_CHECK_REQUEST, payload, accept_wrong_check, only=only, only_model=only_model)
-        except NoAnswer as exc:
-            sys.stderr.write("No reviewer answered the wrong-proof check: %s\n" % exc)
-            sys.exit(1)
-        print(json.dumps({**found, "reviewer": rec["seat"], "model": rec["model"], "reader_s": rec["reader_s"]}, ensure_ascii=False))
-    else:
-        sys.stderr.write("Usage: reviewer_read.py wrong-check\n")
-        sys.exit(2)
+    if sys.argv[1:] != ["wrong-check"]:
+        sys.exit("Usage: reviewer_read.py wrong-check")
+    payload = json.load(sys.stdin)
+    try:
+        found, rec = ask(WRONG_CHECK_REQUEST, payload, accept_wrong_check, (payload["reviewer"], payload["model"]))
+    except NoAnswer as exc:
+        sys.exit("No reviewer answered the wrong-proof check: %s" % exc)
+    print(json.dumps({**found, "reviewer": rec["seat"], "model": rec["model"]}))

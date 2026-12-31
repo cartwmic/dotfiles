@@ -1,5 +1,6 @@
 // What the review and land workflows and `change settle` share: git, GitHub, T3 evidence and the review records.
 // Never use the caller's checkout as a workspace or run code from the proposed tree.
+import { DatabaseSync } from "node:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -404,13 +405,19 @@ export function landIo(p: { repo: string; projectPath: string }) {
       if (!taken) return record;
     }
   };
-  // review and land both take a PR before they read its record.
-  const take = (pr: number, self: string) => addUnlessHeld(pr, now => {
+  // Share settle's per-PR lock so a workflow cannot take the PR between a reviewer reply and its mark.
+  const exclusive = async <T>(pr: number, work: () => Promise<T>) => {
+    fs.mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(path.join(stateDir(), "cuts-" + p.repo.replace("/", "-") + "-" + pr + ".sqlite"));
+    try { db.exec("BEGIN EXCLUSIVE"); return await work(); }
+    finally { db.close(); }
+  };
+  const take = (pr: number, self: string) => exclusive(pr, () => addUnlessHeld(pr, now => {
     if (!now.runs.includes(self)) return { type: "lock", run: self };
     mustHold(now, pr, self);
     return null;
-  }, self);
-  return { home, harness, run, git, forge, giteaApi, api, helper, evidence, current, toPin, pin, fetchAll, load, diffSince, mustGo, mustHave, free, addUnlessHeld, take };
+  }, self));
+  return { home, harness, run, git, forge, giteaApi, api, helper, evidence, current, toPin, pin, fetchAll, load, diffSince, mustGo, mustHave, free, addUnlessHeld, exclusive, take };
 }
 
 type Log = (stage: string, outcome: string, start: number, extra?: object) => void;

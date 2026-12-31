@@ -5,7 +5,7 @@ import { isFiller, type Intent } from "./intent.ts";
 export type Marking = "fixed" | "declined" | "follow-up";
 // `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
 export type Cut = { impact: "small" | "noticeable" | "safety" | "proof" | "cost"; loss: string; recommendation: string; list: string; comment: string; replaces?: string };
-export type WrongCheck = { agreed: boolean; reviewer: string; model?: string; reason: string; at: string };
+export type WrongCheck = { agreed: boolean; reviewer: string; model: string; reason: string };
 export type Mark = {
   proof?: string;
   wrongCheck?: WrongCheck;
@@ -22,7 +22,7 @@ export type Mark = {
   withdrawn?: { card: string; reason: string };
 };
 export type Finding = {
-  id: string; round: number; reviewer: string; approved?: boolean; key: string; where: string; breaks: string; serious: boolean;
+  id: string; round: number; reviewer: string; repeated?: boolean; approved?: boolean; key: string; where: string; breaks: string; serious: boolean;
   // What somebody does in normal use so that it occurs. Findings from before this field, and those the tool adds, have none.
   happens?: string;
   // The version before the change does just the same. It is reported, but it does not hold this change up.
@@ -208,9 +208,14 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
     rounds: record.rounds.with(number - 1, { ...round, reviewers: [...round.reviewers.filter(item => item !== before), entry] }),
     findings: [...record.findings, ...added.map((item, i) => ({
       id: [number, result.name, mine.length + i + 1].join("-"), round: number, reviewer: result.name, ...item,
-      ...(record.findings.some(old => old.id === item.key && approvedFinding(old)) ? { approved: true } : {}),
+      ...(record.findings.some(old => old.id === item.key && approvedLine(old)) ? { approved: true } : {}),
     }))],
   };
+  // Derive coverage on replay, including the first reviewer when the second arrives.
+  const repeats = added.filter(item => record.findings.some(old => old.id === item.key && old.round < number)
+    && record.findings.some(old => old.round === number && old.key === item.key && old.reviewer !== result.name));
+  if (repeats.length) next.findings = next.findings.map(f =>
+    f.round === number && repeats.some(item => item.key === f.key) ? { ...f, repeated: true } : f);
   // On personal work review.ts gives this finding itself, and it is not a doubt. Only the tool leaves out `happens`.
   if (result.fits || result.kind === "unchanged" || found.some(item => item.key === "fits" && item.happens === undefined)) return next;
   return putDoubt(next, { id: [number, result.name, "fits"].join("-"), round: number, reviewer: result.name, key: "fits", where: "", breaks: entry.fitsReason, serious: true });
@@ -265,42 +270,31 @@ export function checkDelay(unavailable: boolean, released: boolean, open: string
 }
 
 export function approvedFinding(item: Finding): boolean {
+  return approvedLine(item) || !!item.repeated;
+}
+
+function approvedLine(item: Finding): boolean {
   return !!item.approved || item.key === "fits" || /^(line|exclusion)-[1-9]\d*$/.test(item.key);
 }
 
-// Approved-line findings where a unilateral `wrong` mark must be confirmed by the reviewer who raised it:
-// any `fits` doubt, or a repeat of an earlier finding raised by 2+ distinct reviewers in the same round.
-export function needsWrongCheck(record: ReviewRecord, item: Finding): boolean {
-  if (item.key === "fits") return true;
-  if (!record.findings.some(earlier => earlier.id === item.key)) return false;
-  const reviewers = new Set(record.findings.filter(f => f.round === item.round && f.key === item.key).map(f => f.reviewer));
-  return reviewers.size >= 2;
+export function needsWrongCheck(item: Finding): boolean {
+  return item.key === "fits" || !!item.repeated;
 }
 
 export function answerProblem(item: Finding, answer: Omit<Mark, "round">, record?: ReviewRecord): string {
-  const needsCheck = !!record && needsWrongCheck(record, item);
-  if (!approvedFinding(item) && !needsCheck) return "";
+  if (!approvedFinding(item)) return "";
   if (!answer.reason.trim()) return "Give a reason for " + item.id;
   if (answer.mark === "fixed") return "";
   if (answer.mark === "declined") {
-    if (approvedFinding(item) && !answer.proof?.trim()) return "Use wrong 'claim and rebuttal' 'evidence reference'";
-    if (needsCheck) {
-      const recordedModel = record!.rounds[item.round - 1]?.reviewers.find(r => r.name === item.reviewer)?.model;
-      const modelOk = !recordedModel || !answer.wrongCheck?.model || answer.wrongCheck.model === recordedModel;
-      if (answer.wrongCheck?.agreed && answer.wrongCheck.reviewer === item.reviewer && modelOk) return "";
-      if (answer.card) return "";
-      if (answer.wrongCheck && (answer.wrongCheck.reviewer !== item.reviewer || !modelOk)) {
-        return "Wrong proof for " + item.id + " must be confirmed by " + item.reviewer +
-          (recordedModel ? " (" + recordedModel + ")" : "") + ", not " + answer.wrongCheck.reviewer +
-          (answer.wrongCheck.model ? " (" + answer.wrongCheck.model + ")" : "");
-      }
-      return answer.wrongCheck
-        ? "Reviewer " + answer.wrongCheck.reviewer + " disagreed that " + item.id + " is wrong; fix it, mark it cut, or ask the owner"
-        : "Reviewer must check the proof before marking " + item.id + " wrong";
-    }
-    return "";
+    if (!answer.proof?.trim()) return "Use wrong 'claim and rebuttal' 'evidence reference'";
+    if (!needsWrongCheck(item) || answer.card) return "";
+    const check = answer.wrongCheck;
+    if (!check) return "Reviewer must check the proof before marking " + item.id + " wrong";
+    const model = record?.rounds[item.round - 1]?.reviewers.find(r => r.name === item.reviewer)?.model;
+    if (check.reviewer !== item.reviewer || !model || check.model !== model)
+      return "Wrong proof must be confirmed by " + item.reviewer + " (" + model + "), got " + check.reviewer + " (" + check.model + ")";
+    return check.agreed === true ? "" : "Reviewer " + item.reviewer + " disagreed; fix it, mark it cut, or ask the owner";
   }
-  if (!approvedFinding(item)) return "";
   const cut = answer.cut;
   if (!cut || !["small", "noticeable", "safety", "proof", "cost"].includes(cut.impact) ||
       !cut.loss.trim() || !cut.recommendation.trim() || !cut.list.trim() || !cut.comment.trim()) {
@@ -447,7 +441,7 @@ export function markKey(record: ReviewRecord, id: string): string {
 export function markQuestion(
   record: ReviewRecord,
   id: string,
-  mark: Pick<Mark, "mark" | "reason" | "at" | "cut" | "proof" | "wrongCheck" | "question" | "approveText" | "rejectText">,
+  mark: Pick<Mark, "mark" | "reason" | "at" | "cut" | "question" | "approveText" | "rejectText">,
 ) {
   const finding = record.findings.find(item => item.id === id)!;
   if (mark.cut) {
@@ -457,15 +451,6 @@ export function markQuestion(
     const approveText = mark.approveText?.trim() || "Accept this cut and merge the change as it is";
     const rejectText = mark.rejectText?.trim() || "Hold the merge and fix this gap first";
     return ownerQuestion(markKey(record, id) + mark.at, decision, mark.cut.recommendation, approveText, rejectText);
-  }
-  if (mark.wrongCheck && !mark.wrongCheck.agreed) {
-    const decision = mark.question?.trim()
-      || ("Go ahead although reviewer " + mark.wrongCheck.reviewer + " still stands by this finding? " +
-        trimPeriod(finding.breaks) + ". The lead called it wrong (" + trimPeriod(mark.reason) + "; proof: " +
-        trimPeriod(mark.proof ?? "") + "). The reviewer replied: " + trimPeriod(mark.wrongCheck.reason) + ".");
-    const approveText = mark.approveText?.trim() || "Accept leaving this unfixed and merge the change";
-    const rejectText = mark.rejectText?.trim() || "Hold the merge until this is fixed";
-    return ownerQuestion(markKey(record, id) + mark.at, decision, "Approve only if you accept leaving this unfixed.", approveText, rejectText);
   }
   const decision = mark.question?.trim()
     || ("Go ahead with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
