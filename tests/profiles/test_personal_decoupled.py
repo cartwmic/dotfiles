@@ -46,6 +46,7 @@ ALLOWLIST = {
     "dot_local/bin/executable_heavy-gate": "a comment only",
     "dot_local/bin/executable_change": "review answers read the shared sitting item from the private handover (STATE.md), without using the coordinator checkout or ledger",
     "dot_local/share/agent-harness/hooks/caller_limits.py": "the reminder after a shortened history names the Coordinator's hand-over (STATE.md); runs no coordinator code",
+    "dot_t3/workflows/stewards.ts": "only the personal daily report matcher reads dated decisions from owner-calls.md for its private run",
     "dot_t3/workflows/watchdog.ts": "the personal watchdog reads the Coordinator hand-over (STATE.md) to suppress parked threads",
     "dot_local/share/agent-harness/rules/seats/lead.md": "personal lead instructions consult the local answer record without copying it",
     "dot_local/share/agent-harness/seats/lead.md": "rendered personal lead instructions consult the local answer record",
@@ -94,14 +95,16 @@ class Allowlist(unittest.TestCase):
             for path in (REPO / top).rglob("*"):
                 if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
                     try:
-                        source = path.read_text(encoding="utf-8")
-                        if path == REPO / "dot_t3/workflows/stewards.ts":
-                            source = source.replace('".local/share/coordinator-workspace/owner-calls.md"', "", 1)
-                        if COORDINATOR_PATHS.search(source):
+                        if COORDINATOR_PATHS.search(path.read_text(encoding="utf-8")):
                             found.add(str(path.relative_to(REPO)))
                     except (UnicodeDecodeError, OSError):
                         continue
         self.assertEqual(sorted(found - set(ALLOWLIST)), [], "decouple these from the coordinator, or list them in ALLOWLIST with the reason")
+
+    def test_the_daily_report_has_only_the_documented_read(self):
+        source = (REPO / "dot_t3/workflows/stewards.ts").read_text(encoding="utf-8")
+        self.assertEqual(COORDINATOR_PATHS.findall(source), ["share/coordinator"])
+        self.assertIn('path.join(os.homedir(), ".local/share/coordinator-workspace/owner-calls.md")', source)
 
     def test_the_allowlist_holds_no_stale_row(self):
         gone = [name for name in ALLOWLIST if not (REPO / name).exists()]

@@ -1,23 +1,43 @@
 // How the look-back jobs of stewards.ts read the other linked computers: the list, what the helper on each one is asked, whether its numbers are used, and what a report says about it. No T3 calls here.
 import { createHash } from "node:crypto";
 
-// The matcher selects text, never a replacement. Resolve all spans against the original before removing any.
-export function removeAnswered(report: string, matches: readonly { answer: number; remove: string }[], answers: number): string | null {
-  const spans = [];
-  for (const { answer, remove } of matches) {
-    if (!Number.isInteger(answer) || answer < 1 || answer > answers || !remove.trim() || /[\r\n]/.test(remove)) return null;
-    const start = report.indexOf(remove);
-    if (start < 0 || start !== report.lastIndexOf(remove)) return null;
-    spans.push({ start, end: start + remove.length });
+// Only explicit fixes are removable. Other lines can be marked, never cut.
+export function numberedReport(report: string) {
+  const clauses: string[] = [];
+  const number = (text: string) => clauses.push(text);
+  const lines = report.split("\n").map(line => {
+    const fix = /\b(?:suggested )?fix: +/i.exec(line);
+    if (!fix) return { line, id: line.trim() ? number(line) : 0 };
+    const start = fix.index + fix[0].length;
+    const suffix = line.match(/[.!?]?\s*$/)![0];
+    const parts = line.slice(start, line.length - suffix.length).split(/(, (?:and|then) |; )/);
+    const items = parts.flatMap((text, i) => i % 2 ? [] : [{ id: number(text), text, join: parts[i - 1] ?? "" }]);
+    return { line, prefix: line.slice(0, start), evidence: line.slice(0, fix.index), suffix, items };
+  });
+  const brief = lines.map(row => row.items
+    ? row.prefix + row.items.map(item => item.join + "[" + item.id + "] " + item.text).join("") + row.suffix
+    : row.id ? "[" + row.id + "] " + row.line : row.line).join("\n");
+  function apply(matches: readonly { clause: number; answer: number; mixed: number }[], refs: readonly string[]) {
+    const selected = new Map<number, { decision: string; mixed: number }>();
+    for (const { clause, answer, mixed } of matches) {
+      if (!Number.isInteger(clause) || !clauses[clause - 1] || selected.has(clause) ||
+          !Number.isInteger(answer) || !refs[answer - 1] || (mixed !== 0 && mixed !== 1)) return null;
+      selected.set(clause, { decision: refs[answer - 1], mixed });
+    }
+    const mark = (id: number) => {
+      const match = selected.get(id);
+      return match ? " [declined on " + match.decision.slice(0, 10) + "]" : "";
+    };
+    const text = lines.map(row => {
+      if (!row.items) return row.line + mark(row.id);
+      const kept = row.items.filter(item => selected.get(item.id)?.mixed !== 0);
+      if (!kept.length) return row.evidence.trimEnd();
+      return row.prefix + kept.map((item, i) => (i ? item.join : "") + item.text + mark(item.id)).join("") + row.suffix;
+    }).join("\n");
+    const matched = Array.from(selected, ([clause, { decision }]) => ({ clause, proposal: clauses[clause - 1], decision }));
+    return { text, matched };
   }
-  let cursor = 0;
-  let result = "";
-  for (const { start, end } of spans.sort((a, b) => a.start - b.start)) {
-    if (start < cursor) return null;
-    result += report.slice(cursor, start);
-    cursor = end;
-  }
-  return result + report.slice(cursor);
+  return { brief, apply };
 }
 
 // One computer of `look_back_computers` in schedule-approvals.yaml. `id`: its T3 environment id (`t3 environment list`). `folder`: where the helper's thread opens there.
