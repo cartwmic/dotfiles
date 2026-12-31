@@ -109,6 +109,8 @@ class FakePlane(BaseHTTPRequestHandler):
             state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": "s-todo", **body})
             return self.reply(201, state["items"][-1])
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/activities/"):
+            if parsed.path.endswith("/" + state.get("fail_history", "") + "/activities/"):
+                return self.reply(503, {})
             return self.reply(200, {"results": state.get("activities", [])})
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/comments/"):
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].split("/")[0]
@@ -293,6 +295,64 @@ class PlaneItemTests(unittest.TestCase):
         item["state"] = "s-done"
         self.assertEqual(write("Waiting").returncode, 0)
         self.assertEqual(item["labels"], ["4"])
+
+    def test_large_history_retry_reuses_only_finished_unchanged_tickets(self):
+        self.state.update(items=items(201), page_size=100, fail_history="item-150")
+        for item in self.state["items"]:
+            item.update(updated_at="2026-01-01T12:00:00Z", priority="low")
+        def read():
+            self.state["requests"].clear()
+            result = self.run_script("list", "WORK", "--leads", "--json", "--reader-run", "batch",
+                                     "--priorities-since", "2026-01-01T11:00:00Z", XDG_STATE_HOME=self.tmp.name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        first = read()
+        self.assertEqual([r["key"] for r in first if r.get("history_failed")], ["WORK-150"])
+        self.assertEqual(self.rows()[-1]["histories"], 201)
+        self.assertEqual(self.rows()[-1]["reused"], 0)
+        del self.state["fail_history"]
+        self.state["items"][0].update(priority="urgent", updated_at="2026-01-01T12:05:00Z")
+        self.state["comments"]["item-1"] = [dict(id="a", comment_html="Given to: mcp:next", created_at="2026-01-01T12:05:00Z")]
+        second = read()
+        self.assertEqual(len(second), 201)
+        self.assertFalse(any(r.get("history_failed") for r in second))
+        self.assertEqual(self.rows()[-1]["reused"], 199)
+        self.assertEqual(second[0]["lead"], "mcp:next")
+        self.assertEqual(second[0]["priority_history"]["priority"], "urgent")
+        def fetched(kind):
+            return [path.split("/")[-3] for method, path in self.state["requests"] if path.endswith("/" + kind + "/")]
+        self.assertCountEqual(fetched("activities"), ["item-1", "item-150"])
+        self.assertEqual(fetched("comments"), ["item-1"])
+        self.state["requests"].clear()
+        full = self.run_script("list", "WORK", "--comments-since", "2020-01-01")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(json.loads(full.stdout)[0]["comments"][0]["text"], "Given to: mcp:next")
+        self.assertEqual(fetched("comments"), [])
+
+    def test_label_batches_preserve_the_pass_and_put_live_work_first(self):
+        self.state.update(items=items(201), page_size=100)
+        self.state["labels"] = [dict(id=str(i), name=name) for i, name in enumerate(
+            ["Working now", "Paused", "Waiting", "Not started", "May pass the pace"])]
+        for item in self.state["items"]:
+            item.update(labels=["4"])
+        pending = [dict(key=f"WORK-{n}", label="Waiting" if n < 201 else "Working now") for n in range(1, 202)]
+        for left in [*range(186, 0, -15), 0]:
+            result = inproc.run(SCRIPT, "activity", "WORK", input=json.dumps(pending), env=self.env())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.rows()[-1]["deferred"], left)
+            self.assertEqual(self.state["items"][-1]["labels"], ["0", "4"])
+            untouched = {f"WORK-{item['sequence_id']}" for item in self.state["items"] if item["labels"] == ["4"]}
+            pending = [c for c in pending if c["key"] in untouched]
+            self.assertEqual(len(pending), left)
+        self.assertTrue(all("4" in item["labels"] for item in self.state["items"]))
+
+    def test_a_blank_initial_priority_is_not_an_owner_clear(self):
+        self.state["items"][0].update(priority="none", created_at="2027-01-01T10:00:00Z", created_by="u-owner")
+        read = lambda: json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
+        self.assertEqual(read()["events"], [])
+        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-02T10:00:00Z",
+                                     "old_value": "high", "new_value": None, "actor": "u-owner"}]
+        self.assertEqual(read()["events"][-1], {"at": "2027-01-02T10:00:00Z", "to": "none", "by": "owner"})
 
     def test_the_history_says_whose_priority_it_is(self):
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")

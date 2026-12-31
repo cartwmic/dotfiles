@@ -56,8 +56,8 @@ class PlaneOrder(unittest.TestCase):
         (self.dir / "board").write_text(json.dumps(self.jobs))
         env = dict(PATH=os.environ["PATH"], HOME=str(self.dir), XDG_STATE_HOME=str(self.dir / "state"), XDG_CONFIG_HOME=str(self.dir / "config"),
                    PLANE_ORDER_PLANE_ITEM=board or str(self.dir / "plane-item"), PACE_CHECK_BIN=str(self.dir / "pace-check"), T3_BIN=str(self.dir / "t3"))
-        if getattr(self, "activity", False):
-            env["PLANE_ORDER_ACTIVITY"] = "1"
+        if hasattr(self, "activity"):
+            env["PLANE_ORDER_ACTIVITY"] = "1" if self.activity else "0"
         return subprocess.run([str(self.binary), *(args or ("run",))], env=env, capture_output=True, text=True, timeout=30)
 
     def history(self, priority, *events):
@@ -70,7 +70,27 @@ class PlaneOrder(unittest.TestCase):
         path = self.dir / "sent"
         return path.read_text() if path.exists() else ""
 
+    def test_explicit_owner_clear_is_restored_after_an_agent_sets_low(self):
+        self.jobs[0]["lead"] = "mcp:clear"
+        self.history("low", ("2026-12-30T18:00:00Z", "high", "owner"),
+                     ("2026-12-30T18:01:00Z", "none", "owner"),
+                     ("2026-12-30T18:02:00Z", "low", "agents"))
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertIn("priority JOB-1 --put-back none --from low", (self.dir / "calls").read_text())
+        ranks = {e["thread"]: e["rank"] for e in json.loads(self.ranks.read_text())["entries"]}
+        self.assertEqual(ranks["mcp:clear"], 50)
+
+    def test_unchanged_tick_distinguishes_skipped_and_empty_scans(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        for self.activity, expected in [(False, "skipped"), (True, "completed")]:
+            self.assertEqual(self.run_it().returncode, 0)
+            row = json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(row["activity"], [])
+            self.assertEqual(row["activity_scan"], expected)
+            self.assertIn("--newest --reader-run " + row["action_id"], (self.dir / "calls").read_text())
+
     def test_priority_only_timer_skips_activity_and_rejects_unverified_new_jobs(self):
+        self.activity = False
         self.jobs[0].update(working=True)
         self.assertEqual(self.run_it().returncode, 0)
         before = self.ranks.read_bytes()
@@ -85,7 +105,6 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(calls.count("--priorities-since"), 2)
 
     def test_live_activity_is_independent_of_the_priority_refresh(self):
-        self.activity = True
         self.script("plane-item", 'case "$1" in activity) cat > "$D/changes"; test ! -f "$D/deny";; list) case "$*" in *--newest*) cat "$D/newest";; *) cat "$D/board";; esac;; esac')
         self.jobs[0].update(waiting=True, working=True)
         self.jobs[1].update(group="backlog", lead="")
@@ -172,6 +191,8 @@ class PlaneOrder(unittest.TestCase):
         self.assertNotIn("activity AGENT", (self.dir / "calls").read_text())
         self.assertEqual(failed.returncode, 1)
         self.assertIn("JOB-3", failed.stderr)
+        row = json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(row["activity_scan"], "attempted")
         self.jobs[2]["history_failed"] = False
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.order()[0], "mcp:a")

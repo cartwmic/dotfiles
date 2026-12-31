@@ -16,6 +16,7 @@ priv struct LogRow {
     pub outcome: str
     pub newest: str = ""
     pub chats: u64 = 0
+    pub activity_scan: str = "skipped"
     pub activity: Vec<Activity> = []
     pub moved: Vec<str> = []
     pub told: u64 = 0
@@ -64,7 +65,7 @@ priv fn paths() -> Paths needs { std.sys.Env } {
     let own = std.path.join(common.state_dir(), "plane-order")
     let config = env_or("XDG_CONFIG_HOME", std.path.join(home, ".config"))
     Paths {
-        show_activity: env_or("PLANE_ORDER_ACTIVITY", "0") == "1",
+        show_activity: env_or("PLANE_ORDER_ACTIVITY", "1") == "1",
         ranks: std.path.join(pace, "ranks.json"),
         lock: std.path.join(pace, "queue.lock"),
         state: std.path.join(own, "state.json"),
@@ -208,11 +209,12 @@ priv fn save(p: Paths, state: State) needs { std.sys.Fs } fails { Bad } {
 }
 
 priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
-    let newest = command(p.plane_item, ["list", BOARD, "--newest"], QUICK_NS)?.trim().clone()
+    let newest = command(p.plane_item, ["list", BOARD, "--newest", "--reader-run", row.action_id.clone()], QUICK_NS)?.trim().clone()
     if newest.is_empty() { fail Bad { detail: "Plane named no newest change" } }
     row.newest = newest.clone()
     let full = needs_full_read(state, newest, now_ms)
     if full || p.show_activity {
+        if p.show_activity { row.activity_scan = "attempted" }
         let jobs = read_jobs(p, state.checked, full, row.action_id)?
         for job in jobs {
             if job.history_failed {
@@ -227,6 +229,7 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
             for id in pace.stopped_threads { paused.push(id.clone()) }
             for h in pace.held { paused.push(h.thread.clone()) }
             row.activity = activity(jobs, paused)
+            row.activity_scan = "completed"
         }
         if full {
             end_waits(mut jobs, row.utc)

@@ -132,7 +132,7 @@ test "only a priority the owner set is put back, and only after an agent changed
     assert verdict("low", [agent.clone()]) == "keep"
     assert verdict("low", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "low", "owner")]) == "keep"
     assert verdict("urgent", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "urgent", "agents")]) == "keep"
-    assert verdict("low", [event("2026-12-30T10:00:00Z", "none", "owner"), agent.clone()]) == "keep"
+    assert verdict("low", [event("2026-12-30T10:00:00Z", "none", "owner"), agent.clone()]) == "back none"
     assert verdict("low", [theirs, event("2026-12-30T11:59:55Z", "low", "agents")]) == "wait urgent"
 }
 
