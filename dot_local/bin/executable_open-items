@@ -10,7 +10,7 @@
     open-items --match
         Reads one card as JSON on stdin (a decision-open payload with item and links, or a question from `t3 workflow questions --json`) and prints
         {"gate": key or null, "rule": "item" or "link" or null}. A card matches an open owner gate when its item equals the gate key, or when one of its link URLs
-        equals one of the gate's link URLs. The run id alone never matches.
+        equals one of the gate's link URLs. A formatted decision stays independent. The run id alone never matches.
 
     open-items --measures [--json]
         Live, no sampling. Reads the same `t3 workflow questions --json` (runs T3 reports ended are dropped) and prints the primary: owner gates open over 4 h
@@ -47,7 +47,7 @@ import uuid
 EXIT_OK, EXIT_ERROR, EXIT_TABLE_MISSING, EXIT_USAGE = 0, 1, 2, 64
 PROG = "open-items"
 LISTED_MOVERS = ("owner", None, "unknown")
-# Step 3 (gate movers): a card asked before this ISO time is never folded onto its gate, so it stays on its own line. Left None: every matching card folds.
+# Step 3 (gate movers): a card asked before this ISO time is never folded onto its gate, so it stays on its own line.
 # Set only when a card run paused before decision-open's refusal landed resumes on old code and cannot forward its answer.
 FOLD_CUTOFF = None
 
@@ -250,7 +250,7 @@ def entry(question, table):
         kind, item = "gate", key
         mover = "unknown" if table is None else (hit["mover"] if hit else None)
         page = bool(hit["pageBacked"]) if hit else (table is None and bool(PAGE_BACKED_NAME.fullmatch(str(name))))
-    title = request.get("title")
+    title = (data.get("readerText") if kind == "card" else None) or request.get("title")
     question_text = title.strip() if isinstance(title, str) and title.strip() else None
     recommendation = data.get("recommendation")
     text = recommendation.strip() if isinstance(recommendation, str) and recommendation.strip() else None
@@ -272,6 +272,7 @@ def entry(question, table):
         **({"card_key": card_key_text} if card_key_text else {}),
         **({"replyThreadId": data["replyThreadId"].strip()} if isinstance(data.get("replyThreadId"), str) and data["replyThreadId"].strip() else {}),
         **({"background": data["background"]} if isinstance(data.get("background"), str) else {}),
+        **({"readerText": question_text} if kind == "card" and data.get("readerText") and question_text else {}),
         **({"story": data["story"]} if isinstance(data.get("story"), dict) else {}),
         **({"intent": intent_data} if intent_data else {}),
         **({"missing": missing_text} if missing_text else {}),
@@ -286,12 +287,15 @@ def link_urls(links):
 def card_for_match(obj):
     """The item and links of a card in either shape: a decision-open payload (item, links) or a question from `t3 workflow questions --json` (request.data.item, request.links)."""
     if isinstance(obj.get("request"), dict):
-        return {"item": dig(obj, "request", "data", "item"), "links": dig(obj, "request", "links")}
-    return {"item": obj.get("item"), "links": obj.get("links")}
+        return {"item": dig(obj, "request", "data", "item"), "links": dig(obj, "request", "links"),
+                "readerText": dig(obj, "request", "data", "readerText")}
+    return obj
 
 
 def match_card(card, gates):
     """(gate key, rule) for the open owner gate a card is about: its item equals a gate key, or a link URL equals one of the gate's link URLs. Never the run id. Pure."""
+    if card.get("readerText"):
+        return None, None
     by_key = {gate["key"]: gate for gate in gates}
     item = card.get("item")
     if isinstance(item, str) and item in by_key:
@@ -311,7 +315,7 @@ def fold(entries, overrides, cutoff):
     for item in entries:
         if item["kind"] != "card" or item["runId"] in overrides:
             continue
-        key, rule = match_card({"item": item["item"], "links": item["links"]}, gates)
+        key, rule = match_card(item, gates)
         if key is None:
             continue
         if cutoff is not None and not asked_after(item, cutoff):
@@ -381,6 +385,7 @@ def attach_folds(entries, folded):
                     "runId": run_id,
                     "rule": rule,
                     "question": by_run[run_id]["question"],
+                    **({"urgent": True} if by_run[run_id].get("urgent") else {}),
                     **({"background": by_run[run_id]["background"]} if by_run[run_id].get("background") else {}),
                     **({"story": by_run[run_id]["story"]} if by_run[run_id].get("story") else {}),
                     **({"card_key": by_run[run_id]["card_key"]} if by_run[run_id].get("card_key") else {}),
@@ -410,8 +415,12 @@ def json_mode(call, table, table_path):
 
 
 def override_runs():
-    """Card runs that a `dup-override` row names (decision-open --separate). Such a card never folds or matches. A log that cannot be read names none."""
     runs = set()
+    directory = os.environ.get("FLEET_VIEW_STATE") or state_dir()
+    if os.path.isfile(os.path.join(directory, "card-paragraphs.json")):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/agent-harness/workflow_clients"))
+        import card_story
+        runs.update(run for run, text in card_story.load_card_stories(directory).items() if card_story.imported_question(text))
     try:
         with open(workflow_log(), encoding="utf-8") as handle:
             for line in handle:
@@ -579,7 +588,7 @@ def duplicate_lines(entries, overrides, cutoff):
     gates = [item for item in entries if item["kind"] == "gate" and item["mover"] in LISTED_MOVERS]
     keys = [item["key"] for item in gates]
     matched = sum(1 for item in entries if item["kind"] == "card" and item["runId"] not in overrides
-                  and match_card({"item": item["item"], "links": item["links"]}, gates)[0] is not None)
+                  and match_card(item, gates)[0] is not None)
     return (len(keys) - len(set(keys))) + (matched - len(fold(entries, overrides, cutoff)))
 
 

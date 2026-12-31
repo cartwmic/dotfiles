@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import sqlite3
 
 STORY_FIELDS = ("what", "happened", "his_words", "today")
 NO_SAID_LOOKED_RE = re.compile(r"^he has not said anything on this\b.*?\blooked in\s+(.+)$", re.I)
@@ -216,6 +217,31 @@ def parse_stories_markdown(md_text: str) -> list[tuple[str, str, str]]:
     return entries
 
 
+def decision_by_key(db, key):
+    row = db.execute("""SELECT run_id, status, result_json FROM workflow_runs
+                        WHERE workflow='decision' AND idempotency_key=?""", (key,)).fetchone()
+    if row:
+        return {"runId": row[0], "status": row[1], "result": json.loads(row[2] or "{}")}
+
+
+def existing_decision(key):
+    path = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata/statev2.sqlite"
+    if not path.is_file():
+        return None
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        return decision_by_key(db, key)
+    finally:
+        db.close()
+
+
+def imported_question(text: str) -> str | None:
+    if "\n- **Advice:**" not in text or "[Full record](" not in text:
+        return None
+    body = text if text.startswith("**") else text.partition("\n\n")[2]
+    return body if body.startswith("**") else None
+
+
 def resolve_story_imports(md_text: str, run_ids: list[str]) -> tuple[dict[str, str], list[str]]:
     """Resolve markdown story prefixes against full `run_ids`. Returns `(mapping, errors)`."""
     parsed = parse_stories_markdown(md_text)
@@ -227,7 +253,7 @@ def resolve_story_imports(md_text: str, run_ids: list[str]) -> tuple[dict[str, s
     for prefix, title, body in parsed:
         matches = [r for r in clean_ids if r.lower().startswith(prefix)]
         if len(matches) == 1:
-            mapping[matches[0]] = f"{title}\n\n{body}"
+            mapping[matches[0]] = imported_question(body) or f"{title}\n\n{body}"
         elif len(matches) == 0:
             errors.append(f"no open decision card matches prefix {prefix} ({title})")
         else:
@@ -308,3 +334,48 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
             return active
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+CHOICE_LABELS = {"approve": "Yes", "yes": "Yes", "reject": "No", "no": "No"}
+
+
+def reader_text(payload: dict) -> str:
+    """Build the visible decision once. The original decision and choice keys stay intact."""
+    digest = payload["digest"]
+    if not isinstance(digest, dict):
+        raise ValueError("digest needs a question and context")
+
+    def sentence(value, field):
+        if not isinstance(value, str) or not value.strip() or is_filler(value):
+            raise ValueError(f"Give a plain {field} for the reader")
+        return " ".join(value.split())
+
+    question = sentence(digest.get("question", payload.get("decision")), "question")
+    context = sentence(digest.get("context"), "background with the current situation and evidence")
+    labels = CHOICE_LABELS
+    custom = digest.get("labels", {})
+    if not isinstance(custom, dict) or custom.keys() & labels.keys():
+        raise ValueError("Use custom labels only for choices other than yes and no")
+    options = []
+    for choice in payload["choices"]:
+        value = choice if isinstance(choice, str) else choice["value"]
+        if value in ("dismissed", "other"):
+            continue
+        label = sentence(custom.get(value) or labels.get(value) or value.replace("-", " ").capitalize(), "choice label")
+        if not isinstance(choice, dict):
+            raise ValueError(f"Give a plain consequence for {label} for the reader")
+        meaning = sentence(choice.get("description"), f"consequence for {label}")
+        if choice.get("requireReason"):
+            meaning += " Give a reason."
+        options.append((label, meaning))
+    if not options or len({label.casefold() for label, _ in options}) != len(options):
+        raise ValueError("Give each choice a different label")
+    if {label for label, _ in options} == {"Yes", "No"}:
+        options.sort(reverse=True)
+    options.append(("Advice", sentence(payload.get("recommendation"), "recommendation and reason")))
+    bullets = "\n".join(f"- **{label}:** {meaning}" for label, meaning in options)
+    return f"**{question}**\n\n{context}\n\n{bullets}"
+
+
+def with_record(body: str, record_url: str) -> str:
+    return f"{body}\n\n[Full record]({record_url})"
