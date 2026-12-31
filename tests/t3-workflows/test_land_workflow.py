@@ -1243,6 +1243,9 @@ execFileSync(path.join(bin, 'land'), ['7','--spend','Buy a disk.','--one-way-doo
 const launch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
 assert.equal(launch.notifyThreadId, 'lead-thread-123');
 same(launch.quotes,{spend:'Buy a disk.','one-way-door':'Erase the old disk.'});
+const payload=registered.find(w=>w.name==='land').opts.payload;
+for(const field of Object.keys(launch)) assert(field in payload,field+' is missing from the land workflow input');
+same(payload.quotes,Schema.optionalKey(Schema.Record(Schema.String,Schema.String)));
 """)
 
     def test_the_answer_to_a_card_goes_to_the_thread_that_asked(self):
