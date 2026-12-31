@@ -530,6 +530,66 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.receipts = self.home / "tmp/apply-example"
         return ["bash", str(ROOT / "scripts/install-any.sh"), "example", change]
 
+    def test_install_first_file_then_requested_script(self):
+        cmd = self.installer()
+        self.holds.write_text(".b\n")
+        env = {**self.env, "FIRST": ".a", "RUN": "10_mark.sh"}
+        subprocess.run(cmd, env=env, check=True, capture_output=True)
+        result = subprocess.run(cmd + ["go"], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.read(".a"), "two\n")
+        self.assertEqual(self.read("script-ran"), "changed\n")
+        self.assertEqual(self.read(".b"), "one\n")
+
+    def test_held_automatic_script_stops_before_first_file(self):
+        cmd = self.installer()
+        target = self.author / "dot_local/share/plane-shared/server.py"
+        target.parent.mkdir(parents=True)
+        target.write_text("serve\n")
+        self.write("run_after_95_plane_shared.sh", '#!/bin/sh\necho ran >> "$HOME/automatic"\n')
+        cmd[-1] = self.commit("automatic script")
+        self.set_green(cmd[-1])
+        self.holds.write_text(".b\n10_mark.sh\n95_plane_shared.sh\n")
+        env = {**self.env, "FIRST": ".local/share/plane-shared/server.py"}
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if result.returncode == 0:
+            result = subprocess.run(cmd + ["go"], env=env, capture_output=True, text=True)
+        self.assertFalse((self.home / "automatic").exists(), result.stdout + result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("95_plane_shared.sh", result.stdout)
+        self.assertFalse((self.home / ".local/share/plane-shared/server.py").exists())
+
+    def test_early_preview_failure_keeps_reason(self):
+        cmd = self.installer()
+        cmd[-1] = "no-such-revision"
+        result = subprocess.run(cmd, env=self.env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(list(self.receipts.glob("new*")))
+        record = json.loads((self.receipts / "actions.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(record["step"], "archive")
+        self.assertEqual(record["revision"], cmd[-1])
+        self.assertEqual(record["exit"], result.returncode)
+
+    def test_restore_keeps_other_files_beside_saved_paths(self):
+        self.installer()
+        folder = self.home / "saved"
+        folder.mkdir()
+        file = self.home / "file"
+        file.write_text("old")
+        (folder / "item").write_text("old")
+        siblings = [self.home / name for name in ("saved.undo-old", "saved.undo-tmp", "file.undo-tmp")]
+        for sibling in siblings:
+            sibling.write_text("unrelated")
+        subprocess.run(["bash", str(ROOT / "scripts/undo-point.sh"), "snapshot", self.src, folder, file],
+                       env=self.env, check=True, capture_output=True)
+        file.write_text("new")
+        (folder / "item").write_text("new")
+        subprocess.run(["bash", self.tmp / "undo/snapshot/restore.sh"], env=self.env, check=True, capture_output=True)
+        self.assertEqual(file.read_text(), "old")
+        self.assertEqual((folder / "item").read_text(), "old")
+        for sibling in siblings:
+            self.assertEqual(sibling.read_text(), "unrelated")
+
     def test_combined_install_keeps_holds_receipts_and_undo(self):
         cmd = self.installer()
         preview = subprocess.run(cmd, env=self.env, capture_output=True, text=True)
@@ -539,11 +599,15 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertIn("10_mark.sh", preview.stdout)
         self.assertEqual((self.receipts / "list.txt").read_text()[3:].strip(), ".a")
         self.assertIn("two", (self.receipts / "diff.txt").read_text())
+        saved = {f: (self.receipts / f).read_bytes() for f in ("list.txt", "diff.txt")}
         applied = subprocess.run(cmd + ["go"], env=self.env, capture_output=True, text=True)
         self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
         self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
         self.assertFalse((self.home / "script-ran").exists())
-        self.assertTrue((self.receipts / "verify.txt").exists())
+        for name, data in saved.items():
+            self.assertEqual((self.receipts / name).read_bytes(), data)
+        self.assertIn("Only explicitly pending paths differ", (self.receipts / "verify.txt").read_text())
+        self.assertIn(".b", (self.receipts / "remaining.txt").read_text())
         self.assertFalse(list(self.receipts.glob("new*")))
         undo, = (self.tmp / "undo").glob("*/restore.sh")
         subprocess.run(["bash", str(undo)], env=self.env, check=True, capture_output=True)
@@ -567,7 +631,6 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
     def test_waiting_installer_rechecks_holds(self):
         cmd = self.installer()
         subprocess.run(cmd, env=self.env, check=True, capture_output=True)
-        self.install("date", '#!/bin/sh\nif [ "$2" = +%M ]; then echo 01; else exec /bin/date "$@"; fi\n')
         self.holds.write_text(".b\n10_mark.sh\n.a\n")
         wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
         refused = subprocess.run(wait, env=self.env, capture_output=True, timeout=15)
@@ -597,6 +660,8 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.install("t3", '#!/bin/sh\nkill -TERM "$PPID"\n')
         result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True)
         self.assertEqual(result.returncode, -15)
+        record = json.loads((self.receipts / "actions.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(record["exit"], 143)
         self.assertFalse(list(self.receipts.glob("new*")))
         self.assertTrue((self.receipts / "list.txt").exists())
         self.assertEqual(self.rev("HEAD"), self.base)

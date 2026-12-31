@@ -12,9 +12,9 @@ sha=$(git -C "$src" rev-parse HEAD)
 for f in "$@"; do
   if [ -L "$f" ]; then printf 'mkdir -p %q; ln -sfn %q %q; echo restored link %q\n' "$(dirname "$f")" "$(readlink "$f")" "$f" "$f" >> "$d/restore.sh"
   elif [ -d "$f" ]; then mkdir -p "$d/files$(dirname "$f")"; cp -a "$f" "$d/files$f"; diff -r --no-dereference "$f" "$d/files$f"
-    printf 'rm -rf %q %q; mkdir -p %q; cp -a %q %q; [ ! -e %q ] || mv %q %q; mv %q %q; diff -r --no-dereference %q %q; rm -rf %q; echo restored folder %q\n' "$f.undo-tmp" "$f.undo-old" "$(dirname "$f")" "$d/files$f" "$f.undo-tmp" "$f" "$f" "$f.undo-old" "$f.undo-tmp" "$f" "$d/files$f" "$f" "$f.undo-old" "$f" >> "$d/restore.sh"
+    printf 'mkdir -p %q; stage=$(mktemp -d %q); cp -a %q "$stage/new"; if [[ -e %q || -L %q ]]; then mv -- %q "$stage/old"; fi; mv -- "$stage/new" %q; diff -r --no-dereference %q %q; rm -rf -- "$stage"; echo restored folder %q\n' "$(dirname "$f")" "$(dirname "$f")/.restore.XXXXXXXX" "$d/files$f" "$f" "$f" "$f" "$f" "$d/files$f" "$f" "$f" >> "$d/restore.sh"
   elif [ -e "$f" ]; then mkdir -p "$d/files$(dirname "$f")"; cp -p "$f" "$d/files$f"; cmp "$f" "$d/files$f"
-    printf 'cp -p %q %q && mv -f %q %q && cmp %q %q && echo restored %q\n' "$d/files$f" "$f.undo-tmp" "$f.undo-tmp" "$f" "$d/files$f" "$f" "$f" >> "$d/restore.sh"
+    printf 'mkdir -p %q; stage=$(mktemp -d %q); cp -p %q "$stage/new"; mv -fT -- "$stage/new" %q; cmp %q %q; rmdir "$stage"; echo restored %q\n' "$(dirname "$f")" "$(dirname "$f")/.restore.XXXXXXXX" "$d/files$f" "$f" "$d/files$f" "$f" "$f" >> "$d/restore.sh"
   else printf 'rm -f %q; echo removed %q\n' "$f" "$f" >> "$d/restore.sh"; fi
 done
 chmod 700 "$d/restore.sh"; echo "saved $# files at $sha"; echo "way back: $d/restore.sh"

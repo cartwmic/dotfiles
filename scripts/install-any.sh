@@ -9,12 +9,34 @@ N=$HOME/tmp/apply-$name
 S=$HOME/.local/share/chezmoi
 holds=$HOME/.local/state/dotfiles-apply/install-holds
 mkdir -p "$N"
+started=$(date -u +%FT%TZ)
+action=preview
+if [[ ${3:-} == go ]]; then action=install; fi
+step=fetch
+unpacked=
+finish() {
+    local status=$1
+    if [[ -n $unpacked ]]; then rm -rf -- "$unpacked"; fi
+    jq -cn --arg id "$name-$$" --arg utc "$started" --arg revision "$sha" --arg action "$action" \
+        --arg step "$step" --argjson exit "$status" --argjson seconds "$SECONDS" \
+        '{id:$id,utc:$utc,revision:$revision,action:$action,step:$step,exit:$exit,seconds:$seconds}' >> "$N/actions.jsonl"
+}
+interrupted() {
+    trap - EXIT "$1"
+    finish "$2"
+    kill -s "$1" "$$"
+}
+trap 'finish "$?"' EXIT
+trap 'interrupted TERM 143' TERM
+trap 'interrupted INT 130' INT
+trap 'interrupted HUP 129' HUP
 umask "$original_mask"
 git -C "$S" fetch -q origin main
 unpacked=$(mktemp -d "$N/new.XXXXXXXX")
-trap 'rm -rf -- "$unpacked"' EXIT
+step=archive
 git -C "$S" archive "$sha" | tar -x -C "$unpacked"
 
+step=holds
 cp "$holds" "$N/holds.txt"
 mapfile -t held < "$N/holds.txt"
 for f in "${held[@]}"; do
@@ -32,6 +54,7 @@ read -ra skip <<< "${SKIP:-}"
 read -ra run <<< "${RUN:-}"
 read -ra first <<< "${FIRST:-}"
 read -ra save <<< "${SAVE:-}"
+step=status
 chezmoi --source "$unpacked" status --exclude=scripts,dirs > "$N/now.txt"
 chezmoi --source "$unpacked" status --include=scripts > "$N/scripts.txt"
 chezmoi --source "$unpacked" status --include=dirs > "$N/dirs.txt"
@@ -60,6 +83,18 @@ done < "$N/dirs.txt"
 scripts=()
 while IFS= read -r line; do
     s=${line:3}
+    source_path=$(chezmoi --source "$unpacked" source-path "$HOME/$s")
+    case ${source_path##*/} in
+        run_after_*|run_before_*)
+            if contains "$s" "${held[@]}"; then
+                step=held-automatic-script
+                echo "STOP: $s is held and can run automatically. Wait for its hold to be released."
+                exit 1
+            fi
+            echo "automatic script controlled by dotfiles-apply: $s"
+            if contains "$s" "${run[@]}"; then scripts+=("$HOME/$s"); fi
+            continue ;;
+    esac
     if contains "$s" "${run[@]}" && ! contains "$s" "${held[@]}"; then
         scripts+=("$HOME/$s")
     else
@@ -67,12 +102,14 @@ while IFS= read -r line; do
         args+=(--leave-pending "$HOME/$s")
     fi
 done < "$N/scripts.txt"
+step=selection
 (( ${#scripts[@]} == ${#run[@]} )) || { echo "STOP: a requested script is held or not waiting"; exit 1; }
 for f in "${first[@]}"; do
     contains "$HOME/$f" "${files[@]}" || { echo "STOP: $f is held or not selected"; exit 1; }
 done
 cat "$N/selected.txt"
 if [[ ${3:-} != go ]]; then
+    step=preview
     : > "$N/diff.txt"
     if (( ${#files[@]} )); then
         chezmoi --source "$unpacked" diff --exclude=scripts "${files[@]}" > "$N/diff.txt"
@@ -83,20 +120,25 @@ if [[ ${3:-} != go ]]; then
     wc -l "$N/diff.txt"
     exit 0
 fi
+step=compare-preview
 cmp "$N/now.txt" "$N/preview.txt"
 cmp "$N/holds.txt" "$N/preview-holds.txt"
 cmp "$N/selected.txt" "$N/list.txt"
-(( ${#files[@]} + ${#scripts[@]} )) || { echo "nothing to install"; exit 0; }
+(( ${#files[@]} + ${#scripts[@]} )) || { step=nothing-to-install; echo "nothing to install"; exit 0; }
+step=workflows
 list=$(t3 workflow list)
 if grep -E "^\S+ +(running|paused|waiting|queued|pending|starting) +(${BLOCK:-land|review|change|vouch|merge-gate}) " <<< "$list"; then
     echo "STOP: a landing or review is open"
     exit 1
 fi
+step=undo
 bash "$(dirname "$0")/undo-point.sh" "20261222-before-$name" "$S" "${files[@]}" "${save[@]}"
 date -u +%FT%TZ > "$N/start.txt"
+step=apply
 installed=()
 for f in "${first[@]}"; do
     later=()
+    for path in "${scripts[@]}"; do later+=(--leave-pending "$path"); done
     for path in "${files[@]}"; do
         if [[ $path != "$HOME/$f" ]] && ! contains "$path" "${installed[@]}"; then later+=(--leave-pending "$path"); fi
     done
@@ -109,7 +151,7 @@ echo "apply exit 0"
 if printf '%s\n' "${files[@]}" | grep -E '/\.local/share/agent-harness/(workflow_clients|change|seats)/.*\.(ts|json)$' >/dev/null && ! printf '%s\n' "${files[@]}" | grep '/\.t3/workflows/' >/dev/null; then
     touch "$HOME/.t3/workflows/land.ts"
 fi
-date -u +%FT%TZ > "$N/end.txt"
+step=verify
 chezmoi --source "$S" status
 if "$HOME/.local/user_scripts/verify_dotfiles.sh" > "$N/verify.txt" 2>&1; then
     echo "verify PASS"
@@ -120,5 +162,6 @@ else
     while IFS= read -r line; do
         contains "$HOME/${line:3}" "${args[@]}" || exit 1
     done < "$N/remaining.txt"
-    echo "Only explicitly pending paths differ"
+    echo "Only explicitly pending paths differ" | tee -a "$N/verify.txt"
 fi
+date -u +%FT%TZ > "$N/end.txt"
