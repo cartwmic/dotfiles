@@ -70,7 +70,7 @@ class SkillFolderTest(unittest.TestCase):
         personal, work = text("personal"), text("work")
         self.assertIn("> For every row ask one thing: is it answered, live, or on the board? For promises, check for delivery first.", personal)
         self.assertIn("A task alone is board coverage only and keeps the promise tracked.", personal)
-        self.assertIn("For other rows one yes is `DONE`. A passed test, a green check or a merge is none of the three.", personal)
+        self.assertIn("Open work alone is `GATED`, even when the board covers the whole request. A passed test, a green check or a merge is none of the three.", personal)
         self.assertIn("an open item of the AGENT project in Plane", personal)
         self.assertIn("a copy of a GitHub issue does not count", personal)
         self.assertIn("> For every row ask one thing: is it answered or live? One yes is `DONE`. A passed test, a green check or a merge is neither.", work)
@@ -113,7 +113,7 @@ class SkillFolderTest(unittest.TestCase):
 
     def test_a_request_that_stands_on_the_board_is_not_raised_because_its_work_is_not_finished(self):
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
-        self.assertIn("stop at the first yes. The row is then `DONE`, also when the work has not begun or is not finished.", personal)
+        self.assertIn("All there: keep tracking until delivered.", personal)
 
     def test_the_old_skill_is_gone_and_no_script_or_reference_depends_on_the_retired_ledger(self):
         self.assertFalse((SKILL.parent / "auditing-dropped-asks").exists())

@@ -1122,6 +1122,132 @@ def load_waiting_cards(t3_home, end_iso):
     return cards
 
 
+def load_withdrawn_cards(t3_home, end_iso):
+    db = open_store(t3_home)
+    try:
+        cols = {r[1] for r in db.execute("PRAGMA table_info(workflow_runs)").fetchall()}
+        if not cols:
+            return []
+        select_title = "title" if "title" in cols else "''"
+        select_subj = "subject_key" if "subject_key" in cols else "''"
+        end_col = next((c for c in ("ended_at", "updated_at", "completed_at") if c in cols), "started_at")
+        withdrawn_cond = "status = 'cancelled'"
+        if "result_json" in cols:
+            withdrawn_cond = "(status = 'cancelled' OR json_extract(result_json, '$.outcome') = 'withdrawn')"
+        rows = db.execute(
+            f"SELECT run_id, started_at, {end_col}, {select_title}, {select_subj}, input_json FROM workflow_runs WHERE workflow = 'decision' AND {withdrawn_cond} AND started_at <= ? ORDER BY started_at",
+            (end_iso,),
+        ).fetchall()
+    except sqlite3.Error as exc:
+        if "no such table" in str(exc).lower():
+            return []
+        raise Refused(f"failed reading withdrawn decision cards: {exc}")
+    finally:
+        db.close()
+    cards = []
+    for run_id, started_at, ended_at, title, subject_key, input_json in rows:
+        if ended_at and ended_at > end_iso:
+            continue
+        try:
+            payload = json.loads(input_json or "{}")
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        card = {
+            "run_id": run_id,
+            "started_at": started_at or "",
+            "completed_at": ended_at or "",
+            "title": title or payload.get("title", ""),
+            "subject_key": subject_key or payload.get("subject_key", ""),
+            "item": payload.get("item", ""),
+            "decision": payload.get("decision", ""),
+            "question": payload.get("question", ""),
+            "text": payload.get("text", ""),
+        }
+        if standing_narrow.card_searchable_text(card):
+            cards.append(card)
+    return cards
+
+
+def load_watchdog_status(end_iso):
+    log_path = os.environ.get("STANDING_WATCHDOG_LOG") or os.path.expanduser("~/.local/state/agent-ops/workflows.jsonl")
+    recent = []
+    if log_path and os.path.isfile(log_path):
+        try:
+            with open(log_path, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if "watchdog-requests" not in line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if rec.get("action") != "watchdog-requests":
+                        continue
+                    ts = rec.get("utc") or ""
+                    if end_iso and ts and ts > end_iso:
+                        continue
+                    recent.append(rec)
+                    if len(recent) > 2:
+                        recent.pop(0)
+        except OSError:
+            recent = []
+    if recent:
+        latest = recent[-1]
+        if len(recent) >= 2:
+            gaps = sorted(set(latest.get("gaps") or []) & set(recent[-2].get("gaps") or []))
+        else:
+            gaps = list(latest.get("gaps") or [])
+        return {
+            "gaps": gaps,
+            "covered": dict(latest.get("covered") or {}),
+            "utc": latest.get("utc") or "",
+        }
+    alerted_path = os.environ.get("STANDING_WATCHDOG_ALERTED") or os.path.expanduser("~/.local/state/agent-ops/watchdog-alerted.json")
+    raw = read_json_dict(alerted_path) if alerted_path else {}
+    reqs = raw.get("requests") if isinstance(raw.get("requests"), dict) else {}
+    return {"gaps": sorted(set(reqs.values())), "covered": {}, "utc": ""}
+
+
+def fetch_tracked_item_comments(tracked_keys, board_items, prev_cache, plane_bin=None, limit=2):
+    open_by_key = standing_narrow.open_board_map(board_items)
+    prev_comments = prev_cache.get("_comments") if isinstance(prev_cache.get("_comments"), dict) else {}
+    out_comments = {}
+    updated_store = dict(prev_comments)
+    exe = resolve_plane_bin(plane_bin) or "plane-item"
+    for key in sorted({k for k in tracked_keys if k in open_by_key}):
+        upd = open_by_key[key].get("updated_at") or ""
+        cached_entry = prev_comments.get(key)
+        if isinstance(cached_entry, dict) and cached_entry.get("updated_at") == upd and isinstance(cached_entry.get("comments"), list):
+            out_comments[key] = cached_entry["comments"]
+            continue
+        try:
+            res = subprocess.run(
+                [exe, "show", key],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=30,
+            )
+            if res.returncode != 0:
+                continue
+            data = json.loads(res.stdout)
+            raw_cs = data.get("comments") if isinstance(data, dict) else []
+            if not isinstance(raw_cs, list):
+                raw_cs = []
+            newest = [
+                {"created_at": c.get("created_at") or "", "text": (c.get("text") or "")[:600]}
+                for c in raw_cs[-limit:]
+                if isinstance(c, dict) and (c.get("text") or "").strip()
+            ]
+            out_comments[key] = newest
+            updated_store[key] = {"updated_at": upd, "comments": newest}
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+    return out_comments, updated_store
+
+
 def load_direct_answers(t3_home, threads, min_time, end_iso, term=None, out=None):
     valid_threads = sorted({t for t in threads if t and t != "-"})
     if not valid_threads:
@@ -1271,8 +1397,8 @@ def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today):
         answers, internal = plan_sources(t3_home, carried, thread_map, prev_cache, end_iso)
     except (Refused, OSError, sqlite3.Error, ValueError):
         return None
-    place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
-    plan = standing_narrow.build_narrow_plan(carried, board_items, open_cards, answers, prev_cache, end_iso, thread_of=thread_map, place_digests=read_place_digests(place_paths), today=today, internal_promises=internal)
+    place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k not in ("_runs", "_comments") and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
+    plan = standing_narrow.build_narrow_plan(carried, board_items, open_cards, answers, prev_cache, end_iso, thread_of=thread_map, place_digests=read_place_digests(place_paths), today=today, internal_promises=internal, watchdog_status=load_watchdog_status(end_iso), withdrawn_cards=load_withdrawn_cards(t3_home, end_iso))
     return plan["counts"]
 
 
@@ -1292,10 +1418,19 @@ def cmd_prepare(a, stats):
             return refuse(stats, "; ".join(problems[:8]))
     board_items = fetch_board_snapshot(a.project)
     open_cards = load_waiting_cards(a.t3_home, end)
+    withdrawn_cards = load_withdrawn_cards(a.t3_home, end)
+    watchdog_status = load_watchdog_status(end)
     thread_map = resolve_row_threads(a.out, reg)
     prev_cache = read_json_dict(verdict_cache_path())
+    tracked_keys_for_comments = set()
+    for r in reg:
+        wkey = standing_narrow.row_key(r, thread_map.get(r["id"], ""))
+        entry = prev_cache.get(wkey) if wkey not in ("_runs", "_comments") else None
+        if isinstance(entry, dict) and entry.get("verdict") == "GATED":
+            tracked_keys_for_comments.update(entry.get("tracked_items") or ())
+    item_comments, updated_comments_store = fetch_tracked_item_comments(tracked_keys_for_comments, board_items, prev_cache)
     answers, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache, end, out=a.out)
-    place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
+    place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k not in ("_runs", "_comments") and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(
         reg,
         board_items,
@@ -1307,6 +1442,9 @@ def cmd_prepare(a, stats):
         place_digests=read_place_digests(place_paths),
         today=today,
         internal_promises=internal,
+        watchdog_status=watchdog_status,
+        withdrawn_cards=withdrawn_cards,
+        item_comments=item_comments,
     )
     if plan["reopened_register_rows"]:
         write_table(register_path, obligations.COLUMNS, reg + plan["reopened_register_rows"])
@@ -1330,6 +1468,8 @@ def cmd_prepare(a, stats):
         "to_check": plan["to_check"],
         "reopened_threads": plan["reopened_threads"],
         "open_cards": open_cards,
+        "watchdog_gaps": plan.get("watchdog_gaps", []),
+        "comments_store": updated_comments_store,
         "answers": plan["answers"],
     })
 
@@ -1360,9 +1500,9 @@ def cmd_replies(a, stats):
     plan = read_json_dict(os.path.join(a.out, "narrow-plan.json"))
     if "answers" not in plan or plan.get("run_id") != read_window(a.out)["run_id"]:
         raise Refused("no current reply snapshot, run prepare before judging")
-    entry = next((e for e in plan["to_check"] if e["id"] == a.id and e["row"]["type"] == "promise"), None)
+    entry = next((e for e in plan["to_check"] if e["id"] == a.id), None)
     if not entry:
-        raise Refused("choose a promise from the current task")
+        raise Refused("choose a request from the current task")
     replies = standing_narrow.promise_replies(entry, plan["answers"], a.all)
     stats.update(run_id=plan["run_id"], request_id=a.id, full=a.all, replies=len(replies),
                  characters=sum(len(r["text"]) for r in replies))
@@ -1421,6 +1561,8 @@ def cmd_merge_verdicts(a, stats):
         )
         if problems:
             return refuse(stats, "; ".join(problems[:8]))
+        if isinstance(plan.get("comments_store"), dict):
+            updated_cache["_comments"] = plan["comments_store"]
         write_table(os.path.join(a.out, "VERDICTS.tsv"), obligations.VERDICT_COLUMNS, verdict_rows)
         write_json_atomic(os.path.join(a.out, "pending-verdict-cache.json"), updated_cache)
 

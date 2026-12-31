@@ -55,6 +55,80 @@ def make_reg_row(rid, words, target, time_str="2030-05-01T09:10:00Z", rtype="ask
 
 
 class PureNarrowCoreTest(unittest.TestCase):
+    def test_open_board_item_naming_request_stays_tracked_and_speaks_up_on_stall_withdrawal_or_comment(self):
+        board = [{
+            "key": "TASK-123",
+            "title": "Interview guide",
+            "state": "In Progress",
+            "group": "started",
+            "updated_at": "2030-05-01T10:00:00Z",
+            "text": "Finished when: Agents ask every unresolved question and keep the five practice-case answers in the lead guide.",
+        }]
+        reg = [make_reg_row("O1", "start by having them ask me as many questions as they think they can", "Trust plan A: agents ask every unresolved question and five practice-case answers", time_str="2030-05-01T09:00:00Z", rtype="decision")]
+        tmap = {"O1": "t-main"}
+
+        plan1 = sn.build_narrow_plan(reg, board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of=tmap, today="2030-05-01")
+        v1, cache1, _, probs1 = sn.merge_narrow_verdicts(
+            plan1,
+            [{"id": "O1", "verdict": "DONE", "item": "TASK-123", "evidence": "TASK-123 Finished when names every unresolved question and the five answers."}],
+            board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+            today="2030-05-01",
+        )
+        self.assertEqual(probs1, [])
+        self.assertEqual(v1[0]["verdict"], "GATED")
+        self.assertIn("board coverage only:", v1[0]["evidence"])
+
+        plan_moving = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-01T11:00:00.000Z", thread_of=tmap, today="2030-05-01", watchdog_status={"gaps": [], "covered": {"TASK-123": "Given to: lead-1"}})
+        self.assertEqual((plan_moving["counts"]["cache_hits"], plan_moving["counts"]["to_check"]), (1, 0))
+
+        plan_stalled = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-01T12:00:00.000Z", thread_of=tmap, today="2030-05-01", watchdog_status={"gaps": ["TASK-123"], "covered": {}})
+        self.assertEqual(plan_stalled["counts"]["to_check"], 1)
+        bundle_stalled = sn.render_narrow_bundle(plan_stalled["to_check"], board, "/tmp/b", "2", "2030-05-01T12:00:00.000Z")
+        self.assertIn("STALLED (no active lead and no valid wait", bundle_stalled["request_files"]["O1"])
+        v_stalled, _, _, probs_s = sn.merge_narrow_verdicts(
+            plan_stalled,
+            [{"id": "O1", "verdict": "GATED", "item": "TASK-123", "evidence": "TASK-123 is open."}],
+            board,
+            cache1,
+            "2",
+            "2030-05-01T12:00:00.000Z",
+            today="2030-05-01",
+        )
+        self.assertEqual(probs_s, [])
+        self.assertEqual(v_stalled[0]["verdict"], "PARTIAL")
+        self.assertIn("stalled (no active lead or valid wait):", v_stalled[0]["evidence"])
+
+        withdrawn = [
+            {"run_id": "old-card-before", "started_at": "2030-04-29T00:00:00Z", "completed_at": "2030-04-29T01:00:00Z", "item": "TASK-123", "title": "old card"},
+            {"run_id": "later-card", "started_at": "2030-05-01T09:10:00Z", "completed_at": "2030-05-01T09:30:00Z", "item": "TASK-123", "title": "reminder vote"},
+        ]
+        plan_w = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-01T13:00:00.000Z", thread_of=tmap, today="2030-05-01", withdrawn_cards=withdrawn)
+        self.assertEqual(plan_w["counts"]["to_check"], 1)
+        self.assertIn("later-card", plan_w["to_check"][0]["withdrawn_cards"])
+        self.assertNotIn("old-card-before", plan_w["to_check"][0]["withdrawn_cards"])
+        v_w, _, _, _ = sn.merge_narrow_verdicts(
+            plan_w,
+            [{"id": "O1", "verdict": "DONE", "item": "TASK-123", "evidence": "Card later-card handled it."}],
+            board,
+            cache1,
+            "3",
+            "2030-05-01T13:00:00.000Z",
+            today="2030-05-01",
+        )
+        self.assertEqual(v_w[0]["verdict"], "GATED")
+        self.assertIn("withdrawn card, not finished:", v_w[0]["evidence"])
+
+        comments = {"TASK-123": [{"created_at": "2030-05-01T13:30:00Z", "text": "No comparable new seven-day count or proof survived."}]}
+        plan_c = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-01T14:00:00.000Z", thread_of=tmap, today="2030-05-01", item_comments=comments)
+        self.assertEqual(plan_c["counts"]["to_check"], 1)
+        bundle_c = sn.render_narrow_bundle(plan_c["to_check"], board, "/tmp/b", "4", "2030-05-01T14:00:00.000Z")
+        self.assertIn("NEWEST STATUS COMMENTS (tracked item only)", bundle_c["request_files"]["O1"])
+        self.assertIn("No comparable new seven-day count", bundle_c["request_files"]["O1"])
+        self.assertNotIn("No comparable new seven-day count", bundle_c["board_files"]["TASK-123"])
+
     def test_transcript_identity_and_order(self):
         tid = "standalone-cursor-123"
         row = make_reg_row("P", "send it", "send", rtype="promise")
@@ -890,6 +964,22 @@ class RealCallerJourneyTest(unittest.TestCase):
                 finding, = findings
                 self.assertEqual(finding["words"], "I will fix exports")
                 self.assertIn("correction m4 promise m1", finding["evidence"])
+
+    def test_request_can_check_a_limit_buried_in_a_later_report(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
+        (self.t3 / "workflows").mkdir(exist_ok=True)
+        (self.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t-main"')
+        self.add_msg("2030-05-01T09:00:00.000Z", "Ask every unresolved question", run="ask")
+        self.add_msg("2030-05-01T09:20:00.000Z", "Other details " * 150 + "Ask up to four questions.", "t-main", "assistant", "agent")
+        result = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "1099", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(result.stdout.strip().splitlines()[-1])["out"])
+        row = make_reg_row("O1", "Ask every unresolved question", "Interview questions", "2030-05-01T09:00:00Z", "decision", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        found = stand("replies", "--out", str(out), "O1", env=env)
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertIn("Ask up to four questions.", found.stdout)
 
     def test_search_buried_background_report_for_one_promise(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
