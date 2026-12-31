@@ -759,7 +759,7 @@ const linkedRequest = JSON.parse(notice.split('\n').at(-1));
 linkedRequest.message = linkedRequest.message.replace('<choice>. <reason>', 'pick. yes');
 same([linkedRequest.environmentId,linkedRequest.threadId,linkedRequest.clientRequestId],['other-home',child,'decision-'+recs[0].id],'Main uses the original linked request');
 if(!linkedRequest.message.endsWith('Decision k1: pick. yes\n(answered by Main)')) fail(linkedRequest.message);
-for (const mode of ['available','failed','missing','error','invalid']) {
+for (const mode of ['available','failed','missing','both','error','invalid']) {
 fresh();
 process.env.ASK_OWNER_T3_DB = linkedDb;
 if(mode === 'missing') {
@@ -767,13 +767,21 @@ if(mode === 'missing') {
   fs.rmSync(path.join(tmpState,'agent-ops','coordinator-thread-id'),{force:true});
 }
 if(mode === 'error' || mode === 'invalid') process.env.TEST_LINK = mode;
-setFail(mode === 'failed' ? [parent,'coord-thread'] : [parent]);
+setFail(mode === 'both' ? [parent,'coord-thread',MAIN] : mode === 'failed' ? [parent,'coord-thread'] : [parent]);
 const lost = await sim.start('k1',base({replyThreadId:child, item:'TEST-1'}));
 T3.sleep = name => mkYieldable(() => {
   if(name === 'linked-reconnect-1') throw new Suspended(name);
 });
 try { await sim.signal(lost.runId,'decision','two',JSON.stringify({choice:'pick'})); }
 catch(e) { if(!e.suspended) throw e; }
+const warnings = logRows().filter(r=>r.outcome==='linked-pending').flatMap(r=>r.notices);
+if(mode==='both') {
+  same(warnings.map(w=>w.recipient),['coord-thread',MAIN,'coord-thread',MAIN],'retry when both fail');
+  if(!warnings.every(w=>w.state==='absent' && w.detail)) fail('warning failure not logged');
+  same(sim.result(lost.runId),null,'still pending');
+  continue;
+}
+same(warnings.filter(w=>w.state==='delivered').map(w=>w.recipient),[mode==='missing'||mode==='failed'?MAIN:'coord-thread'],'warning recipient recorded');
 same([besides('coord-thread').length,toThread(child).length,besides(MAIN).length,sim.result(lost.runId)],[Number(mode !== 'missing'),0,Number(mode === 'missing' || mode === 'failed'),null],'one warning, no reroute or release');
 const reason = mode === 'error' ? 'environment-list-exit-7' : mode === 'invalid' ? 'environment-list-invalid' : 'parent-absent';
 same(logRows().filter(r=>r.outcome==='linked-pending').map(r=>r.detail),[reason,reason],'pending cause');

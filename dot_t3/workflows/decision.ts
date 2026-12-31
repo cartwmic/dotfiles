@@ -235,7 +235,7 @@ export function offNoticeText(p: { linkedSend?: string; key: string; decision: s
     `Choices: ${choicesLine(p.choices)}`,
   ];
   if (p.linkedSend) {
-    lines.push("Answer here in chat. Replace the choice and reason in this linked request. Keep the destination and request id unchanged.", p.linkedSend);
+    lines.push("After the owner answers, replace only <choice> and <reason> in the message. Call t3_thread_send once with the resulting JSON. If uncertain, check the original linked chat before retrying with the same request id. Keep the answer pending while disconnected.", p.linkedSend);
   } else if (p.replyThreadId !== "") {
     lines.push(
       `Answer here in chat. Then forward your answer to the reply thread with: t3 thread send ${p.replyThreadId} - <<'DECISION_MSG_END'`,
@@ -344,7 +344,7 @@ workflow(
         { returns: Schema.Struct({ delivered: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
           const linked = yield* Effect.promise(() => linkedReply(runCommand, replyThreadId));
-          const linkedSend = linked ? linkedAnswer(linked, runId, `Decision ${key}: <choice>. <reason>\n(answered by Main)`, job ?? key) : undefined;
+          const linkedSend = linked ? JSON.stringify(linkedDispatch(linked, runId, `Decision ${key}: <choice>. <reason>\n(answered by Main)`, job ?? key)) : undefined;
           const text = offNoticeText({ linkedSend, key, decision, recommendation: payload.recommendation, ...(noticeBackground ? { background: noticeBackground } : {}), ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
           const res = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, text, false, job));
           const delivered = res.state === "delivered";
@@ -459,18 +459,20 @@ workflow(
               }
             }
             let notified = warned;
+            const notices: Array<{ recipient: string; state: string; detail: string }> = [];
             if (!warned && (detail.startsWith("environment-") || ["parent-absent", "parent-unknown", "unreadable"].includes(detail))) {
               const warning = `Decision ${key} is saved but delivery to ${linked.child} is pending (${detail}). Check the original parent ${linked.parent} and its connection to ${linked.environment}. The workflow retries automatically. Do not forward the answer or start another job.`;
               for (const recipient of new Set([thread.threadId, mainThreadId])) {
                 if (!recipient || bareId(recipient) === bareId(linked.child)) continue;
                 const notice = yield* Effect.promise(() => deliverToThread(runCommand, recipient, warning, false, job));
+                notices.push({ recipient, state: notice.state, detail: notice.detail });
                 if (notice.state === "delivered") {
                   notified = true;
                   break;
                 }
               }
             }
-            row({ stage: "reply", outcome: detail === "received" ? "delivered" : "linked-pending", detail, failure, notified,
+            row({ stage: "reply", outcome: detail === "received" ? "delivered" : "linked-pending", detail, failure, notified, notices,
               thread: linked.child, parent: linked.parent, environment: linked.environment, attempt, durationMs: Date.now() - started });
             return { detail, warned: notified };
           }),

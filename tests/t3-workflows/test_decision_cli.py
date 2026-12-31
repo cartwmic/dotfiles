@@ -338,6 +338,14 @@ class Open(Base):
         self.assertEqual(local.returncode, 0, local.stderr)
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7]), PAYLOAD)
         forwarded = route["message"].splitlines()[-1]
+        for outcome, code in (("off", 0), ("off-undelivered", 1)):
+            result = json.dumps({"run": {"status": "completed", "result": {"outcome": outcome}}})
+            desktop_env = dict(env, STEWARD_HOSTNAME="desktop", T3CODE_THREAD_ID="parent", FAKE_REPLY=result)
+            reply = self.open(stdin=forwarded, env=desktop_env)
+            self.assertEqual(reply.returncode, code, reply.stderr)
+            self.assertEqual("sent the question to Main" in reply.stdout, code == 0)
+            self.assertNotIn("Card open", reply.stdout)
+            self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), dict(card, replyThreadId="job"))
         desktop = self.open(stdin=forwarded, env=dict(env, STEWARD_HOSTNAME="desktop", T3CODE_THREAD_ID="parent"))
         self.assertEqual(desktop.returncode, 0, desktop.stderr)
         self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), dict(card, replyThreadId="job"))
