@@ -14,6 +14,8 @@ pub struct Job {
     pub priority: str = "none"
     pub labels: Vec<str> = []
     pub lead: str = ""
+    pub working: bool = false
+    pub waiting: bool = false
     pub handoff: str = ""
     pub waits_for_owner: bool = false
     /// The item this job waits for is finished.
@@ -309,4 +311,33 @@ pub fn judge(history: History, changed_at: str, now_ms: i64) -> Verdict {
     let .Some(theirs) = owner else { return .Keep }
     if theirs == "none" || theirs == history.priority { return .Keep }
     if now_ms - last_ms < SETTLE_MS { .Wait(theirs) } else { .PutBack(theirs) }
+}
+
+@derive(std.Json)
+pub struct Activity {
+    pub key: str
+    pub label: str
+}
+
+pub fn activity(jobs: [Job], paused: Vec<str>) -> Vec<Activity> {
+    let changes: Vec<Activity> = []
+    let held: Vec<str> = []
+    for id in paused {
+        held.push(id.clone())
+        if id.starts_with("mcp:") { held.push(id[4..id.len()].clone()) }
+        else { held.push("mcp:$id") }
+    }
+    for j in jobs {
+        let label = if !is_open(j) { "" }
+            else if j.working { "Working now" }
+            else if !j.lead.is_empty() && held.contains(j.lead) { "Paused" }
+            else if j.waiting { "Waiting" }
+            else if j.lead.is_empty() && (j.group == "backlog" || j.group == "unstarted") { "Not started" }
+            else { "" }
+        let before = j.labels.filter { s => s == "Working now" || s == "Paused" || s == "Waiting" || s == "Not started" }
+        if (before.is_empty() && !label.is_empty()) || (!before.is_empty() && (before.len() > 1 || before[0] != label)) {
+            changes.push(Activity { key: j.key.clone(), label: label.clone() })
+        }
+    }
+    changes
 }
