@@ -7743,7 +7743,8 @@ case "$last" in
     if test -e "$HOME/started"; then
       echo '{"items":[{"status":{"phase":"Pending"},"metadata":{"name":"ordinary"}}]}'
     else echo '{"items":[]}'; fi ;;
-  *'get cronjobs'*) echo 'failover-check ' ;;
+  *'get cronjobs'*) echo 'failover-check failover-check ' ;;
+  *'get jobs'*) ;;
   *'get --raw'*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
   *'get namespace '*) touch "$HOME/started"; exec cat "$HOME/block" ;;
   *'touch /out/nightly-stop'*) touch "$HOME/request"; exit 1 ;;
@@ -7909,7 +7910,8 @@ echo "$BACKUP"
 for last do :; done
 case "$last" in
   *'get pods'*) echo "$PODS" ;;
-  *'get cronjobs'*) echo 'failover-check ' ;;
+  *'get cronjobs'*) echo 'failover-check failover-check ' ;;
+  *'get jobs'*) ;;
   *'get --raw'*ipmi_fancontrol_target_pwm*ipmi_fancontrol_manual*node_textfile_mtime_seconds*host*) echo '{"data":{"result":[]}}' ;;
   *) exit 2 ;;
 esac
