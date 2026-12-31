@@ -88,8 +88,14 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
             cut_path = cwd / "cut"
             if prog_name in ("gh", "t3") and cut_path.exists():
                 cut = json.loads(cut_path.read_text())
-                seen = sum(any(cut["text"] in arg for arg in json.loads(line)) for line in calls_path.read_text().splitlines())
-                if any(cut["text"] in arg for arg in args) and seen == cut["count"] and not cut["after"]:
+                calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
+                if following := cut.get("following"):
+                    # The final PR read follows the second owner comment check.
+                    checks = [i for i, call in enumerate(calls) if any(following in arg for arg in call)]
+                    calls = calls[checks[1] + 1:] if len(checks) >= 2 else []
+                def matches(call):
+                    return any(arg.endswith(cut["text"]) if following else cut["text"] in arg for arg in call)
+                if matches(args) and sum(map(matches, calls)) == cut["count"] and not cut["after"]:
                     hold_before = True
         if hold_before:
             _hold(cwd, client_pid, server_ppid)

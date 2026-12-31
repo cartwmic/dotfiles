@@ -313,7 +313,7 @@ async function going(name,payload,id){
  return out;
 }
 // Where a kill can cut land off: before this gh call, counted from the start, or right after it.
-const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],'last-pin':['pulls/7',6],'last-look':['/issues/7/',3],merge:['commits/main',3],sent:['merge',1,true]};
+const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],'last-pin':['pulls/7',1,false,'/issues/7/'],'last-look':['/issues/7/',3],merge:['commits/main',3],sent:['merge',1,true]};
 // Start a run that stops at this step or reviewer, as T3 then lists it. `resume` lets it go on from there.
 // Inside land's one step the stop is a gh or t3 call that never answers, unless `answer` lets it: what a killed T3 leaves.
 async function stopAt(name,workflow,prs=[7],extra={}){
@@ -325,10 +325,10 @@ async function stopAt(name,workflow,prs=[7],extra={}){
 async function pauseAt(name,workflow,prs,extra){
  flush(); script.replayJournal=null;
  if(workflow==='land'&&cuts[name]){
-  const id='cut-'+(++seq), [text,count,after]=cuts[name];
+  const id='cut-'+(++seq), [text,count,after,following]=cuts[name];
   const payload={project:'p',projectPath,repo,change_id:id,notifyThreadId:'lead-thread',prs,heads:heads(prs),override:'',...(prs.length>1&&{ready:true}),...extra};
   fs.writeFileSync(file('calls'),''); fs.rmSync(file('held'),{force:true});
-  fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after}));
+  fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after,following}));
   const rest=going('land',payload,id); standing.push(rest);
   let watch;
   const reached=new Promise(done=>{
