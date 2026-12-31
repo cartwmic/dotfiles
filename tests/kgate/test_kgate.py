@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -7743,7 +7744,11 @@ case "$last" in
     if test -e "$HOME/started"; then
       echo '{"items":[{"status":{"phase":"Pending"},"metadata":{"name":"ordinary"}}]}'
     else echo '{"items":[]}'; fi ;;
-  *'get cronjobs'*) echo 'failover-check ' ;;
+  *'get cronjobs'*) test "${last%"$SCHEDULES"}" != "$last" || exit 2
+    echo 'failover-check failover-check '
+    echo "$SCHEDULE" ;;
+  *'get jobs'*) test "${last%"$JOBS"}" != "$last" || exit 2
+    cat "$HOME/active" ;;
   *'get --raw'*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
   *'get namespace '*) touch "$HOME/started"; exec cat "$HOME/block" ;;
   *'touch /out/nightly-stop'*) touch "$HOME/request"; exit 1 ;;
@@ -7754,9 +7759,31 @@ esac
                 (root / f).chmod(0o755)
             env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", PATH=tmp + ":" + os.environ["PATH"])
             log = root / "job.log"
-            result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(int(time.time()) + 600), log],
-                                    env=env, cwd=repo, capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 75, result.stderr + log.read_text())
+            env["SCHEDULES"] = shlex.join([
+                "get", "cronjobs", "-A", "-o",
+                r"jsonpath={range .items[*]}{.metadata.namespace}{' '}{.metadata.name}{' '}{.status.active[*].name}{'\n'}{end}"])
+            env["JOBS"] = shlex.join(["get", "jobs", "-n", "rustic", "-o",
+                                      r"jsonpath={range .items[*]}{.status.active}{'\n'}{end}"])
+            def attempt():
+                result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(int(time.time()) + 600), log],
+                                        env=env, cwd=repo, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 75, result.stderr + log.read_text())
+                return result
+
+            active = root / "active"
+            active.write_text("0\n")
+            for schedule in ("rustic manual-copy running", "db hourly-backup running", "ops failover-check running"):
+                env["SCHEDULE"] = schedule
+                self.assertIn("maintenance or backup", attempt().stderr)
+                self.assertFalse((root / "started").exists())
+            env["SCHEDULE"] = "other ordinary running"
+            active.write_text("0\n1\n")
+            self.assertIn("maintenance or backup", attempt().stderr)
+            self.assertFalse((root / "started").exists())
+            self.assertEqual(log.read_text(), "")
+            active.write_text("0\n")
+            result = attempt()
+            self.assertTrue((root / "started").exists())
             self.assertIn("another pod", result.stderr)
             self.assertIn("SIGTERM", log.read_text())
             self.assertTrue((root / "request").exists())
@@ -7909,7 +7936,8 @@ echo "$BACKUP"
 for last do :; done
 case "$last" in
   *'get pods'*) echo "$PODS" ;;
-  *'get cronjobs'*) echo 'failover-check ' ;;
+  *'get cronjobs'*) echo 'failover-check failover-check ' ;;
+  *'get jobs'*) ;;
   *'get --raw'*ipmi_fancontrol_target_pwm*ipmi_fancontrol_manual*node_textfile_mtime_seconds*host*) echo '{"data":{"result":[]}}' ;;
   *) exit 2 ;;
 esac
@@ -8031,11 +8059,13 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertEqual(set(records), {"Node first failure", "Node still waiting"})
             self.assertEqual(records["Node still waiting"], "running load the profile")
 
-    def room(self, fan="20", backup="inactive", pods=(), pid=None, schedules=b"failover-check "):
+    def room(self, fan="20", backup="inactive", pods=(), pid=None, schedules=b"failover-check failover-check "):
         cluster = mock.Mock()
         def read(args, timeout):
             if args[1] == "cronjobs":
                 return subprocess.CompletedProcess(args, 0, schedules)
+            if args[1] == "jobs":
+                return subprocess.CompletedProcess(args, 0, b"")
             payload = ({"items": list(pods)} if args[1] == "pods" else
                        {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}})
             return subprocess.CompletedProcess(args, 0, json.dumps(payload))
@@ -8049,7 +8079,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
         for value in (None, "41", "0", "NaN"):
             self.assertTrue(self.room(value))
         self.assertTrue(self.room(backup="activating"))
-        for jobs in (b"", b"failover-check active", b"failover-check \ndb-backup active"):
+        for jobs in (b"", b"failover-check failover-check active", b"failover-check failover-check \ndb db-backup active"):
             self.assertTrue(self.room(schedules=jobs))
         pod = {"metadata": {"name": "kgate-123-45"}, "status": {"phase": "Pending"}}
         self.assertIsNone(self.room(pods=[pod], pid=45))

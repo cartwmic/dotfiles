@@ -1,10 +1,12 @@
 """Offline, zero-mock tests for Blood toolchain setup, builds, profile gating, work byte parity, and CI filtering."""
 from __future__ import annotations
 
+import datetime
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,6 +44,25 @@ def tree_hashes(root: Path) -> dict[str, str]:
 
 
 class NightlyTimerTests(unittest.TestCase):
+    slots = [f"{minute // 60:02}:{minute % 60:02}" for minute in range(315, 436, 15)]
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "needs the systemd calendar parser")
+    def test_pacific_timer_and_service_cover_the_whole_window(self):
+        units = ROOT / "dot_config/systemd/user"
+        service = (units / "nightly-full-check.service.tmpl").read_text()
+        self.assertIn("Environment=TZ=America/Los_Angeles", service.splitlines())
+        timer = (units / "nightly-full-check.timer").read_text()
+        for day in ("2027-01-03", "2027-07-04"):
+            starts = []
+            for rule in re.findall(r"^OnCalendar=(.*)$", timer, re.M):
+                output = subprocess.check_output(
+                    ["systemd-analyze", "calendar", "--base-time=" + day + " 00:00", "--iterations=10", rule],
+                    env=dict(os.environ, TZ="America/Los_Angeles", LC_ALL="C"), text=True)
+                starts.extend(re.findall(r"(?:Next elapse|Iteration #\d+): \w+ " + day + r" (\d+:\d+:\d+)", output))
+            self.assertCountEqual(starts, [slot + ":00" for slot in self.slots])
+        minutes = int(re.search(r"^TimeoutStartSec=(\d+)min$", service, re.M)[1])
+        self.assertGreaterEqual(minutes, 140)
+
     @unittest.skipUnless(sys.platform == "linux", "desktop timer uses GNU date")
     def test_nightly_disables_the_timer_and_skips_the_worker_without_an_early_catch(self):
         compiler = os.environ.get("BLOOD_BIN") or shutil.which("blood")
@@ -62,50 +83,80 @@ class NightlyTimerTests(unittest.TestCase):
             git("update-ref", "refs/remotes/origin/main", "HEAD")
             exe(root / "date", """case "$1" in
 "+%F %H:%M") echo "$TODAY $SLOT";;
-"+%H:%M") if test -f "$HOME/finished"; then echo 03:00; else echo "$SLOT"; fi;;
+"+%H:%M") if test -f "$HOME/finished"; then echo 07:30; else echo "$SLOT"; fi;;
 *) exec /usr/bin/date "$@";;
 esac""")
             exe(root / "kgate", '''echo "$TODAY $SLOT" >>"$HOME/calls"
+echo "$TODAY $4" >>"$HOME/deadlines"
 if [ "$OUTCOME" = stop ]; then kill -TERM "$SCHEDULER"; exit 143; fi
 if [ "$OUTCOME" = long ]; then touch "$HOME/finished"; exit 1; fi
 if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
 exit "$OUTCOME"''')
             exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
-            exe(root / "systemctl", 'echo "$@" >>"$HOME/calls"')
-            def run(day, slot="02:35", outcome="busy", expected=0):
-                env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY=day, SLOT=slot, OUTCOME=outcome)
+            manager = shutil.which("systemctl")
+            exe(root / "systemctl", """echo "$@" >>"$HOME/calls"
+test "$*" = "--user disable --now nightly-full-check.timer" || exit 2
+if test -n "$MANAGER"; then
+    exec "$MANAGER" --root "$HOME" disable "$4"
+fi""")
+            def run(day, slot="05:30", outcome="busy", expected=0):
+                env = dict(os.environ, HOME=tmp, TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY=day,
+                           SLOT=slot, OUTCOME=outcome, MANAGER=manager or "")
                 result = subprocess.run([binary], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 return result.stderr
-            run("2027-01-03", "00:15")
+            for slot in ("00:15", "02:25", "03:00", "05:00", "07:30"):
+                run("2027-01-03", slot)
             self.assertFalse((root / "calls").exists())
-            for slot in ("02:25", "02:35", "02:45"):
-                run("2027-01-03", slot, "0")
-            self.assertIn("not run: backup", run("2027-01-04", "02:25"))
-            run("2027-01-04", "02:35", "1", expected=1)
-            run("2027-01-04", "02:45", "0")
+            for day, outcome in (("2027-01-03", "0"), ("2027-01-04", "1")):
+                self.assertIn("not run: backup", run(day, "05:15"))
+                log = run(day, "05:30", outcome, expected=int(outcome))
+                status = "pass" if outcome == "0" else "reported-failure"
+                self.assertIn(f"nightly date={day} slot=05:30 outcome={status}", log)
+                for slot in self.slots[2:]:
+                    self.assertIn(f"not run: {day} {slot} already completed", run(day, slot, "0"))
             state = root / ".local/state/nightly-full-check"
             self.assertEqual((state / "until").read_text(), "2027-01-17")
+            if manager:
+                timer = "nightly-full-check.timer"
+                units = root / "etc/systemd/system"
+                units.mkdir(parents=True)
+                shutil.copyfile(ROOT / "dot_config/systemd/user" / timer, units / timer)
+                subprocess.run([manager, "--root", tmp, "enable", timer], check=True)
+                enabled = units / "timers.target.wants" / timer
+                self.assertTrue(enabled.is_symlink())
             (state / "confirmed").write_text("early catch: AGENT-N")
             run("2027-01-17")
             self.assertEqual((root / "calls").read_text().splitlines(),
-                             ["2027-01-03 02:25", "2027-01-03 02:35", "2027-01-03 02:45",
-                              "2027-01-04 02:25", "2027-01-04 02:35", "reported", "2027-01-04 02:45", "--user disable --now nightly-full-check.timer"])
+                             ["2027-01-03 05:15", "2027-01-03 05:30",
+                              "2027-01-04 05:15", "2027-01-04 05:30", "reported", "--user disable --now nightly-full-check.timer"])
+            with self.subTest(check="timer disabled at expiry"):
+                if not manager:
+                    self.skipTest("systemctl required to verify removal of the timer startup link")
+                self.assertFalse(enabled.is_symlink())
             (state / "confirmed").write_text("early catch: AGENT-123")
             run("2027-01-17")
-            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 02:35")
-            for code in ("124", "143"):
-                run("2027-01-18", outcome=code, expected=1)
-                self.assertEqual((root / "calls").read_text().splitlines()[-2:], ["2027-01-18 02:35", "reported"])
-            env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-19", SLOT="02:25", OUTCOME="stop")
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 05:30")
+            for idx, code in enumerate(("124", "143")):
+                day = f"2027-01-{18 + idx}"
+                run(day, outcome=code, expected=1)
+                self.assertEqual((root / "calls").read_text().splitlines()[-2:], [f"{day} 05:30", "reported"])
+            env = dict(os.environ, HOME=tmp, TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-20", SLOT="05:15", OUTCOME="stop")
             stopped = subprocess.run(["sh", "-c", 'export SCHEDULER=$$; exec "$1"', "test", binary],
                                      cwd=repo, env=env, capture_output=True, timeout=60)
             self.assertEqual(stopped.returncode, -15, stopped.stderr)
-            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-19 02:25")
-            log = run("2027-01-20", "02:25", "long", expected=1)
-            self.assertIn("not run: 02:35", log)
-            self.assertIn("not run: 02:45", log)
-            self.assertNotIn("not run: 02:25", log)
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-20 05:15")
+            for slot in self.slots:
+                self.assertIn("not run: backup", run("2027-07-04", slot))
+            for record in (root / "deadlines").read_text().splitlines():
+                day, epoch = record.split()
+                hour = 14 if day == "2027-07-04" else 15
+                expected = datetime.datetime.fromisoformat(f"{day}T{hour}:30:00+00:00")
+                self.assertEqual(int(epoch), int(expected.timestamp()))
+            log = run("2027-01-21", "05:15", "long", expected=1)
+            for slot in self.slots[1:]:
+                self.assertIn(f"not run: {slot} occupied by the 05:15 check", log)
+            self.assertNotIn("not run: 05:15", log)
 
 
 class PinAndChangedTests(unittest.TestCase):

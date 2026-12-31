@@ -5666,15 +5666,17 @@ def idle_room(cluster, sensor, pid):
             continue
         if pod["metadata"]["name"] not in own:
             return "another pod"
-    # The Sunday failover does not set the test quota hold. Read its own
-    # active jobs and the overlapping database backups, including hourly ones.
-    columns = "jsonpath={range .items[*]}{.metadata.name}{' '}{.status.active[*].name}{'\\n'}{end}"
+    columns = "jsonpath={range .items[*]}{.metadata.namespace}{' '}{.metadata.name}{' '}{.status.active[*].name}{'\\n'}{end}"
     jobs = cluster.run(["get", "cronjobs", "-A", "-o", columns], timeout=5)
     jobs.check_returncode()
     schedules = [row.split() for row in jobs.stdout.decode().splitlines() if row.strip()]
-    if not any(row[0] == "failover-check" for row in schedules):
+    if not any(len(row) >= 2 and row[1] == "failover-check" for row in schedules):
         return "maintenance status missing"
-    if any(len(row) > 1 and (row[0] == "failover-check" or row[0].endswith("-backup")) for row in schedules):
+    if any(len(row) > 2 and (row[0] == "rustic" or row[1] == "failover-check" or row[1].endswith("-backup")) for row in schedules):
+        return "maintenance or backup"
+    rustic = cluster.run(["get", "jobs", "-n", "rustic", "-o", "jsonpath={range .items[*]}{.status.active}{'\\n'}{end}"], timeout=5)
+    rustic.check_returncode()
+    if any(line.strip().isdigit() and int(line.strip()) > 0 for line in rustic.stdout.decode().splitlines()):
         return "maintenance or backup"
     return idle_fan(read, sensor)
 
