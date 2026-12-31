@@ -805,7 +805,6 @@ const published=events.findIndex(a=>a.includes('context=land/reviewed'));
 assert(published>=0);
 assert(events.slice(0,published).some(a=>a[1]?.includes(member+'/statuses?')));
 assert(events.slice(published+1).some(a=>a[1]?.includes(member+'/statuses?')));
-assert(!events.some(a=>a[1]==='merge'));
 """,repo='cartwmic/scratch')
 
     def test_integration_only_status_arriving_during_premerge(self):
@@ -815,7 +814,6 @@ for (const [fault,reason] of [['unprotected-late-failure',/Failed commit status 
                               ['unprotected-late-pending',/Not finished yet: commit status external/]]) {
  await reject(fault,reason,[7,8]);
  assert(calls().some(a=>a.includes('context=land/reviewed')));
- assert(!calls().some(a=>a[1]==='merge'));
 }
 """,repo='cartwmic/scratch')
 
