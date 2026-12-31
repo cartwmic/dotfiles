@@ -2,8 +2,12 @@
 """decision-open: start one decision card for Michael (the `decision` workflow) and say whether it opened.
 
     decision-open <<'DECISION_INPUT_END'
-    {"key":"<short-name>-<yyyymmdd>-<n>","decision":"...","recommendation":"...","choices":["yes","no"], ...}
+    {"key":"<short-name>-<yyyymmdd>-<n>","decision":"...","recommendation":"...","digest":{"context":"..."},"choices":[{"value":"yes","description":"..."},{"value":"no","description":"..."}], ...}
     DECISION_INPUT_END
+
+For a new question put the question alone in decision. Add "digest":{"context":"Why this matters, what exists and evidence for the effect."}.
+Prefer one or two plain sentences. Never drop the effect, cost or way back to make it shorter. Include each choice's consequence in description. For other choices use digest.labels keyed by value.
+The four story fields go into the linked internal record. Keep secrets out. The reader's wording suggestions never block delivery.
 
 stdin is one JSON object with a non-empty string key; the rest is passed on unchanged. It runs
 `t3 workflow start decision --key KEY --json --input JSON` and reads the run from its reply.
@@ -40,6 +44,7 @@ import datetime
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -249,11 +254,11 @@ def question_problem(payload):
     length = len(first_sentence(payload.get("decision")))
     if length > LONGEST:
         return ('the first sentence of "decision" is %d characters; the limit is %d. Ask the question in a short first sentence that ends with "?" or "." '
-                'and start the next one with a capital letter, for example "decision": "Merge PR 12 into main? It adds the search page."' % (length, LONGEST))
+                'and put background in digest.context. For example, "decision": "Add the search page?", "digest": {"context": "You currently have to scroll through the whole list."}' % (length, LONGEST))
     return card_story.story_problem(payload, require_choices=True)
 
 
-def check_words(call, item, urls, send_with_missing, key):
+def check_words(call, item, urls, send_with_missing, key, visible=""):
     """Run `words_check.py` once across all shartifacts links on a Plane item card.
     Returns (missing_line, exit_code, outcome, err_text). `exit_code` is None when the card may open."""
     script = os.environ.get("WORDS_CHECK_SCRIPT") or str(WORKFLOW_CLIENTS / "words_check.py")
@@ -262,7 +267,7 @@ def check_words(call, item, urls, send_with_missing, key):
         argv += ["--shartifact-url", url]
     if send_with_missing:
         argv.append("--send-with-missing")
-    code, out, err = run_bin(argv, "", CHECK_SECONDS, env={**os.environ, "WORDS_CHECK_REQUEST": key})
+    code, out, err = run_bin(argv, "", CHECK_SECONDS, env={**os.environ, "WORDS_CHECK_REQUEST": key, "WORDS_CHECK_VISIBLE": visible})
     if code == 0:
         parsed = parse_object(out)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("missing"), str):
@@ -271,7 +276,7 @@ def check_words(call, item, urls, send_with_missing, key):
         missing = parsed["missing"].strip()
         status = parsed.get("status") if isinstance(parsed.get("status"), str) and parsed.get("status") else ("sent_with_missing" if missing else "clean")
         call.rec["words_check"] = status
-        if status == "reader_error" and err.strip():
+        if (status == "reader_error" or visible) and err.strip():
             print("%s: %s" % (PROG, words_check.mask_sign_in(err.strip())), file=sys.stderr)
         return (words_check.format_missing_line(missing) if missing else ""), None, None, None
     if code == 1:
@@ -325,7 +330,7 @@ def fix_choices(payload):
         if isinstance(choice, dict) and not has_text(choice.get("value")) and has_text(choice.get("label")):
             choice["value"] = choice.pop("label")
         if not has_text(choice.get("value") if isinstance(choice, dict) else choice):
-            return 'choice %d has no value: write a string or {"value":"<short-id>","description":"..."}' % number
+            return 'choice %d has no value: write {"value":"<short-id>","description":"..."}' % number
     return None
 
 
@@ -334,6 +339,47 @@ def has_text(value):
 
 
 # ---- the command ----
+
+def linked_question(call, payload, separate, send_with_missing):
+    job = os.environ.get("T3CODE_THREAD_ID")
+    if not job or (os.environ.get("STEWARD_HOSTNAME") != "agent-host" and not (Path(state_dir()) / "coordinator-relay-thread-id").exists()):
+        return
+    db = Path(os.environ.get("ASK_OWNER_T3_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
+    failure = "database-unavailable"
+    try:
+        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as store:
+            row = store.execute("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?", (job,)).fetchone()
+        if row is None:
+            failure = "job-missing"
+            raise ValueError
+        failure = "invalid-route"
+        source = json.loads(row[0]).get("delegatedFrom")
+        if source is None:
+            return
+        parent = source["threadId"]
+        failure = "environment-unavailable"
+        host = (db.parent / "environment-id").read_text().strip()
+        failure = "invalid-route"
+        if not all(THREAD_ID_SHAPE.fullmatch(x) for x in (host, job, parent, source["environmentId"])):
+            raise ValueError
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        call.rec.update(job=job, failure=failure)
+        print("Cannot verify the starting chat. Stop and return the problem to it. Nothing opened.", file=sys.stderr)
+        return call.finish(EXIT_ERROR, "parent-unverified")
+    key = "linked-" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([host, job, source["environmentId"], parent, payload["key"]])).hex
+    call.rec.update(key=key, parent=parent, job=job)
+    payload.update(key=key, replyThreadId=parent)
+    for field in ("notifyThreadId", "mainThreadId"):
+        payload.pop(field, None)
+    flags = (" --separate" if separate else "") + (" --send-with-missing" if send_with_missing else "")
+    print("No local card. End your turn with stdout unchanged as your result. Wait for the answer before acting.", file=sys.stderr)
+    print(f"Linked question {key} from {host} {job} for {parent}. Run decision-open{flags} here once with the JSON below as stdin, "
+          f"then send Michael’s answer via t3_thread_send to environmentId {host}, threadId {job}, clientRequestId {key}, "
+          f"message 'Answer {key} card <run id or Main>: <exact answer or withdrawn>'. Keep this open until received. "
+          "If uncertain check that job first, wait while disconnected and retry only if missing with the same destination and request id.")
+    print(json.dumps(payload, ensure_ascii=False))
+    return call.finish(EXIT_ERROR, "question-returned")
+
 
 def do_open(call, separate=False, send_with_missing=False):
     payload, key = read_input()
@@ -363,10 +409,21 @@ def do_open(call, separate=False, send_with_missing=False):
             except OSError as error:
                 print(f"Could not save the draft. Keep your original input. {error}", file=sys.stderr)
         return call.finish(EXIT_USAGE, "refused-question")
+    handoff = linked_question(call, payload, separate, send_with_missing)
+    if handoff is not None:
+        return handoff
+    try:
+        existing = card_story.existing_decision(key)
+    except sqlite3.Error:
+        print("Could not check for an existing decision. Retry when the question store is available.", file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
+    if existing:
+        return report_open(call, existing, key, False, None)
     story_obj = card_story.extract_story(payload)
     payload["story"] = story_obj
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
+    payload.pop("readerText", None)
     if not separate:
         gate, rule, detail = match_gate(payload)
         if detail is not None:
@@ -380,8 +437,16 @@ def do_open(call, separate=False, send_with_missing=False):
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     plane_item = normalize_plane_item(item)
     urls = shartifact_urls(payload)
+    if not isinstance(payload.get("digest"), dict):
+        return usage(call, "Give digest.context for someone who remembers nothing")
+    if "question" in payload["digest"]:
+        return usage(call, "Give the question once, in decision. Put the background in digest.context.")
+    try:
+        visible = card_story.reader_text(payload)
+    except (TypeError, KeyError, ValueError, AttributeError) as exc:
+        return usage(call, str(exc))
     if plane_item and urls:
-        missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing, key)
+        missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing, key, visible)
         if fail_code is not None:
             print("%s: %s" % (PROG, fail_msg), file=sys.stderr)
             return call.finish(fail_code, fail_outcome)
@@ -389,6 +454,15 @@ def do_open(call, separate=False, send_with_missing=False):
             payload["missing"] = missing
         else:
             payload.pop("missing", None)
+    try:
+        payload["readerText"] = words_check.prepare_card(payload, checked=bool(plane_item and urls), body=visible)
+    except (ValueError, IndexError, OSError, subprocess.SubprocessError) as exc:
+        print("Cannot open without the full record: " + type(exc).__name__, file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
+    labels = payload.pop("digest").get("labels", {})
+    for choice in payload["choices"]:
+        if isinstance(choice, dict) and choice["value"] in labels:
+            choice["description"] = labels[choice["value"]] + " — " + choice["description"]
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code
@@ -399,6 +473,10 @@ def do_open(call, separate=False, send_with_missing=False):
     if run is None:
         print("decision-open: t3 did not print the run as a JSON object; not opened (fail closed).", file=sys.stderr)
         return call.finish(EXIT_ERROR, "cli-error")
+    return report_open(call, run, key, separate, item)
+
+
+def report_open(call, run, key, separate, item):
     status = run.get("status")
     call.rec.update(run_id=run.get("id") or run.get("runId"), t3_reply=status if isinstance(status, str) else None)
     exit_code, outcome = classify_open(run)
@@ -424,25 +502,31 @@ def do_open(call, separate=False, send_with_missing=False):
 HELP_EPILOG = """\
 stdin JSON (quoted heredoc):
   decision-open <<'DECISION_INPUT_END'
-  {"key":"<short-name>-<yyyymmdd>-<n>","what":"<what it is and does for the owner>","happened":"YYYY-MM-DD <what happened and when>","his_words":"<his words with t3-citation:// or t3-thread:// link, or 'he has not said anything on this, looked in Main chat and Plane'>","today":"<what is true today>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
+  {"key":"<short-name>-<yyyymmdd>-<n>","what":"<what it is and does for the owner>","happened":"YYYY-MM-DD <what happened and when>","his_words":"<his words with t3-citation:// or t3-thread:// link, or 'he has not said anything on this, looked in Main chat and Plane'>","today":"<what is true today>","decision":"<question>","digest":{"context":"<why, what exists, evidence>"},"recommendation":"<advice and why>","choices":[{"value":"yes","description":"<what changes>"},{"value":"no","description":"<what stays>"}],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
   DECISION_INPUT_END
 
 Notes:
   - key is unique forever (<short-name>-<yyyymmdd>-<n>, n starts at 1).
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
   - Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
-  - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
+  - Supply each choice as {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
   - Required story fields (either top-level or under "story"): "what" (what it is and does), "happened" (what happened and when, with real YYYY-MM-DD dates), "his_words" (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this, looked in <places>" / "Origin not found in the records, looked in <places>"), and "today" (what is true today); plus top-level "choices". Generic filler is refused.
+  - For requests made outside chat, ask the Coordinator to get confirmation through Main first. Cite the confirmation.
+  - Prefer short context and advice. Never drop the effect, cost or way back to make it shorter.
   - Required: "decision" (first sentence at most 120 characters) and "recommendation" (advice and why).
-  - Both appear as written. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
+  - Required: put the short background in digest.context for the visible card. Leave codes, commands and sources in the linked story. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
   - Use "urgent":false only for routine cards. For a correction set "correction":true and include the earlier text in "original".
   - Links need a non-blank label and an http or https url.
   - When "item" names a Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card. If the reader fails or takes over 60 seconds, the card opens and the log records it.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
+For a linked job on the agent host, exit 1 with a Linked question means end your turn with stdout unchanged as the result. The parent asks and sends the answer. Do not open a local copy.
+The parent or Coordinator sends the answer with the supplied request id, including a withdrawal as 'withdrawn'.
+To clear an outstanding question in the fleet view, send that answer or cancel the linked job.
+
 Exit codes:
   0  ok (card open) or off (inbox off; question sent to Main)
-  1  cli-error (fail closed; stop and tell Main)
+  1  Linked question (return stdout as above) or local cli-error (fail closed; stop and tell Main)
   2  already-ended (key used before; bump n and open a new card)
   3  refused-duplicate (open owner gate; pass --separate for a different question)
   64 usage-error; or the card has no recommendation, its first sentence is over 120 characters, or the fresh reader found missing owner content (repair or pass --send-with-missing)

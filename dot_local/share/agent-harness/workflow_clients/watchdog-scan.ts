@@ -380,7 +380,7 @@ async function scanWorkflowFailures(rows: AsyncIterable<Record<string, unknown>>
   const r = await scanJsonl(
     rows,
     cutoff,
-    (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row),
+    (row) => typeof row.outcome === "string" && isWorkflowFailureOutcome(row.outcome) && !own(row) && !(row.recovery && isLostNotice(row)),
     (row) => {
       // Count a lost notice only when its workflow failure survives the same two-hour suppression.
       if (isLostNotice(row)) {
@@ -1053,7 +1053,7 @@ export function settleQueuedRelays(now: number, dbPath: string, sqliteBin: strin
       if (read.readError !== undefined) unreadable = read.readError;
       const { workflow, run, stage, route, runOutcome } = row;
       const settledAs = state === "read-error" ? "relay-read-error" : state === "failed" ? "notify-failed" : runOutcome === undefined ? "relay-confirmed" : "run-end-notified";
-      appendWorkflowRow({ workflow, run, stage, outcome: settledAs, ...(runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome }), route, nonce, waitMs, ...BY_WATCHDOG, ...(detail ? { detail: detail.slice(0, 300) } : {}) });
+      appendWorkflowRow({ workflow, run, stage, outcome: settledAs, recovery: row.recovery, ...(runOutcome === undefined ? { ["ask"]: row["ask"] } : { runOutcome }), route, nonce, waitMs, ...BY_WATCHDOG, ...(detail ? { detail: detail.slice(0, 300) } : {}) });
     }
     if (!unreadable) return;
     const queued = lookAtLog();
@@ -1646,11 +1646,11 @@ const newMarker = (kind: string): string => `wd-${kind}-${watchdogNow().toString
 async function deliverNotice(kind: string, dest: string, text: string, extra: { items?: string[]; marker?: string; job?: string; told?: (saved: Alerted) => void } = {}): Promise<{ ok: boolean; detail: string; route: "relay" | "direct" }> {
   const marker = extra.marker || newMarker(kind);
   const route = isRelayTarget(dest) ? "relay" : "direct";
-  const { state, detail } = dest === "" ? { state: "absent", detail: "no Coordinator thread id; the notice was not sent" } : await deliverToThread(runIntentCommand, dest, `${text}\n\n[${marker}]`, false, extra.job);
+  const { state, detail, recovery } = dest === "" ? { state: "absent", detail: "no Coordinator thread id; the notice was not sent", recovery: undefined } : await deliverToThread(runIntentCommand, dest, `${text}\n\n[${marker}]`, false, extra.job, true);
   const ok = state === "delivered";
-  if (ok && extra.told) updateAlerted(extra.told);
+  if ((ok || recovery) && extra.told) updateAlerted(extra.told);
   // `state` tells a send that failed ("absent") from one that may still arrive ("unknown").
-  appendWorkflowLog("watchdog-hourly", ok ? "sent" : "not-sent", `${kind} ${detail}`.trim().slice(0, 240), { action: "watchdog-delivery", kind, marker, route, state, destination: dest, items: extra.items ?? [], notifyFailures: ok ? 0 : 1 });
+  appendWorkflowLog("watchdog-hourly", ok ? "sent" : "not-sent", `${kind} ${detail}`.trim().slice(0, 240), { action: "watchdog-delivery", kind, marker, route, state, recovery, destination: dest, items: extra.items ?? [], notifyFailures: ok ? 0 : 1 });
   return { ok, detail, route };
 }
 

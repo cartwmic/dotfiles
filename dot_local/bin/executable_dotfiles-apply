@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """dotfiles-apply: put dotfiles on this machine from a commit the gate has approved, and from no other.
 
-    dotfiles-apply [--contains SHA] [--whole-commit] [--dry-run] [--allow-open-run RUN_ID ...] [PATH ...]
+    dotfiles-apply [--contains SHA] [--expected-tree TREE] [--whole-commit] [--dry-run] [--allow-open-run RUN_ID ...] [PATH ...]
     dotfiles-apply --kept-commit [--take-source PATH ...] [--dry-run] [--allow-open-run RUN_ID ...]
     dotfiles-apply --wake-when-installed PR|SHA
     dotfiles-apply --deliver-wakes
@@ -533,6 +533,12 @@ def apply(args, record, home, source, argv):
     record["asked"] = asked
     commit, run = (asked, "--kept-commit") if args.kept_commit else ask_gate(asked, record)
     record.update(commit=commit, run=run)
+    if args.expected_tree is not None:
+        selected = git(source, "rev-parse", "--verify", commit + "^{tree}").stdout.strip()
+        record.update(expected_tree=args.expected_tree, selected_tree=selected)
+        if selected != args.expected_tree:
+            raise Stop("preview-changed", "previewed tree %s, selected tree %s at %s. Nothing was applied. Preview again before installing." %
+                       (args.expected_tree, selected, commit))
     if not args.dry_run:
         may_write()
     here = validate_checkout(source, commit, "origin/main" if args.kept_commit else None)
@@ -834,6 +840,7 @@ class Parser(argparse.ArgumentParser):
 def main(argv):
     parser = Parser(prog="dotfiles-apply", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--contains", metavar="SHA", help="the change being deployed, as a commit on main (7 to 40 hex digits); the gate must approve a tested commit containing it")
+    parser.add_argument("--expected-tree", metavar="TREE", help="stop before installation unless the selected commit has this full previewed Git tree id")
     parser.add_argument("--kept-commit", action="store_true", help="go to exactly the commit in %s, forward or back, and ask no gate: the computer this host follows has tested it. Leaves T3's settings file for the next start, and stops while T3 updates itself" % KEPT_COMMIT)
     parser.add_argument("--whole-commit", action="store_true", help="take everything pending, not only the named paths")
     parser.add_argument("--dry-run", action="store_true", help="ask the gate and say what it would do; move and apply nothing")
@@ -873,6 +880,8 @@ def main(argv):
                 _, source = check_profile()
                 code = register_wait(args.wake_when_installed, source, wake_record)
         else:
+            if args.expected_tree is not None and not re.fullmatch("[0-9a-f]{40}", args.expected_tree):
+                raise Usage("--expected-tree takes the full tree id from git rev-parse HEAD^{tree}")
             if args.kept_commit:
                 if args.contains or args.paths:
                     raise Usage("--kept-commit takes the kept commit whole: no --contains and no PATH")

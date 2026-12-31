@@ -515,6 +515,35 @@ def _thread_dict(thread_id, title, updated_at, payload, workspace_root, status, 
 LAND_INTENT = re.compile(r"land-intent-([0-9a-f]{64})")
 
 
+def open_linked_questions(con, coordinator_id):
+    waiting, sent, cancelled = {}, set(), {}
+    for parent, raw in con.execute("""
+        SELECT thread_id, payload_json FROM orchestration_v2_projection_subagents
+        WHERE origin='app_owned' AND child_thread_id IS NULL AND json_valid(payload_json)
+          AND json_type(payload_json, '$.remoteChild') = 'object'"""):
+        row = json.loads(raw)
+        child = row["remoteChild"]
+        job = child.get("environmentId"), child.get("threadId")
+        when = row.get("completedAt") or row.get("updatedAt") or ""
+        if row.get("status") == "cancelled" and child.get("stoppedThere") is True:
+            cancelled[job] = max(cancelled.get(job, ""), when)
+        answer = re.search(r"^Answer (linked-[0-9a-f]{32}) card (?:[0-9a-f]{32}|Main): .", str(row.get("prompt") or ""), re.M)
+        if answer and child.get("runId"):
+            sent.add((job, answer[1], parent))
+        question = re.search(r"^Linked question (linked-[0-9a-f]{32}) from ", str(row.get("result") or ""), re.M)
+        if question and row.get("status") == "completed":
+            waiting.setdefault((job, question[1], parent), when)
+    for (job, key, parent), when in waiting.items():
+        if (job, key, parent) in sent or (job, key, coordinator_id) in sent or (when and cancelled.get(job, "") > when):
+            continue
+        yield job, key, parent, when
+
+
+def linked_questions(con, coordinator_id):
+    return [f"Question from job {job[1]} on {job[0]}, passed to {parent}, since {when}. No answer sent yet. {key}"
+            for job, key, parent, when in open_linked_questions(con, coordinator_id)]
+
+
 def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
     """Read leads, runs and answered decisions from statev2.sqlite in read-only mode.
 
@@ -800,6 +829,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "active_runs": active_runs,
             "running_threads": running_threads,
             "running_subagents": running_subagents,
+            "linked_questions": linked_questions(con, coordinator_id),
             "unsettled_thread_meta": unsettled_thread_meta,
             "failures": failures,
             "uncertain": uncertain,
