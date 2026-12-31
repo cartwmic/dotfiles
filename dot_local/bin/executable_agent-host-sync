@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """agent-host-sync: keep the agent host (the T3 server in the cluster) the same as this computer. docs/agent-host-sync.md.
 
+    agent-host-sync reports         verify and recover relay messages on the desktop.
     agent-host-sync pace JSON       deliver desktop holds and print the confirmed snapshot. Exit 1 if unconfirmed.
     agent-host-sync follow          update the agent host and the personal Mac mini from the last successful install. `dotfiles-apply` starts it; nothing waits for it.
     agent-host-sync compare         read both and print one JSON line. Exit 0 equal, 1 different, 2 could not read. Changes nothing.
@@ -20,6 +21,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -412,8 +414,8 @@ def compare(telling):
     return {True: 0, False: 1, None: 2}[row["equal"]]
 
 
-def linked_agent_host():
-    if Path(HOME, ".config/agent-harness/agent-host-follow").read_text().strip() != "on":
+def linked_agent_host(*, for_reports=False):
+    if not for_reports and Path(HOME, ".config/agent-harness/agent-host-follow").read_text().strip() != "on":
         raise NotNow("following is switched off")
     links = json.loads(run("t3", "environment", "list", "--json", timeout=5, check=True).stdout)
     target, = [row["environmentId"] for row in links if row["label"] == "agent-host"]
@@ -447,7 +449,149 @@ def pace(raw):
     return 0
 
 
+REPORT_ERRORS = (AttributeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError, RuntimeError, NotNow)
+
+
+def there_reports(confirmed):
+    folder = Path(STATE, "relay-reports")
+    for nonce in confirmed:
+        if not re.fullmatch(r"[0-9a-f-]{36}", nonce):
+            raise ValueError("invalid receipt")
+        (folder / (nonce + ".json")).unlink(missing_ok=True)
+    if confirmed:
+        return []
+    reports = []
+    for path in sorted(folder.glob("*.json")):
+        try:
+            row = json.loads(path.read_text())
+            if not isinstance(row, dict) or path.stem != row["nonce"] or not re.fullmatch(r"[0-9a-f-]{36}", path.stem):
+                raise ValueError("wrong report")
+            sent = datetime.datetime.fromisoformat(row["sentAt"].replace("Z", "+00:00")).timestamp()
+            row["overdue"] = time.time() - sent >= 180
+            if row["state"] == "sending" and not row["overdue"]:
+                continue
+            with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+                status = db.execute("""SELECT r.status
+                    FROM orchestration_v2_projection_messages m LEFT JOIN orchestration_v2_projection_runs r
+                      ON r.thread_id=m.thread_id AND r.run_id=m.run_id
+                    WHERE m.thread_id=? AND m.role='user' AND instr(json_extract(m.payload_json,'$.text'),?)>0
+                    ORDER BY m.created_at DESC LIMIT 1""", (row["relay"], "\nNONCE: "+row["nonce"]+"\n")).fetchone()
+            row["active"] = bool(status and status[0] not in ("completed", "failed", "cancelled", "interrupted", "rolled_back"))
+            reports.append(row)
+        except REPORT_ERRORS as error:
+            reports.append({"nonce": path.stem, "error": type(error).__name__})
+    return reports
+
+
+def report_received(db, target, message, since=""):
+    bare = target.removeprefix("mcp:")
+    return db.execute("""SELECT 1 FROM orchestration_v2_projection_messages
+        WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
+        AND instr(json_extract(payload_json,'$.text'),?)>0 LIMIT 1""",
+        (bare, "mcp:"+bare, since, message)).fetchone()
+
+
+def send_report(db, began, target, message, nonce, since="", action="retry"):
+    bare = target.removeprefix("mcp:")
+    other = bare if target != bare else "mcp:" + bare
+    for address in (target, other):
+        suggested = False
+        try:
+            sent = subprocess.run(["t3", "thread", "send", address, "-"], input=message,
+                                  text=True, capture_output=True, errors="replace", timeout=15)
+            result = "exit %d" % sent.returncode
+            if sent.returncode:
+                hint = re.search(r"Did you mean `([\w:.-]+)`\?", sent.stderr or sent.stdout)
+                suggested = bool(hint and hint.group(1) == other)
+                if hint:
+                    result += " (thread id suggestion)" if suggested else " (different thread refused)"
+        except (OSError, subprocess.SubprocessError) as error:
+            result = type(error).__name__
+        received = bool(report_received(db, target, message, since))
+        log(began, "reports", nonce=nonce, outcome=action, target=address, result=result, received=received)
+        if received:
+            return "received"
+        if not suggested:
+            break
+    return "missing receipt after " + result
+
+
+def recover_report(began, row):
+    if "error" in row:
+        return row["error"]
+    target = Path(STATE, "coordinator-thread-id").read_text().strip()
+    environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
+    if (not environment or row["environment"] != environment or not target.removeprefix("mcp:")
+            or row["thread"].removeprefix("mcp:") != target.removeprefix("mcp:")):
+        return "destination changed"
+    text = row["text"]
+    if not text.strip() or not row["message"].startswith(text):
+        return "invalid report"
+    late = text + f"\n\nLate report written at {row['sentAt']}" + row["message"][len(text):]
+    with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+        if any(report_received(db, target, message, row["sentAt"]) for message in (row["message"], late)):
+            return "received"
+        if row["active"]:
+            return "overdue" if row["overdue"] else "queued"
+        return send_report(db, began, target, late, row["nonce"], row["sentAt"])
+
+
+def warn_missing(began, nonce, reason):
+    alarm = Path(STATE, "report-warned-" + nonce)
+    if alarm.exists():
+        return
+    target = Path(STATE, "coordinator-thread-id").read_text().strip()
+    if not target.removeprefix("mcp:"):
+        raise ValueError("missing Coordinator thread")
+    warning = (f"The desktop could not confirm agent-host report {nonce} ({reason}). The next watchdog scan retries."
+               f"\nJob: checks\nSeat: as {target}")
+    with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+        if report_received(db, target, warning) or send_report(db, began, target, warning, nonce, action="warning") == "received":
+            alarm.touch()
+
+
+def reports():
+    began = time.time()
+    with open(Path(STATE, "reports.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            host = linked_agent_host(for_reports=True)
+            batch = on_agent_host(15, "there-reports", host, "[]")["reports"]
+        except REPORT_ERRORS as error:
+            log(began, "reports", outcome="fetch failed", reason=type(error).__name__)
+            return 0
+        confirmed = []
+        waiting = {}
+        for row in batch:
+            nonce = row["nonce"]
+            try:
+                result = recover_report(began, row)
+                if result == "received":
+                    confirmed.append(nonce)
+                    Path(STATE, "report-warned-" + nonce).unlink(missing_ok=True)
+                elif result != "queued":
+                    waiting[nonce] = result
+            except REPORT_ERRORS as error:
+                waiting[nonce] = type(error).__name__
+        ack_failed = False
+        if confirmed:
+            try:
+                on_agent_host(15, "there-reports", host, json.dumps(confirmed))
+            except REPORT_ERRORS as error:
+                log(began, "reports", outcome="acknowledgement failed", reason=type(error).__name__, received=confirmed)
+                ack_failed = True
+        for nonce, reason in waiting.items():
+            try:
+                warn_missing(began, nonce, reason)
+            except REPORT_ERRORS as error:
+                log(began, "reports", nonce=nonce, outcome="warning", reason=reason, error=type(error).__name__)
+        log(began, "reports", outcome="checked", received=confirmed, waiting=waiting)
+        return int(ack_failed or bool(waiting))
+
+
 def main(argv):
+    if argv == ["reports"]:
+        return reports()
     if argv[:1] == ["follow"]:   # the dotfiles-apply that installs this version still adds the commit
         with ThreadPoolExecutor(max_workers=1) as pool:
             mini = pool.submit(follow_mini)
@@ -478,15 +622,17 @@ def main(argv):
             return 1
         print(json.dumps(answer))
         return 0
-    if argv and argv[0] in ("there-apply", "there-look", "there-pace", "there-choose-release"):
+    if argv and argv[0] in ("there-apply", "there-look", "there-reports", "there-pace", "there-choose-release"):
         print("started", flush=True)
         try:
-            if argv[0] in ("there-pace", "there-choose-release"):
+            if argv[0] in ("there-pace", "there-choose-release", "there-reports"):
                 binary = os.path.join(HOME, ".local/share/blood/bin/pace-check")
                 environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
                 if not environment or environment != argv[1]:
                     raise ValueError
-                if argv[0] == "there-choose-release":
+                if argv[0] == "there-reports":
+                    answer = {"environmentId": environment, "reports": there_reports(json.loads(argv[2]))}
+                elif argv[0] == "there-choose-release":
                     answer = {"environmentId": environment, "choice": json.loads(run(binary, "choose-release", argv[2], check=True).stdout)}
                 else:
                     answer = {"environmentId": environment, "holds": json.loads(run(binary, "receive-holds", argv[2], check=True).stdout)}
