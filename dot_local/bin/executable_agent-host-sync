@@ -596,7 +596,7 @@ def held_questions(db, source, target):
         return {}
     pace, error = source.read_pace_check(str(Path(HOME, ".local/share/blood/bin/pace-check")))
     if error:
-        raise NotNow(error)
+        raise NotNow(error.split(":", 1)[0])
     held = set(pace["held_threads"] + pace["stopped_threads"])
     held.update(row["thread"] for row in pace["held"])
     held = {thread.removeprefix("mcp:") for thread in held}
@@ -614,7 +614,18 @@ def held_questions(db, source, target):
 def deliver_question(db, source, target, folder, identity, question, began):
     environment, job, key, parent, when = question
     path = folder / (identity + ".json")
-    if not path.exists():
+    saved = json.loads(path.read_text()) if path.exists() else None
+    if saved:
+        if saved.get("received"):
+            return True
+        previous = saved["target"]
+        if report_received(db, previous, saved["message"], saved["since"]):
+            replace(path, json.dumps(dict(target=previous, received=True)))
+            return True
+        if previous != target:
+            log(began, "questions", nonce=identity, outcome="coordinator-changed", previous=previous, target=target)
+            saved = None
+    if not saved:
         opened = datetime.datetime.fromisoformat(when.replace("Z", "+00:00"))
         minutes = max(0, int((began - opened.timestamp()) // 60))
         since = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -623,18 +634,15 @@ def deliver_question(db, source, target, folder, identity, question, began):
                    f"Return the answer or withdrawal to job {job} on {environment} with the original request id {key}. "
                    f"Check that job before retrying. Do not start another job.\n"
                    f"Waiting since {when}. Hold observed at {since}.\nJob: checks\nSeat: as {target}")
-        replace(path, json.dumps(dict(target=target, message=message, since=since)))
-    saved = json.loads(path.read_text())
-    if saved["target"] != target:
-        raise NotNow("Coordinator changed")
-    if saved.get("received"):
+        saved = dict(target=target, message=message, since=since)
+        replace(path, json.dumps(saved))
+    if Path(STATE, "coordinator-thread-id").read_text().strip() != target:
+        raise NotNow("Coordinator changed during scan")
+    if identity not in held_questions(db, source, target):
+        path.unlink()
         return True
-    if not report_received(db, target, saved["message"], saved["since"]):
-        if identity not in held_questions(db, source, target):
-            path.unlink()
-            return True
-        if send_report(db, began, target, saved["message"], identity, saved["since"], "held-question") != "received":
-            return False
+    if send_report(db, began, target, saved["message"], identity, saved["since"], "held-question") != "received":
+        return False
     replace(path, json.dumps(dict(target=target, received=True)))
     return True
 
@@ -651,7 +659,7 @@ def questions():
             fcntl.flock(lock, fcntl.LOCK_EX)
             target = Path(STATE, "coordinator-thread-id").read_text().strip()
             if not source.THREAD_ID.fullmatch(target):
-                raise ValueError("no Coordinator")
+                raise NotNow("missing or invalid Coordinator thread")
             pending = held_questions(db, source, target)
             for path in folder.glob("*.json"):
                 if path.stem not in pending:
@@ -662,12 +670,12 @@ def questions():
                     if not deliver_question(db, source, target, folder, identity, question, began):
                         missing += 1
                 except REPORT_ERRORS as error:
-                    log(began, "questions", nonce=identity, outcome="failed", reason=type(error).__name__)
+                    log(began, "questions", nonce=identity, outcome="failed", reason=str(error) if isinstance(error, NotNow) else type(error).__name__)
                     missing += 1
             log(began, "questions", outcome="checked", waiting=len(pending), unconfirmed=missing)
             return int(bool(missing))
     except REPORT_ERRORS + (ImportError,) as error:
-        log(began, "questions", outcome="failed", reason=type(error).__name__)
+        log(began, "questions", outcome="failed", reason=str(error) if isinstance(error, NotNow) else type(error).__name__)
         return 1
 
 

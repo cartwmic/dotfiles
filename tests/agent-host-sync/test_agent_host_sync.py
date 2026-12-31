@@ -712,6 +712,26 @@ sys.exit(1)  # accepted, but the caller did not receive confirmation
         self.tick()
         self.assertFalse(self.messages.exists())
 
+    def test_only_unconfirmed_notices_follow_a_coordinator_change(self):
+        self.file.unlink()
+        self.holds("held_threads")
+        key = self.question()
+        t3 = self.w / "bin/t3"
+        script = t3.read_text()
+        t3.write_text("#!/bin/sh\nexit 1\n")
+        self.assertNotEqual(self.tick().returncode, 0)
+        seat = self.here / ".local/state/agent-ops/coordinator-thread-id"
+        seat.write_text("new-coordinator")
+        t3.write_text(script.replace("the-coordinator", "new-coordinator"))
+        self.assertEqual(self.tick().returncode, 0)
+        seat.write_text("the-coordinator")
+        t3.write_text(script)
+        self.assertEqual(self.tick().returncode, 0)
+        text = self.messages.read_text()
+        self.assertEqual(text.count(key), 1)
+        self.assertIn("Seat: as new-coordinator", text)
+        self.assertIn("job job on pod", text)
+
     def test_failed_question_delivery_rechecks_and_recovers_once(self):
         self.file.unlink()
         self.holds("held")

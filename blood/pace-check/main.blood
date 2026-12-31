@@ -1337,7 +1337,7 @@ priv fn blocked_message(q: HoldQueue, plan: str, id: str, saved: bool) -> str {
     "This chat is held.$failure To resume normally, run ${release_advice(q, plan, id)}."
 }
 
-priv fn check_linked_questions() needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+priv fn check_linked_questions(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let home = env_or("HOME", "")
     let sync = std.path.join(home, ".local/bin/agent-host-sync")
     if !file_exists(sync) || !file_exists(std.path.join(home, ".local/share/agent-harness/workflow_clients/fleet_sources.py")) { return }
@@ -1346,7 +1346,15 @@ priv fn check_linked_questions() needs { std.sys.Process, std.sys.Env, std.sys.F
         std.sys.arg(mut cmd, arg)
     }
     std.sys.timeout(mut cmd, 2_000_000_000u64)
-    let _ = try { let _ = std.sys.Process.run(cmd)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+    let problem = try { let _ = std.sys.Process.run(cmd)?; "" } catch {
+        std.sys.IoError { .. } => "systemd-run unavailable or timed out",
+        std.sys.Nonzero { .. } => "systemd-run rejected the request",
+    }
+    if !problem.is_empty() {
+        let row = simple_log(std.time.format_rfc3339(now), "questions", "launch-failed", timer.elapsed_ms())
+        row.error = .Some(problem)
+        append_log(paths, row)
+    }
 }
 
 priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
@@ -1485,7 +1493,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             detail: .Some(if q_stop.held_threads.contains(thread_id) { "manual hold" } else { "plan stopped" }), error: if save_ok { .None } else { .Some("failed to save held message") },
             duration_ms: timer.elapsed_ms(),
         })
-        if save_ok { check_linked_questions() }
+        if save_ok { check_linked_questions(paths, now, timer) }
         let _ = try { std.sys.Stdio.write_out(format_hook_output(harness, .Some(stop_msg)))?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
@@ -1611,7 +1619,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
             detail: .Some(if queue.held_threads.contains(thread_id) { "manual hold (raced)" } else { "plan stopped (raced)" }), error: if save_ok { .None } else { .Some("failed to save held message") }, duration_ms: timer.elapsed_ms(),
         })
-        if save_ok { check_linked_questions() }
+        if save_ok { check_linked_questions(paths, now, timer) }
         let _ = try { std.sys.Stdio.write_out(format_hook_output(harness, .Some(stop_msg)))?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
@@ -1696,7 +1704,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                     thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: rank_opt,
                     rate_2h, allowed_rate, detail: .Some(room_detail), error: .None, duration_ms: timer.elapsed_ms(),
                 })
-                check_linked_questions()
+                check_linked_questions(paths, now, timer)
                 out_text = format_hook_output(harness, .Some(reason))
             } else {
                 out_text = format_hook_output(harness, .Some("Held. Cannot save ${paths.queue_file}. Message was not saved."))
@@ -3138,24 +3146,24 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         if cmd == "repair" { return cmd_repair(paths, now, timer) }
         if cmd == "stop" {
             let code = cmd_stop(paths, args, now, timer)
-            check_linked_questions()
+            check_linked_questions(paths, now, timer)
             return code
         }
         if cmd == "release-next" {
             let code = cmd_release_next(paths, args, now, timer)
-            check_linked_questions()
+            check_linked_questions(paths, now, timer)
             return code
         }
         if cmd == "hold" {
             let code = cmd_hold(paths, args, now, timer)
-            check_linked_questions()
+            check_linked_questions(paths, now, timer)
             return code
         }
         if cmd == "mark" { return cmd_mark(paths, args, now, timer) }
         if cmd == "unmark" { return cmd_unmark(paths, args, now, timer) }
         if cmd == "release" {
             let code = cmd_release(paths, args, now)
-            check_linked_questions()
+            check_linked_questions(paths, now, timer)
             return code
         }
         if cmd == "list" { return cmd_list(paths, args.contains("--json"), now) }

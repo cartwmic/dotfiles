@@ -1408,6 +1408,12 @@ print(json.dumps({'structuredContent': out}))
         self.assertEqual(calls.read_text().count("agent-host-sync questions"), 2)
         self.assertFalse(self.sends_log.exists())
 
+        _write_fake_bin(self.dir / "systemd-run", "exit 1")
+        self.assertEqual(self.run_cli("hold", "one").returncode, 0)
+        row = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(row["outcome"], "launch-failed")
+        self.assertIn("systemd-run", row["error"])
+
     def test_empty_hold_and_release_record_the_caller(self):
         env = {"T3CODE_THREAD_ID": "operator"}
         for action in ("hold", "release"):
