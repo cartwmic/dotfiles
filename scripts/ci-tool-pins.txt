@@ -19,9 +19,9 @@ design-matrix blood-bins-da480f53a8cb linux-arm64 cartwmic/dotfiles design-matri
 lead-next blood-bins-03eac91f3654 darwin-arm64 cartwmic/dotfiles lead-next-91548e499514-darwin-arm64.tar.gz 1e2657137af09ae75e60ffcfddf20b6bdc718a7364981ac7144a9a721c5d4764 lead-next
 lead-next blood-bins-03eac91f3654 linux-amd64 cartwmic/dotfiles lead-next-91548e499514-linux-amd64.tar.gz a7918932bc9e95617696ec537c800a52f9262d85676cca10fc7c424ac941e74e lead-next
 lead-next blood-bins-03eac91f3654 linux-arm64 cartwmic/dotfiles lead-next-91548e499514-linux-arm64.tar.gz 36e9d43c28e75fef555c3b9a583da48d5325b2343bf233b7dda30f42cf88837a lead-next
-pace-check blood-bins-ef8ce46ded62 darwin-arm64 cartwmic/dotfiles pace-check-ee2d5411767a-darwin-arm64.tar.gz 6cbd5030b5c0bcbaa11a3600db306659202b6f9cea2858b729921c2bf6120b5f pace-check
-pace-check blood-bins-ef8ce46ded62 linux-amd64 cartwmic/dotfiles pace-check-ee2d5411767a-linux-amd64.tar.gz 315c20146f0e33046aa514104a4eb3b365337a395efd37a664a2d72c8f369366 pace-check
-pace-check blood-bins-ef8ce46ded62 linux-arm64 cartwmic/dotfiles pace-check-ee2d5411767a-linux-arm64.tar.gz ee3158a8ecf03ad16e87283b99c298dd4905b982a9f8a9c355086f621313b274 pace-check
+pace-check blood-bins-cedb903b855a darwin-arm64 cartwmic/dotfiles pace-check-0c060273f8a7-darwin-arm64.tar.gz f8dfe19eef283d038bceddc097e1633898a472b7dfd0004ec4dd4025e5d56342 pace-check
+pace-check blood-bins-cedb903b855a linux-amd64 cartwmic/dotfiles pace-check-0c060273f8a7-linux-amd64.tar.gz 319a86ffb0fc10286c6089247db9d2cb3e9ee4f030903f5784dc68f22ce1fbd6 pace-check
+pace-check blood-bins-cedb903b855a linux-arm64 cartwmic/dotfiles pace-check-0c060273f8a7-linux-arm64.tar.gz 22b7b33016fa5af19af9532be9027caf35fa89d7d556dc888b9bdfb72a6d2808 pace-check
 plane-order blood-bins-03eac91f3654 darwin-arm64 cartwmic/dotfiles plane-order-ba35ccbd45e8-darwin-arm64.tar.gz 6e1e78740186ae30b3df7b197323fd11079dd9cdc175e9981e162c97bfe1aa90 plane-order
 plane-order blood-bins-03eac91f3654 linux-amd64 cartwmic/dotfiles plane-order-ba35ccbd45e8-linux-amd64.tar.gz 139c266dc50ac5585aa7b58416ca0c98b1e2416aa95dea06902eaf4b7618b621 plane-order
 plane-order blood-bins-03eac91f3654 linux-arm64 cartwmic/dotfiles plane-order-ba35ccbd45e8-linux-arm64.tar.gz 47b917ca62816bcd498934c3534845c22bc5853c8713a5f5c7f631b1bf6d26f3 plane-order
