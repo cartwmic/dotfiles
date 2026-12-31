@@ -305,7 +305,7 @@ export function releaseTerms(intent: RecordFile, pr: number, quotes: Record<stri
   const subject = actions.length > 1 ? "both quoted actions" : "the quoted action";
   return {
     question: irreversible ? "Should we go ahead even though this cannot be undone?" : "Should we pay for this now?",
-    context: [!irreversible && intent.digest?.context, ...actions, "The release is paused for your separate permission."].filter(Boolean).join(" "),
+    context: [intent.digest?.context && "About the build: " + intent.digest.context, ...actions, "The release is paused for your separate permission."].filter(Boolean).join(" "),
     recommendation: "Approve only if you want " + subject + " to go ahead now. Independent review still applies.",
     choices: [
       { value: "approve", description: yes ? '“' + yes + '”' : "Carry out exactly " + subject + " now." },

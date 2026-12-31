@@ -1796,10 +1796,11 @@ assert.equal(declined.outcome,'merged',JSON.stringify(declined));
 same(declined.sends.map(s=>s.thread),['coord-thread',mainThread]);
 assert(declined.sends[1].body.endsWith('\nFindings left as they are:\n#7 (serious): '+first.name+' misses line 2. (It is meant to.)'),declined.sends[1].body);
 // The work computer.
+const limits='Spend at most $12 by noon Pacific. Proceed only after the backup passes.';
 const approve=(name,exceptions)=>{
- const intent={...record,exceptions,card:name,lines:['1. Pay $12 for a disk.','2. Erase the old disk.'],
-   digest:{...record.digest,context:'You can revert this.'},approve:'Replace the disk now.'};
- if(name==='door'){delete intent.digest;delete intent.approve;}
+ const intent={...record,exceptions,card:name,lines:['1. Buy a disk.','2. Erase the old disk.'],
+   digest:{...record.digest,context:limits+(name==='undo'?' You can revert this.':'')},approve:'Replace the disk now.'};
+ if(name==='legacy'){delete intent.digest;delete intent.approve;}
  intent.sha256=hashIntent(intent); decision(name,question(intent),'approve','approve');
  fs.writeFileSync(path.join(dir,'intents',intent.sha256+'.json'),JSON.stringify(intent));
  data[7]={...pin(head),body:pin(head).body.replace(record.sha256,intent.sha256)};
@@ -1811,19 +1812,25 @@ approve('prot',['protected-paths']);
 const prot=await land(); noCard();
 assert.equal(prot.outcome,'merged',JSON.stringify(prot));
 approve('both',['work-machine','protected-paths','spend']);
-const spend='Pay $12 for a disk.', door='Erase the old disk.';
+const spend='Buy a disk.', door='Erase the old disk.';
 const attempt=async(quotes,match=/Await owner decision reserved/)=>reject('',match,[7],'',{quotes});
 await attempt({},/--spend/); noCard();
 await attempt({spend:'Pay $120 for a disk.'},/--spend/); noCard();
 await attempt({spend});
-checkQuestion(record.story.what,spend,'Replace the disk now.');
+checkQuestion(record.story.what,spend,limits,'Replace the disk now.');
 approve('both-actions',['spend','one-way-door']);
 fs.rmSync(file('decision'));
 await attempt({spend},/--one-way-door/); noCard();
 await attempt({spend,'one-way-door':door});
-checkQuestion(record.story.what,spend,door,'Replace the disk now.','cannot be undone');
+checkQuestion(record.story.what,spend,door,limits,'Replace the disk now.','cannot be undone');
 assert(!JSON.parse(fs.readFileSync(file('decision'))).readerText.includes('You can revert this.'));
 approve('door',['one-way-door']);
+await attempt({'one-way-door':door});
+checkQuestion(record.story.what,door,limits,'cannot be undone');
+approve('undo',['spend','one-way-door']);
+await attempt({spend,'one-way-door':door});
+checkQuestion('About the build: '+limits+' You can revert this.',spend,'This cannot be undone: “'+door+'”');
+approve('legacy',['one-way-door']);
 await attempt({'one-way-door':door});
 checkQuestion(record.story.what,door,'cannot be undone','quoted action now');
 """)
