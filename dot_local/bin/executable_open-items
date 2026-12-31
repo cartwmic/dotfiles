@@ -250,7 +250,7 @@ def entry(question, table):
         kind, item = "gate", key
         mover = "unknown" if table is None else (hit["mover"] if hit else None)
         page = bool(hit["pageBacked"]) if hit else (table is None and bool(PAGE_BACKED_NAME.fullmatch(str(name))))
-    title = request.get("title")
+    title = (data.get("readerText") if kind == "card" else None) or request.get("title")
     question_text = title.strip() if isinstance(title, str) and title.strip() else None
     recommendation = data.get("recommendation")
     text = recommendation.strip() if isinstance(recommendation, str) and recommendation.strip() else None

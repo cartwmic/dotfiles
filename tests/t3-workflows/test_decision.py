@@ -1051,9 +1051,19 @@ fresh();
 const readerText = "**Install the switch?**\n\nThe loop ran twice.\n\n- **Yes:** Install it.\n- **No:** Wait.\n- **Advice:** Wait.\n\n[Full record](https://example.org/view/a)";
 await sim.start('formatted', base({key:'formatted', decision:'full terms', readerText}));
 const formatted = sim.questions('decision')[0].request;
-same(formatted.title, readerText, 'workflow keeps ready text');
+same(formatted.title, 'Install the switch?', 'plain question heading');
+same(formatted.data.body, 'The loop ran twice.\n\n- **Yes:** Install it.\n- **No:** Wait.\n- **Advice:** Wait.', 'markdown body');
+same(formatted.links, [{label:'Full record',url:'https://example.org/view/a'}, ...base().links], 'record and caller links');
 same(formatted.data.decision, 'full terms', 'machine evidence retained');
 same(formatted.data.readerText, readerText, 'same text for catch-up');
+fresh();
+await sim.start('corrected', base({readerText, correction:true, original:'Wait until Monday.', missing:'One cost.'}));
+const corrected = sim.questions('decision')[0].request;
+same(corrected.title, formatted.title, 'correction keeps plain question');
+same(corrected.links, formatted.links, 'correction has the record');
+for (const field of [corrected.data.body, corrected.data.readerText]) {
+  if (!field.includes('Correction. Original: Wait until Monday.') || !field.includes('Missing: One cost.')) fail('lost warning or original');
+}
 // structured intent card keeps readable plain title and carries intent in request.data
 fresh();
 const sampleIntent = { repo: 'example/repo', lines: ['1. First line.', '2. Second line.'], exclusions: ['No extra hooks'], examples: ['First example.', 'Second example.'], exceptions: [] };

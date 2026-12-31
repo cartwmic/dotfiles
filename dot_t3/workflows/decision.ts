@@ -4,7 +4,6 @@
 //
 // Payload: `key` (the same string as `--key`), `decision` (question and context), `recommendation`, `choices` (strings or { value, description?, requireReason? }), `links`, `replyThreadId` (where the answer goes,
 // default the Coordinator thread), `urgent`, `mainThreadId` (default Main; gets the new-card message when the Coordinator cannot be told, or the question itself when the switch is off), `notifyThreadId` (the Coordinator thread, which gets the new-card message; when it is empty the thread is looked up), `timeout` (none by default).
-// The card title is the complete reader text, with the original title for older callers; `request.data` carries key, decision, recommendation, replyThreadId, urgent, choices and optional intent, so Main can list the card from `t3 workflow questions --kind decision --json`.
 // Two doors answer one card: T3's Workflows page, and Main's chat turn (`t3 workflow signal --run <id> --wait decision --id <id> '{"choice":...,"reason":...}'`).
 //
 // When T3 does not confirm that message, or no Coordinator is known, the message goes to Main instead. The card stays the record, and the answer goes through it.
@@ -334,7 +333,7 @@ workflow(
     const replyBad = wantReply !== "" && !THREAD_ID_SHAPE.test(wantReply);
     const replyThreadId = replyBad ? "" : wantReply || thread.threadId;
     const readerText = payload.readerText?.trim();
-    const title = (readerText ? readerText + (payload.correction ? "\n\n" + quote : "")
+    const fullText = (readerText ? readerText + (payload.correction ? "\n\n" + quote : "")
       : decision + " Recommendation: " + payload.recommendation) + (missing ? " Missing: " + missing : "");
     const noticeBackground = readerText ? "" : payload.background || (payload.story && typeof payload.story === "object"
       ? (["what", "happened", "his_words", "today"] as const)
@@ -349,7 +348,7 @@ workflow(
         "off-notice",
         { returns: Schema.Struct({ delivered: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
-          const text = offNoticeText({ key, decision, ...(readerText ? { readerText: title } : {}), recommendation: payload.recommendation, ...(noticeBackground ? { background: noticeBackground } : {}), ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
+          const text = offNoticeText({ key, decision, ...(readerText ? { readerText: fullText } : {}), recommendation: payload.recommendation, ...(noticeBackground ? { background: noticeBackground } : {}), ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
           const res = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, text, false, job));
           const delivered = res.state === "delivered";
           row({ outcome: "off", delivered, detail: res.detail });
@@ -373,7 +372,7 @@ workflow(
           return { startedAtMs: Date.now() };
         }
         // A restart runs this step again, so each thread is searched for its own message before it is sent there. When the record cannot be read it is sent: a card shown twice is better than one not shown.
-        const about = { key, runId, decision, ...(readerText ? { readerText: title } : {}), recommendation: payload.recommendation, ...(noticeBackground ? { background: noticeBackground } : {}), ...(missing !== "" ? { missing } : {}), links, choices: normChoices };
+        const about = { key, runId, decision, ...(readerText ? { readerText: fullText } : {}), recommendation: payload.recommendation, ...(noticeBackground ? { background: noticeBackground } : {}), ...(missing !== "" ? { missing } : {}), links, choices: normChoices };
         const toCoordinator = thread.threadId === "" ? { state: "absent", detail: "no Coordinator thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, thread.threadId, newCardText(about), false, job));
         let postedIn = "coordinator";
         if (toCoordinator.state !== "delivered") {
@@ -385,13 +384,21 @@ workflow(
       }),
     );
 
+    const [heading, ...paragraphs] = readerText?.split("\n\n") ?? [fullText];
+    const record = paragraphs.at(-1)?.match(/^\[Full record\]\((https?:\/\/[^\s]+)\)$/)?.[1];
+    if (record && linkOk(record)) {
+      paragraphs.pop();
+      links.unshift({ label: "Full record", url: record });
+    }
+    if (readerText && payload.correction) paragraphs.push(quote);
+    if (readerText && missing) paragraphs.push("Missing: " + missing);
     const askOpts: { title: string; kind: string; data: unknown; links?: Array<{ label: string; url: string }>; choices: DecisionChoice[]; timeout?: string; notify: boolean } = {
-      title,
+      title: readerText ? heading.replace(/^\*\*(.+)\*\*$/, "$1") : fullText,
       kind: "decision",
       data: {
         key,
         decision,
-        ...(readerText ? { readerText: title } : {}),
+        ...(readerText ? { readerText: fullText, body: paragraphs.join("\n\n") } : {}),
         recommendation: payload.recommendation,
         replyThreadId,
         urgent,

@@ -168,7 +168,7 @@ function checkWords(record, sendWithMissing, file) {
     try { parsed = JSON.parse(String(stdout || "")); } catch { parsed = null; }
     if (parsed && typeof parsed.missing === "string") {
       if ((record.digest || parsed.status === "reader_error") && String(stderr || "").trim()) console.error(String(stderr).trim());
-      return parsed.missing.trim();
+      return { missing: parsed.missing.trim(), request };
     }
     throw Error("Fresh reader returned an unreadable result, so no card opens.");
   }
@@ -188,12 +188,12 @@ function renderQuestion(ask, preview = false) {
     input: JSON.stringify({ ...ask, preview }), encoding: "utf8", stdio: ["pipe", "pipe", "inherit"],
   }).trim();
 }
-function askCard(ask, digest, checked = false) {
-  if (!checked) {
+function askCard(ask, digest, reviewRequest) {
+  if (!reviewRequest) {
     const existing = evidence("decision-key", ask.key);
     if (existing) return existing.runId;
   }
-  ask.readerText = renderQuestion({ ...ask, digest, checked });
+  ask.readerText = renderQuestion({ ...ask, digest, reviewRequest });
   return workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
 }
 /** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is.
@@ -207,10 +207,10 @@ function askOwner(record, sendWithMissing, file) {
   if (existing) return existing.runId;
   checkAsk(record);
   if (!record.digest) throw Error("Give digest.question and digest.context for a new question, plus approve and reject.");
-  const missing = checkWords(record, sendWithMissing, file);
+  const { missing, request } = checkWords(record, sendWithMissing, file);
   delete record.retryRef;
   const advice = record.recommendation.trim();
-  return askCard({ ...ask, urgent: record.urgent === true, recommendation: advice, ...(missing ? { missing } : {}) }, record.digest, true);
+  return askCard({ ...ask, urgent: record.urgent === true, recommendation: advice, ...(missing ? { missing } : {}) }, record.digest, request);
 }
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");

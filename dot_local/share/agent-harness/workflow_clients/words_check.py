@@ -588,38 +588,44 @@ def check_readability(body, rec):
     rec["duration_ms"] = int((time.monotonic() - started) * 1000)
 
 
-def prepare_card(payload, *, checked=False, preview=False):
+def prepare_card(payload, *, checked=False, preview=False, body=None):
     """Use the same form from ordinary decisions, changes and landing questions."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import card_story
-    body = card_story.reader_text(payload, "")
+    body = body or card_story.reader_text(payload)
     if preview:
         return body
+    receipt = {"QUESTION_SHA256": text_digest(body), "REQUEST_SHA256": text_digest(payload.get("reviewRequest") or payload["key"])}
     if not checked:
         rec = dict(ts=datetime.datetime.now(datetime.timezone.utc).isoformat(), caller="card",
-                   outcome="hint-check", question_sha256=text_digest(body), key=payload.get("key"))
+                   outcome="hint-check", question_sha256=receipt["QUESTION_SHA256"], request_sha256=receipt["REQUEST_SHA256"], key=payload["key"])
         check_readability(body, rec)
         append_log(rec)
     fields = [body, "## Decision as recorded", payload["decision"], card_story.format_story(card_story.extract_story(payload)),
-              payload.get("background") if not payload.get("story") else "", payload["recommendation"]]
+              payload.get("background"), payload["recommendation"]]
+    if payload.get("correction"):
+        original = (payload.get("original") or "").strip()
+        fields.append("Correction. Original: " + original if original else "Correction (original not given).")
+    if payload.get("missing"):
+        fields.append("Missing: " + flat(payload["missing"]))
     fields.extend(str(c.get("value")) + " — " + str(c.get("description", "")) for c in payload["choices"] if isinstance(c, dict))
     fields.extend(str(link["label"]) + " — " + str(link["url"]) for link in payload.get("links", [])
                   if isinstance(link, dict) and link.get("label") and link.get("url"))
     record = "\n\n".join(filter(None, fields))
     result = subprocess.run(["shartifact-publish", "--title", "Decision record", "--draft", "-"],
-                            env=dict(os.environ, QUESTION_SHA256=text_digest(body)),
+                            env=dict(os.environ, **receipt),
                             input=record, capture_output=True, text=True, timeout=40, check=True)
     url = result.stdout.strip().splitlines()[-1]
     if not extract_shartifact_id(url, os.environ.get("SHARTIFACT_API_URL")):
         raise ValueError("No decision record link")
-    return card_story.reader_text(payload, url)
+    return card_story.with_record(body, url)
 
 
 def main(argv=None):
     if sys.argv[1:] == ["--prepare-card"]:
         try:
             data = json.load(sys.stdin)
-            print(prepare_card(data, checked=data.get("checked"), preview=data.get("preview")))
+            print(prepare_card(data, checked=bool(data.get("reviewRequest")), preview=data.get("preview")))
         except (ValueError, TypeError, KeyError, IndexError, OSError, subprocess.SubprocessError) as exc:
             print("Could not prepare the question: " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__), file=sys.stderr)
             return 2

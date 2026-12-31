@@ -723,6 +723,14 @@ class WordsCheckOnTheCard(Base):
         self.assertNotIn(raw["story"]["happened"], raw["readerText"])
         self.assertIn(raw["story"]["happened"], (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text())
 
+    def test_full_record_keeps_correction_warning_and_separate_background(self):
+        r = self.open(self.PLAN, links=[], correction=True, original="Earlier wording.", missing="Unpriced work.",
+                      background="An extra fact.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        record = (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text()
+        for part in ("Correction. Original: Earlier wording.", "Missing: Unpriced work.", "An extra fact.", self.sent()["story"]["happened"]):
+            self.assertIn(part, record)
+
     def test_intent_shows_digest_and_preserves_the_approved_terms(self):
         r, path, _ = self.request(urgent=True, digest={"question": "Install a switch?", "context": "Your loop needs a stop."},
                                   approve="Install the switch", reject="Keep the loop running")

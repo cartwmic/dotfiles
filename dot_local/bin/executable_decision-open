@@ -398,7 +398,7 @@ def do_open(call, separate=False, send_with_missing=False):
     if "question" in payload["digest"]:
         return usage(call, "Give the question once, in decision. Put the background in digest.context.")
     try:
-        visible = card_story.reader_text(payload, "")
+        visible = card_story.reader_text(payload)
     except (TypeError, KeyError, ValueError, AttributeError) as exc:
         return usage(call, str(exc))
     if plane_item and urls:
@@ -411,7 +411,7 @@ def do_open(call, separate=False, send_with_missing=False):
         else:
             payload.pop("missing", None)
     try:
-        payload["readerText"] = words_check.prepare_card(payload, checked=bool(plane_item and urls))
+        payload["readerText"] = words_check.prepare_card(payload, checked=bool(plane_item and urls), body=visible)
     except (ValueError, IndexError, OSError, subprocess.SubprocessError) as exc:
         print("Cannot open without the full record: " + type(exc).__name__, file=sys.stderr)
         return call.finish(EXIT_ERROR, "cli-error")

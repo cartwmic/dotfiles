@@ -339,7 +339,7 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
 CHOICE_LABELS = {"approve": "Yes", "yes": "Yes", "reject": "No", "no": "No"}
 
 
-def reader_text(payload: dict, record_url: str) -> str:
+def reader_text(payload: dict) -> str:
     """Build the visible decision once. The original decision and choice keys stay intact."""
     digest = payload["digest"]
     if not isinstance(digest, dict):
@@ -358,12 +358,12 @@ def reader_text(payload: dict, record_url: str) -> str:
         raise ValueError("Use custom labels only for choices other than yes and no")
     options = []
     for choice in payload["choices"]:
-        if isinstance(choice, str):
-            choice = {"value": choice}
-        value = choice["value"]
+        value = choice if isinstance(choice, str) else choice["value"]
         if value in ("dismissed", "other"):
             continue
         label = sentence(custom.get(value) or labels.get(value) or value.replace("-", " ").capitalize(), "choice label")
+        if not isinstance(choice, dict):
+            raise ValueError(f"Give a plain consequence for {label} for the reader")
         meaning = sentence(choice.get("description"), f"consequence for {label}")
         if choice.get("requireReason"):
             meaning += " Give a reason."
@@ -374,5 +374,8 @@ def reader_text(payload: dict, record_url: str) -> str:
         options.sort(reverse=True)
     options.append(("Advice", sentence(payload.get("recommendation"), "recommendation and reason")))
     bullets = "\n".join(f"- **{label}:** {meaning}" for label, meaning in options)
-    body = f"**{question}**\n\n{context}\n\n{bullets}"
-    return body + (f"\n\n[Full record]({record_url})" if record_url else "")
+    return f"**{question}**\n\n{context}\n\n{bullets}"
+
+
+def with_record(body: str, record_url: str) -> str:
+    return f"{body}\n\n[Full record]({record_url})"

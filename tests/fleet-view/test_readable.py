@@ -29,7 +29,7 @@ class Readable(unittest.TestCase):
     def test_safeguards(self):
         payload = dict(decision=QUESTION, digest=dict(context=CONTEXT), recommendation=ADVICE,
                        choices=[dict(value="no", description=NO), dict(value="yes", description=YES)])
-        self.assertEqual(card_story.reader_text(payload, RECORD), BODY)
+        self.assertEqual(card_story.with_record(card_story.reader_text(payload), RECORD), BODY)
 
     def test_shared_release_title_is_not_a_request_for_every_release(self):
         other = BODY.replace(CONTEXT, "Another release is paused.").replace(RECORD, RECORD + "2")
