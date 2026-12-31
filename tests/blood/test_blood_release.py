@@ -133,7 +133,15 @@ class Release(unittest.TestCase):
                         mac = file
                         description = hashlib.sha256(f"{digest}  {file.name}\n".encode()).hexdigest()
             pins.write_text(rows["pace-check"])
-            git("remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
+            # A main-only checkout lacks the original head after a squash.
+            remote = str(home / "upstream.git")
+            git("init", "--bare", "-q", remote)
+            git("remote", "add", "origin", remote)
+            git("push", "-q", "origin", build + ":refs/heads/main")
+            original_head = git("--git-dir", remote, "commit-tree", build + "^{tree}", "-m", "before squash")
+            git("--git-dir", remote, "update-ref", "refs/pull/6/head", original_head)
+            with self.assertRaises(subprocess.CalledProcessError):
+                git("rev-parse", "--verify", "--quiet", original_head + "^{commit}")
             head = commit()
             info, page = evidence(build)
             def save(name, data):
@@ -151,8 +159,8 @@ class Release(unittest.TestCase):
             owner = dict(login="cartwmic", id=731)
             save("repository", dict(repo, fork=False, owner=owner))
             save("user", owner)
-            save("pr", {"merged": True, "user": owner, "merge_commit_sha": head, "base": dict(ref="main", repo=repo),
-                        "head": dict(sha=head, repo=repo)})
+            save("pr", {"merged": True, "user": owner, "merge_commit_sha": build, "base": dict(ref="main", repo=repo),
+                        "head": dict(sha=original_head, repo=repo)})
             terms = home / ".config/public-text-check/terms"
             terms.parent.mkdir(parents=True)
             terms.write_text("private")
@@ -191,7 +199,7 @@ case "$*" in
  "api repos/cartwmic/dotfiles") cat repository;;
  "api repos/cartwmic/dotfiles/git/ref/heads/main") echo '{"object":{"type":"commit","sha":"HEAD"}}';;
  "api repos/cartwmic/dotfiles/pulls/6") cat pr;;
- "api repos/cartwmic/dotfiles/commits/HEAD/statuses"*) printf '['; cat review; echo ']';;
+ "api repos/cartwmic/dotfiles/commits/ORIGINAL/statuses"*) printf '['; cat review; echo ']';;
  "api repos/cartwmic/dotfiles/statuses/BUILD "*)
     case "$*" in
       *state=pending*) echo pending > started; echo '{"id":55}'; exit 0;;
@@ -212,7 +220,7 @@ case "$*" in
  "api repos/cartwmic/dotfiles/commits/BUILD/statuses"*) printf '['; cat statuses; echo ']';;
  *) echo "$*" >&2; exit 2;;
 esac
-""".replace("BUILD", build).replace("TAG", tag).replace("HEAD", head).replace("DIGEST", description))
+""".replace("BUILD", build).replace("TAG", tag).replace("HEAD", head).replace("DIGEST", description).replace("ORIGINAL", original_head))
             def cli(*args):
                 return subprocess.run([sys.executable, "-IB", "scripts/blood_release.py", *args],
                                       cwd=root, capture_output=True, env=dict(env, RELEASE_SENTINEL="secret-free"),
@@ -230,10 +238,16 @@ esac
             self.assertIn("No reviewed download rows", publish(False).stderr)
             self.assertFalse(uploaded.exists())
             save("hosted-ok", dict(headSha=build, headBranch=tag, conclusion="success", workflowName="Blood Release", event="push"))
-            hosted = publish(False)
-            self.assertEqual(hosted.returncode, 0, hosted.stderr)
-            self.assertTrue(uploaded.exists())
-            uploaded.unlink()
+            with self.subTest("hosted retry after an interrupted Mini"):
+                save("statuses", [dict(status, state="pending")])
+                hosted = publish(False)
+                self.assertEqual(hosted.returncode, 0, hosted.stderr)
+                self.assertTrue(uploaded.exists())
+                uploaded.unlink()
+            save("statuses", [dict(status, state="failure")])
+            self.assertIn("failed", publish(False).stderr)
+            self.assertFalse(uploaded.exists())
+            save("statuses", [])
             (home / "hosted/blood-bins-darwin-arm64" / mac.name).write_bytes(b"wrong")
             self.assertIn("exact download rows", publish(False).stderr)
             self.assertFalse(uploaded.exists())

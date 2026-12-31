@@ -284,13 +284,38 @@ async function miniTest(pr: number) {
     const pin = gate.toPin(info);
     if (pin.pr !== pr || !pin.branch || info.user.id !== owner || info.head.repo.owner.id !== owner ||
         info.base.repo.full_name !== repo || info.base.repo.owner.id !== owner) throw Error("Expected the owner's branch");
-    const base = await gate.fetchAll([pin]);
-    await gate.admit(pin, base);
+    // A temporary integration PR has no intent or review of its own. Rebuild
+    // its tree from the reviewed members in the same order as land().
+    const batch = pin.branch.startsWith("land/");
+    const members: Pin[] = [];
+    if (batch) {
+      for (const line of pin.body.split("\n\n", 1)[0].split("\n")) {
+        const row = /^Integrates #([1-9]\d*) at ([0-9a-f]{40})$/.exec(line);
+        if (!row) throw Error("Expected the combined change's reviewed members");
+        const number = Number(row[1]);
+        if (!Number.isSafeInteger(number) || number === pr || members.some(item => item.pr === number))
+          throw Error("Invalid combined member");
+        const source = await api("pulls/" + number);
+        const item = gate.toPin(source);
+        if (item.pr !== number || source.user.id !== owner || source.head.repo.owner.id !== owner ||
+            source.base.repo.full_name !== repo || source.base.repo.owner.id !== owner || item.head !== row[2])
+          throw Error("Combined member or head changed");
+        members.push(item);
+      }
+    } else members.push(pin);
+    const base = await gate.fetchAll(members);
+    for (const item of members) await gate.admit(item, base);
     const merge = sha(info.merge_commit_sha);
     await git("fetch", "--no-tags", "origin", "refs/pull/" + pr + "/merge");
     if (info.base.sha !== base || await git("--no-replace-objects", "show", "-s", "--format=%P", merge) !== base + " " + pin.head ||
         await git("rev-parse", "FETCH_HEAD") !== merge) throw Error("Expected the current merge of main and the reviewed head");
-    return { merge, base, head: pin.head, branch: pin.branch, owner };
+    if (batch) {
+      const combined = await gate.compose(members, { names: ["ci-ok"], strict: true });
+      if (combined.base !== base || combined.tree !== await git("rev-parse", merge + "^{tree}") ||
+          combined.tree !== await git("rev-parse", pin.head + "^{tree}"))
+        throw Error("Combined tree differs from the reviewed changes");
+    }
+    return { merge, base, head: pin.head, branch: pin.branch, owner, body: pin.body };
   };
   const unassigned = (job: any) => job.runner_id === 0 && job.runner_name === "" &&
     job.runner_group_id === 0 && job.runner_group_name === "" && Array.isArray(job.steps) && !job.steps.length;
@@ -355,7 +380,7 @@ async function miniTest(pr: number) {
   details.mini = state;
   try {
     const again = await admit();
-    if (again.owner !== owner || again.merge !== merge || again.base !== base || again.head !== head || again.branch !== branch)
+    if (again.owner !== owner || again.merge !== merge || again.base !== base || again.head !== head || again.branch !== branch || again.body !== reviewed.body)
       throw Error("Reviewed change moved. Start a new GitHub CI attempt");
     const rows = await verdicts();
     if (rows.length !== 1 || rows[0].id !== pending || rows[0].state !== "pending" || rows[0].creator.id !== owner)

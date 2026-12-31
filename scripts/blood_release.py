@@ -207,13 +207,13 @@ def statuses(commit):
     return [status for page in pages for status in page]
 
 
-def require_no_failure(run, build, owner):
+def require_no_failure(run, build, owner, *, hosted=False):
     seen = set()
     for status in statuses(build):
         key = status["context"].casefold()
         if not key.startswith(f"mini/blood-release/{run}/") or account_id(status["creator"]) != owner:
             continue
-        if status["state"] == "failure" or (key not in seen and status["state"] == "pending"):
+        if status["state"] == "failure" or (not hosted and key not in seen and status["state"] == "pending"):
             raise SystemExit("Mini build failed or is unfinished. Repair before release")
         seen.add(key)
 
@@ -271,9 +271,15 @@ def reviewed_main(root, build, pr, owner):
     head, merged = pull["head"]["sha"], pull["merge_commit_sha"]
     if (pull["merged"] is not True or pull["base"]["ref"] != "main" or account_id(pull["user"]) != owner
             or any(pull[key]["repo"]["full_name"] != "cartwmic/dotfiles" for key in ("head", "base"))
+            or not all(re.fullmatch("[0-9a-f]{40}", rev) for rev in (head, merged, build))
             or git("merge-base", merged, base) != merged
-            or git("merge-base", build, merged) != build
-            or (build != merged and git("merge-base", build, head) != build)):
+            or git("merge-base", build, merged) != build):
+        raise SystemExit("Expected a reviewed release from trusted main")
+    if subprocess.run(["git", "cat-file", "-e", head + "^{commit}"], cwd=root, stderr=subprocess.DEVNULL).returncode:
+        git("fetch", "--no-tags", "origin", f"refs/pull/{pr}/head")
+        if git("rev-parse", "FETCH_HEAD") != head:
+            raise SystemExit("Reviewed head changed during fetch")
+    if build != merged and git("merge-base", build, head) != build:
         raise SystemExit("Expected a reviewed release from trusted main")
     if build != head:
         paths = ["scripts/blood.py", "scripts/ci-install-tool.sh", ".github/workflows/blood-release.yml",
@@ -423,7 +429,7 @@ def publish_release(root: Path, run: str, pr: str, *, mini: MiniBuild | None = N
         if mini is not None:
             require_mini_pass(run, mini, [file for _, plat, file in downloads if plat == MAC])
         else:
-            require_no_failure(run, build, repository_owner(api()))
+            require_no_failure(run, build, repository_owner(api()), hosted=True)
         subprocess.run(gh + ["release", "create", tag, "--verify-tag", "--title", tag,
                         "--notes", "Prebuilt commands for Linux and macOS. Extract the full archive before running. The repository report needs Git and Python 3. Use Python 3.11 or later for Cargo manifests.",
                         *archives], check=True)

@@ -418,11 +418,12 @@ const job={id:44,name:'mise-tests',run_id:33,run_attempt:2,head_sha:head,status:
  created_at:'2020-12-28T18:59:07Z',completed_at:'2020-12-28T19:14:09Z'};
 data.mini={repository:source,account:owner.id,run,job};
 const worker=path.join(bin,'mini-worker');
+let target=7;
 const invoke=(exit=0,extra='')=>{
  flush();
  for(const name of ['ran','sent','pending'])fs.rmSync(file(name),{force:true});
  fs.writeFileSync(worker,'#!/bin/sh\nset -eu\ntest -z "${GH_TOKEN:-}${OPENROUTER_API_KEY:-}" || exit 9\nif test "$1" = check-origin; then test ! -f bad-origin; exit; fi\necho "$@" > ran\n'+extra+'\nexit '+exit+'\n',{mode:0o755});
- return require('node:child_process').spawnSync(process.execPath,['--experimental-strip-types',path.join(clients,'land-ready.ts'),'mini-test','7'],
+ return require('node:child_process').spawnSync(process.execPath,['--experimental-strip-types',path.join(clients,'land-ready.ts'),'mini-test',String(target)],
  {cwd:projectPath,encoding:'utf8',env:{...process.env,GH_TOKEN:'fixture'}});
 };
 const refused=(match)=>{
@@ -479,6 +480,29 @@ assert.notEqual(unreviewed.status,0);
 assert.equal(sent().state,'error');
 const moved=invoke(0,"sed 's/\"run_attempt\":2/\"run_attempt\":3/g' snapshot > moved && mv moved snapshot");
 assert.notEqual(moved.status,0); assert.equal(sent().state,'error');
+
+// A combined PR has no review record of its own. Its members do.
+target=9;
+Object.assign(data[8],{number:8,user:owner,head:{ref:'additional',sha:member,repo:source},base:data[7].base});
+const tree=git('merge-tree','--write-tree',head,member);
+const combined=git('commit-tree',tree,'-p',head,'-p',member,'-m','Compose #8');
+const tested=git('commit-tree',tree,'-p',base,'-p',combined,'-m','merge');
+git('push','-q','origin',combined+':refs/heads/land/example',tested+':refs/pull/9/merge');
+const members='Integrates #7 at '+head+'\nIntegrates #8 at '+member;
+data[9]={...data[7],number:9,head:{ref:'land/example',sha:combined,repo:source},
+ merge_commit_sha:tested,body:members+'\n\n'+record.plane};
+Object.assign(run,{head_sha:combined,head_branch:'land/example',pull_requests:[{number:9,base:{sha:base},head:{sha:combined}}]});
+job.head_sha=combined; data.mini.aggregate[0].head_sha=combined;
+refused(/no review/);
+reviewed(8);
+const batch=invoke();
+assert.equal(batch.status,0,batch.stderr);
+assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+tested+' '+base);
+data[9].body='Integrates #7 at '+head+'\n\n'+record.plane;
+refused(/tree|combined/i);
+data[9].body=members.replace(member,base)+'\n\n'+record.plane;
+refused(/head|member/i);
+
 """)
 
     def test_stop_observes_a_marker_already_written_before_watch(self):
