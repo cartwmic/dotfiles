@@ -450,6 +450,10 @@ def main(
             else:
                 system1_rules = list(STOP_RULES.keys())
 
+            tid, seat_skip = ("", None) if args.message_file else stop_thread(
+                os.environ.get("T3CODE_THREAD_ID"), stdin_session or session,
+            )
+
             def _run_main_reply_guard(reply_text: str, *, is_retry: bool) -> str | None:
                 try:
                     clients_dir = str(Path(__file__).resolve().parents[2] / "workflow_clients")
@@ -458,6 +462,7 @@ def main(
                     import main_reply_guard
                     return main_reply_guard.check_main_reply(
                         reply_text,
+                        thread_id=tid or None,
                         session=session,
                         invocation_id=invocation_id,
                         turn_key=turn_key,
@@ -505,9 +510,6 @@ def main(
                 _maybe_kick_main_turn_sync()
                 return 0
 
-            tid, seat_skip = ("", None) if args.message_file else stop_thread(
-                os.environ.get("T3CODE_THREAD_ID"), stdin_session or session,
-            )
             guard_reason = _run_main_reply_guard(text, is_retry=False)
             claims_mode = None
             if tid and routing_cfg.reply_chats and not seat_skip:

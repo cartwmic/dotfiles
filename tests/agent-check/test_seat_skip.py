@@ -134,7 +134,8 @@ class StopSeatSkipTests(unittest.TestCase):
         route = self.root / "routing.json"
         original = json.loads((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text())
         route.write_text(json.dumps(original))
-        (self.state / "modes.json").write_text('{"intent-preservation":"off"}')
+        modes = {"intent-preservation": "off", "unverified-assertion": "always"}
+        (self.state / "modes.json").write_text(json.dumps(modes))
         self.base_env["AGENT_CHECK_ROUTING_FILE"] = str(route)
         _add_provider_thread(self.db, "t-main", "native-main")
         _add_thread(self.db, "t-review", payload={"workflowRun": {"workflow": "review"}})
@@ -142,19 +143,28 @@ class StopSeatSkipTests(unittest.TestCase):
             result = inproc.run(CLI, "replies", action, env=self.base_env, isolated=False)
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(route.read_text()), {**original, "reply_chats": {"main": "count", "coordinator": "once"}})
-        self.assertEqual(self._run_stop("t-main").returncode, 0)
+        main = self._run_stop("t-main")
+        self.assertEqual((main.returncode, main.stdout, main.stderr), (0, "", ""))
         self.assertEqual(self._logs()[-1]["outcome"], "counted")
         payload = json.dumps({"session_id": "native-main", "last_assistant_message": "Unsupported. SCORE=0.95"})
         self.assertEqual(inproc.run(CLI, "stop", env=self.base_env, input=payload, isolated=False).returncode, 0)
         self.assertEqual(self._logs()[-1]["outcome"], "counted")
         for tid in ("t-coord", "t-lead"):
-            self.assertEqual(self._run_stop(tid, f"{tid} claim. SCORE=0.95").returncode, 2)
+            claim = f"{tid} claim. SCORE=0.95"
+            self.assertEqual(self._run_stop(tid, claim).returncode, 2)
             self.assertEqual(self._logs()[-1]["outcome"], "refused")
+            repeated = self._run_stop(tid, claim)
+            if tid == "t-coord":
+                self.assertEqual((repeated.returncode, repeated.stdout, repeated.stderr), (0, "", ""))
+                self.assertEqual(self._logs()[-1]["outcome"], "let-through")
+            else:
+                self.assertEqual(repeated.returncode, 2)
+                self.assertEqual(self._logs()[-1]["outcome"], "refused")
         self.assertEqual(self._run_stop("t-review").returncode, 0)
         self.assertEqual(self._logs()[-1]["outcome"], "skipped-reviewer")
         self.assertEqual(inproc.run(CLI, "replies", "undo", env=self.base_env, isolated=False).returncode, 0)
         self.assertEqual(json.loads(route.read_text()), original)
-        self.assertEqual(json.loads((self.state / "modes.json").read_text()), {"intent-preservation": "off"})
+        self.assertEqual(json.loads((self.state / "modes.json").read_text()), modes)
         self.assertEqual(self._run_stop("t-main").returncode, 2)
 
     def test_split_cannot_reenable_global_count_or_off(self):

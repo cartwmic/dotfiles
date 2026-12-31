@@ -1005,6 +1005,25 @@ class PaceCheckCli(unittest.TestCase):
         self.assertEqual(start("main-thread-1"), {})
         self.assertEqual(start("coord-thread-1", "antigravity"), {})
 
+    def test_reminder_log_matches_the_turn_without_logging_prompt_text(self):
+        route = self.dir / "routing.json"
+        route.write_text(json.dumps({"reply_chats": {"main": "count"}}))
+        thread = "main-thread-1"
+        for n in range(3):
+            prompt = f"private request {n}"
+            if n < 2:
+                t3_store.add(self.t3_home, "orchestration_v2_projection_messages",
+                             message_id=f"turn-{n}", thread_id=thread, role="user",
+                             created_at=f"2026-12-28T05:0{n}:00Z", payload_json=json.dumps({"text": prompt}))
+            result = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": prompt}),
+                                  extra_env={"T3CODE_THREAD_ID": thread, "AGENT_CHECK_ROUTING_FILE": str(route)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+        log = (self.state_dir / "log.jsonl").read_text()
+        self.assertNotIn("private request", log)
+        rows = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual([(r.get("thread"), r.get("message_id")) for r in rows if r["action"] == "reply-reminders"],
+                         [(thread, "turn-0"), (thread, "turn-1"), (thread, None)])
+
     def test_stop_validates_protected_chats_before_writing(self):
         self.protected_chats()
         self._add_thread("settled", "codex", "gpt", "Coordinator", settled_at="2026-12-28T03:00:00Z")

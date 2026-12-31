@@ -68,6 +68,8 @@ priv struct AckNoticesInput {
 
 @derive(std.Json)
 priv struct LogRow {
+    @std.Json(omit_empty: true)
+    pub message_id: Option<str> = .None
     pub utc: str
     pub action: str
     pub outcome: str
@@ -1411,6 +1413,10 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             let row = simple_log(utc, "reply-reminders", if sent { "sent" } else { "write-failed" }, timer.elapsed_ms())
             row.harness = .Some(harness.clone())
             row.detail = .Some(seat)
+            row.thread = .Some(thread_id.clone())
+            if !latest_msg.message_id.is_empty() && !payload.prompt.is_empty() && strip_t3_wrapper(latest_msg.text) == strip_t3_wrapper(prompt) {
+                row.message_id = .Some(latest_msg.message_id.clone())
+            }
             append_log(paths, row)
         }
         return 0
