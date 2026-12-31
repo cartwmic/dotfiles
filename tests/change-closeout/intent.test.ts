@@ -313,10 +313,20 @@ test("wrong marks on fits and multi-reviewer repeats require reviewer confirmati
   assert.match(answerProblem(repeatAstra, bareWrong, rec), /Reviewer must check the proof/);
   assert.throws(() => addMark(rec, "1-astra-fits", bareWrong), /Reviewer must check the proof/);
 
-  // A different reviewer cannot confirm the original reviewer's objection
-  const otherRev = { ...bareWrong, wrongCheck: { agreed: true, reviewer: "opus", reason: "Looks fine.", at: "2026-12-30T10:01:00Z" } };
-  assert.match(answerProblem(fitsFinding, otherRev, rec), /must be confirmed by astra, not opus/);
-  assert.throws(() => addMark(rec, "1-astra-fits", otherRev), /must be confirmed by astra, not opus/);
+  // Even a non-approved principle repeat raised by 2+ reviewers requires reviewer confirmation
+  rec = addReview(rec, 2, rev("astra", true, ""), [
+    { key: "1-astra-1", approved: false, where: "a.ts:1", breaks: "Principle repeat.", serious: true },
+  ]);
+  const principleRepeat = rec.findings.find(f => f.breaks === "Principle repeat.")!;
+  assert.equal(needsWrongCheck(rec, principleRepeat), true);
+  assert.match(answerProblem(principleRepeat, bareWrong, rec), /Reviewer must check the proof/);
+
+  // A different reviewer or different model cannot confirm the original reviewer's objection
+  const otherRev = { ...bareWrong, wrongCheck: { agreed: true, reviewer: "opus", model: "m", reason: "Looks fine.", at: "2026-12-30T10:01:00Z" } };
+  assert.match(answerProblem(fitsFinding, otherRev, rec), /must be confirmed by astra/);
+  assert.throws(() => addMark(rec, "1-astra-fits", otherRev), /must be confirmed by astra/);
+  const otherModel = { ...bareWrong, wrongCheck: { agreed: true, reviewer: "astra", model: "other-model", reason: "Looks fine.", at: "2026-12-30T10:01:00Z" } };
+  assert.match(answerProblem(fitsFinding, otherModel, rec), /other-model/);
 
   // Reviewer agrees -> passes with no owner card
   const agreed = { ...bareWrong, wrongCheck: { agreed: true, reviewer: "astra", reason: "Owner card allows it.", at: "2026-12-30T10:01:00Z" } };

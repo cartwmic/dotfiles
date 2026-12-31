@@ -371,34 +371,40 @@ async function settle() {
     let intentDoc = {};
     try { intentDoc = JSON.parse(fs.readFileSync(path.join(state, "intents", record.rounds.at(-1).intent + ".json"), "utf8")); } catch {}
     let wrongLogMsg = "";
+    const runWrongCheck = async () => {
+      record = await io.addUnlessHeld(record.pr, () => null);
+      const prev = record.marks[id];
+      const priorDisagreement = record.disagreed?.[id] ?? (prev?.wrongCheck && !prev.wrongCheck.agreed && prev.wrongCheck.reviewer === finding.reviewer ? prev.wrongCheck : null);
+      if (priorDisagreement) {
+        if (!owner) {
+          throw Error("Reviewer " + priorDisagreement.reviewer + " already disagreed that " + id + " is wrong (" + priorDisagreement.reason + "). Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.");
+        }
+        given.wrongCheck = priorDisagreement;
+        Object.assign(cutAction, { repo, pr: record.pr, finding: id, wrong_check_agreed: false, wrong_check_reviewer: given.wrongCheck.reviewer, wrong_check_reused: true });
+      } else if (!owner) {
+        const recordedModel = record.rounds[finding.round - 1]?.reviewers.find(r => r.name === finding.reviewer)?.model || "";
+        const payload = JSON.stringify({
+          reviewer: finding.reviewer,
+          model: recordedModel,
+          finding: { id: finding.id, key: finding.key, where: finding.where, breaks: finding.breaks, happens: finding.happens || "" },
+          intent: { lines: intentDoc.lines || [], exclusions: intentDoc.exclusions || [] },
+          reason,
+          proof: given.proof || "",
+        });
+        const out = execFileSync("python3", [path.join(root, "workflow_clients", "reviewer_read.py"), "wrong-check"], { input: payload, encoding: "utf8", timeout: 240_000 });
+        const checkedWrong = JSON.parse(out.trim());
+        given.wrongCheck = { agreed: !!checkedWrong.agreed, reviewer: checkedWrong.reviewer || finding.reviewer, model: checkedWrong.model || recordedModel, reason: checkedWrong.reason || "", at: new Date().toISOString() };
+        Object.assign(cutAction, { repo, pr: record.pr, finding: id, wrong_check_agreed: given.wrongCheck.agreed, wrong_check_reviewer: given.wrongCheck.reviewer, wrong_check_model: given.wrongCheck.model || "", wrong_check_s: checkedWrong.reader_s ?? null });
+        wrongLogMsg = given.wrongCheck.agreed
+          ? "Reviewer " + given.wrongCheck.reviewer + " agreed " + id + " is wrong: " + given.wrongCheck.reason
+          : "Reviewer " + given.wrongCheck.reviewer + " disagreed that " + id + " is wrong (" + given.wrongCheck.reason + "). Saved the disagreement. Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.";
+      }
+    };
     if (approved) {
       if (choice === "wrong" && extra.length === 1) {
         given.proof = extra[0];
         if (needsWrongCheck(record, finding)) {
-          const prev = record.marks[id];
-          const priorDisagreement = record.disagreed?.[id] ?? (prev?.wrongCheck && !prev.wrongCheck.agreed && prev.wrongCheck.reviewer === finding.reviewer ? prev.wrongCheck : null);
-          if (priorDisagreement) {
-            if (!owner) {
-              throw Error("Reviewer " + priorDisagreement.reviewer + " already disagreed that " + id + " is wrong (" + priorDisagreement.reason + "). Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.");
-            }
-            given.wrongCheck = priorDisagreement;
-            Object.assign(cutAction, { repo, pr: record.pr, finding: id, wrong_check_agreed: false, wrong_check_reviewer: given.wrongCheck.reviewer, wrong_check_reused: true });
-          } else if (!owner) {
-            const payload = JSON.stringify({
-              reviewer: finding.reviewer,
-              finding: { id: finding.id, key: finding.key, where: finding.where, breaks: finding.breaks, happens: finding.happens || "" },
-              intent: { lines: intentDoc.lines || [], exclusions: intentDoc.exclusions || [] },
-              reason,
-              proof: given.proof,
-            });
-            const out = execFileSync("python3", [path.join(root, "workflow_clients", "reviewer_read.py"), "wrong-check"], { input: payload, encoding: "utf8", timeout: 240_000 });
-            const checkedWrong = JSON.parse(out.trim());
-            given.wrongCheck = { agreed: !!checkedWrong.agreed, reviewer: checkedWrong.reviewer || finding.reviewer, reason: checkedWrong.reason || "", at: new Date().toISOString() };
-            Object.assign(cutAction, { repo, pr: record.pr, finding: id, wrong_check_agreed: given.wrongCheck.agreed, wrong_check_reviewer: given.wrongCheck.reviewer, wrong_check_model: checkedWrong.model || "", wrong_check_s: checkedWrong.reader_s ?? null });
-            wrongLogMsg = given.wrongCheck.agreed
-              ? "Reviewer " + given.wrongCheck.reviewer + " agreed " + id + " is wrong: " + given.wrongCheck.reason
-              : "Reviewer " + given.wrongCheck.reviewer + " disagreed that " + id + " is wrong (" + given.wrongCheck.reason + "). Saved the disagreement. Fix it (`fixed`), mark it `cut`, or rerun with --owner and the story/question flags.";
-          }
+          await runWrongCheck();
         } else if (owner) {
           throw Error("Use fixed 'repair', wrong 'claim and rebuttal' 'evidence reference', or cut small|noticeable|safety|proof|cost 'loss' 'reason' 'recommendation'");
         }
@@ -409,6 +415,9 @@ async function settle() {
       } else if (choice !== "fixed" || extra.length || owner)
         throw Error("Use fixed 'repair', wrong 'claim and rebuttal' 'evidence reference', or cut small|noticeable|safety|proof|cost 'loss' 'reason' 'recommendation'");
     } else if (extra.length || (owner && mark === "fixed")) throw Error("Use change settle <pr> <finding-id> fixed|declined|follow-up [reason] [--owner] for unrelated advice");
+    else if (finding && mark === "declined" && needsWrongCheck(record, finding)) {
+      await runWrongCheck();
+    }
     let settleStory = null;
     if (owner) {
       const fromIntent = extractStory(intentDoc);
@@ -440,7 +449,7 @@ async function settle() {
       addMark(current, id, given);
       return { type: "mark", id, mark: given };
     };
-    const wrongOwner = approved && choice === "wrong" && owner;
+    const wrongOwner = ((approved && choice === "wrong") || (!approved && finding && mark === "declined" && needsWrongCheck(record, finding))) && owner;
     const lock = (given.cut || wrongOwner) && new (require("node:sqlite").DatabaseSync)(path.join(state, "cuts-" + repo.replace("/", "-") + "-" + record.pr + ".sqlite"));
     try {
       if (lock) lock.exec("BEGIN EXCLUSIVE");
@@ -471,7 +480,7 @@ async function settle() {
         const again = (await refusedBefore(record, key => key === prefix ? answer : io.evidence("answer", key))).find(item => item.id === id);
         if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
       }
-      if (wrongOwner && !wrongOwnerRetry && !wrongRecovered && cur?.card !== "asking") {
+      if (wrongOwner && !wrongOwnerRetry && !wrongRecovered) {
         record = await io.addUnlessHeld(record.pr, checked);
       }
       if (given.cut) {
@@ -482,7 +491,7 @@ async function settle() {
           const prior = activeComments(listComments(given.cut.list)).filter(row => row.text.split("\n")[0] === marker);
           if (prior.length > 1) throw Error("Resolve duplicate comments for " + marker);
           if (prior.length) given.cut.replaces = prior[0].id;
-          if (old?.card && (pending || (!closed && !(answer?.id === old.card && answer.answeredBy && answer.key === prefix + record.lastCuts[id].at))))
+          if (old?.card && old.card !== "asking" && (pending || (!closed && !(answer?.id === old.card && answer.answeredBy && answer.key === prefix + record.lastCuts[id].at))))
             throw Error("Resolve the earlier owner request first. Repair a refused cut or withdraw an unanswered request before replacing it");
           record = await io.addUnlessHeld(record.pr, checked);
         }

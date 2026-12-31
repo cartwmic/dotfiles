@@ -6,7 +6,7 @@ import * as timers from "node:timers/promises";
 import { answered, extractStory, formatStory, legacyReservedDecision, legacyShortReservedDecision, reservedQuestion, storyProblem } from "../change/intent.ts";
 import type { CardStory } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
-import { approvedFinding, fitsKey, fitsQuestion, legacyMarkDecision, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
+import { approvedFinding, fitsKey, fitsQuestion, legacyMarkDecision, markKey, markQuestion, needsWrongCheck, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
 import { loadSeatModels } from "../seats/load-seat-models.ts";
 import { landIo, readRecord, requiredReviewers, sha } from "./land-io.ts";
 import type { Loaded, Pin } from "./land-io.ts";
@@ -89,7 +89,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
           const request = markQuestion(record, id, mark);
           const { answer, pending, withdrawn } = await evidence("history", prefix);
           const finding = record.findings.find(entry => entry.id === id);
-          const duplicate = !mark.cut && !(finding && approvedFinding(finding)) && withdrawn[mark.card]?.key === request.key;
+          const duplicate = !mark.cut && !(finding && (approvedFinding(finding) || needsWrongCheck(record, finding))) && withdrawn[mark.card]?.key === request.key;
           if (pending || !answer || (!duplicate && answer.id !== mark.card && answer.choice === "approve"))
             throw Error("Await owner decision " + mark.card + ", then retry land");
           answered(answer, duplicate ? answer.id : mark.card, duplicate ? answer.key : request.key, "approve");

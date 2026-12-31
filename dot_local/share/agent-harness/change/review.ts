@@ -5,7 +5,7 @@ import { isFiller, type Intent } from "./intent.ts";
 export type Marking = "fixed" | "declined" | "follow-up";
 // `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
 export type Cut = { impact: "small" | "noticeable" | "safety" | "proof" | "cost"; loss: string; recommendation: string; list: string; comment: string; replaces?: string };
-export type WrongCheck = { agreed: boolean; reviewer: string; reason: string; at: string };
+export type WrongCheck = { agreed: boolean; reviewer: string; model?: string; reason: string; at: string };
 export type Mark = {
   proof?: string;
   wrongCheck?: WrongCheck;
@@ -271,7 +271,6 @@ export function approvedFinding(item: Finding): boolean {
 // Approved-line findings where a unilateral `wrong` mark must be confirmed by the reviewer who raised it:
 // any `fits` doubt, or a repeat of an earlier finding raised by 2+ distinct reviewers in the same round.
 export function needsWrongCheck(record: ReviewRecord, item: Finding): boolean {
-  if (!approvedFinding(item)) return false;
   if (item.key === "fits") return true;
   if (!record.findings.some(earlier => earlier.id === item.key)) return false;
   const reviewers = new Set(record.findings.filter(f => f.round === item.round && f.key === item.key).map(f => f.reviewer));
@@ -279,16 +278,21 @@ export function needsWrongCheck(record: ReviewRecord, item: Finding): boolean {
 }
 
 export function answerProblem(item: Finding, answer: Omit<Mark, "round">, record?: ReviewRecord): string {
-  if (!approvedFinding(item)) return "";
+  const needsCheck = !!record && needsWrongCheck(record, item);
+  if (!approvedFinding(item) && !needsCheck) return "";
   if (!answer.reason.trim()) return "Give a reason for " + item.id;
   if (answer.mark === "fixed") return "";
   if (answer.mark === "declined") {
-    if (!answer.proof?.trim()) return "Use wrong 'claim and rebuttal' 'evidence reference'";
-    if (record && needsWrongCheck(record, item)) {
-      if (answer.wrongCheck?.agreed && answer.wrongCheck.reviewer === item.reviewer) return "";
+    if (approvedFinding(item) && !answer.proof?.trim()) return "Use wrong 'claim and rebuttal' 'evidence reference'";
+    if (needsCheck) {
+      const recordedModel = record!.rounds[item.round - 1]?.reviewers.find(r => r.name === item.reviewer)?.model;
+      const modelOk = !recordedModel || !answer.wrongCheck?.model || answer.wrongCheck.model === recordedModel;
+      if (answer.wrongCheck?.agreed && answer.wrongCheck.reviewer === item.reviewer && modelOk) return "";
       if (answer.card) return "";
-      if (answer.wrongCheck && answer.wrongCheck.reviewer !== item.reviewer) {
-        return "Wrong proof for " + item.id + " must be confirmed by " + item.reviewer + ", not " + answer.wrongCheck.reviewer;
+      if (answer.wrongCheck && (answer.wrongCheck.reviewer !== item.reviewer || !modelOk)) {
+        return "Wrong proof for " + item.id + " must be confirmed by " + item.reviewer +
+          (recordedModel ? " (" + recordedModel + ")" : "") + ", not " + answer.wrongCheck.reviewer +
+          (answer.wrongCheck.model ? " (" + answer.wrongCheck.model + ")" : "");
       }
       return answer.wrongCheck
         ? "Reviewer " + answer.wrongCheck.reviewer + " disagreed that " + item.id + " is wrong; fix it, mark it cut, or ask the owner"
@@ -296,6 +300,7 @@ export function answerProblem(item: Finding, answer: Omit<Mark, "round">, record
     }
     return "";
   }
+  if (!approvedFinding(item)) return "";
   const cut = answer.cut;
   if (!cut || !["small", "noticeable", "safety", "proof", "cost"].includes(cut.impact) ||
       !cut.loss.trim() || !cut.recommendation.trim() || !cut.list.trim() || !cut.comment.trim()) {
