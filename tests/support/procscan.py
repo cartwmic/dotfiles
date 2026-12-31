@@ -58,24 +58,29 @@ def with_environment(item):
     return [pid for pid in _pids() if want in _read(pid, "environ").split(b"\0")]
 
 
-def stop_at_launch(source, target, wait_for_stop=False):
-    """Deliver TERM after the real spawn but before the caller receives its child."""
-    text = source.read_text()
-    line, = (s for s in text.splitlines() if " = subprocess.Popen(" in s)
-    indent = line[:len(line) - len(line.lstrip())]
-    launch = """def launch_and_stop(*args, **kwargs):
-    child = subprocess.Popen(*args, **kwargs)
-"""
-    if wait_for_stop:
-        launch += """    _, status = os.waitpid(child.pid, os.WUNTRACED)
-    if not os.WIFSTOPPED(status):
-        raise RuntimeError(status)
-    os.kill(child.pid, signal.SIGCONT)
-"""
-    launch += """    signal.raise_signal(signal.SIGTERM)
-    return child
-"""
-    target.write_text(text.replace(line, "".join(indent + s for s in launch.splitlines(True)) +
-                                   line.replace("subprocess.Popen(", "launch_and_stop(")))
-    target.chmod(0o755)
-    return target
+def stop_at_launch(root, command, wait_for_stop=False, first_arg=None):
+    """Signal the caller on return from the selected real Popen, before assignment."""
+    hook = root / "launch-hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(f"""
+import os, signal, subprocess, sys
+
+def on_return(frame, event, arg):
+    if event != "return" or frame.f_code is not subprocess.Popen.__init__.__code__:
+        return
+    child = frame.f_locals["self"]
+    if not child.pid or str(child.args[0]) != {str(command)!r}:
+        return
+    if {first_arg is not None!r} and child.args[1:2] != [{first_arg!r}]:
+        return
+    sys.setprofile(None)
+    if {wait_for_stop!r}:
+        _, status = os.waitpid(child.pid, os.WUNTRACED)
+        if not os.WIFSTOPPED(status):
+            raise RuntimeError(status)
+        os.kill(child.pid, signal.SIGCONT)
+    signal.raise_signal(signal.SIGTERM)
+
+sys.setprofile(on_return)
+""")
+    return {"PYTHONPATH": str(hook)}

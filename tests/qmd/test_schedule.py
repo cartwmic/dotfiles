@@ -408,7 +408,7 @@ printf '%s\n' "$@" > "$FAKE/args"
 if [ -n "${FAKE_TERM_WAIT:-}" ]; then
   sleep infinity &
   spid=$!
-  trap 'kill "$spid" 2>/dev/null || :; echo term >> "$FAKE/signals"; exit "${FAKE_TERM_RC:-143}"' TERM
+  trap 'kill "$spid" 2>/dev/null || :; wait "$spid" 2>/dev/null || :; echo term >> "$FAKE/signals"; exit "${FAKE_TERM_RC:-143}"' TERM
   echo $$ > "$FAKE/pid.tmp"; mv "$FAKE/pid.tmp" "$FAKE/pid"
   if [ -p "$FAKE/armed" ]; then echo ready > "$FAKE/armed"; fi
   wait "$spid"
@@ -671,18 +671,40 @@ exec /usr/bin/perl "$@"
         self.run_(QMD_REFRESH_LOG_MAX_BYTES="400")
         self.assertEqual((self.logs / "launchd.log").read_text(), "small")
 
+    def assert_group_gone(self, p):
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(p.pid, 0)
+
+    def test_group_stop_before_the_output_reader_is_ready(self):
+        runner = self.root / "scheduled"
+        source = RUNNER.read_text()
+        reader = "trap '' TERM INT HUP\nQMD_END="
+        self.assertIn(reader, source)
+        source = source.replace(reader, "kill -TERM 0\n" + reader)
+        runner.write_text(source.replace("fpid=$!", 'fpid=$!\nwait "$fpid" || :'))
+        p = self.popen("--wait", "3600", runner=runner)
+        p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 143)
+        self.assert_group_gone(p)
+        self.assertFalse((self.fake / "pid").exists())
+        self.assertIn("end rc=143", self.day)
+        self.assertEqual(list(self.logs.glob(".run.*")), [])
+
     def test_stop_before_the_runner_saves_the_refresh_pid(self):
         os.mkfifo(self.fake / "armed")
         runner = self.root / "scheduled"
         source = RUNNER.read_text()
-        launch, = (line for line in source.splitlines() if line.startswith('"$refresh" ') and line.endswith('&'))
-        runner.write_text(source.replace(launch, launch + '\nread -r ready < "$FAKE/armed"\nkill -TERM "$$"'))
+        pause = 'read -r ready < "$FAKE/armed"\nkill -TERM "$$"\n'
+        held, count = re.subn(r"(?m)^(?= *pid=\$!)", lambda _: pause, source)
+        self.assertEqual(count, 1)
+        runner.write_text(held)
         p = self.popen("--wait", "3600", runner=runner, FAKE_TERM_WAIT="1", FAKE_TERM_RC="42")
         self.assertEqual(p.wait(timeout=20), 42)
         p.communicate(timeout=20)
         self.assertEqual((self.fake / "signals").read_text(), "term\n")
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.fake / "pid").read_text()), 0)
+        self.assert_group_gone(p)
         self.assertIn("end rc=42", self.day)
         self.assertEqual(list(self.logs.glob(".run.*")), [])
 
@@ -706,6 +728,7 @@ exec /usr/bin/perl "$@"
             p.send_signal(signal.SIGTERM)
         p.communicate(timeout=20)
         self.assertEqual(p.returncode, 143)
+        self.assert_group_gone(p)
         signals = (self.fake / "signals").read_text()
         if group:
             # Group SIGTERM reaches the child directly and the runner also forwards TERM to it.

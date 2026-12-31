@@ -59,12 +59,12 @@ class ClusterBuilder(T.Black):
         (self.tmp / "helper").write_text(HELPER % (work, json.dumps(RESULT), code))
         self.stand_in("npm", 'while [ "$1" != --prefix ]; do shift; done\nmkdir -p "$2/node_modules/.bin"; echo "$3" >"$SEEN.version"\ninstall -m 755 "$HELPER" "$2/node_modules/.bin/claude"')
 
-    def command(self, *args, env=None, command=COMMAND):
+    def command(self, *args, env=None):
         base = T.inproc.base_environ()
         e = {**base, "PATH": "%s:%s" % (self.bin, base["PATH"]), "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state), "KGATE_SSH": "fake", "KGATE_SSH_KEY": "/dev/null",
              "KGATE_KUBELET": "127.0.0.1:%d" % self.silent, "KGATE_NAME_SERVER": "127.0.0.1:%d" % self.names, "SEEN": str(self.seen), "HELPER": str(self.tmp / "helper"),
              "FAKE_NODES": "ubuntu-server-k8s-r730xd-1", "FAKE_LABELS": "ubuntu-server-k8s-r730xd-1=yes", **self.op_env(), **(env or {})}
-        return subprocess.run([sys.executable, str(command), *args], cwd=self.repo, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        return subprocess.run([sys.executable, str(COMMAND), *args], cwd=self.repo, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
 
     def start(self, **env):
         done = self.command("start", str(self.brief), env=env)
@@ -87,10 +87,9 @@ class ClusterBuilder(T.Black):
 
     def test_stop_during_cluster_launch(self):
         from procscan import stop_at_launch
-        runner = stop_at_launch(COMMAND, self.tmp / "cluster-builder")
+        hook = stop_at_launch(self.tmp, "kgate")
         self.stand_in("kgate", 'exec python3 -c "import signal; signal.alarm(3); signal.pause()"')
-        done = self.command("start", str(self.brief), command=runner)
-        end = self.rows()[-1]
+        done, end = self.start(**hook)
         self.assertEqual((end["action"], end.get("exit")), ("end", -15), done.stdout)
 
     def test_the_change_comes_back_as_a_patch_that_fits_and_a_report(self):

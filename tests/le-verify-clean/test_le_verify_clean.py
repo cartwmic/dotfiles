@@ -237,6 +237,32 @@ class LeVerifyCleanTest(Base):
 
 
 class RefusalAndPastMistakeTest(Base):
+    def test_stop_before_registering_the_verifier(self):
+        os.mkfifo(self.run_dir / "ready")
+        wrapper = self.bin / "bwrap"
+        wrapper.write_text("""#!/bin/sh
+python3 -c '
+import os, signal, sys
+def stop(*_):
+    open("received", "w").close()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.alarm(4)
+open("ready", "w").write("ready" + chr(10))
+signal.pause()
+' &
+wait
+""")
+        wrapper.chmod(0o755)
+        runner = self.tmp / "verify"
+        runner.write_text(SCRIPT.read_text().replace("VPID=$!", "read -r ready < ready\nkill -TERM $$\nVPID=$!"))
+        done = subprocess.run(["sh", str(runner), str(self.run_dir), "verify.json"], env=self.env,
+                              capture_output=True, text=True, timeout=20)
+        self.assertEqual(done.returncode, 143, done.stderr)
+        self.assertTrue((self.run_dir / "received").exists())
+        self.assertEqual(list((self.run_dir / "vtmp").iterdir()), [])
+
+
     def test_missing_bwrap_is_refused_and_verify_never_runs(self):
         # PATH holds the fake change and the tools the script uses, and no bwrap.
         nobwrap = self.tmp / "nobwrap"

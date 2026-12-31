@@ -888,8 +888,8 @@ class RunAndWake(unittest.TestCase):
 
     def test_stop_during_job_launch(self):
         from procscan import stop_at_launch
-        watcher = stop_at_launch(SCRIPT, self.root / "watcher")
-        job = self.job_id(self.launch("--", sys.executable, "-c", "import signal; signal.alarm(3); signal.pause()", script=watcher))
+        hook = stop_at_launch(self.root, sys.executable)
+        job = self.job_id(self.launch("--", sys.executable, "-c", "import signal; signal.alarm(3); signal.pause()", env=hook))
         records = self.replay(job)
         self.assertReplay(records, "start", "end", "wake")
         self.assertEqual(records[1]["signal"], "SIGTERM")

@@ -113,7 +113,7 @@ class WrapperTest(unittest.TestCase):
 
     def test_stop_during_proxy_launch(self):
         from procscan import stop_at_launch
-        stop_at_launch(WRAPPER, self.wrapper, wait_for_stop=True)
+        hook = stop_at_launch(self.home, self.home / ".local/share/mise/shims/browse", wait_for_stop=True)
         self.shim("""#!/usr/bin/env python3
 import os, signal, sys
 def stopped(*_):
@@ -125,7 +125,7 @@ os.kill(os.getpid(), signal.SIGSTOP)
 signal.pause()
 """)
         fake_bin, _, _ = self._install_fake_systemctl(active=True)
-        r = subprocess.run([str(self.wrapper), "mcp"], input="", env=self.env(PATH=f"{fake_bin}:{BARE_PATH}"),
+        r = subprocess.run([str(self.wrapper), "mcp"], input="", env=self.env(PATH=f"{fake_bin}:{BARE_PATH}", **hook),
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 143, r.stderr)
         self.assertTrue((self.home / "stopped").exists())

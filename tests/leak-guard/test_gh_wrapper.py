@@ -595,6 +595,15 @@ class WrapperText(Decisions):
         self.assertEqual(self.decide("pr", "comment", url, "-R", "someone/other", "-b", "x", repo="someone/other")[0], "pr comment")     # a guarded URL beats -R in gh
         self.assertEqual(self.decide("pr", "comment", "https://github.com/someone/other/pull/3", "-R", GUARDED, "-b", "x", repo="someone/other")[0], "pr comment")
 
+    def test_stop_during_gh_launch(self):
+        from procscan import stop_at_launch
+        self.use_process_fake()
+        hook = stop_at_launch(self.tmp, self.realbin / "gh", first_arg="pr")
+        done = subprocess.run([str(self.wbin / "gh"), "pr", "comment", "5", "--body-file", "-"],
+                              cwd=self.guarded_cwd, env=self.env(dict(hook, FAKE_GH_SLEEP="2")),
+                              input=CLEAN, capture_output=True, text=True, timeout=20)
+        self.assertEqual(done.returncode, 143, done.stderr)
+
     @pruned
     def test_a_gh_killed_by_a_signal_exits_as_a_shell_reports_it(self):
         self.use_process_fake()
