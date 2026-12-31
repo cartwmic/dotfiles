@@ -1,5 +1,6 @@
 // What the review and land workflows and `change settle` share: git, GitHub, T3 evidence and the review records.
 // Never use the caller's checkout as a workspace or run code from the proposed tree.
+import { DatabaseSync } from "node:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -397,20 +398,29 @@ export function landIo(p: { repo: string; projectPath: string }) {
       const holder = await free(pr, self);
       // Another run can take the PR while T3 answers. Then ask again, about that run.
       let taken = false;
-      const record = addEntry(p.repo, pr, now => {
-        taken = now.lock !== holder;
-        return taken ? null : next(now);
-      });
-      if (!taken) return record;
+      const lock = self && reserve(pr);
+      try {
+        const record = addEntry(p.repo, pr, now => {
+          taken = now.lock !== holder;
+          return taken ? null : next(now);
+        });
+        if (!taken) return record;
+      } finally { if (lock) lock.close(); }
     }
   };
-  // review and land both take a PR before they read its record.
+  // Settlement holds this while consulting a reviewer. A workflow holds it only for the lock entry.
+  const reserve = (pr: number) => {
+    fs.mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(path.join(stateDir(), "cuts-" + p.repo.replace("/", "-") + "-" + pr + ".sqlite"));
+    try { db.exec("BEGIN EXCLUSIVE"); return db; }
+    catch (error) { db.close(); throw error; }
+  };
   const take = (pr: number, self: string) => addUnlessHeld(pr, now => {
     if (!now.runs.includes(self)) return { type: "lock", run: self };
     mustHold(now, pr, self);
     return null;
   }, self);
-  return { home, harness, run, git, forge, giteaApi, api, helper, evidence, current, toPin, pin, fetchAll, load, diffSince, mustGo, mustHave, free, addUnlessHeld, take };
+  return { home, harness, run, git, forge, giteaApi, api, helper, evidence, current, toPin, pin, fetchAll, load, diffSince, mustGo, mustHave, free, addUnlessHeld, reserve, take };
 }
 
 type Log = (stage: string, outcome: string, start: number, extra?: object) => void;

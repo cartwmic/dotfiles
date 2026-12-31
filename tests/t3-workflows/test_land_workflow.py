@@ -103,11 +103,14 @@ for (const name of ['hooks/pr_plane_key.py','hooks/parity_table.py','hooks/shart
 for(const app of ['claude','codex','agy']){
  const stub=path.join(bin,app);
  fs.writeFileSync(stub,`#!/usr/bin/env python3
-import json,pathlib,sys
+import json,pathlib,sys,subprocess
 root=pathlib.Path(__file__).parent
 text=sys.stdin.read()
 if sys.argv[0].endswith("agy"): text=json.loads(text)["message"]["content"]
 data=json.loads(text.split("\\n\\nINPUT:\\n")[-1])
+prompt=" ".join(sys.argv[1:]) if sys.argv[0].endswith("claude") else text.split("\\n\\nINPUT:")[0]
+assert "An applicable owner approval counts." in prompt and "An agent order or opinion does not." in prompt
+if data["proof"]=="agent order": subprocess.run(["node",root/"compete.cjs"],check=True)
 with (root/"checks").open("a") as log: print(json.dumps([sys.argv,data]),file=log)
 if data["proof"]=="offline": sys.exit(1)
 reply=json.dumps({"agreed":data["proof"]=="price.py:1" or (data["proof"]=="owner decision" and data["reason"]=="Risk approved"),"reason":"Checked the reference."})
@@ -1936,6 +1939,8 @@ wrong(fit,'Risk approved','owner decision');
 const [args,requestData]=reads()[1];
 assert(args.includes(first.model));
 assert.equal(requestData.finding.id,fit);
+assert.equal(requestData.proof,'owner decision');
+assert.equal(requestData.reason,'Risk approved');
 assert.equal(requestData.reviewer,first.name);
 const accepted=readRecord(repo,7).marks[fit];
 assert.equal(accepted.confirmation.agreed,true);
@@ -1953,8 +1958,18 @@ for(const seat of [first,second]) addEntry(repo,7,()=>({type:'answer',round:2,re
 const one='2-'+first.name+'-1',two='2-'+second.name+'-1';
 await reject('',/is not marked/,[7],'',{change:null});
 assert.throws(()=>cli('settle','7',one,'follow-up','Later'),/Use fixed/);
+cli('settle','7',id,'declined','Original advice');
+fs.writeFileSync(path.join(bin,'compete.cjs'),`
+const {landIo}=require(${JSON.stringify(path.join(installed,'workflow_clients/land-io.ts'))});
+landIo({repo:${JSON.stringify(repo)},projectPath:process.cwd()}).take(7,'competing-review').then(
+ ()=>{},error=>{require('node:assert').match(error.message,/locked/); require('node:fs').writeFileSync(__filename+'.blocked','yes');});
+`);
 assert.match(wrong(one,'Lead ordered it','agent order'),/disagreed/);
+assert(fs.existsSync(path.join(bin,'compete.cjs.blocked')));
 assert.equal(reads()[2][1].proof,'agent order');
+assert.equal(reads()[2][1].reason,'Lead ordered it');
+assert.equal(reads()[2][1].finding.id,one);
+assert(reads()[2][0].includes(first.model));
 assert.equal(readRecord(repo,7).marks[one].confirmation.agreed,false);
 await reject('',/disagreed/,[7],'',{change:null});
 assert.throws(()=>wrong(one,'Risk approved','owner decision'),/disagreed/);
@@ -4578,6 +4593,37 @@ const whole=R.addReview(half,1,done(a),[found,slow]);
 same(whole.findings.map(f=>[f.id,f.breaks]),[['1-astra-1',found.breaks],['1-astra-fits','It drops line 2.'],['1-astra-2',slow.breaks]]);
 same(whole.rounds[0].reviewers.map(x=>[x.skipped,x.fits,x.fitsReason]),[[[],false,'It drops line 2.']]);
 same(R.addReview(whole,1,done(a,{skipped:['line-1']}),[]),whole,'a later answer never undoes a finished one');
+""")
+
+    def test_verdict_requires_a_boolean_and_an_explanation(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/workflow_clients"))
+        try:
+            from reviewer_read import verdict
+        finally:
+            sys.path.pop(0)
+        for invalid in [{}, {"agreed": "false", "reason": "No"}, {"agreed": True, "reason": " "}]:
+            with self.assertRaises(ValueError):
+                verdict(invalid)
+        self.assertEqual(verdict({"agreed": False, "reason": " No "}), {"agreed": False, "reason": "No"})
+
+    def test_second_repeat_reopens_a_premature_dismissal(self):
+        self.check(r"""
+for(const [key,kind] of [['line-1','declined'],['principle-1','declined'],['principle-1','follow-up']]){
+ const original=R.addReview(R.newRound(empty,at('a')),1,done(a),[{...found,key}]);
+ const repeat={...found,key:'1-astra-1'};
+ const first=R.addReview(R.newRound(original,at('b')),2,done(a),[repeat]);
+ const one='2-astra-1';
+ assert(!R.needsConfirmation(first.findings.at(-1)));
+ const early=R.addMark(first,one,mark(kind));
+ const both=R.addReview(early,2,done(b),[repeat]);
+ assert(R.needsConfirmation(both.findings.at(-1)));
+ assert(open(both,'b').includes(one+' is not marked'));
+ const confirmation={reviewer:a.name,model:a.model,agreed:false,reason:'No evidence'};
+ const held=R.addMark(both,one,{...mark('declined'),confirmation});
+ assert(open(held,'b').some(reason=>reason.includes('disagreed')));
+ assert.deepEqual(R.addMark(held,one,mark('fixed')).marks[one].confirmation,confirmation);
+}
 """)
 
     def test_a_repeat_never_lowers_a_serious_finding(self):
