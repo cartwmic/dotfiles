@@ -46,3 +46,31 @@ The private caller checks the repository, review, revision, run, attempt and job
 Only one job runs at once. Pacific quiet hours are 19:30–21:00 and 00:10–00:25. A job stops after 30 seconds of critical memory pressure, more than 3 GB additional swap, or less than 20 GB free disk. A stop or lost connection gives no pass. Read the private worker output in `~/.local/state/mini-worker/RUN-ATTEMPT-JOB.log`. Check the landing action log for `mini-test`, the publisher's `~/.local/state/blood/mini-release.jsonl` for releases, and the matching commit statuses. A failure blocks the change until repaired.
 
 To disable starts on the publisher, run `mv ~/.local/bin/mini-worker ~/.local/bin/mini-worker.disabled`. Leave outstanding attempts blocked and rerun on GitHub alone after resolving any failures.
+
+## Mac job coverage
+
+The worker checks the complete release workflow and the ordinary Mac job against reviewed Git object hashes before running either one. A changed step, action, condition or setting stops the job. Compare the steps below with both workflows and repeat the package and test checks before updating either hash.
+
+| Hosted release step, in order | Private equivalent |
+| --- | --- |
+| Checkout | Check out the exact tagged commit from the bundle. |
+| Verify release tag | Run the tag and fetched commit checks against the bundle. |
+| Verify compiler and readelf | Run the same shell block. Only Linux runs readelf. |
+| Install pinned Blood compiler | Run the same installer and version check. |
+| Build, verify and package | Run the packaging command on personal sources only. |
+| Run unpacked repository report | GitHub only. The worker excludes the repository report. |
+| Compare report with Python | Linux only. |
+| Check packaged unanswered-comment selector | GitHub only. The worker excludes the selector. |
+| Check protected chats and queued messages | Unpack the new pace-check archive and run the same tests against its executable. |
+| Upload artifacts | Return the personal archives privately after all checks pass. |
+
+| Hosted ordinary test step, in order | Private equivalent |
+| --- | --- |
+| Checkout and fetch main | Check out the exact merge and set origin/main from the verified base in the bundle. |
+| Set up Python | Use the installed Python 3.14. |
+| Install chezmoi and mise | Run the same installers and version checks. |
+| Disable connections | Load the same offline environment and command wrappers. |
+| Check pool coverage | Run the same coverage command. |
+| Run suites | Run the same pool with four workers. Check counts and skips. |
+| Compare saved effects | Run the same comparison on exit, including after a test failure. |
+| Keep failed captures | Save available captures privately under ~/mini-failed.* on the Mac and log the directory. |
