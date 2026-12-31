@@ -1,6 +1,6 @@
 # How Plane sets the order of work
 
-One ticket is one job. Several chats can work on it at once. Change the priority in Plane to move them together. Urgent comes first, then High, Medium, Low and finally jobs without a priority. The change takes effect at the next turn after a successful read. It never interrupts a turn. If you change your mind before the read, set the priority again in Plane. The latest choice wins.
+One ticket is one job. Each chat works on one ticket at a time. Several chats can work on it at once. Change the priority in Plane to move them together. Urgent comes first, then High, Medium, Low and finally jobs without a priority. The change takes effect at the next turn after a successful read. It never interrupts a turn. If you change your mind before the read, set the priority again in Plane. The latest choice wins.
 
 The timer runs every minute. It checks assignments even when nothing changed on the board. It checks priority history after a board change and at least every ten minutes. If Plane or a history cannot be read, the previous order stays in force. After 30 minutes of incomplete updates the Coordinator gets a warning.
 
@@ -10,7 +10,7 @@ The starter records the ticket and the chat it launched. For other chats, put `J
 
 To move a chat, the assigning lead or Coordinator sends it a message with `Job: KEY` on the first line. Use the actual ticket key. Send `Job: none` to clear it. A mention, a program's footer or a wake leaves the assignment alone. A chat with no open ticket shows as **no job**, goes last and has no pass. The Coordinator gets a list of chats to assign.
 
-Use `Given to: THREAD` on the ticket to name its lead. The owner can let that job go over pace with the label `May pass the pace`. Only the assigned lead gets the pass. Helpers, reviewers and test players share the priority and use ordinary room. They can run together. A test player in a separate chat can be held like any other chat. Use `lead-next --player ITEM BRIEF_FILE` for a test player.
+Use `Given to: THREAD` on the ticket to name its lead. This note alone cannot move a chat. Send the handover before starting work on another ticket. The owner can let that job go over pace with the label `May pass the pace`. Only the assigned lead gets the pass. Helpers, reviewers and test players share the priority and use ordinary room. They can run together. A test player in a separate chat can be held like any other chat. Use `lead-next --player ITEM BRIEF_FILE` for a test player.
 
 A separate wait suspends the pass and puts the job last. Record `Waits for: REASON, until ITEM` on the ticket. A date or dependency wait ends when the date arrives or the dependency finishes. For an overnight result, name the ticket that will finish when the result arrives. If the wait has no date or ticket, the lead must replace the wait with a new `Given to:` note when the result arrives. The Coordinator removes the pass label once the owner can use the delivered change. The next successful read removes the pass.
 
@@ -20,7 +20,7 @@ A manual hold belongs to one chat. Whoever placed it can run `pace-check release
 
 Agents use their own account. When an agent changes a priority the owner set, the reader uses the owner's choice, restores it in Plane and leaves a comment. It tells the chat that made the change when the call can be identified. An explicit clear counts. A blank starting value does not. Earlier history, before the separate agent account on 30 December 2026 at 17:48 UTC, is excluded.
 
-For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD/MESSAGE`. The owner's message must name the ticket and value, as in “Set WORK-1 to high”, or confirm a question that does. If the command cannot verify it, leave the priority alone and ask Main through the Coordinator. A board page choice also counts.
+For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD/MESSAGE`. Cite one original chat message. Use an exact instruction such as “Set WORK-1 to high”, “Raise WORK-1 to high”, “Lower WORK-1 to low” or “Clear the priority of WORK-1”. A “yes” to “Should I set WORK-1 to high?” also works. A summary or outside reference cannot verify a choice. If the command cannot verify it, leave the priority alone and ask Main through the Coordinator. A board page choice also counts.
 
 ## Check or stop the reader
 

@@ -121,6 +121,8 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.order()[0], "mcp:a")
         self.assertIn("priority JOB-1 --put-back urgent", (self.dir / "calls").read_text())
+        action = json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])["action_id"]
+        self.assertIn("--put-back urgent --from low --reader-run " + action, (self.dir / "calls").read_text())
         self.assertTrue(self.sent().startswith("mcp:changer\n"), self.sent())
         self.assertIn("it is urgent again", self.sent())
         self.assertEqual(json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])["put_back"], ["JOB-1 low>urgent"])
@@ -352,11 +354,18 @@ class PlaneOrder(unittest.TestCase):
     def test_switched_off_it_changes_nothing(self):
         self.run_it()
         before = self.ranks.read_text()
-        self.run_it("off")
+        self.assertEqual(self.run_it("off").returncode, 0)
+        log = self.dir / "state/plane-order/log.jsonl"
+        stopped = json.loads(log.read_text().splitlines()[-1])
+        self.assertEqual((stopped["action"], stopped["outcome"]), ("off", "disabled"))
+        self.assertIn("clear-priority-retry --reader-run " + stopped["action_id"], (self.dir / "calls").read_text())
+        self.assertEqual(self.run_it("off", board="/bin/false").returncode, 1)
+        self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "disabled_cleanup_failed")
         self.jobs[0]["priority"], self.newest = "urgent", "2026-12-30T10:06:00Z"
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.ranks.read_text(), before)
-        self.run_it("on")
+        self.assertEqual(self.run_it("on").returncode, 0)
+        self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "enabled")
         self.history("urgent", ("2026-12-30T10:00:00Z", "urgent", "owner"))
         self.run_it()
         self.assertEqual(self.order()[0], "mcp:a")

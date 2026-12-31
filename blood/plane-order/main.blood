@@ -15,7 +15,6 @@ priv struct LogRow {
     pub outcome: str
     pub newest: str = ""
     pub chats: u64 = 0
-    pub activity_scan: str = "skipped"
     pub no_job: Vec<str> = []
     pub moved: Vec<str> = []
     pub told: u64 = 0
@@ -204,7 +203,7 @@ priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str
                 let changed = jobs[i].priority.clone()
                 jobs[i].priority = theirs.clone()
                 again = true
-                let out = try { command(p.plane_item, ["priority", key.clone(), "--put-back", theirs.clone(), "--from", changed.clone()], QUICK_NS)? } catch {
+                let out = try { command(p.plane_item, ["priority", key.clone(), "--put-back", theirs.clone(), "--from", changed.clone(), "--reader-run", row.action_id.clone()], QUICK_NS)? } catch {
                     Bad { .. } => {
                         row.failed.push("put back $key")
                         continue
@@ -343,19 +342,25 @@ pub fn main() -> u8 {
         match word {
             "run" => run(p)
             "show" => show(p)
-            "off" => {
-                let ok = try { write_private(p.off, "off\n")?; true } catch { Bad { .. } => false }
-                if !ok { return 1 }
-                let cleared = try { command(p.plane_item, ["clear-priority-retry"], QUICK_NS)?; true } catch { Bad { .. } => false }
-                if !cleared {
-                    std.sys.Stdio.eprintln("Switched off. Could not confirm removal of saved priority histories. Retry plane-order off.")
-                    return 1
+            "off" | "on" => {
+                let started = common.start_run("plane-order")
+                let row = LogRow { utc: std.time.format_rfc3339(std.sys.Clock.wall()), action_id: started.action_id.clone(), action: word.clone(), outcome: "failed" }
+                if word == "off" {
+                    if try { write_private(p.off, "off\n")?; true } catch { Bad { .. } => false } {
+                        let cleared = try { command(p.plane_item, ["clear-priority-retry", "--reader-run", row.action_id.clone()], QUICK_NS)?; true } catch { Bad { .. } => false }
+                        row.outcome = if cleared { "disabled" } else { "disabled_cleanup_failed" }
+                        if !cleared { std.sys.Stdio.eprintln("Switched off. Could not confirm removal of saved priority histories. Retry plane-order off.") }
+                    }
+                } else if !exists(p.off) || try { std.sys.Fs.remove(p.off)?; true } catch { std.sys.IoError { .. } => false } {
+                    row.outcome = "enabled"
                 }
-                if common.write_help("Switched off. The last order stays in force.\n") { 0 } else { 1 }
-            }
-            "on" => {
-                let ok = !exists(p.off) || try { std.sys.Fs.remove(p.off)?; true } catch { std.sys.IoError { .. } => false }
-                if ok && common.write_help("Switched on.\n") { 0 } else { 1 }
+                row.duration_ms = started.timer.elapsed_ms()
+                append(p.log, row)
+                match row.outcome {
+                    "enabled" => if common.write_help("Switched on.\n") { 0 } else { 1 }
+                    "disabled" => if common.write_help("Switched off. The last order stays in force.\n") { 0 } else { 1 }
+                    _ => 1
+                }
             }
             "--help" => if common.write_help(HELP) { 0 } else { 1 }
             _ => {

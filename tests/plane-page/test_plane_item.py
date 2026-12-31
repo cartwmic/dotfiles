@@ -253,6 +253,35 @@ class PlaneItemTests(unittest.TestCase):
         messages[:] = [("01", "agent", "lead", "Job: WORK-1, WORK-2")]
         self.assertIsNone(resolve())
 
+    def test_lead_uses_the_stored_chat_spelling_for_assignment_and_pass(self):
+        store = Path(self.tmp.name) / ".t3"
+        self.state.update(items=items(2, "s-prog"))
+        for i, (chat, note) in enumerate([("one", "mcp:one"), ("mcp:two", "two")], 1):
+            t3_store.add(store, "orchestration_v2_projection_threads", thread_id=chat, created_at="01",
+                         title=chat, archived_at=None, deleted_at=None, payload_json="{}")
+            t3_store.add(store, "orchestration_v2_projection_messages", thread_id=chat, message_id=chat,
+                         created_at="01", role="user", payload_json=json.dumps(dict(createdBy="agent", text=f"Job: WORK-{i}")))
+            t3_store.add(store, "orchestration_v2_projection_runs", thread_id=chat, status="running", completed_at=None)
+            self.state["comments"][f"item-{i}"] = [dict(id=str(i), created_at="01", comment_html=f"Given to: {note}")]
+        result = self.run_script("list", "WORK", "--leads", "--json", "--assignments", "--chat", "mcp:one",
+                                 "--chat", "two", XDG_STATE_HOME=self.tmp.name, AGENT_COORDINATOR_THREAD_ID="co")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        board = json.loads(result.stdout)
+        self.assertEqual([(r["lead"], r["workers"]) for r in board["jobs"]], [("one", []), ("mcp:two", [])])
+        self.assertEqual(board["no_job"], [])
+
+    def test_exact_raise_and_lower_requests_require_the_owner_ticket_and_value(self):
+        script = runpy.run_path(str(SCRIPT))
+        authors = script["words_check"]().authors
+        def accepts(text, who=authors.OWNER, priority="high"):
+            return script["confirms_priority"](dict(who=who, text=text), "WORK-1", priority, authors)
+        self.assertTrue(accepts("Raise WORK-1 to High."))
+        self.assertTrue(accepts("Please lower WORK-1 to low!", priority="low"))
+        for text in ("Don't raise WORK-1 to High", "Raise WORK-2 to high", "Raise WORK-1 to low",
+                     "Raise WORK-1 to high?", "Raise WORK-1 to high if ready"):
+            self.assertFalse(accepts(text))
+        self.assertFalse(accepts("Raise WORK-1 to high", who="agent"))
+
     def test_order_resolves_handover_and_parent_at_creation_without_activity(self):
         store = Path(self.tmp.name) / ".t3"
         directory = Path(self.tmp.name) / "steward-checks/allowances"
@@ -295,6 +324,13 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(first["workers"], ["child", "other"])
         self.assertEqual(second["workers"], ["player"])
         self.assertEqual(self.rows()[-1]["no_job"], ["lead", "loose"])
+        message("loose", "01", None, "No initial ticket")
+        message("loose", "07", "co", "Job: WORK-2")
+        message("lead", "07", "co", "Job: WORK-1")
+        first, second = read()
+        self.assertEqual(first["lead"], "lead")
+        self.assertEqual(second["workers"], ["loose", "player"])
+        self.assertEqual(self.rows()[-1]["no_job"], [])
 
     def test_activity_reads_live_sources_and_preserves_other_labels(self):
         self.state.update(identifier="AGENT", items=items(2))
@@ -642,7 +678,10 @@ class PlaneItemTests(unittest.TestCase):
         self.state["activities"] = [dict(field="priority", created_at="2027-01-01T00:00:00Z", old_value="none", new_value="high", actor="u-owner")]
         self.state["items"][0]["priority"] = "low"
         self.state["fail_patch"] = True
-        self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "high", "--from", "low", env=self.env()).returncode, 1)
+        self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "high", "--from", "low",
+                                    "--reader-run", "repair", env=self.env()).returncode, 1)
+        self.assertEqual(self.rows()[-1]["reader_run"], "repair")
+        self.assertTrue(self.rows()[-1]["error"])
         self.assertEqual(self.state["comments"].get("item-1", []), [])
 
     def test_a_lost_answer_never_costs_a_saved_change_its_note(self):

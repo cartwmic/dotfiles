@@ -1251,7 +1251,7 @@ def job_assignment(start, messages, parent, coordinators, assigning=None):
     if assigning:
         sources.update(thread_aliases(assigning))
     elif author == "agent" and sender and (launch or parent):
-        sources.add(sender)
+        sources.update(thread_aliases(sender))
     key = start or brief or parent
     if start and brief and start != brief:
         key = None
@@ -1285,7 +1285,20 @@ def assign_chats(rows, chats, extra):
         running = {t for t, in conn.execute("""
             SELECT thread_id FROM orchestration_v2_projection_runs
             WHERE status='running' AND completed_at IS NULL""")}
-        selected = set(chats) | leaders | running | launches.keys()
+        names = {}
+        def stored_name(thread):
+            if thread and thread not in names:
+                aliases = sorted(thread_aliases(thread))
+                found = conn.execute("""
+                    SELECT thread_id FROM orchestration_v2_projection_threads
+                    WHERE thread_id IN (?, ?) ORDER BY thread_id=? DESC LIMIT 1""", (*aliases, thread)).fetchone()
+                names[thread] = found[0] if found else thread
+            return names.get(thread, thread)
+
+        launches = {stored_name(t): start for t, start in launches.items()}
+        selected = {stored_name(t) for t in set(chats) | leaders | running | launches.keys()}
+        for row in tickets.values():
+            row["lead"] = stored_name(row.get("lead", "").rstrip(",.;)"))
         records = {}
         def lookup(thread, until=None, seen=()):
             if not thread or thread in seen:
@@ -1309,7 +1322,7 @@ def assign_chats(rows, chats, extra):
             meta, messages = records[thread]
             if until:
                 messages = [m for m in messages if m[0] <= until]
-            parent = lookup(meta[1], meta[0], (*seen, thread)) if meta and meta[1] else None
+            parent = lookup(stored_name(meta[1]), meta[0], (*seen, thread)) if meta and meta[1] else None
             start = launches.get(thread, {})
             return job_assignment(start.get("item"), messages, parent, coordinators, start.get("caller") or (meta and meta[1]))
 
@@ -1325,13 +1338,12 @@ def assign_chats(rows, chats, extra):
                 unassigned.append(thread)
                 continue
             row = tickets[key]
-            if thread not in thread_aliases(row.get("lead", "").rstrip(",.;)")):
+            if thread != row["lead"]:
                 row["workers"].append(thread)
             links.append([thread, key])
     assigned = dict(links)
     for row in tickets.values():
-        lead = row.get("lead", "").rstrip(",.;)")
-        if assigned.get(lead) != row["key"]:
+        if assigned.get(row["lead"]) != row["key"]:
             row["lead"] = ""
     extra.update(no_job=unassigned, assignments=links)
     return {"jobs": rows, "no_job": unassigned}
@@ -1493,6 +1505,8 @@ def confirms_priority(message, item_ref, priority, authors):
     choices = {command, f"set {key} priority to {priority}", f"set the priority of {key} to {priority}"}
     if priority == "none":
         choices.add(f"clear the priority of {key}")
+    else:
+        choices.update({f"raise {key} to {priority}", f"lower {key} to {priority}"})
     text = " ".join(message["text"].lower().split()).rstrip(".!")
     if text.removeprefix("please ") in choices:
         return True
@@ -2020,11 +2034,14 @@ def parser():
     p = sub.add_parser("activity", help="set only activity labels from the board timer on stdin")
     p.add_argument("item", metavar="project")
     p.add_argument("--reader-run")
-    sub.add_parser("clear-priority-retry", help="discard saved priority histories offline").set_defaults(item=None)
+    p = sub.add_parser("clear-priority-retry", help="discard saved priority histories offline")
+    p.set_defaults(item=None)
+    p.add_argument("--reader-run")
     p = sub.add_parser("priority", help="print who set the item's priority, or change it on the owner's word")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--set", choices=PRIORITIES, help="set it because the owner said so; needs --said")
     p.add_argument("--said", action="append", help="the owner's instruction, t3:<thread_id>/<message_id>")
+    p.add_argument("--reader-run")
     p.add_argument("--put-back", choices=PRIORITIES, help="for plane-order: set the owner's priority again and print the chats that had changed it")
     p.add_argument("--from", dest="wrong", choices=PRIORITIES, help="for plane-order: the priority that is put back; with another one now, nothing is written")
     p = sub.add_parser("comment", help="add one comment to the item")
