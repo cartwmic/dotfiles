@@ -182,7 +182,6 @@ def _extract_legacy_low_numbers(
     for m in _LOW_HEADING_RE.finditer(cleaned):
         n = int(m.group(1) or m.group(2))
         if n in low_open:
-            # A numbered section ("## 1. Decisions") can contain named questions.
             line = cleaned[m.start():].splitlines()[0].strip()
             section = re.fullmatch(r"#{1,4}\s+\d+[.):]\s+(.+)", line)
             if section and rendered_cards and n in rendered_cards:
@@ -247,7 +246,6 @@ def find_missing_cards(
     """
     open_numbers = set(rendered_cards.keys())
     initial, ambiguous_low = extract_open_numbers_with_ambiguous(reply_text, open_numbers, rendered_cards=rendered_cards)
-    # A named question may have no number. Check its choices and advice too.
     named = {}
     for number, rendered in rendered_cards.items():
         body = owner_facing_card_text(rendered)

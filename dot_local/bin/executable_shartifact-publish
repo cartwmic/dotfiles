@@ -17,6 +17,7 @@ Environment (the tests use these): SHARTIFACT_API_URL, SHARTIFACT_VOUCH_BIN, SHA
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -127,6 +128,9 @@ def main(argv=None):
     parser.add_argument("--check", metavar="ID")
     parser.add_argument("file", nargs="?")
     entry = {"command": "usage", "mode": "plain", "outcome": "refused", "exit": 2, "id": None, "kind": None, "reason": None}
+
+    if re.fullmatch("[0-9a-f]{64}", os.environ.get("QUESTION_SHA256", "")):
+        entry["question_sha256"] = os.environ["QUESTION_SHA256"]
 
     def finish(code, **fields):
         entry.update(fields, exit=code, duration_ms=round((time.monotonic() - started) * 1000))

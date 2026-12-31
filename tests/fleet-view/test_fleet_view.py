@@ -121,8 +121,16 @@ class Text(unittest.TestCase):
     def test_saved_correction_and_grouped_deadline(self):
         body = "**Release?**\n\nHold.\n- **Advice:** Wait\n[Full record](https://example.org)"
         card = dict(card_entry("c", "Old?"), readerText=body, urgent=True, story={"today":"Due Friday"})
-        grouped = fleet_view.need_of(gate_entry("g", "approve-plan", "Plan?", folded=[card]))
-        self.assertTrue(fleet_view.saved_question(grouped))
+        gate = gate_entry("g", "approve-plan", "Plan?", folded=[card, card_entry("old", "Earlier?")])
+        gate["choices"] = [dict(value="approve"), dict(value="revise", requireReason=True), dict(value="stop")]
+        grouped = fleet_view.need_of(gate, {"c": body})
+        grouped["n"] = 9
+        shown = "\n".join(fleet_view.need_lines(grouped, THEN))
+        for text in ["Plan?", "Earlier?", "- approve", "- revise (needs a reason)", "- stop"]:
+            self.assertIn(text, shown)
+        answer = "\n".join(fleet_view.answer_lines(grouped, {"utc": gate["askedAt"]}))
+        self.assertIn("--run 'g' --wait 'approve-plan'", answer)
+        self.assertNotIn("Yes →", answer)
         self.assertEqual(grouped["today"], "Due Friday")
         self.assertTrue(grouped["urgent"])
         updated = body.replace("Hold.", "Waiting.")

@@ -176,8 +176,10 @@ def reader_result(stdout):
     return verdict, cost
 
 
-def parse_runner_output(stdout):
+def parse_runner_output(stdout, hint_log=None):
     verdict, cost = reader_result(stdout)
+    if hint_log is not None:
+        hint_log["hint_to_stderr"] = author_hint(verdict)
     loss, words, how = verdict.get("loss"), verdict.get("words", ""), verdict.get("how", "")
     if not isinstance(loss, bool) or not isinstance(words, str) or not isinstance(how, str) or (loss and not flat(how)):
         raise ReaderError("fresh reader verdict fields invalid", code="invalid-verdict")
@@ -530,9 +532,7 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         if visible:
             prompt = readability(visible) + prompt
         stdout, reader_s = invoke_reader(model, effort, prompt)
-        if visible:
-            rec["hint_to_stderr"] = author_hint(stdout)
-        loss, words, how, cost = parse_runner_output(stdout)
+        loss, words, how, cost = parse_runner_output(stdout, rec if visible else None)
         if not loss:
             return finish(
                 0, "clean",
@@ -567,8 +567,8 @@ def readability(text):
             "concern alone as loss.\n<question>\n" + text + "\n</question>\n")
 
 
-def author_hint(stdout):
-    hint = reader_result(stdout)[0].get("hint")
+def author_hint(verdict):
+    hint = verdict.get("hint")
     if isinstance(hint, str) and hint.strip():
         print("Reader suggestion: " + flat(hint), file=sys.stderr)
         return True
@@ -580,7 +580,8 @@ def check_readability(body, rec):
     try:
         model, effort = load_reader_setting()
         stdout, seconds = invoke_reader(model, effort, readability(body) + 'Reply with {"hint": "..."}')
-        rec.update(hint_to_stderr=author_hint(stdout), seconds=seconds, cost_usd=reader_result(stdout)[1], model=model)
+        verdict, cost = reader_result(stdout)
+        rec.update(hint_to_stderr=author_hint(verdict), seconds=seconds, cost_usd=cost, model=model)
     except ReaderError as exc:
         rec.update(outcome="reader-error", error=exc.code)
         print("Reader unavailable: " + exc.code, file=sys.stderr)
@@ -599,7 +600,6 @@ def prepare_card(payload, *, checked=False, preview=False):
                    outcome="hint-check", question_sha256=text_digest(body), key=payload.get("key"))
         check_readability(body, rec)
         append_log(rec)
-    # Publish only the decision record, never routing, thread metadata or environment.
     fields = [body, "## Decision as recorded", payload["decision"], card_story.format_story(card_story.extract_story(payload)),
               payload.get("background") if not payload.get("story") else "", payload["recommendation"]]
     fields.extend(str(c.get("value")) + " — " + str(c.get("description", "")) for c in payload["choices"] if isinstance(c, dict))
@@ -607,6 +607,7 @@ def prepare_card(payload, *, checked=False, preview=False):
                   if isinstance(link, dict) and link.get("label") and link.get("url"))
     record = "\n\n".join(filter(None, fields))
     result = subprocess.run(["shartifact-publish", "--title", "Decision record", "--draft", "-"],
+                            env=dict(os.environ, QUESTION_SHA256=text_digest(body)),
                             input=record, capture_output=True, text=True, timeout=40, check=True)
     url = result.stdout.strip().splitlines()[-1]
     if not extract_shartifact_id(url, os.environ.get("SHARTIFACT_API_URL")):

@@ -8,11 +8,11 @@ sys.path.insert(0, str(ROOT / "dot_local/share/agent-harness/workflow_clients"))
 import card_story
 import main_reply_guard as guard
 
-QUESTION = "If the safeguards fail again, should chats lose tools?"
-CONTEXT = "An update broke the checks that keep read-only agents from changing files. They work again."
-YES = "Block tools until repaired. Chats can answer, but work and reviews may stall."
-NO = "Keep working. The lead gets an alert, but a read-only agent could edit files."
-ADVICE = "No. About one chat in twenty was read-only, and no harm was reported."
+QUESTION = "If the workshop safeguards fail again, should sessions lose tools?"
+CONTEXT = "An update broke the checks that keep read-only agents from changing files. They also keep paused sessions stopped. They work again. You can undo this choice."
+YES = "Add a switch you can turn off. Block edits in one unidentified session. If the tool check fails, block every tool in the workshop. All sessions can answer, but work and reviews may stall."
+NO = "Keep working. The lead gets an alert within ten minutes on two computers. The third sends none. Until repairs finish, a read-only agent could edit files."
+ADVICE = "I’d choose no. One workshop session in twenty was read-only. Nobody reported harm in this incident."
 RECORD = "https://example.org/view/record"
 BODY = f"""**{QUESTION}**
 

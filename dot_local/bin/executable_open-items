@@ -47,7 +47,7 @@ import uuid
 EXIT_OK, EXIT_ERROR, EXIT_TABLE_MISSING, EXIT_USAGE = 0, 1, 2, 64
 PROG = "open-items"
 LISTED_MOVERS = ("owner", None, "unknown")
-# Step 3 (gate movers): a card asked before this ISO time is never folded onto its gate, so it stays on its own line. Left None: every matching card folds.
+# Step 3 (gate movers): a card asked before this ISO time is never folded onto its gate, so it stays on its own line.
 # Set only when a card run paused before decision-open's refusal landed resumes on old code and cannot forward its answer.
 FOLD_CUTOFF = None
 
@@ -293,6 +293,8 @@ def card_for_match(obj):
 
 def match_card(card, gates):
     """(gate key, rule) for the open owner gate a card is about: its item equals a gate key, or a link URL equals one of the gate's link URLs. Never the run id. Pure."""
+    if card.get("readerText"):
+        return None, None
     by_key = {gate["key"]: gate for gate in gates}
     item = card.get("item")
     if isinstance(item, str) and item in by_key:
@@ -312,7 +314,7 @@ def fold(entries, overrides, cutoff):
     for item in entries:
         if item["kind"] != "card" or item["runId"] in overrides:
             continue
-        key, rule = match_card({"item": item["item"], "links": item["links"]}, gates)
+        key, rule = match_card(item, gates)
         if key is None:
             continue
         if cutoff is not None and not asked_after(item, cutoff):
@@ -382,7 +384,7 @@ def attach_folds(entries, folded):
                     "runId": run_id,
                     "rule": rule,
                     "question": by_run[run_id]["question"],
-                    **{k: by_run[run_id][k] for k in ("urgent", "readerText") if by_run[run_id].get(k)},
+                    **({"urgent": True} if by_run[run_id].get("urgent") else {}),
                     **({"background": by_run[run_id]["background"]} if by_run[run_id].get("background") else {}),
                     **({"story": by_run[run_id]["story"]} if by_run[run_id].get("story") else {}),
                     **({"card_key": by_run[run_id]["card_key"]} if by_run[run_id].get("card_key") else {}),
@@ -412,8 +414,12 @@ def json_mode(call, table, table_path):
 
 
 def override_runs():
-    """Card runs that a `dup-override` row names (decision-open --separate). Such a card never folds or matches. A log that cannot be read names none."""
     runs = set()
+    directory = os.environ.get("FLEET_VIEW_STATE") or state_dir()
+    if os.path.isfile(os.path.join(directory, "card-paragraphs.json")):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../share/agent-harness/workflow_clients"))
+        import card_story
+        runs.update(run for run, text in card_story.load_card_stories(directory).items() if card_story.imported_question(text))
     try:
         with open(workflow_log(), encoding="utf-8") as handle:
             for line in handle:
@@ -581,7 +587,7 @@ def duplicate_lines(entries, overrides, cutoff):
     gates = [item for item in entries if item["kind"] == "gate" and item["mover"] in LISTED_MOVERS]
     keys = [item["key"] for item in gates]
     matched = sum(1 for item in entries if item["kind"] == "card" and item["runId"] not in overrides
-                  and match_card({"item": item["item"], "links": item["links"]}, gates)[0] is not None)
+                  and match_card(item, gates)[0] is not None)
     return (len(keys) - len(set(keys))) + (matched - len(fold(entries, overrides, cutoff)))
 
 

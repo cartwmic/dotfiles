@@ -359,7 +359,7 @@ def need_of(row, paragraphs=None):
                 item_key = cand
                 break
     stories = []
-    visible = []
+    visible = None
     timing = []
     has_story = False
     for card in [row, *(row.get("folded_cards") or [])]:
@@ -377,9 +377,8 @@ def need_of(row, paragraphs=None):
             has_story = True
         else:
             note = card.get("background") if isinstance(card.get("background"), str) else ""
-        body = (card_story.imported_question(note) if card_story and note else None) or card.get("readerText")
-        if body and body not in visible:
-            visible.append(body)
+        if row["kind"] == "card" and card is row:
+            visible = (card_story.imported_question(note) if card_story and note else None) or card.get("readerText")
         today = flat(card["story"].get("today") or "") if isinstance(card.get("story"), dict) else ""
         if today and today not in timing:
             timing.append(today)
@@ -392,7 +391,7 @@ def need_of(row, paragraphs=None):
         "today": " ".join(timing),
         "item": item_key,
         "background": stories,
-        "readerText": "\n\n".join(visible) or None,
+        "readerText": visible,
         "has_story": has_story,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
@@ -627,7 +626,7 @@ def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
 
 
 def saved_question(need):
-    return bool(need.get("readerText"))
+    return not need.get("is_gate") and bool(need.get("readerText"))
 
 
 def need_lines(need, now, *, expand_cached=False):
@@ -637,7 +636,6 @@ def need_lines(need, now, *, expand_cached=False):
     urgency = ", urgent" if need.get("urgent") else ""
     header = "**%d. %s%s%s**" % (need["n"], need["kind"].capitalize(), age, urgency)
     if saved_question(need):
-        # No cache hints or author notes belong in the saved question.
         body = need["readerText"]
         if need.get("missing") and need["missing"] not in body:
             body += "\n\nMissing: " + need["missing"]
@@ -709,11 +707,9 @@ def answer_lines(need, shot):
     mapping = []
     if saved_question(need):
         mapping = ["", "Answer values for Main (do not paste):"]
-        if need.get("is_gate"):
-            mapping.append("This answers the approval gate: " + need["question"].splitlines()[0])
         for choice in need["choices"]:
             value = choice["value"]
-            label = card_story.CHOICE_LABELS.get(value) if card_story and not need.get("is_gate") else None
+            label = card_story.CHOICE_LABELS.get(value) if card_story else None
             reason = " (needs a reason)" if choice.get("requireReason") else ""
             description = flat(choice.get("description") or "")
             mapping.append("- " + (label + " → " if label else "") + value + reason + (": " + description if description else ""))

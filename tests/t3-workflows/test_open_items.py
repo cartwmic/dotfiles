@@ -629,14 +629,28 @@ class Fold(OpenItems):
         entries = {e["key"]: e for e in json.loads(same.stdout)}
         self.assertEqual(entries["run-p:approve-plan"]["also_recommended"], [], "identical text is one entry, so no also row")
 
-    def test_folded_question_retains_urgency_and_visible_text(self):
+    def test_separate_question_keeps_its_answer_target(self):
         c = card("k", "Old?", run_id="run-c")
         c["request"]["data"].update(urgent=True, readerText="**Plan?**", item="run-p:approve-plan")
         c["request"]["title"] = "**Plan?**"
         self.fixture_with(all_items=[c, gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)])
-        folded = json.loads(self.run_open_items(args=["--json"]).stdout)[0]["folded_cards"][0]
-        self.assertTrue(folded["urgent"])
-        self.assertEqual(folded["readerText"], "**Plan?**")
+        rows = {r["runId"]: r for r in json.loads(self.run_open_items(args=["--json"]).stdout)}
+        self.assertEqual(set(rows), {"run-c", "run-p"})
+        self.assertTrue(rows["run-c"]["urgent"])
+        self.assertEqual(rows["run-c"]["readerText"], "**Plan?**")
+        self.assertEqual(rows["run-p"]["folded_cards"], [])
+        self.assertEqual(rows["run-p"]["choices"], PLAN_CHOICES)
+
+    def test_imported_decision_sharing_a_plan_link_stays_separate(self):
+        links = [{"label": "Plan", "url": "https://example.test/plan"}]
+        c = card("k", "Earlier?", run_id="run-c", links=links)
+        self.fixture_with(all_items=[c, gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, links=links)])
+        state = self.tmp / "agent-ops"
+        state.mkdir()
+        body = "**Release?**\n- **Advice:** Wait\n[Full record](https://example.test)"
+        (state / "card-paragraphs.json").write_text(json.dumps({"run-c": body}))
+        result = self.run_open_items(args=["--json"], env_extra={"XDG_STATE_HOME": str(self.tmp)})
+        self.assertEqual({r["runId"] for r in json.loads(result.stdout)}, {"run-c", "run-p"})
 
     def test_an_old_card_with_a_free_text_item_folds_by_its_link(self):
         url = "https://example.test/plan"
