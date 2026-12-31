@@ -10,9 +10,9 @@ mise    v2026.11.8 darwin-arm64 jdx/mise mise-v2026.11.8-macos-arm64.tar.gz     
 mise    v2026.11.8 darwin-amd64 jdx/mise mise-v2026.11.8-macos-x64.tar.gz             355729a12f3d3b23059ad372855a82f5c8720d1d3fb63dbe5068bc9b4952201c mise/bin/mise
 bun     bun-v1.4.5 linux-amd64  oven-sh/bun bun-linux-x64-baseline.zip                                  dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463 bun-linux-x64-baseline/bun
 pwsh    v7.7.0 linux-amd64  PowerShell/PowerShell powershell-7.7.0-linux-x64.tar.gz c89d9c682d2c403dfe726f3df948e359675235a5bd6fab535776de69729ca0cb +pwsh
-blood   v0.0.28 linux-amd64 anomalyco/blood blood-0.0.28-linux-x86_64.tar.gz 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b +blood
-blood   v0.0.28 linux-arm64 anomalyco/blood blood-0.0.28-linux-arm64.tar.gz 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce +blood
-blood   v0.0.28 darwin-arm64 anomalyco/blood blood-0.0.28-macos-arm64.tar.gz 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 +blood
+blood   v0.0.29 linux-amd64 anomalyco/blood blood-0.0.29-linux-x86_64.tar.gz 9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083 +blood
+blood   v0.0.29 linux-arm64 anomalyco/blood blood-0.0.29-linux-arm64.tar.gz 7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025 +blood
+blood   v0.0.29 darwin-arm64 anomalyco/blood blood-0.0.29-macos-arm64.tar.gz f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86 +blood
 design-matrix blood-bins-431ae961a25b darwin-arm64 cartwmic/dotfiles design-matrix-7bf6ab2315bc-darwin-arm64.tar.gz 0513479e2fc67159fd086aedbb36920332291cbb80a764aabafbd2b0058b682e design-matrix
 design-matrix blood-bins-431ae961a25b linux-amd64 cartwmic/dotfiles design-matrix-7bf6ab2315bc-linux-amd64.tar.gz 0ead139dc9815063d6e13142152fc95c68582e0546ac9fd803aca651104fceb6 design-matrix
 design-matrix blood-bins-431ae961a25b linux-arm64 cartwmic/dotfiles design-matrix-7bf6ab2315bc-linux-arm64.tar.gz e60ce8d04470ebca971660dd3ebdb8a38db94afd4d4920668de8a568bca1c7c8 design-matrix

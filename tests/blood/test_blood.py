@@ -418,7 +418,7 @@ class PinAndChangedTests(unittest.TestCase):
         ]
         blood = {row[2]: row for row in rows if row[0] == "blood"}
         self.assertEqual(set(blood), {"linux-amd64", "linux-arm64", "darwin-arm64"})
-        self.assertEqual({row[1] for row in blood.values()}, {"v0.0.28"})
+        self.assertEqual({row[1] for row in blood.values()}, {"v0.0.29"})
         for plat, row in blood.items():
             with self.subTest(plat=plat):
                 self.assertEqual(len(row), 7)
@@ -650,7 +650,7 @@ class ProfileGateAndRenderTests(unittest.TestCase):
             self.assertIn("blood/demo/data.txt", r1)
             self.assertIn("# Clang: \n", r1)
             for line in r1.splitlines():
-                if "blood-0.0.28-" in line:
+                if "blood-0.0.29-" in line:
                     self.assertTrue(line.startswith("# "), line)
             self.assertEqual(subprocess.run(["sh", "-n"], input=r1, text=True, capture_output=True, timeout=30).returncode, 0)
 
@@ -691,7 +691,7 @@ class BloodBuildAndCheckTests(unittest.TestCase):
         self.fake_blood = exe(
             self.fake_bin / "blood",
             """
-if [ "$1" = "--version" ]; then echo "blood 0.0.28 (test)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "blood 0.0.29 (test)"; exit 0; fi
 if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then db="$2"; shift 2; fi
 [ -n "${db:-}" ] || { echo "missing --db" >&2; exit 2; }
@@ -1484,7 +1484,7 @@ printf "LN=%s\\n" "$ln_out"
         crash_blood = exe(
             self.tmp / "crash-blood",
             """
-if [ "$1" = "--version" ]; then echo "blood 0.0.28 (test)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "blood 0.0.29 (test)"; exit 0; fi
 if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then shift 2; fi
 case "$1" in
