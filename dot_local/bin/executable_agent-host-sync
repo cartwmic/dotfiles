@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """agent-host-sync: keep the agent host (the T3 server in the cluster) the same as this computer. docs/agent-host-sync.md.
 
+    agent-host-sync questions       tell the Coordinator about held chats with unanswered linked questions.
     agent-host-sync reports         verify and recover relay messages on the desktop.
     agent-host-sync pace JSON       deliver desktop holds and print the confirmed snapshot. Exit 1 if unconfirmed.
     agent-host-sync follow          update the agent host and the personal Mac mini from the last successful install. `dotfiles-apply` starts it; nothing waits for it.
@@ -589,7 +590,90 @@ def reports():
         return int(ack_failed or bool(waiting))
 
 
+def held_questions(db, source, target):
+    questions = list(source.open_linked_questions(db, target))
+    if not questions:
+        return {}
+    pace, error = source.read_pace_check(str(Path(HOME, ".local/share/blood/bin/pace-check")))
+    if error:
+        raise NotNow(error)
+    held = set(pace["held_threads"] + pace["stopped_threads"])
+    held.update(row["thread"] for row in pace["held"])
+    held = {thread.removeprefix("mcp:") for thread in held}
+    pending = {}
+    for (environment, job), key, parent, when in questions:
+        if parent.removeprefix("mcp:") not in held:
+            continue
+        if not all(source.THREAD_ID.fullmatch(value) for value in (environment, job, parent)):
+            raise ValueError("invalid question route")
+        identity = hashlib.sha256(json.dumps([environment, job, key, parent]).encode()).hexdigest()
+        pending[identity] = environment, job, key, parent, when
+    return pending
+
+
+def deliver_question(db, source, target, folder, identity, question, began):
+    environment, job, key, parent, when = question
+    path = folder / (identity + ".json")
+    if not path.exists():
+        opened = datetime.datetime.fromisoformat(when.replace("Z", "+00:00"))
+        minutes = max(0, int((began - opened.timestamp()) // 60))
+        since = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        message = (f"A linked job has waited {minutes} minutes for an answer. Its starting chat is held.\n"
+                   f"Read the original result in {parent}. Use the existing card or open it once if needed. "
+                   f"Return the answer or withdrawal to job {job} on {environment} with the original request id {key}. "
+                   f"Check that job before retrying. Do not start another job.\n"
+                   f"Waiting since {when}. Hold observed at {since}.\nJob: checks\nSeat: as {target}")
+        replace(path, json.dumps(dict(target=target, message=message, since=since)))
+    saved = json.loads(path.read_text())
+    if saved["target"] != target:
+        raise NotNow("Coordinator changed")
+    if saved.get("received"):
+        return True
+    if not report_received(db, target, saved["message"], saved["since"]):
+        if identity not in held_questions(db, source, target):
+            path.unlink()
+            return True
+        if send_report(db, began, target, saved["message"], identity, saved["since"], "held-question") != "received":
+            return False
+    replace(path, json.dumps(dict(target=target, received=True)))
+    return True
+
+
+def questions():
+    began = time.time()
+    folder = Path(STATE, "held-questions")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        spec = importlib.util.spec_from_file_location("fleet_sources", Path(HOME, ".local/share/agent-harness/workflow_clients/fleet_sources.py"))
+        source = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(source)
+        with (folder / "lock").open("a") as lock, source.connect_ro(source.DEFAULT_DB) as db:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            target = Path(STATE, "coordinator-thread-id").read_text().strip()
+            if not source.THREAD_ID.fullmatch(target):
+                raise ValueError("no Coordinator")
+            pending = held_questions(db, source, target)
+            for path in folder.glob("*.json"):
+                if path.stem not in pending:
+                    path.unlink()
+            missing = 0
+            for identity, question in pending.items():
+                try:
+                    if not deliver_question(db, source, target, folder, identity, question, began):
+                        missing += 1
+                except REPORT_ERRORS as error:
+                    log(began, "questions", nonce=identity, outcome="failed", reason=type(error).__name__)
+                    missing += 1
+            log(began, "questions", outcome="checked", waiting=len(pending), unconfirmed=missing)
+            return int(bool(missing))
+    except REPORT_ERRORS + (ImportError,) as error:
+        log(began, "questions", outcome="failed", reason=type(error).__name__)
+        return 1
+
+
 def main(argv):
+    if argv == ["questions"]:
+        return questions()
     if argv == ["reports"]:
         return reports()
     if argv[:1] == ["follow"]:   # the dotfiles-apply that installs this version still adds the commit

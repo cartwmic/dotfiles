@@ -26,6 +26,12 @@ A file edited by hand on the agent host is never overwritten by a run: the apply
 
 While it follows, a `dotfiles-apply` without `--kept-commit` and a `dotfiles-update` typed on the agent host are refused: only this computer changes the dotfiles there.
 
+## Questions for held chats
+
+When a linked job returns a question and its starting chat is held or stopped, the desktop tells the Coordinator. A hold alone is enough, even before a turn queues. The notice gives the chat, job, destination, request id, age and how to answer. Read the original result and check for an existing card before opening one. Never redirect an answer or start a replacement job.
+
+Hold changes and blocked turns trigger `agent-host-sync questions`. The existing ten-minute notice pass also runs it. The desktop checks open questions and current holds again before retrying. No other plan needs spare room. A receipt under `agent-ops/held-questions` prevents another notice until the hold or question clears. The log in `agent-host-sync.jsonl` records delivery and how many notices remain unconfirmed. A missing delivery or duplicate calls for checking that receipt and the incoming chat. Revert the change and apply the previous version to return to manual checks in the fleet view.
+
 ## Comparing
 
 `agent-host-sync compare` reads both computers, changes nothing and prints one JSON line. Exit 0: equal. 1: different, and `different` names what. 2: it could not read one of them within a minute. The daily [main-audit](./main-audit.md) job runs it once a night as its last step (`compare --tell`) while following is on. On 1 or 2 it sends one message to the Coordinator thread, with what differs or why it could not read, and the job fails.

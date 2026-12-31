@@ -618,6 +618,9 @@ class RelayReports(World):
         super().setUp()
         sys.path.insert(0, str(ROOT / "tests/fleet-view"))
         import sqlite_fixture
+        source = Path(".local/share/agent-harness/workflow_clients/fleet_sources.py")
+        (self.here / source).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / "dot_local/share/agent-harness/workflow_clients/fleet_sources.py", self.here / source)
         self.report = "one line\n" + "long report " * 100 + "\nlast line"
         self.nonce = "11111111-1111-4111-8111-111111111111"
         self.file = self.there / ".local/state/agent-ops/relay-reports" / (self.nonce + ".json")
@@ -642,12 +645,86 @@ text = sys.stdin.read()
 with open(Path(os.environ['WORLD'])/'messages','a') as f:
     f.write(text+'\\n')
 with sqlite3.connect(Path.home()/'.t3/userdata/statev2.sqlite') as db:
-    sqlite_fixture.add_message(db,'the-coordinator','m','user','2026-12-31T00:00:00Z',text)
+    sqlite_fixture.add_message(db,'the-coordinator','m','user','2099-01-01T00:00:00Z',text)
 sys.exit(1)  # accepted, but the caller did not receive confirmation
 """ % str(ROOT / 'tests/fleet-view'))
 
     def tick(self):
         return self.run_here(sys.executable, ROOT / "dot_local/share/agent-harness/workflow_clients/notice_delivery.py", "tick")
+
+    def question(self, answer=False, cancelled=False, parent="parent"):
+        import sqlite3
+        key = "linked-" + "a"*32
+        child = dict(threadId="job", environmentId="pod", runId="run", stoppedThere=cancelled)
+        payload = dict(remoteChild=child, completedAt="2026-12-30T12:00:00Z" if not cancelled else "2026-12-30T13:00:00Z",
+                       status="cancelled" if cancelled else "completed")
+        if answer:
+            payload["prompt"] = f"Answer {key} card Main: private answer"
+        elif not cancelled:
+            payload["result"] = f"Linked question {key} from pod job for parent. private contents"
+        row = dict(thread_id=parent, origin="app_owned", status=payload["status"], payload_json=json.dumps(payload))
+        with sqlite3.connect(self.here / ".t3/userdata/statev2.sqlite") as db:
+            db.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps(row),))
+        return key
+
+    def holds(self, field=None):
+        pace = self.here / ".local/share/blood/bin/pace-check"
+        pace.parent.mkdir(parents=True, exist_ok=True)
+        data = dict(held=[], held_threads=[], stopped_threads=[], paces=[])
+        if field:
+            data[field] = [{"thread": "parent"}] if field == "held" else ["mcp:parent"]
+        pace.write_text("#!/bin/sh\necho '" + json.dumps(data) + "'\n")
+        pace.chmod(0o755)
+
+    def test_hold_before_question_without_a_queued_turn_or_spare_plan(self):
+        self.file.unlink()
+        self.holds("held_threads")
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertFalse(self.messages.exists())
+        key = self.question()
+        for _ in range(2):
+            self.assertEqual(self.tick().returncode, 0)
+        text = self.messages.read_text()
+        self.assertEqual(text.count(key), 1)
+        for word in ("minutes", "parent", "job", "pod", "withdrawal"):
+            self.assertIn(word, text)
+        self.assertNotIn("private contents", text)
+        self.holds()
+        self.tick()
+        self.holds("held")
+        self.tick()
+        self.assertEqual(self.messages.read_text().count(key), 2)
+
+    def test_question_before_stop_and_answer_before_retry(self):
+        self.file.unlink()
+        self.holds()
+        self.question()
+        self.tick()
+        self.assertFalse(self.messages.exists())
+        self.holds("stopped_threads")
+        t3 = self.w / "bin/t3"
+        script = t3.read_text()
+        t3.write_text("#!/bin/sh\nexit 1\n")
+        self.tick()
+        self.assertEqual(len([r for r in self.log() if r["outcome"] == "held-question"]), 1)
+        self.question(answer=True, parent="the-coordinator")
+        t3.write_text(script)
+        self.tick()
+        self.assertFalse(self.messages.exists())
+
+    def test_failed_question_delivery_rechecks_and_recovers_once(self):
+        self.file.unlink()
+        self.holds("held")
+        key = self.question()
+        t3 = self.w / "bin/t3"
+        script = t3.read_text()
+        t3.write_text("#!/bin/sh\nexit 1\n")
+        self.tick()
+        t3.write_text(script)
+        self.tick()
+        self.tick()
+        self.assertEqual(self.messages.read_text().count(key), 1)
+        self.assertEqual([r["received"] for r in self.log() if r["outcome"] == "held-question"], [False, True])
 
     def test_the_desktop_recovers_the_whole_report_once_after_a_failed_relay(self):
         (self.w / "mode").write_text("down")
