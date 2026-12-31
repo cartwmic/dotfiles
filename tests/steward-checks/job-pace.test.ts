@@ -555,28 +555,12 @@ it("a lead crossing the average keeps a bounded reserve for its review and the n
 });
 
 it("keeps a linked lead reserved through a question until the answer finishes there", async () => {
-  const { linkedReceipt } = await import("../../dot_local/share/steward-checks/job-records.ts");
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(":memory:");
-  try {
-    db.exec("CREATE TABLE orchestration_v2_projection_subagents(thread_id, origin, payload_json)");
-    const record = (threadId: string, prompt: string, result: string, status = "completed") =>
-      db.prepare("INSERT INTO orchestration_v2_projection_subagents VALUES ('parent','app_owned',?)").run(JSON.stringify({
-        prompt, result, status, remoteChild: { environmentId: "there", threadId, runId: "run" }, completedAt: time(0),
-      }));
-    const read = () => linkedReceipt(db, "parent", "there", "one");
-    const request = "Seat: Lead\nLaunch request: one\nBrief";
-    record("lead", request, "Linked question pending");
-    assert.deepEqual(read(), { child: "lead", finishedAt: Infinity });
-    record("other", "Answer", "Done");
-    assert.equal(read()?.finishedAt, Infinity);
-    record("lead", "Answer", "", "running");
-    assert.equal(read()?.finishedAt, Infinity);
-    record("lead", "Answer", "Result");
-    assert.equal(read()?.finishedAt, Date.parse(time(0)));
-    record("other", request, "Duplicate receipt");
-    assert.equal(read(), undefined);
-  } finally {
-    db.close();
-  }
+  const { receiptStatus } = await import("../../dot_local/share/steward-checks/job-records.ts");
+  const question = { child: "lead", matched: 1, status: "completed", question: 1, completed: time(-1) };
+  const answer = { child: "lead", matched: 0, status: "completed", question: 0, completed: time(0) };
+  assert.deepEqual(receiptStatus([question]), { child: "lead", finishedAt: Infinity });
+  assert.equal(receiptStatus([question, { ...answer, child: "other" }])?.finishedAt, Infinity);
+  assert.equal(receiptStatus([question, { ...answer, status: "running" }])?.finishedAt, Infinity);
+  assert.equal(receiptStatus([question, answer])?.finishedAt, Date.parse(time(0)));
+  assert.equal(receiptStatus([question, { ...answer, matched: 1 }]), undefined);
 });

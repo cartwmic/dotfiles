@@ -85,6 +85,10 @@ export function linkedReceipt(db: DatabaseSync, parent: string, environment: str
     AND json_extract(payload_json,'$.remoteChild.environmentId')=?
     AND json_extract(payload_json,'$.remoteChild.runId') IS NOT NULL
     ORDER BY json_extract(payload_json,'$.startedAt'),rowid`).all("\nLaunch request: " + request + "\n", parent, environment);
+  return receiptStatus(rows);
+}
+
+export function receiptStatus(rows: Record<string, unknown>[]) {
   const matches = rows.filter(row => row.matched);
   if (matches.length !== 1 || typeof matches[0]!.child !== "string" || !matches[0]!.child) return;
   const child = matches[0]!.child;

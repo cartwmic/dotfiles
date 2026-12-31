@@ -457,6 +457,17 @@ def memory_room(group, reserve, desktop=False):
             and fits(Path("/proc/pressure/memory").read_text(), 0, available, available, reserve))
 
 
+def model_ready(cache, provider, model):
+    # The configured Codex proxy reports unknown even on successful turns.
+    authorized = cache["auth"]["status"] == "authenticated" or (provider == "codex" and cache["auth"]["status"] == "unknown")
+    return cache["enabled"] and cache["status"] == "ready" and authorized and any(m["slug"] == model for m in cache["models"])
+
+
+def stop_received(queue, target, revision):
+    return (queue["confirmed_environment"] == target and revision > 0
+            and queue["revision"] == queue["confirmed_revision"] == revision and not queue["stopped_plans"])
+
+
 def lead_target(request):
     """Read the actual project and model on the host before offering a delegation."""
     home = Path(HOME)
@@ -470,10 +481,7 @@ def lead_target(request):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", provider):
         return {"wait": "provider"}
     cache = load(home / ".t3/caches" / (provider + ".json"))
-    # The configured Codex proxy reports unknown even on successful turns.
-    authorized = cache["auth"]["status"] == "authenticated" or (provider == "codex" and cache["auth"]["status"] == "unknown")
-    if (not cache["enabled"] or cache["status"] != "ready" or not authorized or
-            not any(m["slug"] == request["model"] for m in cache["models"])):
+    if not model_ready(cache, provider, request["model"]):
         return {"wait": "host model"}
     name = request["project"]
     root = home / "coordinator-seat"
@@ -500,8 +508,7 @@ def placement(request):
     home = Path(HOME)
     target = linked_agent_host(for_lead=True)
     queue = load(home / ".local/state/pace-check/queue.json")
-    if (queue["confirmed_environment"] != target or queue["revision"] != queue["confirmed_revision"]
-            or not queue["revision"] or queue["revision"] != request["revision"] or queue["stopped_plans"]):
+    if not stop_received(queue, target, request["revision"]):
         return {"wait": "stop receipt"}
     with closing(sqlite3.connect((home / ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
         (root,), = db.execute("SELECT workspace_root FROM projection_projects WHERE project_id=? AND archived_at IS NULL AND deleted_at IS NULL", (request["projectId"],))
@@ -515,12 +522,17 @@ def placement(request):
     probe = dict(project=name, commit=revision, provider=request["provider"], model=request["model"],
                  revision=queue["revision"], pending=request["remote"])
     answer = on_agent_host(45, "there-lead", target, json.dumps(probe))
+    here = look()
+    here["things"]["commit"] = to_send()[0]
+    return checked_target(target, probe, here, answer)
+
+
+def checked_target(target, request, here, answer):
     if answer["environmentId"] != target:
         return {"wait": "link changed"}
     if "wait" in answer:
         return {"wait": answer["wait"]}
-    here, there = look(), answer["comparison"]
-    here["things"]["commit"] = to_send()[0]
+    there, name = answer["comparison"], request["project"]
     if name in SHARED_PROJECTS and not here["things"].get("project " + name):
         return {"wait": "unknown project origin"}
     if (not answer["projectId"] or there["waits"] or differences(here, there) or here["versions"] != there["versions"]
