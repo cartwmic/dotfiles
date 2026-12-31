@@ -39,7 +39,7 @@ Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
 `list PROJECT --comments-since YYYY-MM-DD` prints, as JSON, the items changed since that day with the fields of `list` and their whole `text` and `comments` (as in `show`), read in one pass. Comments of an item that has not changed since the last such run come from
-plane-item-comments.json beside the log.
+the private per-ticket cache beside the log.
 Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request clears it in the same save. A board-page Now or Later choice, a Said line or a recognized owner quote in a comment counts even on a marked item. The hourly check reads original messages and page feedback. Neither check finds a request written only in plain prose on a marked board item.
 Report a failed goal as `Missed: <result>` with the next try's `Given to: <thread>` or a wait in the same note. Use the full thread id (UUID, mcp: or thread:).
 Use `Waits for: <reason>, until WORK-2` for another item in progress or `Waits for: answer, until card <run id>`.
@@ -101,6 +101,7 @@ SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
 PAGE_SIZE = 100
+CALLER_PID = os.getppid()
 
 
 def parse_message_pointers(text):
@@ -1173,7 +1174,7 @@ def read_handoffs(plane, project_id, rows, prior, entries=None, activity=False):
                 and cached.get("words") and "lead" in cached and "wake_id" in cached):
             return cached.copy()
         entry = entries[row["key"]] if entries is not None else plane.lookup(row["key"])[1]
-        comments = plane.comments(project_id, entry["id"])
+        comments = ticket_comments(plane, project_id, entry) if activity else plane.comments(project_id, entry["id"])
         fields = handoff_fields(entry.get("description_html"), comments)
         return {**fields, "reader": HANDOFF_READER, "key": row["key"],
                 "updated_at": row["updated_at"], "created_at": row["created_at"]}
@@ -1198,6 +1199,41 @@ def snapshot_items(rows, entries):
     return out
 
 
+def ticket_snapshot(plane, project_id, item, kind, schema, fetch, *, save=True):
+    version = [plane.base, plane.workspace, project_id, item["id"], item.get("updated_at"), *schema]
+    folder = log_path().parent / "plane-ticket-cache"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / (hashlib.sha256(item["id"].encode()).hexdigest() + "." + kind)
+    try:
+        saved = json.loads(path.read_text())
+        if saved["version"] == version and item.get("updated_at"):
+            return saved["value"], True
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    value = fetch()
+    if save and item.get("updated_at"):
+        temp = path.with_suffix("." + uuid.uuid4().hex)
+        try:
+            temp.touch(mode=0o600, exist_ok=False)
+            temp.write_text(json.dumps(dict(version=version, value=value)))
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    return value, False
+
+
+def settled_ticket(item):
+    stamp = item.get("updated_at")
+    return bool(stamp) and stamp < (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+
+
+def ticket_comments(plane, project_id, item):
+    def fetch():
+        return [{k: c.get(k) for k in ("id", "created_at", "comment_html")}
+                for c in plane.comments(project_id, item["id"])]
+    return ticket_snapshot(plane, project_id, item, "comments", [], fetch, save=settled_ticket(item))[0]
+
+
 def with_comments(plane, project_id, rows, entries, since):
     """The rows changed since that day, each with its whole text and its comments (oldest first)."""
     by_number = {str(e.get("sequence_id")): e for e in entries}
@@ -1209,24 +1245,18 @@ def with_comments(plane, project_id, rows, entries, since):
         kept = {}
 
     def read(row):
+        if os.getppid() != CALLER_PID:
+            raise Failure("the caller stopped before the comment read finished")
         entry = by_number[row["key"].rpartition("-")[2]]
         known = kept.get(entry["id"])
-        if not (isinstance(known, dict) and known.get("updated_at") == row["updated_at"]):  # a new comment changes the item's time
-            known = {"updated_at": row["updated_at"], "comments": [comment_row(c) for c in plane.comments(project_id, entry["id"])]}
-        return entry["id"], known, {**row, "text": plain_text(entry.get("description_html")), "comments": known["comments"]}
+        if row["updated_at"] and isinstance(known, dict) and known.get("updated_at") == row["updated_at"]:
+            comments = known["comments"]
+        else:
+            comments = [comment_row(c) for c in ticket_comments(plane, project_id, entry)]
+        return {**row, "text": plain_text(entry.get("description_html")), "comments": comments}
 
     with ThreadPoolExecutor(5) as pool:
-        done = list(pool.map(read, (r for r in rows if r["updated_at"] >= since)))
-    kept.update({item_id: known for item_id, known, _ in done})
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fresh = path.with_name("%s.%d" % (path.name, os.getpid()))
-        fresh.touch(mode=0o600)  # the comments are private
-        fresh.write_text(json.dumps(kept))
-        os.replace(fresh, path)
-    except OSError:
-        pass  # the next run reads them again
-    return [row for _, _, row in done]
+        return list(pool.map(read, (r for r in rows if r["updated_at"] >= since)))
 
 
 def running_work():
@@ -1237,8 +1267,7 @@ def running_work():
             FROM orchestration_v2_projection_runs r
             JOIN orchestration_v2_projection_run_attempts a USING(run_id)
             JOIN orchestration_v2_projection_provider_turns t ON t.run_attempt_id=a.attempt_id
-            WHERE r.status IN ('queued','preparing','starting','running','waiting')
-              AND r.status='running' AND r.completed_at IS NULL""").fetchall()
+            WHERE r.status='running' AND r.completed_at IS NULL""").fetchall()
         workflows = db.execute("""SELECT input_json FROM workflow_runs WHERE ended_at IS NULL
             AND workflow IN ('review','land') AND status IN ('running','waiting')""").fetchall()
     jobs = {}
@@ -1246,6 +1275,7 @@ def running_work():
         today = datetime.now(timezone.utc).date().isoformat()
         since = min([today] + [day for _, _, day in turns if day])
         result = subprocess.run(["task-cost", "--turns", "--since", since, "--until", today],
+                                env=dict(os.environ, TASK_COST_PLANE_ITEM=str(Path(__file__).resolve())),
                                 capture_output=True, text=True, timeout=60, check=True)
         jobs = dict(line.split("\t")[:2] for line in result.stdout.splitlines())
     return turns, jobs, workflows
@@ -1377,14 +1407,14 @@ def agents_ids(plane, project_id):
     return agents
 
 
-def priority_events(plane, project_id, item, agents):
+def priority_events(plane, project_id, item, agents, comments=None):
     """The item's priority and who set each earlier one, oldest first. `by` is "agents" only for the agents' own account; what that account sets on the owner's word counts as the owner's."""
     changes = sorted((e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"), key=lambda e: str(e.get("created_at")))
     now = item.get("priority") or "none"
     first = (changes[0].get("old_value") or "none") if changes else now
-    events = [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
+    events = [] if first == "none" else [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
     events += [{"at": str(e.get("created_at")), "to": e.get("new_value") or "none", "by": "agents" if e.get("actor") in agents else "owner"} for e in changes]
-    for note in plane.comments(project_id, item["id"]):
+    for note in comments if comments is not None else plane.comments(project_id, item["id"]):
         word = OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", note.get("comment_html") or "")))
         if word:
             events.append({"at": str(note.get("created_at") or ""), "to": word[1] or word[2], "by": "owner"})
@@ -1396,7 +1426,18 @@ def priority_history(plane, item_ref):
     return {"key": canonical(item_ref), **priority_events(plane, project_id, item, agents_ids(plane, project_id))}
 
 
-def add_priority_histories(plane, project_id, rows, by_key, since):
+def ticket_history(plane, project_id, item, agents, row):
+    def fetch():
+        comments = ticket_comments(plane, project_id, item)
+        history = priority_events(plane, project_id, item, agents, comments)
+        handoff = dict(handoff_fields(item.get("description_html"), comments), key=row["key"], reader=HANDOFF_READER,
+                       created_at=row["created_at"], updated_at=row["updated_at"])
+        return history, handoff
+    return ticket_snapshot(plane, project_id, item, "history", [row["priority"], sorted(agents), HANDOFF_READER],
+                           fetch, save=settled_ticket(item))
+
+
+def add_priority_histories(plane, project_id, rows, by_key, since, handoffs=None, progress=None):
     """Gives each open row changed at or after `since` its `priority_history`, or `history_failed` when it cannot be read."""
     changed = [row for row in rows if row["group"] not in ("completed", "cancelled") and row["updated_at"] >= since]
     try:
@@ -1404,14 +1445,30 @@ def add_priority_histories(plane, project_id, rows, by_key, since):
     except Failure:
         agents = set()
 
+    if progress is not None:
+        progress.update(histories=len(changed), reused=0)
+
     def read(row):
+        if not agents:
+            row["history_failed"] = True
+            return False
+        key = row["key"]
         try:
-            row.update({"priority_history": priority_events(plane, project_id, by_key[row["key"]], agents)} if agents else {"history_failed": True})
+            if progress is None:
+                row["priority_history"] = priority_events(plane, project_id, by_key[key], agents)
+            else:
+                (history, handoff), reused = ticket_history(plane, project_id, by_key[key], agents, row)
+                row["priority_history"] = history
+                handoffs[key] = handoff
+                return reused
         except Failure:
             row["history_failed"] = True
+        return False
 
     with ThreadPoolExecutor(5) as pool:
-        list(pool.map(read, changed))
+        reused = sum(pool.map(read, changed))
+    if progress is not None:
+        progress["reused"] = reused
 
 
 def sets_priority(given, item_ref, item_id, priority):
@@ -1484,7 +1541,7 @@ def put_back(plane, item_ref, priority, wrong):
     return who_set_priority(item_ref, item["id"], wrong, at) if at else []
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, activity=False):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, activity=False, progress=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -1537,6 +1594,9 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
         except (OSError, ValueError):
             cached = {}
         active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
+        if priorities_since and progress is not None:
+            add_priority_histories(plane, project_id, rows, by_key, priorities_since, cached, progress)
+            priorities_since = None
         external = {}
         for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key, activity), strict=True):
             if activity:
@@ -1847,11 +1907,14 @@ def main(argv=None):
                 return 0
             if args.snapshot or args.comments_since:
                 args.json = True
+            progress = {} if args.reader_run and (args.leads or args.activity) else None
             with ThreadPoolExecutor(1) as pool:
                 work = pool.submit(running_work) if args.activity else None
-                rows = list_items(plane, args.item, args.state, prior, leads=args.leads or args.activity, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, activity=args.activity)
+                rows = list_items(plane, args.item, args.state, prior, leads=args.leads or args.activity, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, activity=args.activity, progress=progress)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
+            if progress:
+                extra.update(progress)
             if args.activity and not any(row.get("history_failed") for row in rows):
                 active_jobs(rows, work.result(), extra, args.reader_run)
             extra["released"] = [row["key"] for row in rows if row.get("released")]
