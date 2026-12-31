@@ -1257,7 +1257,7 @@ def priority_events(plane, project_id, item, agents):
     events = [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
     events += [{"at": str(e.get("created_at")), "to": e.get("new_value") or "none", "by": "agents" if e.get("actor") in agents else "owner"} for e in changes]
     for note in plane.comments(project_id, item["id"]):
-        word = OWNER_PRIORITY.match(plain_text(note.get("comment_html")).strip())
+        word = OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", note.get("comment_html") or "")))
         if word:
             events.append({"at": str(note.get("created_at") or ""), "to": word[1] or word[2], "by": "owner"})
     return {"priority": now, "events": sorted((e for e in events if e["at"] >= AGENTS_SINCE), key=lambda e: e["at"])}

@@ -326,6 +326,16 @@ class PlaneItemTests(unittest.TestCase):
         read = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
         self.assertEqual([(e["to"], e["by"]) for e in read["events"]], [("low", "owner")])
 
+    def test_a_note_in_a_block_quote_is_not_the_owners_word(self):
+        self.state["items"][0].update(priority="urgent", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
+        old = "<p>Priority for the owner: low. t3:a/b</p>"
+        self.state["comments"]["item-1"] = [
+            {"id": "1", "created_at": "2027-01-02T10:00:00Z", "comment_html": old},
+            {"id": "2", "created_at": "2027-01-03T10:00:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:a/c</p>"},
+            {"id": "3", "created_at": "2027-01-04T10:00:00Z", "comment_html": "<blockquote>%s</blockquote>" % old}]
+        read = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
+        self.assertEqual([e["to"] for e in read["events"]], ["low", "urgent"])
+
     def test_newest_change_is_one_small_read(self):
         for day, item in zip((3, 9, 5, 1, 2), self.state["items"]):
             item["updated_at"] = "2026-12-0%dT10:00:00Z" % day
