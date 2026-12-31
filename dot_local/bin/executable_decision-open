@@ -5,7 +5,9 @@
     {"key":"<short-name>-<yyyymmdd>-<n>","decision":"...","recommendation":"...","choices":["yes","no"], ...}
     DECISION_INPUT_END
 
-stdin is one JSON object with a non-empty string key; the rest is passed on unchanged. It runs
+Supply one JSON object with a non-empty string key on stdin. A delegated job on the agent host gets a linked send request
+on stdout and exit 1 while waiting for its original parent. Send it once with t3_thread_send. Only the parent opens the card.
+If the address cannot be verified, nothing opens and the job stays waiting. For a local job this command runs
 `t3 workflow start decision --key KEY --json --input JSON` and reads the run from its reply.
 
 A card must have a `recommendation` (advice and why; the generic "Check the numbered lines..." text does not count), and the first
@@ -40,6 +42,7 @@ import datetime
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -335,6 +338,43 @@ def has_text(value):
 
 # ---- the command ----
 
+def linked_parent(thread):
+    relay = Path(state_dir()) / "coordinator-relay-thread-id"
+    if not thread or (os.environ.get("STEWARD_HOSTNAME") != "agent-host" and not relay.exists()):
+        return None
+    db = Path(os.environ.get("ASK_OWNER_T3_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
+    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as store:
+        row = store.execute("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?", (thread,)).fetchone()
+    if not row:
+        raise ValueError("missing thread")
+    source = json.loads(row[0]).get("delegatedFrom")
+    if source is None:
+        return None
+    _, desktop = relay.read_text().splitlines()
+    if source["environmentId"] != desktop or not all(THREAD_ID_SHAPE.fullmatch(x) for x in (desktop, source["threadId"], thread)):
+        raise ValueError("unknown origin")
+    return desktop, source["threadId"]
+
+
+def return_question(call, parent, thread, payload, separate, send_with_missing):
+    desktop, target = parent
+    payload["replyThreadId"] = thread
+    for field in ("notifyThreadId", "mainThreadId"):
+        payload.pop(field, None)
+    flags = (" --separate" if separate else "") + (" --send-with-missing" if send_with_missing else "")
+    request = {
+        "environmentId": desktop, "threadId": target,
+        "clientRequestId": "question-" + uuid.uuid5(uuid.NAMESPACE_URL, thread + "/" + payload["key"]).hex,
+        "message": "Your linked job is waiting. Open this question here once with decision-open" + flags
+                   + " using the JSON below as stdin. Keep the reply address unchanged. Confirm the card exists before reporting it asked.\n"
+                   + json.dumps(payload, ensure_ascii=False),
+    }
+    print("Waiting for the original chat. No question opened here. Call t3_thread_send once with the following JSON. "
+          "If sending fails, report the error and keep the job waiting. Never open a local copy.", file=sys.stderr)
+    print(json.dumps(request, ensure_ascii=False))
+    return call.finish(EXIT_ERROR, "waiting-for-parent")
+
+
 def do_open(call, separate=False, send_with_missing=False):
     payload, key = read_input()
     if payload is None:
@@ -363,6 +403,14 @@ def do_open(call, separate=False, send_with_missing=False):
             except OSError as error:
                 print(f"Could not save the draft. Keep your original input. {error}", file=sys.stderr)
         return call.finish(EXIT_USAGE, "refused-question")
+    thread = os.environ.get("T3CODE_THREAD_ID", "")
+    try:
+        parent = linked_parent(thread)
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, AttributeError):
+        print("Waiting. Cannot verify the original chat. No question was opened.", file=sys.stderr)
+        return call.finish(EXIT_ERROR, "waiting-for-parent")
+    if parent:
+        return return_question(call, parent, thread, payload, separate, send_with_missing)
     story_obj = card_story.extract_story(payload)
     payload["story"] = story_obj
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
