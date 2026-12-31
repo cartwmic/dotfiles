@@ -408,8 +408,9 @@ printf '%s\n' "$@" > "$FAKE/args"
 if [ -n "${FAKE_TERM_WAIT:-}" ]; then
   sleep infinity &
   spid=$!
-  trap 'kill "$spid" 2>/dev/null || :; echo term >> "$FAKE/signals"; exit 143' TERM
+  trap 'kill "$spid" 2>/dev/null || :; echo term >> "$FAKE/signals"; exit "${FAKE_TERM_RC:-143}"' TERM
   echo $$ > "$FAKE/pid.tmp"; mv "$FAKE/pid.tmp" "$FAKE/pid"
+  if [ -p "$FAKE/armed" ]; then echo ready > "$FAKE/armed"; fi
   wait "$spid"
 else
   echo $$ > "$FAKE/pid"
@@ -479,8 +480,8 @@ class RunnerTest(unittest.TestCase):
                 p.wait(timeout=5)
         self.clock.close()
 
-    def popen(self, *args, **env):
-        p = subprocess.Popen(["/bin/sh", str(RUNNER), *args], start_new_session=True, env=dict(self.env, **env), text=True,
+    def popen(self, *args, runner=RUNNER, **env):
+        p = subprocess.Popen(["/bin/sh", str(runner), *args], start_new_session=True, env=dict(self.env, **env), text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.procs.append(p)
         return p
@@ -669,6 +670,21 @@ exec /usr/bin/perl "$@"
         (self.logs / "launchd.log").write_text("small")
         self.run_(QMD_REFRESH_LOG_MAX_BYTES="400")
         self.assertEqual((self.logs / "launchd.log").read_text(), "small")
+
+    def test_stop_before_the_runner_saves_the_refresh_pid(self):
+        os.mkfifo(self.fake / "armed")
+        runner = self.root / "scheduled"
+        source = RUNNER.read_text()
+        launch, = (line for line in source.splitlines() if line.startswith('"$refresh" ') and line.endswith('&'))
+        runner.write_text(source.replace(launch, launch + '\nread -r ready < "$FAKE/armed"\nkill -TERM "$$"'))
+        p = self.popen("--wait", "3600", runner=runner, FAKE_TERM_WAIT="1", FAKE_TERM_RC="42")
+        self.assertEqual(p.wait(timeout=20), 42)
+        p.communicate(timeout=20)
+        self.assertEqual((self.fake / "signals").read_text(), "term\n")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.fake / "pid").read_text()), 0)
+        self.assertIn("end rc=42", self.day)
+        self.assertEqual(list(self.logs.glob(".run.*")), [])
 
     def test_term_reaches_qmd_refresh_and_its_status_is_kept(self):
         self.check_term(False)

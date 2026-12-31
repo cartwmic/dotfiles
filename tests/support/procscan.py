@@ -56,3 +56,26 @@ def with_environment(item):
         return found
     want = item.encode()
     return [pid for pid in _pids() if want in _read(pid, "environ").split(b"\0")]
+
+
+def stop_at_launch(source, target, wait_for_stop=False):
+    """Deliver TERM after the real spawn but before the caller receives its child."""
+    text = source.read_text()
+    line, = (s for s in text.splitlines() if " = subprocess.Popen(" in s)
+    indent = line[:len(line) - len(line.lstrip())]
+    launch = """def launch_and_stop(*args, **kwargs):
+    child = subprocess.Popen(*args, **kwargs)
+"""
+    if wait_for_stop:
+        launch += """    _, status = os.waitpid(child.pid, os.WUNTRACED)
+    if not os.WIFSTOPPED(status):
+        raise RuntimeError(status)
+    os.kill(child.pid, signal.SIGCONT)
+"""
+    launch += """    signal.raise_signal(signal.SIGTERM)
+    return child
+"""
+    target.write_text(text.replace(line, "".join(indent + s for s in launch.splitlines(True)) +
+                                   line.replace("subprocess.Popen(", "launch_and_stop(")))
+    target.chmod(0o755)
+    return target

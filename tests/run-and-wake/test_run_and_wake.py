@@ -886,6 +886,15 @@ class RunAndWake(unittest.TestCase):
         self.assertReplay(records, "start", "end", "wake")
         self.assertEqual([records[1]["exit"], records[1]["signal"]], [None, "SIGHUP"])
 
+    def test_stop_during_job_launch(self):
+        from procscan import stop_at_launch
+        watcher = stop_at_launch(SCRIPT, self.root / "watcher")
+        job = self.job_id(self.launch("--", sys.executable, "-c", "import signal; signal.alarm(3); signal.pause()", script=watcher))
+        records = self.replay(job)
+        self.assertReplay(records, "start", "end", "wake")
+        self.assertEqual(records[1]["signal"], "SIGTERM")
+        self.assertEqual(records[1]["stopped"], ["SIGTERM"])
+
     def test_the_job_does_not_inherit_the_watchers_signal_handling(self):
         # the watcher must not ignore TERM/HUP/INT for its job (SIG_IGN would survive exec)
         seen = self.root / "seen"
