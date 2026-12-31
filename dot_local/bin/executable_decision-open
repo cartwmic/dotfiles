@@ -40,6 +40,7 @@ import datetime
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -335,6 +336,47 @@ def has_text(value):
 
 # ---- the command ----
 
+def linked_question(call, payload, separate, send_with_missing):
+    job = os.environ.get("T3CODE_THREAD_ID")
+    if not job or (os.environ.get("STEWARD_HOSTNAME") != "agent-host" and not (Path(state_dir()) / "coordinator-relay-thread-id").exists()):
+        return
+    db = Path(os.environ.get("ASK_OWNER_T3_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
+    failure = "database-unavailable"
+    try:
+        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as store:
+            row = store.execute("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?", (job,)).fetchone()
+        if row is None:
+            failure = "job-missing"
+            raise ValueError
+        failure = "invalid-route"
+        source = json.loads(row[0]).get("delegatedFrom")
+        if source is None:
+            return
+        parent = source["threadId"]
+        failure = "environment-unavailable"
+        host = (db.parent / "environment-id").read_text().strip()
+        failure = "invalid-route"
+        if not all(THREAD_ID_SHAPE.fullmatch(x) for x in (host, job, parent, source["environmentId"])):
+            raise ValueError
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        call.rec.update(job=job, failure=failure)
+        print("Cannot verify the starting chat. Stop and return the problem to it. Nothing opened.", file=sys.stderr)
+        return call.finish(EXIT_ERROR, "parent-unverified")
+    key = "linked-" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([host, job, source["environmentId"], parent, payload["key"]])).hex
+    call.rec.update(key=key, parent=parent, job=job)
+    payload.update(key=key, replyThreadId=parent)
+    for field in ("notifyThreadId", "mainThreadId"):
+        payload.pop(field, None)
+    flags = (" --separate" if separate else "") + (" --send-with-missing" if send_with_missing else "")
+    print("No local card. End your turn with stdout unchanged as your result. Wait for the answer before acting.", file=sys.stderr)
+    print(f"Linked question {key} from {host} {job} for {parent}. Run decision-open{flags} here once with the JSON below as stdin, "
+          f"then send Michael’s answer via t3_thread_send to environmentId {host}, threadId {job}, clientRequestId {key}, "
+          f"message 'Answer {key} card <run id or Main>: <exact answer or withdrawn>'. Keep this open until received. "
+          "If uncertain check that job first, wait while disconnected and retry only if missing with the same destination and request id.")
+    print(json.dumps(payload, ensure_ascii=False))
+    return call.finish(EXIT_ERROR, "question-returned")
+
+
 def do_open(call, separate=False, send_with_missing=False):
     payload, key = read_input()
     if payload is None:
@@ -363,6 +405,9 @@ def do_open(call, separate=False, send_with_missing=False):
             except OSError as error:
                 print(f"Could not save the draft. Keep your original input. {error}", file=sys.stderr)
         return call.finish(EXIT_USAGE, "refused-question")
+    handoff = linked_question(call, payload, separate, send_with_missing)
+    if handoff is not None:
+        return handoff
     story_obj = card_story.extract_story(payload)
     payload["story"] = story_obj
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
@@ -440,9 +485,13 @@ Notes:
   - When "item" names a Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card. If the reader fails or takes over 60 seconds, the card opens and the log records it.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
+For a linked job on the agent host, exit 1 with a Linked question means end your turn with stdout unchanged as the result. The parent asks and sends the answer. Do not open a local copy.
+The parent or Coordinator sends the answer with the supplied request id, including a withdrawal as 'withdrawn'.
+To clear an outstanding question in the fleet view, send that answer or cancel the linked job.
+
 Exit codes:
   0  ok (card open) or off (inbox off; question sent to Main)
-  1  cli-error (fail closed; stop and tell Main)
+  1  Linked question (return stdout as above) or local cli-error (fail closed; stop and tell Main)
   2  already-ended (key used before; bump n and open a new card)
   3  refused-duplicate (open owner gate; pass --separate for a different question)
   64 usage-error; or the card has no recommendation, its first sentence is over 120 characters, or the fresh reader found missing owner content (repair or pass --send-with-missing)
