@@ -456,7 +456,10 @@ for (const [draft, removals] of cases) {
   if (!matcher || matcher.opts.environment || !matcher.opts.brief.endsWith(numbered.brief) || !matcher.opts.brief.includes('2026-01-02 Keep backups.')) fail('match one finished report locally with dated decisions');
   if (filtered.calls.some(c => c.opts.brief.includes('unrelated private entry') || (c !== matcher && c.opts.brief.includes('Keep backups.')))) fail('private record leaked');
   const expected = body => removals.reduce((result, cut) => result.replace(cut, ''), body);
-  same(filtered.summary, expected(original.summary), 'no other changes in the log');
+  const expectedBody = expected(original.summary);
+  same(filtered.summary, expectedBody, 'no other changes in the returned summary');
+  const appended = filtered.rows.slice(original.rows.length).filter(row => row.outcome === 'flagged');
+  same(appended.map(row => row.detail), [expectedBody], 'one complete filtered report appended to the log');
   same(sends().at(-1).stdin, expected(delivered), 'no other changes in delivery');
 }
 script.fails = name => name === 'match-proposals' ? 'offline' : null;
