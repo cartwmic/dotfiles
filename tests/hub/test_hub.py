@@ -504,7 +504,7 @@ class ApplyPathTest(unittest.TestCase):
         (self.home / ".t3/userdata").mkdir(mode=0o700)  # T3 keeps userdata private; the source must not loosen it
         (self.home / ".local/user_scripts").mkdir(parents=True)  # a fake op_read_cached.sh: no 1Password here
         fake = self.home / ".local/user_scripts/op_read_cached.sh"
-        fake.write_text("#!/bin/sh\nprintf %s " + KEY + "\n")
+        fake.write_text('#!/bin/sh\necho "$1" >> "$HOME/.local/user_scripts/.calls"\nprintf %s ' + KEY + '\n')
         fake.chmod(0o755)
         (self.home / ".claude/settings.json").write_text(json.dumps({"theme": "dark", "env": {"FOO": "bar", CODE_MODE: "1"}}))  # Code Mode left on: personal removes it
         (self.home / ".codex/config.toml").write_text(self.CODEX_BASE)
@@ -531,6 +531,20 @@ class ApplyPathTest(unittest.TestCase):
 
     def read(self):
         return {t: without_codex_guard((self.home / t).read_text()) if t.endswith("config.toml") else (self.home / t).read_text() for t in self.TARGETS}
+
+    @unittest.skipUnless(sys.platform == "linux", "personal Linux containers only")
+    def test_steward_start_keeps_managed_codex_and_never_requests_usage_key(self):
+        self.cfg.write_text(self.cfg.read_text() + "  container:\n    enabled: true\n  containerCodex: true\n")
+        settings = self.home / ".t3/userdata/settings.json"
+        calls = self.home / ".local/user_scripts/.calls"
+        for _ in range(2):
+            self.apply(str(settings))
+            self.assertFalse(calls.exists())
+            provider = json.loads(settings.read_text())["providerInstances"]["codex"]
+            self.assertEqual(provider["config"], {"setupMode": "existing"})
+        self.cfg.write_text(self.cfg.read_text().replace("containerCodex: true", "containerCodex: false"))
+        self.apply(str(settings))
+        self.assertIn(KEY_REF, calls.read_text().splitlines())
 
     def test_on_then_off_through_the_real_targets(self):
         self.set_switch(False)

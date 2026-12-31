@@ -1,0 +1,1 @@
+{{- and (includeTemplate "container" . | fromJson).enabled (eq (dig "containerCodex" false .) true) -}}

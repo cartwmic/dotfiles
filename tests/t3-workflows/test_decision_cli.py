@@ -864,14 +864,14 @@ fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify(questions))
                         self.assertIn(cards[name]["background"], shown)
                         self.assertNotIn("urgent", shown.splitlines()[0])
                         if urgent:
-                            competing = dict(older, urgent=True)
-                            self.assertEqual(fleet["order_needs"]([competing, current])[0]["runId"], name)
+                            competing = dict(older, urgent=True, readerText=deadline)
+                            self.assertEqual(fleet["order_needs"]([current, competing])[0]["runId"], "older")
                         for choice in cards[name]["choices"]:
                             self.assertIn(choice["value"] + ": " + choice["description"], shown)
                         now = fleet["fs"].parse_time("2027-01-01T14:00:00Z")
                         material = "\n".join(fleet["check_in_lines"]([dict(current, n=1)], 1, dict(since=None), [], now))
                         self.assertIn(shown, material)
-                        self.assertEqual("Keep this urgent permission first" in material.split(shown)[0], urgent)
+                        self.assertEqual("This permission is urgent. Apply the same deadline order" in material.split(shown)[0], urgent)
                         continue
                     self.assertIn(cards[name]["readerText"], shown)
                     self.assertEqual("urgent" in shown.splitlines()[0], expected)

@@ -437,8 +437,7 @@ def urgent_permission(need):
 
 
 def order_needs(needs):
-    """Urgent permissions first, then other urgent questions, then routine ones."""
-    return sorted(needs, key=lambda n: (not urgent_permission(n), not n.get("urgent"), not showable(n), KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
+    return sorted(needs, key=lambda n: (not n.get("urgent"), not showable(n), KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
 
 
 def pr_field(body, name):
@@ -761,7 +760,7 @@ def check_in_lines(needs, needs_count, talk, merged, now, unread_lines=None, *, 
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
         if urgent_permission(need):
-            out += ["", "Timing for Main (do not paste): Keep this urgent permission first, ahead of dated routine questions. Leave its wording unchanged."]
+            out += ["", "Timing for Main (do not paste): This permission is urgent. Apply the same deadline order to all urgent questions, earliest first, undated last. Show them before routine questions. Leave its wording unchanged."]
         elif saved_question(need) and need.get("today"):
             out += ["", "Timing for Main (do not paste): " + need["today"]]
         out += [""] + need_lines(need, now)

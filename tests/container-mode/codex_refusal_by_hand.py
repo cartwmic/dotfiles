@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""By hand, not in CI: does a real Codex refuse a forbidden command with nothing but the agent host's rendered /etc/codex/config.toml? docs/container-mode.md, the Codex row.
+"""By hand, not in CI: does a real Codex refuse a forbidden command with nothing but the agent host and steward’s shared /etc/codex/config.toml? docs/container-mode.md, the Codex row.
 
     python3 tests/container-mode/codex_refusal_by_hand.py
 
@@ -63,9 +63,14 @@ def rendered():
     import test_container_mode as t
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "chezmoi.yaml"
-        config.write_text(t.CONFIG % ("personal", t.FOLLOWS))
-        done = t.chezmoi(config, Path(tmp) / "home", "execute-template", (t.ROOT / "dot_config/codex-system/config.toml.tmpl").read_text())
-        assert done.returncode == 0 and t.URL in done.stdout, done.stderr
+        template = (t.ROOT / "dot_config/codex-system/config.toml.tmpl").read_text()
+        outputs = []
+        for steward, more in (("agent-host", t.FOLLOWS), (None, "  containerCodex: true\n" + t.FOLLOWS_NOT)):
+            config.write_text(t.CONFIG % ("personal", more))
+            done = t.chezmoi(config, Path(tmp) / "home", "execute-template", template, steward=steward)
+            assert done.returncode == 0 and t.URL in done.stdout, done.stderr
+            outputs.append(done.stdout)
+        assert outputs[0] == outputs[1], "the steward and agent host must use the same provider and hooks"
         return done.stdout.replace(t.URL, "http://127.0.0.1:8123"), t.KEY_FILE
 
 
