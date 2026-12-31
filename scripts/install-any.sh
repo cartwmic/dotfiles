@@ -169,9 +169,22 @@ detail=selection
 cmp "$N/selected.txt" "$N/list.txt"
 detail=
 (( ${#files[@]} + ${#scripts[@]} )) || { step=nothing-to-install; echo "nothing to install"; exit 0; }
+step=verify
+verifier=$HOME/.local/user_scripts/verify_dotfiles.sh
+if [[ ! -f $verifier || ! -x $verifier ]]; then
+    detail="verifier missing or not executable"
+    echo "STOP: restore $verifier before installing." | tee "$N/verify.txt"
+    exit 1
+fi
 step=workflows
-list=$(t3 workflow list)
-if grep -E "^\S+ +(running|paused|waiting|queued|pending|starting) +(${BLOCK:-land|review|change|vouch|merge-gate}) " <<< "$list"; then
+if ! list=$(t3 workflow list) || [[ -z $list ]]; then
+    detail="lookup failed"
+    echo "STOP: check t3 workflow list before retrying."
+    exit 1
+fi
+if blockers=$(grep -E "^\S+ +(running|paused|waiting|queued|pending|starting) +(${BLOCK:-land|review|change|vouch|merge-gate})( |$)" <<< "$list"); then
+    detail=$(awk '{print $1, $2, $3}' <<< "$blockers")
+    echo "$detail"
     echo "STOP: a landing or review is open"
     exit 1
 fi
@@ -197,10 +210,18 @@ if printf '%s\n' "${files[@]}" | grep -E '/\.local/share/agent-harness/(workflow
 fi
 step=verify
 chezmoi --source "$S" status
-if "$HOME/.local/user_scripts/verify_dotfiles.sh" > "$N/verify.txt" 2>&1; then
+if "$verifier" > "$N/verify.txt" 2>&1; then
+    grep -Fxq '[verify_dotfiles] PASS' "$N/verify.txt" || { detail="missing verification result"; exit 1; }
     echo "verify PASS"
 else
+    verification_exit=$?
     tail -20 "$N/verify.txt"
+    if [[ $verification_exit != 1 ]] || ! grep -Fq '[verify_dotfiles] FAIL: managed files differ' "$N/verify.txt" ||
+       ! grep -Fq '[verify_dotfiles] FAILED:' "$N/verify.txt" || [[ $(wc -l < "$N/verify.txt") != 2 ]]; then
+        detail="verifier failed"
+        echo "STOP: verification failed. Check $N/verify.txt and the saved backup."
+        exit "$verification_exit"
+    fi
     chezmoi --source "$S" status --exclude=scripts > "$N/remaining.txt"
     [[ -s $N/remaining.txt ]] || exit 1
     while IFS= read -r line; do

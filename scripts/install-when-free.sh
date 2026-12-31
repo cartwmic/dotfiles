@@ -12,7 +12,7 @@ finish_wait() {
 trap 'finish_wait "$?"' EXIT
 while [ $SECONDS -lt $end ]; do
   if ! list=$(t3 workflow list) || [ -z "$list" ]; then now="t3 list failed"
-  else now=$(grep -E '^\S+ +(running|paused|waiting|queued|pending|starting) +(review|land|change|vouch|merge-gate|watchdog-hourly|steward-\S+) ' <<<"$list" | awk '{print $3}' | sort | uniq -c | xargs); fi
+  else now=$(grep -E '^\S+ +(running|paused|waiting|queued|pending|starting) +(review|land|change|vouch|merge-gate|watchdog-hourly|steward-\S+)( |$)' <<<"$list" | awk '{print $3}' | sort | uniq -c | xargs); fi
   [ "$now" = "$last" ] || echo "$(date -u +%TZ) in the way: ${now:-nothing}"; last=$now
   [ -e "$HOME/tmp/need-word-$name" ] && now="the word of the Coordinator (need-word-$name) $now" && { [ "$now" = "$last" ] || echo "$(date -u +%TZ) in the way: $now"; last=$now; }
   if [ -z "$now" ]; then

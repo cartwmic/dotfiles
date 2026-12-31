@@ -673,6 +673,45 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         for sibling in siblings:
             self.assertEqual(sibling.read_text(), "unrelated")
 
+    def test_held_files_cannot_hide_a_verifier_that_never_ran(self):
+        cmd = self.installer()
+        verifier = self.home / ".local/user_scripts/verify_dotfiles.sh"
+        for name, replacement in (("missing", None), ("silent", "#!/bin/sh\nexit 1\n"),
+                                  ("empty-success", "#!/bin/sh\nexit 0\n")):
+            with self.subTest(name=name):
+                cmd[-2] = name
+                self.write("dot_a", name + "\n")
+                cmd[-1] = self.commit(name)
+                self.set_green(cmd[-1])
+                if replacement is None:
+                    verifier.unlink()
+                else:
+                    verifier.write_text(replacement)
+                    verifier.chmod(0o755)
+                subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+                result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True, text=True)
+                receipts = self.home / ("tmp/apply-" + name)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("Only explicitly pending", result.stdout)
+                if replacement is None:
+                    self.assertEqual(self.read(".a"), "one\n")
+                    self.assertEqual(self.rev("HEAD"), self.base)
+                record = json.loads((receipts / "actions.jsonl").read_text().splitlines()[-1])
+                self.assertEqual((record["step"], record["exit"]), ("verify", result.returncode))
+                self.assertFalse((receipts / "end.txt").exists())
+                self.assertEqual(self.read(".b"), "one\n")
+
+    def test_install_records_workflow_blocker_and_lookup_failure(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        for response, expected in (("exit 1", "lookup failed"), ("echo job123 running review", "job123 running review")):
+            self.install("t3", "#!/bin/sh\n" + response + "\n")
+            result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            record = json.loads((self.receipts / "actions.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(record["detail"], expected)
+            self.assertEqual(self.read(".a"), "one\n")
+
     def test_combined_install_keeps_holds_receipts_and_undo(self):
         cmd = self.installer()
         preview = subprocess.run(cmd, env=self.env, capture_output=True, text=True)
@@ -691,7 +730,9 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(self.read("generated"), "protected")
         for name, data in saved.items():
             self.assertEqual((self.receipts / name).read_bytes(), data)
-        self.assertIn("Only explicitly pending paths differ", (self.receipts / "verify.txt").read_text())
+        verification = (self.receipts / "verify.txt").read_text()
+        self.assertIn("[verify_dotfiles] FAIL: managed files differ", verification)
+        self.assertIn("Only explicitly pending paths differ", verification)
         self.assertIn(".b", (self.receipts / "remaining.txt").read_text())
         self.assertFalse(list(self.receipts.glob("new*")))
         undo, = (self.tmp / "undo").glob("*/restore.sh")
