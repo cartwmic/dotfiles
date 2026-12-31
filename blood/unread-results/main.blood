@@ -75,7 +75,7 @@ priv fn resolve_log_path(given: Option<str>) -> str needs { std.sys.Env } {
 }
 
 priv fn acquire_lock(state_path: str) -> i32 needs { std.sys.Fs, LockShim } fails { DomainErr } {
-    let dir = try { std.path.parent(state_path)? } catch { _ => "." }
+    let dir = try { std.path.parent(state_path)? } catch { NotFound { .. } => "." }
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
         e => fail DomainErr { detail: "cannot create ${dir}: ${e.kind.message()}", code: 1u8 }
     }
@@ -101,17 +101,17 @@ priv fn release_lock(fd: i32) needs { LockShim } {
 priv fn write_log(path: str, row: LogRow) needs { std.sys.Fs } {
     let line = "${std.json.encode(row)}\n"
     let _ = try {
-        let dir = try { std.path.parent(path)? } catch { _ => "." }
+        let dir = try { std.path.parent(path)? } catch { NotFound { .. } => "." }
         std.sys.Fs.make_dir_all(dir)?
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
-        let _ = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?; true } catch { _ => false }
-        let _ = try { std.sys.Fs.close(move fd)?; true } catch { _ => false }
+        let _ = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
         true
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn write_private_text(path: str, text: str) needs { std.sys.Fs } fails { DomainErr } {
-    let dir = try { std.path.parent(path)? } catch { _ => "." }
+    let dir = try { std.path.parent(path)? } catch { NotFound { .. } => "." }
     let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
         e => fail DomainErr { detail: "cannot create ${dir}: ${e.kind.message()}", code: 1u8 }
     }
@@ -125,15 +125,15 @@ priv fn write_private_text(path: str, text: str) needs { std.sys.Fs } fails { Do
     let wrote = try {
         std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
         true
-    } catch { _ => false }
-    let closed = try { std.sys.Fs.close(move fd)?; true } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
     if !wrote || !closed {
-        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
         fail DomainErr { detail: "cannot write temp ${tmp}", code: 1u8 }
     }
     let _ = try { std.sys.Fs.rename(tmp, path)? } catch {
         e => {
-            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
             fail DomainErr { detail: "cannot replace ${path}: ${e.kind.message()}", code: 1u8 }
         }
     }
@@ -171,7 +171,7 @@ priv fn load_snapshot(path: str) -> ShownShot needs { std.sys.Fs } fails { Domai
 }
 
 priv fn read_sign_in_prefix(sign_in_path: str) -> Option<str> needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read_text(sign_in_path)? } catch { _ => return .None }
+    let raw = try { std.sys.Fs.read_text(sign_in_path)? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
     let trimmed = std.text.trim(raw)
     if trimmed.is_empty() { .None } else { .Some("message:mcp:client%3A${trimmed}:") }
 }
@@ -187,7 +187,7 @@ priv fn verify_owner_message(
         fail DomainErr { detail: "--owner-message requires a non-empty message id", code: 2u8 }
     }
     let safe_id = scrub_sign_in_ids(message_id)
-    let db_ok = try { std.sys.Fs.exists(db_path)? } catch { _ => false }
+    let db_ok = try { std.sys.Fs.exists(db_path)? } catch { std.sys.IoError { .. } => false }
     if !db_ok {
         fail DomainErr { detail: "cannot verify owner message: T3 database missing at ${db_path}", code: 1u8 }
     }
@@ -247,10 +247,10 @@ priv fn run_sync_python(raw_args: [str]) -> u8 needs { std.sys.Env, std.sys.Proc
         }
     }
     if !out.stdout.is_empty() {
-        let _ = try { std.sys.Stdio.write_out(out.stdout)?; true } catch { _ => false }
+        try { std.sys.Stdio.write_out(out.stdout)? } catch { std.sys.IoError { .. } => return 1u8 }
     }
     if !out.stderr.is_empty() {
-        let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(out.stderr).view_of())?; true } catch { _ => false }
+        try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(out.stderr).view_of())? } catch { std.sys.IoError { .. } => return 1u8 }
     }
     match out.status {
         .Code { code } => code,
@@ -274,7 +274,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
     let timer = std.time.Timer.start()
     let raw_args = std.os.args()
     if raw_args.is_empty() || raw_args[0u64] == "-h" || raw_args[0u64] == "--help" {
-        return try { std.sys.Stdio.write_out(USAGE_TEXT)?; 0u8 } catch { _ => 1u8 }
+        return try { std.sys.Stdio.write_out(USAGE_TEXT)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
     }
     let cmd = raw_args[0u64].clone()
     if cmd == "sync" {

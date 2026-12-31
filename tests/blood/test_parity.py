@@ -149,6 +149,24 @@ class BloodPythonParityTests(unittest.TestCase):
             cls._build_dir.cleanup()
             cls._build_dir = None
 
+    def test_selector_distinguishes_malformed_requests(self):
+        for data, diagnostic in [(b"!", b"invalid selector request"), (b"\xff", b"invalid UTF-8")]:
+            with self.subTest(data=data):
+                result = subprocess.run([self._bins["test-changed"]], input=data,
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(diagnostic, result.stderr)
+
+    @unittest.skipUnless(Path("/dev/full").is_char_device(), "requires a full output device")
+    def test_sync_reports_lost_output(self):
+        with tempfile.TemporaryDirectory() as d, open("/dev/full", "wb") as full:
+            helper = Path(d) / "sync.py"
+            helper.write_text("print('synced')\n")
+            result = subprocess.run([self._bins["unread-results"], "sync"], stdout=full,
+                                    env={**os.environ, "UNREAD_RESULTS_PY": str(helper)}, timeout=10)
+            self.assertEqual(result.returncode, 1)
+
     def test_selector_names_unreadable_file(self):
         missing = "tests/alpha/gone.py"
         request = dict(changes=[dict(path="alpha", literal="alpha", generic=False)],

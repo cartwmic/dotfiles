@@ -202,14 +202,14 @@ pub fn parse_trace_findings_earliest(text: str) -> Option<str> {
             if k == "event" {
                 let fk = try { f.value.kind()? } catch { std.json.Bad { .. } => { ok = false; break } }
                 if fk is .Str {
-                    ev = try { f.value.as_str()? } catch { std.json.Bad { .. } => "" }
+                    ev = try { f.value.as_str()? } catch { std.json.Bad { .. } => { ok = false; break } }
                 }
             } else if k == "at" {
                 let fk = try { f.value.kind()? } catch { std.json.Bad { .. } => { ok = false; break } }
                 if fk is .Str {
-                    let raw = try { f.value.as_str()? } catch { std.json.Bad { .. } => "" }
+                    let raw = try { f.value.as_str()? } catch { std.json.Bad { .. } => { ok = false; break } }
                     if !raw.is_empty() {
-                        at = try { common.utc_time(raw)? } catch { common.BadTime { .. } => "" }
+                        at = try { common.utc_time(raw)? } catch { common.BadTime { .. } => { ok = false; break } }
                     }
                 }
             }

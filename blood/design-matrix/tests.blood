@@ -83,15 +83,19 @@ test "property: every decoupled matrix renders strictly lower-triangular (no X a
         }
     }
     let res = analyse(Model { frs: move frs, dps: move dps, xs: move xs, shared: [] })
-    if res.cls == "decoupled" || res.cls == "uncoupled" {
+    assert res.cls == "decoupled" || res.cls == "uncoupled" || res.cls == "coupled"
+    if res.cls == "coupled" {
+        assert !res.blocks.is_empty()
+    } else {
+        assert res.order.len() == n
         let pos = Map.new<str, u64>()
         for i in 0u64..res.order.len() { pos.insert(res.order[i].clone(), i) }
         let fr_to_dp = Map.new<str, str>()
         for f in res.frs.view_of() { fr_to_dp.insert(f.id.clone(), f.dp.clone()) }
         for x in res.xs.view_of() {
-            let row_dp = fr_to_dp.lookup(x.fr) ?? ""
-            let col_p = pos.lookup(x.dp) ?? 0u64
-            let row_p = pos.lookup(row_dp) ?? 0u64
+            let row_dp = fr_to_dp.get(x.fr)?
+            let col_p = pos.get(x.dp)?
+            let row_p = pos.get(row_dp)?
             assert col_p < row_p
         }
     }

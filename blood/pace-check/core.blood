@@ -633,7 +633,7 @@ pub fn pick_highest_ranked_held(
     ranks: [RankEntry],
     plan: str,
 ) -> Option<str> {
-    if plan_has_pending_release(queue.clone(), plan) { return .None }
+    if plan_has_pending_release(queue, plan) { return .None }
     let best_thread = ""
     let best_rank: u64 = 18_446_744_073_709_551_615
     for h in queue.held {
@@ -656,8 +656,8 @@ pub fn pick_one_per_plan_release(
     for h in queue.held {
         if seen_plans.contains(h.plan) { continue }
         seen_plans.push(h.plan.clone())
-        if is_plan_stopped(queue.clone(), h.plan).is_some() { continue }
-        if pick_highest_ranked_held(queue.clone(), ranks, h.plan) is .Some(tid) {
+        if is_plan_stopped(queue, h.plan).is_some() { continue }
+        if pick_highest_ranked_held(queue, ranks, h.plan) is .Some(tid) {
             out.push(tid)
         }
     }
@@ -673,9 +673,9 @@ pub fn pick_next_release(
     let to_release: Vec<str> = []
     for p in paces {
         if p.over_pace { continue }
-        if is_plan_stopped(queue.clone(), p.plan).is_some() { continue }
-        if plan_has_pending_release(queue.clone(), p.plan) { continue }
-        if pick_highest_ranked_held(queue.clone(), ranks, p.plan) is .Some(best_thread) {
+        if is_plan_stopped(queue, p.plan).is_some() { continue }
+        if plan_has_pending_release(queue, p.plan) { continue }
+        if pick_highest_ranked_held(queue, ranks, p.plan) is .Some(best_thread) {
             let best_held_since_ms: i64 = 0
             for h in queue.held {
                 if h.thread == best_thread { best_held_since_ms = h.held_since_ms; break }
@@ -687,8 +687,8 @@ pub fn pick_next_release(
     }
     for h in queue.held {
         if !h.pending_nonce.is_empty() || thread_held(queue, h.thread) { continue }
-        if is_plan_stopped(queue.clone(), h.plan).is_some() { continue }
-        if plan_has_pending_release(queue.clone(), h.plan) { continue }
+        if is_plan_stopped(queue, h.plan).is_some() { continue }
+        if plan_has_pending_release(queue, h.plan) { continue }
         let known = for p in paces {
             if p.plan == h.plan { break true }
         } else { false }
@@ -705,7 +705,7 @@ pub fn pick_next_release(
             } else { false }
             if !already_picking_plan {
                 let candidate = if !known {
-                    pick_highest_ranked_held(queue.clone(), ranks, h.plan) ?? h.thread.clone()
+                    pick_highest_ranked_held(queue, ranks, h.plan) ?? h.thread.clone()
                 } else {
                     h.thread.clone()
                 }
@@ -768,7 +768,7 @@ pub fn last_input(tail: str) -> Option<str> {
     for line in tail.lines() {
         if !line.contains("USER_INPUT") { continue }
         let cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
-        let kind = try { cursor.field("type")?.as_str()? } catch { std.json.Bad { .. } => "" }
+        let kind = try { cursor.field("type")?.as_str()? } catch { std.json.Bad { .. } => continue }
         if kind == "USER_INPUT" {
             previous = try { .Some(cursor.field("content")?.as_str()?.clone()) } catch { std.json.Bad { .. } => .None }
         }

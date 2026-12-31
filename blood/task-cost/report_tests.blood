@@ -106,8 +106,9 @@ test "a day gives the same lines alone and inside a period" {
 test "costs that miss T3's total are refused" {
     let m = Made { costs: [], turns: [], spans: Map.new() }
     cost(mut m, "2026-01-01", "claude", "opus", 10.0, 100u64, 10.0)
-    let refused = try { let _ = cost_rows(m.costs, 11.0)?; false } catch { _ => true }
-    assert(refused)
+    let .Err(err) = try cost_rows(m.costs, 11.0) else { assert false; return }
+    assert err.code == 1u8
+    assert err.detail.contains("add up to")
 }
 
 test "the turn export gives each turn's job and what placed it" {

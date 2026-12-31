@@ -57,7 +57,7 @@ priv fn write_run_log(
         cls: ok_cls.clone(),
         dps: if has_ok { .Some(ok_dps) } else { .None },
         duration_s: common.format_duration_s_3(run.timer.elapsed_ms()),
-        errors: errors_n.clone(),
+        errors: errors_n,
         exit: exit_code.to_u64(),
         frs: if has_ok { .Some(ok_frs) } else { .None },
         outcome,
@@ -255,7 +255,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     match out_path {
         .Some(op) => {
             common.step(mut run, "write", .Some(op.clone()))
-            if !try { std.sys.Fs.write(op, std.bytes.of_str(text))?; true } catch { _ => false } {
+            if !try { std.sys.Fs.write(op, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false } {
                 std.sys.Stdio.eprintln("design_matrix: cannot write --out: ${op}")
                 write_run_log(run, 2, .Some("cannot write --out"), .None, .None, 0u64, 0u64, 0u64)
                 return 2
@@ -263,7 +263,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         }
         .None => {
             common.step(mut run, "write_stdout", .None)
-            if !try { std.sys.Stdio.write_out(text)?; true } catch { _ => false } {
+            if !try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false } {
                 std.sys.Stdio.eprintln("design_matrix: failed to write output to stdout")
                 write_run_log(run, 1, .Some("stdout write failed"), .None, .None, 0u64, 0u64, 0u64)
                 return 1

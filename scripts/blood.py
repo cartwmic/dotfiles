@@ -979,7 +979,8 @@ def cmd_check() -> int:
                 msg = f"blood pkg fetch failed in {rel}"
                 log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
                 return 1
-            for verb in (("check", "test") if check_scope else ()):
+            verbs = ("check", "test", "lint") if pkg == workspace else ("check", "test")
+            for verb in verbs if check_scope else ():
                 if subprocess.run([blood_bin, "--db", str(db), verb], cwd=pkg).returncode != 0:
                     msg = f"blood {verb} failed in {rel}"
                     log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)

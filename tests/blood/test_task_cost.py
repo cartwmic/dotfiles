@@ -231,6 +231,12 @@ class TaskCostCli(unittest.TestCase):
         turns = sorted(line.split("\t") for line in done.stdout.splitlines())   # a turn's id has its chat and hour
         return [(job, how) for turn, job, how in turns if turn.startswith(f"{chat}-")]
 
+    @unittest.skipUnless(Path("/dev/full").is_char_device(), "requires a full output device")
+    def test_failed_output_is_not_success(self):
+        with open("/dev/full", "wb") as full:
+            result = subprocess.run([self._binary, "--help"], stdout=full, timeout=10)
+        self.assertEqual(result.returncode, 1)
+
     def test_period_report_shows_what_placed_the_cost_and_reserves_outside_cost(self) -> None:
         done = self.run_it("--since", "2026-01-01", "--until", "2026-01-02")
         self.assertEqual(done.returncode, 0, done.stderr)

@@ -237,7 +237,7 @@ pub fn py_repr(s: str) -> str {
         else { out.push_byte(c) }
     }
     out.push_byte(q)
-    try { out.to_str()? } catch { _ => "'${s}'" }
+    try { out.to_str()? } catch { std.Malformed { .. } => "'${s}'" }
 }
 
 priv fn is_reserved_label(label: str) -> bool {

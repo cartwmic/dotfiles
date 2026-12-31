@@ -28,7 +28,18 @@ def blood_release_item(tag, todo, description, to_html):
         "description_html": to_html(
             f"{request.rstrip()}\nFinished when: Check Blood {tag} for breaking changes, update the commands "
             "and game experiment, and compare speed, size and test coverage with the previous version. "
-            "Verify the published downloads and personal installations.\n"
+            "Verify the published downloads and personal installations. During installation, "
+            "refresh and verify the installed guide against the same release as the compiler. "
+            "After each update repeat the ticket counter with fresh agents on each available personal harness. "
+            "Give them only this task in an empty directory, with the usual build restrictions.\n"
+            "Build a tiny Blood command-line ticket counter. Start with ten free seats. Read one request per "
+            "line from standard input, either book N or cancel N for positive whole N. Reject malformed "
+            "requests and requests that would put free seats outside zero to ten, leaving the count unchanged. "
+            "Print ok or rejected and the remaining free count after each line. Show it working.\n"
+            "Compare with the previous run using the activity history, source and output. Record the version, "
+            "which guides and existing packages were consulted before coding, whether decisions are separate "
+            "from parsing and terminal access, and which exact outcomes, unchanged state after rejection, "
+            "properties and sequences were tested. Record unavailable runs separately.\n"
             "Who does it: the Blood lead, started by the Coordinator\n"
             f"Release: https://github.com/anomalyco/blood/releases/tag/{tag}"),
     }

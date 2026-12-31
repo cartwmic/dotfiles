@@ -101,6 +101,9 @@ class BloodReleases(Case):
         self.assertEqual((fields["external_source"], fields["external_id"]), ("blood-release", "v0.0.10"))
         description = board["plain_text"](fields["description_html"])
         self.assertTrue(description.startswith("Request\nSaid: original source\nFinished when: Check Blood v0.0.10"))
+        self.assertIn("verify the installed guide against the same release", description)
+        self.assertIn("repeat the ticket counter", description)
+        self.assertIn("book N or cancel N", description)
         self.assertNotIn("v0.0.9", description)
         self.assertIn("releases/tag/v0.0.10", fields["description_html"])
         with self.assertRaises(ValueError):

@@ -88,7 +88,7 @@ pub fn select(input: Request) -> Map<str,Vec<str>> needs { std.sys.Fs } fails { 
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if std.os.args().contains("--help") {
-        try { std.sys.Stdio.write_out("test-changed: select suites from checkout paths and rules on stdin (JSON)\n")? } catch { _ => return 2 }
+        try { std.sys.Stdio.write_out("test-changed: select suites from checkout paths and rules on stdin (JSON)\n")? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot write help"); return 2 } }
         return 0
     }
     let buf = std.bytes.Bytes.new()
@@ -98,7 +98,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.write_out(std.json.encode(select(input)?))?
     } catch {
         ReadFailure { path } => { std.sys.Stdio.eprintln("cannot read test file $path"); return 2 }
-        _ => return 2
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid UTF-8 in selector input"); return 2 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid selector request"); return 2 }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("selector I/O failed: ${kind.message()}"); return 2 }
     }
     0
 }

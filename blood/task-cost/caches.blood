@@ -38,7 +38,7 @@ pub fn parse_iso_ms(raw: str) -> i64 {
     } else {
         "${s}Z"
     }
-    try { std.time.parse_rfc3339(norm)?.ns / 1_000_000 } catch { _ => -1 }
+    try { std.time.parse_rfc3339(norm)?.ns / 1_000_000 } catch { std.Malformed { .. } => -1 }
 }
 
 /// Format epoch milliseconds as UTC YYYY-MM-DD.
@@ -148,10 +148,10 @@ priv struct AgEntry {
 /// Returns .None if the cache file is absent or cannot be parsed.
 pub fn load_antigravity_cache(userdata: str, t0_ms: i64, t1_ms: i64) -> Option<Vec<CachedCall>> needs { std.sys.Fs } {
     let path = std.path.join(userdata, "usage-antigravity-cache-v1.json")
-    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     if !exists { return .None }
-    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
-    try { .Some(parse_antigravity_bytes(bytes.view_of(), t0_ms, t1_ms)?) } catch { _ => .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    try { .Some(parse_antigravity_bytes(bytes.view_of(), t0_ms, t1_ms)?) } catch { std.json.Bad { .. } => .None }
 }
 
 pub fn parse_antigravity_bytes(bytes: [u8], t0_ms: i64, t1_ms: i64) -> Vec<CachedCall> fails { std.json.Bad } {
@@ -418,22 +418,22 @@ pub fn parse_scan_bytes(base_bytes: [u8], changes_bytes: [u8], t0_ms: i64, t1_ms
 pub fn load_scan_cache(userdata: str, t0_ms: i64, t1_ms: i64) -> Option<Vec<CachedCall>> needs { std.sys.Fs } {
     let base = std.path.join(userdata, "usage-scan-cache-v23.json")
     let changes = "${base}.changes"
-    let has_base = try { std.sys.Fs.exists(base)? } catch { _ => false }
-    let has_changes = try { std.sys.Fs.exists(changes)? } catch { _ => false }
+    let has_base = try { std.sys.Fs.exists(base)? } catch { std.sys.IoError { .. } => false }
+    let has_changes = try { std.sys.Fs.exists(changes)? } catch { std.sys.IoError { .. } => false }
     if !has_base && !has_changes { return .None }
     let read_base = if !has_base {
         false
     } else if !has_changes {
         true
     } else {
-        let base_ms = try { std.sys.Fs.stat(base)?.modified.ns / 1_000_000 } catch { _ => t0_ms }
+        let base_ms = try { std.sys.Fs.stat(base)?.modified.ns / 1_000_000 } catch { std.sys.IoError { .. } => t0_ms }
         base_ms >= t0_ms - DAY_MS
     }
     let base_buf: Vec<u8> = if read_base {
-        try { std.sys.Fs.read(base)? } catch { _ => return .None }
+        try { std.sys.Fs.read(base)? } catch { std.sys.IoError { .. } => return .None }
     } else { [] }
     let changes_buf: Vec<u8> = if has_changes {
-        try { std.sys.Fs.read(changes)? } catch { _ => return .None }
+        try { std.sys.Fs.read(changes)? } catch { std.sys.IoError { .. } => return .None }
     } else { [] }
-    try { .Some(parse_scan_bytes(base_buf.view_of(), changes_buf.view_of(), t0_ms, t1_ms)?) } catch { _ => .None }
+    try { .Some(parse_scan_bytes(base_buf.view_of(), changes_buf.view_of(), t0_ms, t1_ms)?) } catch { std.json.Bad { .. } => .None }
 }

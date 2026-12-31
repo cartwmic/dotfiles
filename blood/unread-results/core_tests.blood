@@ -84,11 +84,11 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
     let predate: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-old", "2026-12-26T09:59:00Z")?) } catch { e => .Err(e) }
     assert predate is .Err(_)
 
-    let stale = try { apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-4", "2026-12-26T10:30:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let stale = apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-4", "2026-12-26T10:30:00Z")?
     assert stale.ids.is_empty()
     assert store.items[0u64].status == "unread"
 
-    let ex_pages = try { apply_seen(mut store, "main", ["all"], no_ids.view_of(), .None, false, no_ex.view_of(), true, "msg-ep", "2026-12-26T10:30:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let ex_pages = apply_seen(mut store, "main", ["all"], no_ids.view_of(), .None, false, no_ex.view_of(), true, "msg-ep", "2026-12-26T10:30:00Z")?
     assert ex_pages.ids.is_empty()
     assert store.items[1u64].status == "unread"
 
@@ -98,12 +98,12 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
     let d_vers = Map.new<str, str>()
     d_vers.insert("m-0002", "2026-12-20T09:00:00Z")
     store.backlog_draft = .Some(BacklogDraft { rendered_at: "2026-12-26T10:00:00Z", before: "2026-12-25T00:00:00Z", versions: d_vers })
-    let marked = try { apply_backlog_set_url(mut store, "https://shartifacts.example.invalid/view/bk1", "19 December backlog")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let marked = apply_backlog_set_url(mut store, "https://shartifacts.example.invalid/view/bk1", "19 December backlog")?
     assert marked.ids.len() == 1u64
     assert marked.ids[0u64] == "m-0002"
     assert store.items[1u64].in_backlog
 
-    let bk = try { apply_seen(mut store, "main", [], no_ids.view_of(), .None, true, no_ex.view_of(), false, "msg-bk", "2026-12-26T10:35:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let bk = apply_seen(mut store, "main", [], no_ids.view_of(), .None, true, no_ex.view_of(), false, "msg-bk", "2026-12-26T10:35:00Z")?
     assert bk.ids.len() == 1u64
     assert bk.ids[0u64] == "m-0002"
     assert store.items[1u64].status == "seen"

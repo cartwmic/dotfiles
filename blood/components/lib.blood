@@ -11,16 +11,14 @@ pub fn scc_components(nodes: [str], edges: [Edge]) -> Vec<Vec<str>> {
     let id_of = Map.new<str, graph.NodeId>()
     let g = graph.DiGraph.with_capacity<u64, ()>(sorted_nodes.len(), edges.len())
     for i in 0u64..sorted_nodes.len() {
-        let nid = try { g.add_node(i)? } catch { _ => graph.NodeId.from_u32(i.to_u32()) }
+        // Never invent a node id or report an incomplete graph as acyclic.
+        let .Ok(nid) = try g.add_node(i) else { assert false; return [] }
         id_of.insert(sorted_nodes[i].clone(), nid)
     }
     for e in edges {
         let .Some(u) = id_of.lookup(e.from) else { continue }
         let .Some(v) = id_of.lookup(e.to) else { continue }
-        let _ = try {
-            let _ = g.add_edge(u, v, ())?
-            true
-        } catch { _ => false }
+        let .Ok(_) = try g.add_edge(u, v, ()) else { assert false; return [] }
     }
     let scc = g.tarjan_scc()
     let comps: Vec<Vec<str>> = []

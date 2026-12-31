@@ -23,8 +23,8 @@ It reads T3's database read-only and prints no message text.
 Exit 0: done. 1: T3 or the board could not be read as expected. 2: bad arguments or the sum is off.
 """
 
-priv fn out(s: str) needs { std.sys.Stdio } {
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; true } catch { _ => false }
+priv fn out(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn run(program: str, args: [str]) -> str needs { std.sys.Process } fails { Stop } {
@@ -94,7 +94,7 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
     let t3home = std.sys.Env.var("T3CODE_HOME") ?? std.path.join(home, ".t3")
     let userdata = std.path.join(t3home, "userdata")
     let path = std.path.join(userdata, "statev2.sqlite")
-    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     if !exists { fail Stop { detail: "T3's database is not at ${path}", code: 1u8 } }
     let db = "file:${path}?mode=ro"
 
@@ -165,7 +165,7 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
         let pth = tflat[j + 12u64].clone()
         let nat = tflat[j + 13u64].clone()
         if prov == "antigravity" {
-            let colon = nat.find(":") catch { _ => 0u64 }
+            let colon = nat.find(":") catch { NotFound { .. } => 0u64 }
             if colon > 0u64 {
                 sess_to_pth.insert("antigravity\t${nat[0u64..colon]}", pth.clone())
             }
@@ -252,11 +252,10 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
     }
     let book = read_book(db, spans)?
     if assignments {
-        out(turn_lines(spans, book))
-        return 0u8
+        return if out(turn_lines(spans, book)) { 0u8 } else { 1u8 }
     }
     let made = written(since, until, rows, total, unpriced, costs, Read { turns: turns, spans: spans, no_count: no_count }, book)
-    out(made.text)
+    if !out(made.text) { return 1u8 }
     if made.off {
         std.sys.Stdio.eprintln("task-cost: the lines do not add up to T3's total of ${money(total)}")
         return 2u8
@@ -277,7 +276,7 @@ priv fn cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     let i = 0u64
     while i < args.len() {
         let a = args[i]
-        if a == "-h" || a == "--help" { out(USAGE); return 0u8 }
+        if a == "-h" || a == "--help" { return if out(USAGE) { 0u8 } else { 1u8 } }
         else if a == "--rows" && !assignments { rows = true }
         else if a == "--turns" && !rows { assignments = true }
         else if (a == "--since" || a == "--until") && i + 1u64 < args.len() {

@@ -450,7 +450,7 @@ priv fn read_last_nonempty_line(path: str) -> str needs { std.sys.Fs } {
             window = window * 2u64
             continue
         }
-        result = try { std.text.from_utf8_slice(bytes[line_start..end])? } catch { std.Malformed { .. } => "" }
+        result = try { std.text.from_utf8_slice(bytes[line_start..end])? } catch { std.Malformed { .. } => break }
         break
     }
     std.sys.Fs.close_quiet(move fd)
@@ -657,7 +657,7 @@ priv fn load_expected_resets(paths: Paths, now_ms: i64) -> Map<str, Vec<Expected
                     let ann = ExpectedReset { resets_at_ms: rms, keep: 10.0, since_ms: since }
                     let list: Vec<ExpectedReset> = []
                     if out.get_view("codex") is .Some(existing) {
-                        for item in existing { list.push(item.clone()) }
+                        for item in existing { list.push(item) }
                     }
                     list.push(ann)
                     out.insert("codex", list)
@@ -2049,9 +2049,9 @@ priv fn stop_plan_run_and_wake(
     for line in raw.lines() {
         if !line.contains("\"event\": \"start\"") && !line.contains("\"event\":\"start\"") { continue }
         let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
-        let sc = try { cur.field("scope")?.as_str()? } catch { std.json.Bad { .. } => "" }
+        let sc = try { cur.field("scope")?.as_str()? } catch { std.json.Bad { .. } => continue }
         if sc.is_empty() || !active_scopes.contains(sc) { continue }
-        let th = try { cur.field("thread")?.as_str()? } catch { std.json.Bad { .. } => "" }
+        let th = try { cur.field("thread")?.as_str()? } catch { std.json.Bad { .. } => continue }
         if !th.is_empty() { scope_thread.insert(sc, th) }
     }
     let stopped_count: u64 = 0u64

@@ -132,7 +132,7 @@ pub fn flat(s: str) -> str {
             in_ws = false
         }
     }
-    let raw = try { out.to_str()? } catch { _ => s.clone() }
+    let raw = try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
     std.text.trim(raw)
 }
 
@@ -164,7 +164,7 @@ pub fn utf8_truncate_chars(s: str, max_chars: u64) -> str {
             count = count + 1u64
         }
     }
-    try { std.text.from_utf8_slice(b[0u64..cut])? } catch { _ => s.clone() }
+    try { std.text.from_utf8_slice(b[0u64..cut])? } catch { std.Malformed { .. } => s.clone() }
 }
 
 pub fn scrub_sign_in_ids(s: str) -> str {
@@ -189,8 +189,8 @@ pub fn scrub_sign_in_ids(s: str) -> str {
             end = end + 1u64
         }
         if end < b.len() && b[end] == 58u8 { end = end + 1u64 }
-        let prefix = try { std.text.from_utf8_slice(b[0u64..pos])? } catch { _ => break }
-        let suffix = try { std.text.from_utf8_slice(b[end..b.len()])? } catch { _ => break }
+        let prefix = try { std.text.from_utf8_slice(b[0u64..pos])? } catch { std.Malformed { .. } => break }
+        let suffix = try { std.text.from_utf8_slice(b[end..b.len()])? } catch { std.Malformed { .. } => break }
         cur = "${prefix}mcp-client:${suffix}"
     }
     cur
@@ -206,7 +206,7 @@ priv fn url_path_only(url: str) -> str {
             break
         }
     }
-    try { std.text.from_utf8_slice(b[0u64..cut])? } catch { _ => low }
+    try { std.text.from_utf8_slice(b[0u64..cut])? } catch { std.Malformed { .. } => low }
 }
 
 pub fn is_doc_url(url: str) -> bool {
@@ -256,7 +256,7 @@ pub fn first_sentence(text: str) -> str {
         }
         i = i + 1u64
     }
-    let head = try { std.text.from_utf8_slice(b[0u64..cut])? } catch { _ => s.clone() }
+    let head = try { std.text.from_utf8_slice(b[0u64..cut])? } catch { std.Malformed { .. } => s.clone() }
     if utf8_char_count(head) > 120u64 {
         let trunc = std.text.trim(utf8_truncate_chars(head, 119u64))
         return "${trunc}…"
@@ -327,12 +327,12 @@ priv fn cmp_item_desc(a: Item, b: Item) -> std.Ordering {
 
 priv fn join_links(links: [str]) -> str {
     if links.is_empty() { return "" }
-    let out = std.bytes.Bytes.new()
-    for l in links {
-        out.push_str(" ")
-        out.push_str(l)
+    let out = ""
+    for link in links {
+        out.push(" ")
+        out.push(link)
     }
-    try { out.to_str()? } catch { _ => "" }
+    out
 }
 
 priv struct SubjectBucket {

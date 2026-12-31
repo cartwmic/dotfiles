@@ -696,6 +696,9 @@ if [ "$1" = "--db" ]; then db="$2"; shift 2; fi
 [ -n "${db:-}" ] || { echo "missing --db" >&2; exit 2; }
 case "$1" in
   check|test) exit 0 ;;
+  lint)
+    echo "lint in $PWD"
+    exit "${LINT_STATUS:-0}" ;;
   build)
     if [ -n "${EXPECT_NO_RELR:-}" ] && [ "${BLOOD_NO_RELR:-}" != "$EXPECT_NO_RELR" ]; then exit 1; fi
     if [ -n "${EXPECT_CPU:-}" ] && [ "${BLOOD_CPU:-}" != "$EXPECT_CPU" ]; then echo "wrong target" >&2; exit 1; fi
@@ -725,6 +728,18 @@ exit 2
         if output is not None:
             e["FAKE_BLOOD_OUTPUT"] = output
         return e
+
+    def test_workspace_lint_blocks_warnings_but_accepts_advice(self):
+        for status in (0, 1):
+            with self.subTest(status=status):
+                env = dict(self.env(cc=self.fake_clang), LINT_STATUS=str(status))
+                run = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "check"], env=env,
+                                     capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, status, run.stderr)
+                self.assertIn(f"lint in {ROOT / 'blood'}", run.stdout)
+                if status:
+                    row = json.loads((self.tmp / "state/blood/check.jsonl").read_text().splitlines()[-1])
+                    self.assertEqual(row["error"], "blood lint failed in blood")
 
     def test_build_handles_spaces_keeps_source_bytes_unchanged_and_reverts_even_without_clang(self):
         before = tree_hashes(self.src)
