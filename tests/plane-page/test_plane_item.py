@@ -281,12 +281,15 @@ class PlaneItemTests(unittest.TestCase):
         def thread(t, when, parent=None):
             t3_store.add(store, "orchestration_v2_projection_threads", thread_id=t, created_at=when,
                          title="Coordinator" if t=="co" else t, archived_at=None, deleted_at=None,
-                         payload_json=json.dumps({"lineage": {"parentThreadId": parent}}))
+                         payload_json=json.dumps({"lineage": {"parentThreadId": parent}, "scheduledTaskId": "daily" if t == "scheduled" else None}))
         def message(t, when, sender, text):
             t3_store.add(store, "orchestration_v2_projection_messages", thread_id=t, message_id=t+when,
                          created_at=when, role="user", payload_json=json.dumps(dict(createdBy="agent", senderThreadId=sender, text=text)))
         for name in ["lead", "co", "player", "loose", "other"]:
             thread(name, "01")
+        for exempt in ("workflow:daily", "Homelab", "Homelab Lead: repair", "thread:subagent:one", "scheduled"):
+            thread(exempt, "01")
+            t3_store.add(store, "orchestration_v2_projection_runs", thread_id=exempt, status="running", completed_at=None)
         thread("child", "03", "lead")
         message("lead", "01", None, "Seat: Lead\nJob: WORK-1")
         message("lead", "02", "other", "Job: WORK-2\nA question")

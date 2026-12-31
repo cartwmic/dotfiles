@@ -15,6 +15,8 @@ priv struct LogRow {
     pub outcome: str
     pub newest: str = ""
     pub chats: u64 = 0
+    @std.Json(omit_empty: true)
+    pub order: Vec<RankEntry> = []
     pub no_job: Vec<str> = []
     pub moved: Vec<str> = []
     pub told: u64 = 0
@@ -132,7 +134,7 @@ priv fn read_jobs(p: Paths, checked: str, full: bool, run: str, pace: PaceList) 
 }
 
 /// Under the lock of `pace-check`, so that a place it saves for a starting job is not lost.
-priv fn write_order(p: Paths, jobs: [Job], mut row: LogRow, pace: PaceList) needs { std.sys.Clock, std.sys.Fs } fails { Bad } {
+priv fn write_order(p: Paths, jobs: [Job], mut row: LogRow, pace: PaceList, snapshot: str) needs { std.sys.Clock, std.sys.Fs } fails { Bad } {
     let leads = row.no_job.clone()
     for lead in pace.unranked { leads.push(lead.thread.clone()) }
     let _ = try { std.sys.Fs.make_dir_all(std.path.parent(p.lock)?)?; true } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
@@ -144,10 +146,14 @@ priv fn write_order(p: Paths, jobs: [Job], mut row: LogRow, pace: PaceList) need
         fail Bad { detail: "switched off during read" }
     }
     let previous = read_or(p.ranks, "{}")
+    if previous != snapshot {
+        std.sys.Fs.Lock.release(move lock)
+        fail Bad { detail: "order changed during read" }
+    }
     let now = try { std.json.decode<RankStore>(previous)? } catch { std.json.Bad { .. } => RankStore {} }
     let next = order(jobs, leads, now.entries, row.utc)
     row.chats = next.len()
-    let contents = "${std.json.encode(RankStore { entries: next })}\n"
+    let contents = "${std.json.encode(RankStore { entries: next.clone() })}\n"
     if contents == previous {
         std.sys.Fs.Lock.release(move lock)
         return
@@ -155,6 +161,7 @@ priv fn write_order(p: Paths, jobs: [Job], mut row: LogRow, pace: PaceList) need
     let wrote = try { write_private(p.ranks, contents)?; true } catch { Bad { .. } => false }
     std.sys.Fs.Lock.release(move lock)
     if !wrote { fail Bad { detail: "cannot write the order" } }
+    row.order = next
     row.outcome = "written"
 }
 
@@ -224,6 +231,7 @@ priv fn save(p: Paths, state: State) needs { std.sys.Fs } fails { Bad } {
 }
 
 priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
+    let snapshot = read_or(p.ranks, "{}")
     let newest = command(p.plane_item, ["list", BOARD, "--newest", "--reader-run", row.action_id.clone()], QUICK_NS)?.trim().clone()
     if newest.is_empty() { fail Bad { detail: "Plane named no newest change" } }
     row.newest = newest.clone()
@@ -245,13 +253,13 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         for i in 0..jobs.len() {
             jobs[i].priority = state.priorities.lookup(jobs[i].key) ?? "none"
         }
-        write_order(p, jobs, mut row, pace)?
+        write_order(p, jobs, mut row, pace, snapshot)?
     } else {
         // The read takes seconds, so a change is as old as it is now, not as it was at the start.
         let again = keep_owner_priorities(p, mut jobs, state.priorities, std.sys.Clock.wall().ns / 1_000_000, mut state.unsent, mut row)
         // The notes about a put-back are saved first: when the order cannot be written, the next read no longer sees what was put back.
         save(p, state)?
-        write_order(p, jobs, mut row, pace)?
+        write_order(p, jobs, mut row, pace, snapshot)?
         let after = priorities(jobs)
         for key in after.keys_view() {
             if state.priorities.lookup(key) is .Some(was) && after.lookup(key) is .Some(is_now) && was != is_now { row.moved.push("$key $was>$is_now") }
@@ -325,13 +333,21 @@ priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, 
     if failed.is_some() { 1 } else { 0 }
 }
 
-priv fn show(p: Paths) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn show(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let started = common.start_run("plane-order")
     let store = try { std.json.decode<RankStore>(read_or(p.ranks, "{}"))? } catch { std.json.Bad { .. } => RankStore {} }
     let state = try { std.json.decode<State>(read_or(p.state, "{}"))? } catch { std.json.Bad { .. } => State {} }
     let read = if state.read_at_ms == 0 { "never" } else { std.time.format_rfc3339(std.time.Timestamp { ns: state.read_at_ms * 1_000_000 }) }
     let out = "Plane last read: $read${if exists(p.off) { " (switched off)" } else { "" }}\n"
     for e in store.entries { out.push("${e.rank} ${e.thread}${if state.no_job.contains(e.thread) { " [no job]" } else { "" }}${if e.top { " [may pass the pace]" } else { "" }}\n") }
-    if common.write_help(out) { 0 } else { 1 }
+    let ok = common.write_help(out)
+    append(p.log, LogRow {
+        utc: std.time.format_rfc3339(std.sys.Clock.wall()), action_id: started.action_id.clone(),
+        action: "show", outcome: if ok { "shown" } else { "failed" },
+        chats: store.entries.len(), order: store.entries.clone(), no_job: state.no_job.clone(),
+        duration_ms: started.timer.elapsed_ms(),
+    })
+    if ok { 0 } else { 1 }
 }
 
 pub fn main() -> u8 {

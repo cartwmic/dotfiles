@@ -287,6 +287,36 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.order(), ["item:JOB-9", "mcp:b", "mcp:c", "mcp:a", "mcp:loose"])
         self.assertFalse(any(e["top"] for e in json.loads(self.ranks.read_text())["entries"]))
 
+    def test_launch_finishing_during_read_keeps_its_place_until_the_next_snapshot(self):
+        self.ranks.parent.mkdir(parents=True)
+        self.ranks.write_text(json.dumps(dict(entries=[dict(thread="item:JOB-9", rank=10, top=True, since="before")])))
+        launched = dict(thread="new", rank=10, top=True, since="during")
+        (self.dir / "launched").write_text(json.dumps(dict(entries=[launched])))
+        self.script("overlap", 'case "$*" in *--assignments*) mv "$D/launched" "$D/state/pace-check/ranks.json";; esac; exec "$D/plane-item" "$@"')
+        result = self.run_it(board=str(self.dir / "overlap"))
+        self.assertEqual(json.loads(self.ranks.read_text())["entries"], [launched])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("order changed", result.stderr)
+        self.jobs.append(dict(key="JOB-9", lead="new", priority="high", group="started"))
+        self.assertEqual(self.run_it().returncode, 0)
+        current = next(e for e in json.loads(self.ranks.read_text())["entries"] if e["thread"] == "new")
+        self.assertEqual((current["rank"], current["top"]), (20, False))
+
+    def test_log_shows_the_order_and_the_pass_after_handover(self):
+        log = self.dir / "state/plane-order/log.jsonl"
+        for lead, helper in [("mcp:b", "helper"), ("helper", "mcp:b")]:
+            self.jobs[2].update(lead=lead, workers=[helper], labels=["May pass the pace"])
+            self.assertEqual(self.run_it().returncode, 0)
+            row = json.loads(log.read_text().splitlines()[-1])
+            self.assertEqual([e["thread"] for e in row["order"] if e["top"]], [lead])
+            shown = self.run_it("show")
+            self.assertEqual(shown.returncode, 0)
+            view = json.loads(log.read_text().splitlines()[-1])
+            self.assertEqual(view["action"], "show")
+            self.assertEqual(view["order"], row["order"])
+            self.assertIn(f"20 {lead} [may pass the pace]", shown.stdout)
+            self.assertEqual([line.split()[1] for line in shown.stdout.splitlines()[1:]], [e["thread"] for e in view["order"]])
+
     def check_next_turns(self, chats, allowed):
         from test_pace_check import PaceCheckCli
         if not hasattr(self, "pace_fixture"):

@@ -10,7 +10,6 @@ pub const RANK_SPACING: u64 = 10
 pub struct Job {
     pub key: str
     pub group: str = ""
-    pub title: str = ""
     pub priority: str = "none"
     pub labels: Vec<str> = []
     pub lead: str = ""

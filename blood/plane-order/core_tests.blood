@@ -1,7 +1,7 @@
 namespace planeorder
 
 priv fn job(key: str, priority: str, lead: str) -> Job {
-    Job { key: key.clone(), group: "started", title: "Title $key", priority: priority.clone(), lead: lead.clone() }
+    Job { key: key.clone(), group: "started", priority: priority.clone(), lead: lead.clone() }
 }
 
 priv fn place(entries: [RankEntry], thread: str) -> u64 {
