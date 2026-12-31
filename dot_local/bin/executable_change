@@ -221,15 +221,22 @@ function start(name, repo, request) {
 }
 async function launch() {
   const override = arg === "--override" ? rest[0] : "", plain = arg === undefined || arg === "--look";
-  if (override ? rest.length !== 1 : rest.length || !(plain || /^[1-9]\d*$/.test(arg))) {
+  if (!(override || plain || /^[1-9]\d*$/.test(arg)) || (plain && rest.length)) {
     throw Error("Use land to merge every change that is ready, land --look to see which those are, land <pr> for one change as an exception, or land --override <card-id>");
+  }
+  const quotes = {};
+  for (let i = override ? 1 : 0; i < rest.length; i += 2) {
+    const flag = rest[i], quote = rest[i + 1]?.trim();
+    if (!["--spend", "--one-way-door"].includes(flag) || !quote || quotes[flag.slice(2)])
+      throw Error('Use land to merge every change that is ready, or land <pr> [--spend "approved purchase"] [--one-way-door "approved irreversible action"]. Quote each action exactly once.');
+    quotes[flag.slice(2)] = quote;
   }
   const repo = here();
   // Both read past the cached gh. land merges these heads and no later one.
   const { look, pin } = require(root + "/workflow_clients/land-ready.ts").landReady({ repo, projectPath: process.cwd() });
   if (!plain) {
     const { head, pr } = await pin(override ? overrideTarget(evidence("card", override), override).pr : Number(arg));
-    return { ...start("land", repo, { prs: [pr], heads: [head], override }), prs: [String(pr)] };
+    return { ...start("land", repo, { prs: [pr], heads: [head], override, quotes }), prs: [String(pr)] };
   }
   const { pins, left } = await look();
   for (const { pr, title } of pins) console.log("Ready: #" + pr + " " + title);
@@ -592,7 +599,7 @@ change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | 
 change circles-grade <pr> <round> right|wrong "<reason>" [--repo owner/repo]
 change circles-counts [--json]                     count review-circle alerts, right and wrong, per source
 change replay <id>                                 print what the log holds about one change
-land [--look | <pr> | --override <card-id>]`;
+land [--look | <pr> | --override <card-id>] [--spend "exact approved purchase"] [--one-way-door "exact approved irreversible action"]`;
 function main() {
   // Before anything reads the word as a file name: intent writes a new file under a name it does not find.
   if ([command, arg].some(word => word === "--help" || word === "-h")) { console.log(USAGE); return { help: true }; }

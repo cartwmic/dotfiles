@@ -18,6 +18,7 @@ type Payload = {
   repo: string; project: string; projectPath: string; prs: number[]; heads: string[]; override: string; change_id: string;
   // Plain `land`: these are all the PRs that were ready. It asks the owner nothing, and leaves out a PR that breaks the batch.
   ready?: boolean;
+  quotes?: Record<string, string>;
   notifyThreadId?: string;
 };
 // What the steps after the merge need of a PR, as it was when the merge was sent.
