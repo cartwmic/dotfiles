@@ -316,6 +316,7 @@ const isLostNotice = (row: Record<string, unknown>): boolean => row.outcome === 
 const CLEAR_STALLED = "coordinator-clear-stalled-failed";
 // caller_limits.py writes such a row at every call it has no answer for. Its detail never changes, so the rows are one failure and told once.
 const RECORD_UNREADABLE = "record-read-failed";
+const GOOGLE_CHECK_FAILED = "google-check-failed"; // from .chezmoitemplates/caller_limits_command
 // What makes two failure rows the same failure: workflow, stage, outcome and detail, with no time and no run. A row with no detail therefore matches every run of that workflow with the same stage and outcome.
 // Two kinds are told to the Coordinator and have a name that lasts, so their detail (an error text, a count) is left out: a lost notice is its run and question, since each run waits on its own; a stuck clear is one thing.
 export function failureKey(row: Record<string, unknown>): string {
@@ -389,7 +390,9 @@ async function scanWorkflowFailures(rows: AsyncIterable<Record<string, unknown>>
       }
       // The Coordinator's own clear keeps being skipped. This row exists only to say so.
       if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
-      if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
+      if (row.outcome === GOOGLE_CHECK_FAILED) found.stuck.push(`the check of what a Google chat may use is missing or broken on ${stewardHostname()}, so read-only jobs there may use every tool. Run dotfiles-apply there; the check is ~/.local/share/agent-harness/hooks/caller_limits.py`);
+      if (row.outcome === RECORD_UNREADABLE && typeof row.conversation === "string") found.stuck.push(`our checks cannot tell which chat a Google conversation is on ${stewardHostname()}: ${row.conversation || "it gave no id"}. ${row.stopped ? "Google is fully stopped and the lookup is broken; if Main runs on Google, it is refused too. `pace-check release-next antigravity` lifts the stop. See" : "Such chats start, also when they are paused, and may use every tool, also when they are read-only jobs; only the homelab chat's machine refuses them every tool. Stop by hand what must not run, and see"} "Hooks and their chat" in ~/.local/share/agent-harness/README.md`);
+      else if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
       return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
     },
     { alerted, prefix: "failure", repeatKey: failureKey },

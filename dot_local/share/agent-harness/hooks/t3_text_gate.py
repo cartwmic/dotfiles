@@ -479,7 +479,14 @@ def main(argv):
     guard_deadline.arm("T3 text check", DEADLINE_S)
     harness = argv[argv.index("--harness") + 1]
     updates = {}
-    refusal = decide(harness, sys.stdin.buffer.read().decode("utf-8", "replace"), updates)
+    raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+    if harness == "antigravity":
+        try:
+            import caller_limits
+            caller_limits.adopt_antigravity_thread(raw)
+        except Exception:
+            pass  # without the chat the checks below work as they do without a thread
+    refusal = decide(harness, raw, updates)
     if not refusal:
         if updates:
             print(json.dumps(updates))
