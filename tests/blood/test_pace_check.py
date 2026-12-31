@@ -1431,6 +1431,42 @@ print(json.dumps({'structuredContent': out}))
                 else:
                     self.assertEqual(response["decision"], "block")
 
+    def test_release_after_inline_context(self):
+        wrapper = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n"
+        self._write_history([
+            {"at": "2026-12-28T04:00:00Z", "account": "acc-codex", "usedPercent": 40, "resetsAt": "2026-12-30T06:00:00Z"},
+            {"at": "2026-12-28T05:59:00Z", "account": "acc-codex", "usedPercent": 58, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+        for tid, context in [
+            ("plain", ""),
+            ("handoff", "Context handoff (full_thread_summary):\nFrom thread one.\n\nUser message:\n"),
+            ("watch", "Note: Stop on this thread also stopped watching these pull requests. T3 Code will not wake you on their changes unless you call watch_pull_request again:\n- #1 (https://github.com/example/example/pull/1)\n\nUser message:\n"),
+            ("quote", "Explain this quote:\n\nUser message:\n"),
+        ]:
+            with self.subTest(tid=tid):
+                self._add_thread(tid, "codex", "gpt-6.3-astra", tid)
+                def hook(prompt):
+                    return self.run_cli("hook", "codex", stdin=json.dumps({"prompt": prompt}),
+                                        extra_env={"T3CODE_THREAD_ID": tid})
+                self._add_run("r-" + tid, tid, "codex", "gpt-6.3-astra", "2026-12-28T04:00:00Z", "2026-12-28T05:59:00Z")
+                self.run_cli("mark", tid, "--rank", "2")
+                self.assertEqual(json.loads(hook("work").stdout)["decision"], "block")
+                self.run_cli("mark", tid, "--rank", "1", "--top")
+                self.assertEqual(self.run_cli("release", tid).returncode, 0)
+                body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+                t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="msg-" + tid,
+                             thread_id=tid, role="user", created_at="2026-12-28T06:00:01Z",
+                             payload_json=json.dumps({"text": context + wrapper + body if tid == "quote" else body}))
+                hook(context + wrapper + body)
+                outcome = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"]
+                pending = any(c["thread"] == tid for c in json.loads((self.state_dir / "queue.json").read_text())["held"])
+                tick = self.run_cli("tick", "--json", now="2026-12-28T06:10:00Z")
+                self.assertEqual(tick.returncode, 0, tick.stderr)
+                if tid != "quote":
+                    sends = [json.loads(line)["thread"] for line in self.sends_log.read_text().splitlines()]
+                    self.assertEqual(sends.count(tid), 1)
+                self.assertEqual((outcome == "pass-release", pending), (tid != "quote", tid == "quote"))
+
     def test_named_hold_survives_off_and_top_until_single_release(self):
         self._add_thread("one", "codex", "gpt-6.3-astra", "One")
         self.assertEqual(self.run_cli("hold", "one").returncode, 0)
