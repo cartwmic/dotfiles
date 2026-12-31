@@ -44,7 +44,7 @@ Use this when the owner states a standing preference about how the stack should 
    - **Code (Tier 1) by default** when changing an existing tool makes the right way the normal path with no extra refusal check.
    - **Refusal check (Tiers 2–3)** only when a real case already hurt the owner (paired with a paved road).
    - **Written rule (Tier 4)** only for judgment calls code cannot make.
-3. **Short path:** For a straightforward Tier 1 or prose preference, skip the pattern climb (Step 2) and blind pass (Step 4). Still prove it on the installed tool (Step 5), delete any replaced prose in the same change, update the `Standing Rules` table in private `owner-calls.md` (Step 6), and include one short finish line for the catch-up (`"held by code, old note removed"` or `"kept as a written rule because it needs judgment"`). Ship pure internal-tooling changes under small repairs without a second card; still open a card if it changes what the owner sees, weakens safety or proof, costs money, or touches the work computer.
+3. **Short path:** For a straightforward Tier 1 or prose preference, skip the pattern climb (Step 2) and blind pass (Step 4). Still prove it on the installed tool (Step 5), delete any replaced prose in the same change, update the `## Standing Rules` list in private `owner-calls.md` (Step 6), and include one short finish line for the catch-up (`"held by code, old note removed"` or `"kept as a written rule because it needs judgment"`). Ship pure internal-tooling changes under small repairs without a second card; still open a card if it changes what the owner sees, weakens safety or proof, costs money, or touches the work computer.
 
 ## 2. Climb to the pattern above the class
 
@@ -105,7 +105,7 @@ Capture the check's actual refusal on the old mistake. Follow the printed instru
 
 ## 6. Keep the record
 
-- Where the repo has a rule table, or private `owner-calls.md` has a `Standing Rules` table, record what now holds the rule (**Code**, **Check**, or **Written rule** with the reason).
+- Where the repo has a rule table, or private `owner-calls.md` has a `## Standing Rules` list, record what now holds the rule (**Code**, **Check**, or **Written rule** with the reason).
 - If the rule was already written and nothing enforced it, that is a repeat: fix it at a higher level in the same change.
 - Drop a rule in the same change once its mistake cannot happen or a newer owner word replaces it. Ask on a card before removing an unwaived guard.
 
