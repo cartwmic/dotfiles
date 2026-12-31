@@ -2,10 +2,14 @@ namespace nightly
 
 priv struct Problem { pub what: str }
 
+priv fn timeout_ns(program: str) -> u64 {
+    if program == "env" { 8_200_000_000_000 } else { 60_000_000_000 }
+}
+
 priv fn run(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(program)
     for arg in args { std.sys.arg(mut command, arg) }
-    std.sys.timeout(mut command, if program == "env" { 2_200_000_000_000 } else { 60_000_000_000 })
+    std.sys.timeout(mut command, timeout_ns(program))
     std.sys.Process.run_status(command)?
 }
 
@@ -18,7 +22,9 @@ priv fn checked(program: str, args: Vec<str>) -> str needs { std.sys.Process } f
 }
 
 priv fn slot(clock: str) -> bool {
-    clock == "02:25" || clock == "02:35" || clock == "02:45"
+    clock == "05:15" || clock == "05:30" || clock == "05:45"
+        || clock == "06:00" || clock == "06:15" || clock == "06:30"
+        || clock == "06:45" || clock == "07:00" || clock == "07:15"
 }
 
 priv fn early_catch(line: str) -> bool {
@@ -37,9 +43,14 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
     std.sys.Fs.make_dir_all(state)?
     let now = checked("date", ["+%F %H:%M"])?.split(" ")
     if now.len() != 2 || !slot(now[1]) { return 0 }
+    let finished_day = "$state/done"
+    if std.sys.Fs.exists(finished_day)? && std.sys.Fs.read_text(finished_day)?.trim() == now[0] {
+        std.sys.Stdio.eprintln("not run: ${now[0]} ${now[1]} already completed")
+        return 0
+    }
     defer {
         let finished = checked("date", ["+%H:%M"]) ?? now[1].clone()
-        for minute in ["02:35", "02:45"] {
+        for minute in ["05:30", "05:45", "06:00", "06:15", "06:30", "06:45", "07:00", "07:15"] {
             if now[1] < minute && minute <= finished {
                 std.sys.Stdio.eprintln("not run: $minute occupied by the ${now[1]} check")
             }
@@ -58,7 +69,7 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
         return 0
     }
     let _ = checked("find", [state.clone(), "-maxdepth", "1", "-type", "f", "-name", "????-??-??-??:??.log", "-mtime", "+14", "-delete"])?
-    let deadline = checked("date", ["-d", "${now[0]} 03:00", "+%s"])?
+    let deadline = checked("date", ["-d", "${now[0]} 07:30", "+%s"])?
     let origin = checked("git", ["config", "--get-all", "remote.origin.url"])?
     if origin != "https://github.com/cartwmic/dotfiles.git" { fail Problem { what: "unexpected source repository" } }
     let head = checked("git", ["rev-parse", "--verify", "refs/heads/main^{commit}"])?
@@ -76,7 +87,11 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
     let log = "$state/${now[0]}-${now[1]}.log"
     let out = run("env", ["-C", root.clone(), "kgate", "idle", "ubuntu-server-k8s-r730xd-1", "pve2", deadline, log.clone()])?
     match out.status {
-        .Code { code } if code == 0 && !out.timed_out => 0,
+        .Code { code } if code == 0 && !out.timed_out => {
+            std.sys.Fs.write_atomic(finished_day, std.bytes.of_str(now[0].clone()).view_of())?
+            std.sys.Stdio.eprintln("nightly date=${now[0]} slot=${now[1]} outcome=pass")
+            0
+        },
         .Code { code } if code == 75 && !out.timed_out => {
             std.sys.Stdio.eprintln("not run: ${out.stderr.trim()}")
             0
@@ -84,6 +99,8 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
         _ => {
             std.sys.Stdio.eprintln(out.stderr)
             let result = checked("plane-item", ["nightly", "AGENT", "--log", log, "--revision", head])?
+            std.sys.Fs.write_atomic(finished_day, std.bytes.of_str(now[0].clone()).view_of())?
+            std.sys.Stdio.eprintln("nightly date=${now[0]} slot=${now[1]} outcome=reported-failure")
             std.sys.Stdio.eprintln(result)
             1
         }
@@ -101,13 +118,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     }
 }
 
-test "only the three approved minutes" {
-    assert slot("02:25") && slot("02:35") && slot("02:45")
-    assert !slot("03:00") && !slot("00:15") && !slot("12:15")
+test "only the nine approved minutes" {
+    assert slot("05:15") && slot("05:30") && slot("05:45")
+    assert slot("06:00") && slot("06:15") && slot("06:30")
+    assert slot("06:45") && slot("07:00") && slot("07:15")
+    assert !slot("00:15") && !slot("03:00") && !slot("07:30") && !slot("02:25") && !slot("12:15")
 }
 
 test "fourteen nights unless an early catch was confirmed" {
     assert !expired("2027-01-11", "2027-01-12", false)
     assert expired("2027-01-12", "2027-01-12", false)
     assert !expired("2027-01-12", "2027-01-12", true)
+}
+
+test "launcher outlasts the earliest start through worker shutdown" {
+    assert timeout_ns("env") > 135 * 60 * 1_000_000_000
+    assert timeout_ns("env") < 140 * 60 * 1_000_000_000
+    assert timeout_ns("git") == 60_000_000_000
 }
