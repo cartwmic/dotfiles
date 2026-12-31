@@ -67,6 +67,7 @@ const FULL = 'mcp:' + BARE;
 const notFound = (id, sug) => `Thread ${id} was not found. Did you mean \`${sug}\`?`;
 const RELAY = 'relay-thread';
 const ENV = 'env-dummy';
+process.env.STEWARD_HOSTNAME = 'omarchy';
 const stateOps = () => path.join(tmpState, 'agent-ops');
 // The relay file (lines given) and the Coordinator thread id file; `null` skips a file.
 const setRelay = (lines, coord = 'coord-thread') => {
@@ -400,6 +401,30 @@ process.env.ASK_OWNER_T3_BIN = keep.a;
 class RelayRoute(unittest.TestCase):
     """The pod's relay: with `agent-ops/coordinator-relay-thread-id` present a notice for the Coordinator goes to the relay thread, and counts as delivered only on a structured `relayed` reply that echoes the nonce."""
 
+    def test_denied_relay_keeps_the_whole_message_and_logs_the_actual_refusal(self):
+        scenario("relay-denied", r"""
+resetAll();
+setRelay(GOOD_RELAY);
+process.env.STEWARD_HOSTNAME = 'agent-host';
+const body = 'line one\n' + 'long report '.repeat(100) + 'last line';
+let nonce;
+const denied = async (bin, args, opts) => {
+  if (args.includes('--wait')) {
+    nonce = /^NONCE: (.*)$/m.exec(opts.input)[1];
+    return {code: 0, stdout: '{"output":null}', stderr: ''};
+  }
+  if (!opts.input.includes(nonce) || !opts.input.includes('orchestration_v2_projection_messages')) fail('read only the failed turn');
+  return {code: 0, stdout: JSON.stringify([{status:'failed',error:'pre-tool hook denied t3_thread_send: record-unreadable'}]), stderr:''};
+};
+const result = await aoMod.sendToThread(denied, 'coord-thread', body);
+same([result.ok,result.detail],[false,'relay reply: pre-tool hook denied t3_thread_send: record-unreadable'],'actual error');
+const folder = path.join(stateOps(), 'relay-reports');
+const files = fs.readdirSync(folder);
+same(files.length,1,'one report');
+const saved = JSON.parse(fs.readFileSync(path.join(folder, files[0]), 'utf8'));
+same([saved.text,saved.thread,saved.environment,saved.nonce],[body,'coord-thread',ENV,nonce],'bound full report');
+""")
+
     def test_the_relay_send_builds_the_argv_and_the_message_and_a_relayed_reply_is_ok(self):
         scenario("relay-ok", r"""
 resetAll();
@@ -510,8 +535,8 @@ const cases = {
   'status failed without an error': [{ code: 0, stdout: JSON.stringify({ output: { status: 'failed', error: '', nonce: '__NONCE__' } }) }, 'relay reply: status failed'],
   'a nonce of another notice': [{ code: 0, stdout: JSON.stringify({ output: { status: 'relayed', error: '', nonce: 'someone-else' } }) }, 'relay nonce mismatch'],
   'the reply is not JSON': [{ code: 0, stdout: 'relayed\n' }, 'relay reply not JSON'],
-  'no output key': [{ code: 0, stdout: JSON.stringify({ status: 'relayed' }) }, 'relay reply: no output (relay thread missing the standing instruction?)'],
-  'output is null': [{ code: 0, stdout: JSON.stringify({ output: null }) }, 'relay reply: no output (relay thread missing the standing instruction?)'],
+  'no output key': [{ code: 0, stdout: JSON.stringify({ status: 'relayed' }) }, 'relay returned no structured reply or matching refusal'],
+  'output is null': [{ code: 0, stdout: JSON.stringify({ output: null }) }, 'relay returned no structured reply or matching refusal'],
   'stdout is JSON null': [{ code: 0, stdout: 'null' }, 'relay reply not JSON'],
   'stdout is a JSON array': [{ code: 0, stdout: '[]' }, 'relay reply not JSON'],
   'stdout is a JSON string': [{ code: 0, stdout: JSON.stringify('relayed') }, 'relay reply not JSON'],

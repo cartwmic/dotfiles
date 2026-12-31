@@ -287,7 +287,13 @@ export function sqlQuote(v: string): string {
  */
 export function relayReplySql(relayThreadId: string, nonce: string): string {
   return `SELECT json_extract(payload_json,'$.output.value.status') AS status, json_extract(payload_json,'$.output.value.error') AS error
-FROM orchestration_v2_projection_runs WHERE thread_id = ${sqlQuote(relayThreadId)} AND json_extract(payload_json,'$.output.value.nonce') = ${sqlQuote(nonce)} LIMIT 1;`;
+FROM orchestration_v2_projection_runs WHERE thread_id = ${sqlQuote(relayThreadId)} AND json_extract(payload_json,'$.output.value.nonce') = ${sqlQuote(nonce)}
+UNION ALL
+SELECT 'failed', json_extract(answer,'$.error') FROM (
+ SELECT json_extract(payload_json,'$.text') AS answer FROM orchestration_v2_projection_messages
+ WHERE role='assistant' AND thread_id = ${sqlQuote(relayThreadId)}
+) WHERE CASE WHEN json_valid(answer) THEN json_extract(answer,'$.nonce')=${sqlQuote(nonce)}
+ AND json_extract(answer,'$.status')='failed' END LIMIT 1;`;
 }
 
 /** One read of the relay's stored reply: the reply, `readError` when the read failed, or neither when no reply is stored yet. */
@@ -326,36 +332,55 @@ interface QueuedRelay {
 }
 
 /** One relay send. Delivered only when the reply says `relayed` and echoes the nonce it was sent. No retry. `queued` is set only when the wait ran out and T3 holds no reply yet. */
-async function sendViaRelay(run: OwnerRunner, relay: { relayThreadId: string; environmentId: string; coordinatorThreadId: string }, message: string, text: string): Promise<{ ok: boolean; detail: string; route: "relay"; queued?: QueuedRelay; early?: EarlyRead }> {
+async function sendViaRelay(run: OwnerRunner, relay: { relayThreadId: string; environmentId: string; coordinatorThreadId: string }, message: string, text: string): Promise<{ ok: boolean; detail: string; route: "relay"; recovery?: string; queued?: QueuedRelay; early?: EarlyRead }> {
   const nonce = randomUUID();
   const sentAt = new Date().toISOString();
-  const schema = ensureRelaySchema();
-  const args = ["thread", "send", "--wait", "--json", "--output-schema", schema, relay.relayThreadId, "-"];
-  const res = await run(t3Bin(), args, { timeout: RELAY_TIMEOUT_MS, input: relayMessage(relay, nonce, message, text) });
-  const fail = (detail: string) => ({ ok: false, detail: detail.slice(0, 300), route: "relay" as const });
-  const answered = (reply: { status?: unknown; error?: unknown }) => {
-    const problem = relayReplyProblem(reply);
-    return problem ? fail(problem) : { ok: true, detail: "", route: "relay" as const };
-  };
-  // Looked at before the exit code: t3 catches the timeout's kill and exits 130.
-  if (res.timedOut) {
-    const waitMs = Date.now() - Date.parse(sentAt);
-    const read = await storedRelayReply(run, relay.relayThreadId, nonce);
-    const early = { nonce, waitMs, earlyRead: earlyReadResult(read) };
-    if (read.reply) return { ...answered(read.reply), early };
-    return { early, ...fail(`no relay reply within ${RELAY_TIMEOUT_MS / 1000} s; the notice may still arrive`), queued: { nonce, sentAt, relayThreadId: relay.relayThreadId } };
+  if ((process.env.STEWARD_HOSTNAME || os.hostname()) !== "agent-host") return attempt();
+  const folder = path.join(stateDir(), "relay-reports");
+  fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const file = path.join(folder, nonce + ".json");
+  function save(state: string) {
+    fs.writeFileSync(file + ".tmp", JSON.stringify({ nonce, sentAt, state, text, message,
+      thread: relay.coordinatorThreadId, environment: relay.environmentId, relay: relay.relayThreadId }), { mode: 0o600 });
+    fs.renameSync(file + ".tmp", file);
   }
-  if (res.code === null) return fail("could not run t3 (missing binary or timeout)");
-  if (res.code !== 0) {
-    const line = firstLineOf(res.stderr, RELAY_DETAIL_MAX) || firstLineOf(res.stdout, RELAY_DETAIL_MAX) || "(no output)";
-    return fail(`relay t3 exit ${res.code}: ${line}`);
+  save("sending");
+  const result = await attempt().catch(err => ({ ok: false, detail: String(err).slice(0, 160), route: "relay" as const }));
+  save(result.ok ? "reported" : "unconfirmed");
+  return { ...result, recovery: nonce };
+
+  async function attempt() {
+    const schema = ensureRelaySchema();
+    const args = ["thread", "send", "--wait", "--json", "--output-schema", schema, relay.relayThreadId, "-"];
+    const res = await run(t3Bin(), args, { timeout: RELAY_TIMEOUT_MS, input: relayMessage(relay, nonce, message, text) });
+    const fail = (detail: string) => ({ ok: false, detail: detail.slice(0, 300), route: "relay" as const });
+    const answered = (reply: { status?: unknown; error?: unknown }) => {
+      const problem = relayReplyProblem(reply);
+      return problem ? fail(problem) : { ok: true, detail: "", route: "relay" as const };
+    };
+    // Looked at before the exit code: t3 catches the timeout's kill and exits 130.
+    if (res.timedOut) {
+      const waitMs = Date.now() - Date.parse(sentAt);
+      const read = await storedRelayReply(run, relay.relayThreadId, nonce);
+      const early = { nonce, waitMs, earlyRead: earlyReadResult(read) };
+      if (read.reply) return { ...answered(read.reply), early };
+      return { early, ...fail(`no relay reply within ${RELAY_TIMEOUT_MS / 1000} s; the notice may still arrive`), queued: { nonce, sentAt, relayThreadId: relay.relayThreadId } };
+    }
+    if (res.code === null) return fail("could not run t3 (missing binary or timeout)");
+    if (res.code !== 0) {
+      const line = firstLineOf(res.stderr, RELAY_DETAIL_MAX) || firstLineOf(res.stdout, RELAY_DETAIL_MAX) || "(no output)";
+      return fail(`relay t3 exit ${res.code}: ${line}`);
+    }
+    if (String(res.stdout).trim() === "") return fail("relay reply empty");
+    const reply = relayReply(String(res.stdout));
+    if (reply === "no-output") {
+      const read = await storedRelayReply(run, relay.relayThreadId, nonce);
+      return read.reply ? answered(read.reply) : fail("relay returned no structured reply or matching refusal");
+    }
+    if (!reply) return fail("relay reply not JSON");
+    if (reply.nonce !== nonce) return fail("relay nonce mismatch");
+    return answered(reply);
   }
-  if (String(res.stdout).trim() === "") return fail("relay reply empty");
-  const reply = relayReply(String(res.stdout));
-  if (reply === "no-output") return fail("relay reply: no output (relay thread missing the standing instruction?)");
-  if (!reply) return fail("relay reply not JSON");
-  if (reply.nonce !== nonce) return fail("relay nonce mismatch");
-  return answered(reply);
 }
 
 /** The job of a turn that goes on with what `threadId` worked on at that time. */
@@ -376,14 +401,14 @@ function withJob(threadId: string, message: string, job = jobAt(threadId)): stri
  * Sends `message` to `threadId`. Never throws or rejects. `route` says how: "relay" when a relay file exists and `threadId` is the Coordinator's own thread (see `readRelay`), else "direct".
  * Direct: `t3 thread send <id> -`, message on stdin. A bare id can be a real thread, so the id is tried as given first. If t3 fails and its first stderr line suggests another id (`Did you mean \`mcp:<id>\`?`),
  * the send is retried ONCE with that id. `threadIdUsed` and `retriedFrom` are set only when a retry was made; a failed retry keeps both failures in `detail` (bounded to about 300 characters).
- * Relay: see `sendViaRelay`; never retried.
+ * The desktop recovers agent-host reports. Retrying here could race it.
  */
 export function sendToThread(
   run: OwnerRunner,
   threadId: string,
   text: string,
   job?: string,
-): Promise<{ ok: boolean; detail: string; route: "relay" | "direct"; threadIdUsed?: string; retriedFrom?: string; queued?: QueuedRelay; early?: EarlyRead }> {
+): Promise<{ ok: boolean; detail: string; route: "relay" | "direct"; threadIdUsed?: string; retriedFrom?: string; recovery?: string; queued?: QueuedRelay; early?: EarlyRead }> {
   return (async () => {
     let route: "relay" | "direct" = "direct";
     try {
@@ -438,7 +463,7 @@ export function failedSendState(record: string, noAnswer: boolean): "delivered" 
  * `mayBeSent`: an earlier try may have sent it (a restart in the middle of a step). It is then sent only when the record can be read and does not show it.
  * `state`: "delivered"; "absent" (t3 said the send failed, and it is not in the record); "unknown" (it may be there or still arrive: the record cannot be read, or t3 gave no answer in time).
  */
-export function deliverToThread(run: OwnerRunner, threadId: string, message: string, mayBeSent = false, job?: string): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string }> {
+export function deliverToThread(run: OwnerRunner, threadId: string, message: string, mayBeSent = false, job?: string): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string; recovery?: string }> {
   return (async () => {
     try {
       const before = await messageRecord(run, threadId, message);
@@ -450,8 +475,9 @@ export function deliverToThread(run: OwnerRunner, threadId: string, message: str
         if (res.code === null || res.code === STOPPED_EXIT) noAnswer = true;
         return res;
       };
-      const { ok, detail } = await sendToThread(watched, threadId, message, job);
+      const { ok, detail, recovery } = await sendToThread(watched, threadId, message, job);
       if (ok) return { state: "delivered", detail };
+      if (recovery) return { state: "unknown", detail, recovery };
       return { state: failedSendState(await messageRecord(run, threadId, message), noAnswer), detail };
     } catch (err) {
       return { state: "unknown", detail: String((err as Error)?.message ?? err).slice(0, 160) };
@@ -460,12 +486,13 @@ export function deliverToThread(run: OwnerRunner, threadId: string, message: str
 }
 
 /** The row fields of a send: the route it took, and the id actually used and the id asked for when a retry was made. */
-function retryFields(res: { route: "relay" | "direct"; threadIdUsed?: string; retriedFrom?: string }): Record<string, unknown> {
+function retryFields(res: { recovery?: string; route: "relay" | "direct"; threadIdUsed?: string; retriedFrom?: string }): Record<string, unknown> {
+  if (res.recovery) return { route: res.route, recovery: res.recovery };
   return res.threadIdUsed ? { route: res.route, threadIdUsed: res.threadIdUsed, retriedFrom: res.retriedFrom } : { route: res.route };
 }
 
 /** The outcome and extra fields of a notice that got no receipt: `relay-queued-timeout` with what the later check needs, or `notify-failed`. Both say what the early read gave, when there was one. */
-export function lostNotice(res: { detail: string; queued?: QueuedRelay; early?: EarlyRead }): [string, Record<string, unknown>] {
+export function lostNotice(res: { detail: string; recovery?: string; queued?: QueuedRelay; early?: EarlyRead }): [string, Record<string, unknown>] {
   return res.queued ? ["relay-queued-timeout", { detail: res.detail, ...res.early, ...res.queued }] : ["notify-failed", { detail: res.detail, ...res.early }];
 }
 

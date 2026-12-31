@@ -50,6 +50,17 @@ await quiet('the same episode', 2);
 
 
 class LostNotices(unittest.TestCase):
+    def test_a_report_saved_for_desktop_recovery_does_not_alert_through_the_broken_relay(self):
+        scenario("lost-relay", r"""
+const row = {utc:iso(1000), workflow:'steward-board-grooming', stage:'ask-owner', outcome:'notify-failed',
+  run:'board', route:'relay', detail:'record-unreadable'};
+writeJsonl(wfLog, [{...row,recovery:'saved'}]);
+await quiet('desktop checks the saved report', 1);
+writeJsonl(wfLog, [row]);
+oneMessage('no saved copy', await scan(), 'steward-board-grooming run board');
+""")
+
+
     def test_an_unsent_message_is_sent_at_the_next_scan_with_what_is_new(self):
         scenario("lost-unsent", r"""
 failedRun('f0e1d2c3b4a5');

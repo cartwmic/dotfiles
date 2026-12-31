@@ -613,6 +613,73 @@ print(s.set_chosen({"sidebarAutoSettleAfterDays": 5}))"""
         self.assertEqual((self.head(self.there), self.rules_there()), (mine, "one\n"))
 
 
+class RelayReports(World):
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, str(ROOT / "tests/fleet-view"))
+        import sqlite_fixture
+        self.report = "one line\n" + "long report " * 100 + "\nlast line"
+        self.nonce = "11111111-1111-4111-8111-111111111111"
+        self.file = self.there / ".local/state/agent-ops/relay-reports" / (self.nonce + ".json")
+        self.row = dict(thread="the-coordinator", environment="desktop", relay="relay", nonce=self.nonce,
+                        sentAt="2026-12-30T15:02:47.181Z", text=self.report, state="unconfirmed",
+                        message=self.report + "\nJob: checks\nSeat: as the-coordinator")
+        dump(self.file, self.row)
+        for home, name in [(self.here, "desktop"), (self.there, "pod")]:
+            (home / ".t3/userdata/environment-id").write_text(name)
+            sqlite_fixture.make_db(home / ".t3/userdata/statev2.sqlite").close()
+        self.messages = self.w / "messages"
+        (self.w / "bin/t3").write_text("""#!/usr/bin/env python3
+import json,os,sqlite3,sys
+from pathlib import Path
+sys.path.insert(0, %r)
+import sqlite_fixture
+if sys.argv[1:3] == ['environment','list']:
+    print('[{"label":"agent-host","environmentId":"pod"}]')
+    sys.exit()
+assert sys.argv[1:] == ['thread','send','the-coordinator','-']
+text = sys.stdin.read()
+with open(Path(os.environ['WORLD'])/'messages','a') as f:
+    f.write(text+'\\n')
+with sqlite3.connect(Path.home()/'.t3/userdata/statev2.sqlite') as db:
+    sqlite_fixture.add_message(db,'the-coordinator','m','user','2026-12-31T00:00:00Z',text)
+sys.exit(1)  # accepted, but the caller did not receive confirmation
+""" % str(ROOT / 'tests/fleet-view'))
+
+    def tick(self):
+        return self.run_here(sys.executable, ROOT / "dot_local/share/agent-harness/workflow_clients/notice_delivery.py", "tick")
+
+    def test_the_desktop_recovers_the_whole_report_once_after_a_failed_relay(self):
+        (self.w / "mode").write_text("down")
+        self.assertNotEqual(self.tick().returncode, 0)
+        self.assertIn("could not confirm", self.messages.read_text())
+        self.assertTrue(self.file.exists())
+        (self.w / "mode").unlink()
+        done = self.tick()
+        self.assertEqual(done.returncode, 0, done.stderr + str(self.log()))
+        self.assertFalse(self.file.exists())
+        dump(self.file, self.row)  # a lost acknowledgement leaves the same report
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertEqual(self.messages.read_text().count(self.report), 1)
+        self.assertFalse(self.file.exists())
+
+    def test_a_queued_turn_is_not_sent_again_even_when_overdue(self):
+        import sqlite3
+        import sqlite_fixture
+        with sqlite3.connect(self.there / ".t3/userdata/statev2.sqlite") as db:
+            sqlite_fixture.add_message(db, "relay", "m", "user", self.row["sentAt"], "pending\nNONCE: " + self.nonce + "\n")
+        self.assertNotEqual(self.tick().returncode, 0)
+        self.assertIn("could not confirm", self.messages.read_text())
+        self.assertNotIn(self.report, self.messages.read_text())
+        self.assertTrue(self.file.exists())
+
+    def test_a_changed_destination_cannot_receive_the_report(self):
+        dump(self.file, dict(self.row, environment="another"))
+        self.assertNotEqual(self.tick().returncode, 0)
+        self.assertNotIn(self.report, self.messages.read_text())
+        self.assertTrue(self.file.exists())
+
+
 class Comparing(World):
     def test_two_equal_computers(self):
         code, row = self.compare()
