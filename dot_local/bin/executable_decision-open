@@ -28,10 +28,7 @@ missing message pointers or an unreadable item/page/store, no card opens (exit 1
 Opening a card never withdraws other open cards that share the same `item`: two different questions on one board item both stay open. Use
 `decision-close ITEM --reason '...'` or `t3 workflow withdraw` when an older card is obsolete.
 
-Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
-1 cli-error (fail closed: t3 failed, board item pointers/page could not be read, or the run is paused or in a status this does not know), 2 already-ended (the key was used
-before, bump n only for a new question), 3 refused-duplicate (the gate already has its line in Main; pass --separate for a different question),
-4 linked request prepared (waiting for parent), 5 still opening (retry the same key), 64 usage-error, refused-question (missing background or recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
+See --help for workflow states and next actions.
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
 agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON or owner text. open-items is OPEN_ITEMS_BIN,
 else the sibling open-items, else open-items on PATH.
@@ -59,10 +56,8 @@ import words_check   # noqa: E402
 
 GENERIC_RECOMMENDATION = "Check the numbered lines and exclusions"   # the default change intent.ts wrote before it asked for a recommendation
 CHECK_SECONDS = 180   # fresh reader timeout plus Plane/T3/shartifacts read overhead
-EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_LINKED, EXIT_OPENING, EXIT_USAGE = 0, 1, 2, 3, 4, 5, 64
+EXIT_OK, EXIT_ERROR, EXIT_DUPLICATE, EXIT_LINKED, EXIT_USAGE = 0, 1, 3, 4, 64
 PROG = "decision-open"
-ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
-ACTIVE_STATUSES = ("waiting", "running")
 THREAD_ID_SHAPE = re.compile(r"(?=.{1,200}$)(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+")  # the same shape as THREAD_ID_SHAPE in ask-owner.ts
 PLANE_KEY_ONLY = re.compile(r"^([A-Za-z][A-Za-z0-9]*-[1-9]\d*)(?:-[A-Za-z][A-Za-z0-9._-]*)?$")
 PLANE_PREFIX = re.compile(r"^plane:\s*", re.I)
@@ -284,69 +279,98 @@ def check_words(call, item, urls, send_with_missing, key):
     return None, EXIT_ERROR, "cli-error", words_check.mask_sign_in(err.strip()) or "fresh reader check failed, so no card is opened."
 
 
-def run_of(obj):
-    """The run: the `run` of a {run, steps} reply, or the reply itself when it is flat. None when it is not an object."""
-    if not isinstance(obj, dict):
-        return None
-    run = obj.get("run")
-    return run if isinstance(run, dict) else obj
-
-
 def open_questions(call):
     code, out, err = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
     call.rec["t3_exit"] = code
     cards = parse_object(out) if code == 0 else None
+    if code != 0:
+        raise ValueError(one_line(err) or f"workflow questions exited {code}")
     if not isinstance(cards, list):
-        raise ValueError("cannot read open decision cards")
+        raise ValueError("invalid question list JSON")
     return cards
 
 
-def visible_question(call, payload):
-    for card in open_questions(call):
-        if not isinstance(card, dict) or card.get("runId") != call.rec["run_id"] or card.get("name") != "decision":
-            continue
-        request = card.get("request")
-        data = request.get("data") if isinstance(request, dict) else None
-        if not isinstance(data, dict) or data.get("key") != payload["key"]:
-            raise ValueError("unexpected question on this run")
-        target = (payload.get("replyThreadId") or "").strip()
-        if target and data.get("replyThreadId") != target:
-            raise ValueError("the open card belongs to another reply thread")
-        return True
-    return False
+STATES = {
+    "still-opening": (5, "Starting. Check decision-open --status RUN on the desktop. Keep waiting while starting. Do not start another."),
+    "ok": (0, "Card open. Wait for Michael."),
+    "off": (0, "With the inbox off, Main received the question. Wait for Michael."),
+    "answered": (2, "Answered. Delivery unconfirmed. Check delivery only with decision-open --status RUN. Stay stopped until the answer arrives. Do not ask again."),
+    "delivered": (2, "Answer delivered. Do not repeat it. Delivery alone does not authorize work."),
+    "closed": (2, "Closed without approval (withdrawn, timed out or dismissed). Stop without authorization. Use the recorded withdrawal author and reason to find any replacement."),
+    "blocked": (1, "Paused, stopped, skipped, cancelled, failed or Main unreachable. Stop. Report the reason as an open point in the chat that started the job. That chat decides whether a new question is needed. Check the original run first in case it resumes."),
+    "cli-error": (1, "State unknown, do not ask again. This includes T3 unreachable. Keep the problem open in the originating chat."),
+    "absent": (1, "Start failed and T3 confirmed no run. Not asked; start again with the same key. Only the desktop parent retries a linked start, and only in this state."),
+}
+ACTIONS = "\n".join(f"  {code}  {state}: {action}" for state, (code, action) in STATES.items())
+LINKED = ("Call t3_thread_send once with the JSON on stdout unchanged. If uncertain, check the original parent chat "
+          "first and retry the same request id only if missing. Wait while disconnected. Never open a local copy. End the turn and wait for "
+          "the desktop command result. Handle failures with the original parent, never Main.")
 
 
-def classify_open(call, run, payload):
-    run_id = call.rec["run_id"]
-    deadline = time.monotonic() + 10
-    while run.get("status") in ACTIVE_STATUSES and not run.get("endedAt") and run_id:
-        if visible_question(call, payload):
-            return EXIT_OK, "ok"
-        code, out, _ = run_t3(["workflow", "show", run_id, "--json"])
-        call.rec["t3_exit"] = code
-        run = run_of(parse_object(out)) if code == 0 else None
-        if not run or (run.get("runId") or run.get("id")) != run_id:
-            raise ValueError("cannot verify the original run")
-        call.rec["t3_reply"] = run.get("status")
-        if run.get("status") not in ACTIVE_STATUSES or run.get("endedAt"):
-            break
-        if run["status"] == "waiting" and visible_question(call, payload):
-            return EXIT_OK, "ok"
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            call.rec["detail"] = "no visible question or Main receipt yet"
-            return EXIT_OPENING, "still-opening"
-        time.sleep(min(0.5, remaining))
+def failed_start(identity):
+    home = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
+    try:
+        with sqlite3.connect((home / "userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+            if not db.execute("SELECT 1 FROM workflow_runs WHERE workflow='decision' AND idempotency_key=?", (identity,)).fetchone():
+                code, data, _ = run_t3(["workflow", "list", "--limit", "1", "--json"])
+                if code == 0 and isinstance(parse_object(data), list):
+                    return "absent"
+    except (sqlite3.Error, ValueError):
+        pass
+    return "cli-error"
 
-    result = run.get("result")
-    outcome = result.get("outcome") if isinstance(result, dict) else None
-    if outcome == "off" and run.get("status") == "completed" and result.get("key") == payload["key"]:
-        return EXIT_OK, "off"
-    if outcome in ("off", "off-undelivered"):
-        raise ValueError("Main delivery was not confirmed")
-    if run.get("status") in ENDED_STATUSES or (run.get("status") == "waiting" and run.get("endedAt")):
-        return EXIT_ALREADY_ENDED, "already-ended"
-    raise ValueError("no open card or Main receipt (workflow %s)" % run.get("status"))
+
+def classify_open(call, record, key):
+    unknown = ("cli-error", "Unrecognized workflow record")
+    if not isinstance(record, dict):
+        return unknown
+    run, steps = record.get("run", record), record.get("steps", [])
+    if not isinstance(run, dict) or not isinstance(steps, list):
+        return unknown
+    status, result = run.get("status"), run.get("result") or {}
+    call.rec.update(run_id=run.get("runId") or run.get("id"), t3_reply=status if isinstance(status, str) else None)
+    if not call.rec["run_id"] or run.get("workflow", "decision") != "decision" or not isinstance(result, dict) or (key and result.get("key", key) != key):
+        return unknown
+    if status not in ("running", "waiting", "paused", "completed", "stopped", "skipped", "cancelled"):
+        return unknown
+    problem = (run.get("detail") or status) if status in ("paused", "stopped", "skipped", "cancelled") else ""
+    outcome = result.get("outcome")
+    done, waiting, received = {}, False, False
+    for step in steps:
+        if not isinstance(step, dict) or step.get("status") not in ("running", "completed", "failed"):
+            return unknown
+        name = step.get("name")
+        if not isinstance(name, str):
+            return unknown
+        if step["status"] == "failed":
+            problem = step.get("detail") or f"{name} failed"
+        elif step["status"] == "running":
+            waiting |= name == "decision" and step.get("kind") == "ask"
+        elif isinstance(step.get("result"), dict):
+            done[name] = step["result"]
+            received |= name.startswith("linked-receipt-") and done[name].get("detail") == "received"
+    ask, logged, off = (done.get(name, {}) for name in ("decision", "log-answered", "off-notice"))
+    withdrawn = ask.get("withdrawn") or {}
+    if isinstance(withdrawn, dict) and withdrawn:
+        return "closed", f"Withdrawn by {withdrawn.get('by') or 'unknown'}: {withdrawn.get('reason') or 'no reason recorded'}"
+    if "dismissed" in (ask.get("choice"), logged.get("choice"), result.get("choice")):
+        return "closed", "Dismissed"
+    if ask.get("timedOut") or outcome in ("withdrawn", "timeout") or logged.get("answered") is False:
+        return "closed", outcome or "No answer"
+    if received or done.get("reply", {}).get("ok") is True:
+        return "delivered", problem
+    if ask.get("choice") or ask.get("answeredAt") or logged.get("answered") is True or outcome == "answered":
+        return "answered", problem
+    if problem or outcome == "off-undelivered" or off.get("delivered") is False:
+        return "blocked", problem or off.get("detail") or "Main did not receive the question"
+    if off.get("delivered") is True or (status == "completed" and outcome == "off" and result.get("key") and (not key or result["key"] == key)):
+        return "off", ""
+    if not run.get("endedAt") and not outcome and not done.keys() & {"decision", "reply", "log-answered", "off-notice"}:
+        if status == "waiting" and waiting:
+            return "ok", ""
+        if status == "running":
+            return "still-opening", ""
+    return unknown
 
 
 def read_input():
@@ -432,14 +456,11 @@ def return_question(call, parent, thread, payload, separate, send_with_missing):
         "message": "Your linked job is waiting. Run decision-open" + flags
                    + " here once using the JSON below as stdin. Keep the reply address unchanged. "
                    "Return the exit code and output with t3_thread_send to the original sender using the linked "
-                   "environment and thread in the sender header. Never send locally. Only exit 0 confirms a card "
-                   "opened or Main received the question. Exit 5 means still opening. Check again with the same key. On failure report it to that job, not Main. Resolve "
-                   "the cause with the job before retrying. Check the original run first and never duplicate it.\n"
+                   "environment and thread in the sender header. Never send locally. Use the printed state, not just the exit code. Check status here and return updates. Keep any failure open here.\n"
+                   + ACTIONS + "\n"
                    + json.dumps(payload, ensure_ascii=False),
     }
-    print("Waiting for the original chat. No question opened here. Call t3_thread_send once with the following JSON. "
-          "If uncertain, check the original parent chat first. Retry the same request id only if missing. "
-          "Wait for the desktop command result. Exit 0 means a card opened or Main received the question. Exit 5 means still opening, keep waiting and use the same key. Otherwise report the error and keep waiting. Never open a local copy.", file=sys.stderr)
+    print(LINKED, file=sys.stderr)
     print(json.dumps(request, ensure_ascii=False))
     return call.finish(EXIT_LINKED, "request-prepared")
 
@@ -516,24 +537,17 @@ def do_open(call, separate=False, send_with_missing=False):
     code, out, err = run_t3(["workflow", "start", "decision", "--key", identity, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code
-    if code != 0:
-        print(f"Decision {key} unconfirmed: " + (err.strip() or "t3 workflow start failed with exit %s." % code), file=sys.stderr)
-        return call.finish(EXIT_ERROR, "cli-error")
-    run = run_of(parse_object(out))
-    if run is None:
-        print(f"Decision {key} unconfirmed: t3 did not print the run as a JSON object; not opened (fail closed).", file=sys.stderr)
-        return call.finish(EXIT_ERROR, "cli-error")
-    status = run.get("status")
-    call.rec.update(run_id=run.get("id") or run.get("runId"), t3_reply=status if isinstance(status, str) else None)
-    try:
-        exit_code, outcome = classify_open(call, run, payload)
-    except ValueError as error:
-        call.rec["detail"] = str(error)
-        print(f"Decision {key} is unconfirmed: {error}. Keep waiting. Check the same key before retrying.", file=sys.stderr)
-        return call.finish(EXIT_ERROR, "cli-error")
-    if outcome == "still-opening":
-        print(f"Decision {key} is still opening, not yet asked. Ask again with the same key.", file=sys.stderr)
-        return call.finish(exit_code, outcome)
+    outcome, reason = (failed_start(identity), err or "Workflow start failed") if code else classify_open(call, parse_object(out), key)
+    return report(call, outcome, reason, separate, item)
+
+
+def report(call, outcome, reason, separate=False, item=None):
+    exit_code, action = STATES[outcome]
+    detail = words_check.mask_sign_in(one_line(str(reason))) if reason else ""
+    print(f"{outcome} run {call.rec['run_id'] or 'unknown'}. {action} {detail}".rstrip(),
+          file=sys.stderr if exit_code else sys.stdout)
+    if detail and outcome in ("answered", "delivered"):
+        print(STATES["blocked"][1], file=sys.stderr)
     if outcome == "ok" and separate:
         append_row({"workflow": "decision-open", "run": call.rec["run_id"], "stage": "decision-open", "outcome": "dup-override",
                     "card": call.rec["run_id"], "item": item})
@@ -543,11 +557,6 @@ def do_open(call, separate=False, send_with_missing=False):
                 card_story.assign_card_numbers(state_dir(), [call.rec["run_id"]], prune=False)
             except (OSError, ValueError) as error:
                 print("%s: could not update card number (%s); card is still open" % (PROG, error), file=sys.stderr)
-        print("Card open: run %s." % call.rec["run_id"])
-    elif outcome == "off":
-        print("The decision inbox is off: decision sent the question to Main.")
-    elif outcome == "already-ended":
-        print("Key %s was already used (its run has ended): do not retry with a different key. Only for a new question, bump n." % key, file=sys.stderr)
     return call.finish(exit_code, outcome)
 
 
@@ -570,17 +579,16 @@ Notes:
   - When "item" names a Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card. If the reader fails or takes over 60 seconds, the card opens and the log records it.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
+For a linked request, run the supplied command on the desktop once, preserving the reply address.
+The parent is the chat that started the job. It handles all status checks and returns each exit code and
+output with t3_thread_send to the linked job using the sender header. Neither side alerts Main for linked errors.
+Read the state name, never the exit code alone. RUN is the run id printed after the state, never the key.
+If a later step fails, report that failure too. Never repeat a recorded answer.
 Exit codes:
-  0  ok (card open) or off (inbox off; question sent to Main)
-  1  cli-error (fail closed; stop and tell Main)
-  2  already-ended (do not retry under a different key. Only for a new question, bump n.)
+""" + ACTIONS + """
+  1  Other local command errors fail closed; stop and tell Main. Linked jobs report to the original parent only.
   3  refused-duplicate (open owner gate; pass --separate for a different question)
-  4  linked job waiting. Call t3_thread_send once with the JSON on stdout unchanged. Wait for the original
-     parent to return the desktop command result. Only exit 0 confirms a card opened or Main received the
-     question with the inbox off. End the turn while waiting. If delivery is uncertain, check the original
-     parent chat first. Retry the same request id only if missing. Never open a local copy. For a linked
-     request the parent reports failures to the sending job instead of Main. Resolve them together before retrying.
-  5  still opening, not yet asked. Ask again with the same key. Do not alert Main.
+  4  Linked job waiting. """ + LINKED + """
   64 usage-error; or the card has no recommendation, its first sentence is over 120 characters, or the fresh reader found missing owner content (repair or pass --send-with-missing)
 """
 
@@ -647,6 +655,7 @@ def main(argv=None):
     call = Call(PROG)
     parser = Parser(prog=PROG, description="Start one decision card from a JSON object on stdin.",
                     epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--status", metavar="RUN", help="read the original decision run and its steps without starting anything")
     parser.add_argument("--separate", action="store_true",
                         help="open the card even when its item or link is an open owner gate (a different question)")
     parser.add_argument("--send-with-missing", action="store_true",
@@ -657,6 +666,14 @@ def main(argv=None):
         args = parser.parse_args(argv)
     except Usage as error:
         return usage(call, str(error))
+    if args.status:
+        call.rec.update(action="status")
+        code, out, err = run_t3(["workflow", "show", args.status, "--json"])
+        call.rec["t3_exit"] = code
+        state, reason = classify_open(call, parse_object(out) if not code else None, None)
+        if call.rec["run_id"] != args.status:
+            return report(call, "cli-error", err or "Cannot verify the original run")
+        return report(call, state, reason)
     if args.import_stories:
         return do_import_stories(call, args.import_stories)
     return do_open(call, separate=args.separate, send_with_missing=args.send_with_missing)

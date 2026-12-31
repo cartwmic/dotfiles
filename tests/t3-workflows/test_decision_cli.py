@@ -48,19 +48,13 @@ _stdin = sys.stdin.read()
 with open(os.environ["FAKE_T3_LOG"], "a", encoding="utf-8") as _log:
     _log.write(json.dumps({{"argv": sys.argv[1:], "stdin": _stdin}}) + "\\n")
 """
-VISIBLE_QUESTION = """
-if sys.argv[1:3] == ["workflow", "questions"]:
-    with open(os.environ["FAKE_T3_LOG"]) as log:
-        starts = [a for a in (json.loads(line)["argv"] for line in log) if a[:2] == ["workflow", "start"]]
-    if starts:
-        start = starts[-1]
-        result = json.loads(os.environ.get("FAKE_START") or os.environ["FAKE_REPLY"])
-        run = result.get("run", result)
-        card = {"name": "decision", "runId": run.get("id") or run.get("runId"),
-                "request": {"data": json.loads(start[start.index("--input")+1])}}
-        print(json.dumps([card]))
-        sys.exit(0)
-"""
+ASK = {"name": "decision", "kind": "ask", "status": "running"}
+
+
+def waiting(run_id="run-1"):
+    return json.dumps({"run": {"runId": run_id, "status": "waiting"}, "steps": [ASK]})
+
+
 FAKE_REPLY = """sys.stdout.write(os.environ.get("FAKE_REPLY", ""))
 sys.stderr.write(os.environ.get("FAKE_ERR", ""))
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
@@ -103,7 +97,7 @@ class Base(unittest.TestCase):
         self.calls = self.tmp / "t3-calls.jsonl"
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("DECISION_T3_BIN", "T3CODE_CLI_PATH", "AGENT_COORDINATOR_THREAD_ID", "DECISION_CLI_LOG", "XDG_STATE_HOME")}
-        self.env.update(DECISION_CLI_LOG=str(self.log), XDG_STATE_HOME=str(self.tmp / "state"), FAKE_T3_LOG=str(self.calls))
+        self.env.update(T3CODE_HOME=str(self.tmp / ".t3"), DECISION_CLI_LOG=str(self.log), XDG_STATE_HOME=str(self.tmp / "state"), FAKE_T3_LOG=str(self.calls))
         self.t3 = self.fake_t3(FAKE_REPLY)
         self.env["DECISION_T3_BIN"] = str(self.t3)
         # open-items --match stands in as "no open gate" (decision-open checks for a duplicate before it starts a card); nothing reaches host state.
@@ -322,10 +316,6 @@ class Answer(Base):
 
 
 class Open(Base):
-    def setUp(self):
-        super().setUp()
-        self.fake_t3(VISIBLE_QUESTION + FAKE_REPLY)
-
     def open(self, stdin=json.dumps(PAYLOAD), env=None, real=False):
         return self.run_cmd(OPEN, stdin=stdin, env=env, real=real)
 
@@ -349,13 +339,11 @@ if sys.argv[2] == "start":
     reply = {"runId":run["runId"],"status":"waiting"}
     if os.environ["MODE"] == "off":
         reply.update(status="completed",result={"outcome":"off","key":run["request"]["data"]["key"]})
-    print(json.dumps(reply))
-elif sys.argv[2] == "questions":
-    print(json.dumps(list(runs.values())))
+    print(json.dumps({"run":reply, "steps":[json.loads(os.environ["ASK"])] if reply["status"]=="waiting" else []}))
 else:
     sys.exit(8)
 """)
-        env = dict(MODE=mode, STEWARD_HOSTNAME="desktop", ASK_OWNER_T3_DB=str(home / "userdata/statev2.sqlite"))
+        env = dict(ASK=json.dumps(ASK), MODE=mode, STEWARD_HOSTNAME="desktop", ASK_OWNER_T3_DB=str(home / "userdata/statev2.sqlite"))
         ids = []
         for child in ("first", "second", "first"):
             r = self.open(json.dumps(dict(PAYLOAD, replyThreadId="mcp:launch:"+child)), env)
@@ -377,68 +365,62 @@ else:
     def test_two_linked_jobs_inbox_off(self):
         self.two_linked_jobs("off")
 
-    def test_question_appears_between_list_and_show(self):
-        self.fake_t3("""
-if sys.argv[2] == 'questions':
-    with open(os.environ['FAKE_T3_LOG']) as log:
-        ready = any(json.loads(line)['argv'][1]=='show' for line in log)
-    print(os.environ['CARDS'] if ready else '[]')
-else:
-    print(json.dumps({'runId':'run-1','status':'waiting' if sys.argv[2]=='show' else 'running'}))
+    def test_run_states_use_only_the_keyed_start_reply(self):
+        def done(name, **result):
+            return dict(name=name, status="completed", result=result)
+
+        answer = done("log-answered", answered=True, text="private answer")
+        failure = dict(name="read-switch", status="failed", detail="broken switch")
+        cases = [
+            ("running", [], {}, 5, "still-opening", "--status"),
+            ("waiting", [ASK], {}, 0, "ok", "Wait for Michael"),
+            ("waiting", [answer, dict(name="linked-reconnect-0", status="running")], {}, 2, "answered", "Check delivery only"),
+            ("running", [done("decision", choice="yes")], {}, 2, "answered", "Do not ask again"),
+            ("completed", [answer, done("reply", ok=False)], dict(outcome="answered"), 2, "answered", "unconfirmed"),
+            ("running", [answer, done("linked-receipt-1", detail="received")], {}, 2, "delivered", "Do not repeat"),
+            ("completed", [answer, done("reply", ok=True)], dict(outcome="answered"), 2, "delivered", "does not authorize"),
+            ("running", [done("off-notice", delivered=True)], {}, 0, "off", "Main received"),
+            ("completed", [], dict(outcome="off", key="k1"), 0, "off", "Main received"),
+            ("completed", [], dict(outcome="off", key="wrong"), 1, "cli-error", "unknown"),
+            ("completed", [], dict(outcome="off-undelivered"), 1, "blocked", "open point"),
+            ("running", [done("off-notice", delivered=False, detail="lost")], {}, 1, "blocked", "lost"),
+            ("completed", [done("decision", withdrawn=dict(by="Pat", reason="see new card"))], {}, 2, "closed", "Pat: see new card"),
+            ("completed", [], dict(outcome="timeout"), 2, "closed", "without authorization"),
+            ("completed", [done("decision", choice="dismissed")], {}, 2, "closed", "without authorization"),
+            ("running", [failure], {}, 1, "blocked", "broken switch"),
+            ("stopped", [answer, failure], {}, 2, "answered", "open point"),
+            ("stopped", [answer, done("reply", ok=True), failure], {}, 2, "delivered", "open point"),
+            *[(x, [], {}, 1, "blocked", "chat that started") for x in ("paused", "stopped", "cancelled", "skipped")],
+            *[(x, [], {}, 1, "cli-error", "unknown, do not ask again") for x in ("waiting", "completed", "new-state")],
+        ]
+        for status, steps, result, code, outcome, action in cases:
+            with self.subTest(status=status, steps=steps, result=result):
+                data = dict(run=dict(runId="r", status=status, result=result), steps=steps)
+                reply = self.open(env=self.replies(json.dumps(data)), real=True)
+                self.assertEqual((reply.returncode, self.last()["outcome"]), (code, outcome), reply.stderr)
+                self.assertIn(action, reply.stdout + reply.stderr)
+        self.assertEqual([c["argv"][1] for c in self.t3_calls()], ["start"] * len(cases))
+        self.assertNotIn("private answer", self.log.read_text())
+
+    def test_check_original_run_without_another_start(self):
+        for run, code in (("r", 0), ("other", 1)):
+            reply = self.run_cmd(OPEN, ["--status", "r"], env=self.replies(waiting(run)), real=True)
+            self.assertEqual(reply.returncode, code, reply.stderr)
+            self.assertEqual(self.t3_calls()[-1]["argv"], ["workflow", "show", "r", "--json"])
+
+    def test_only_confirmed_absence_permits_restart(self):
+        home = self.tmp / ".t3"
+        self.fake_t3("""if sys.argv[2] == "start" or os.getenv("OFFLINE"):
+    sys.exit(1)
+print("[]")
 """)
-        reply = self.open(env={"CARDS":json.dumps([dict(CARD,request={"data":PAYLOAD})])})
-        self.assertEqual(reply.returncode, 0, reply.stderr)
-        self.assertIn("run-1", reply.stdout)
-
-    def receipt_case(self, final, cards=()):
-        self.fake_t3("""
-action = sys.argv[2]
-if action == "start":
-    print(json.dumps({"runId":"run-1","status":"running"}))
-elif action == "questions":
-    print(os.environ["CARDS"])
-elif action == "show":
-    print(os.environ["FINAL"])
-else:
-    sys.exit(8)
-""")
-        return self.open(env={"FINAL": json.dumps(dict(final, runId="run-1")), "CARDS": json.dumps(cards)})
-
-    def check_unconfirmed(self, final, cards=()):
-        reply = self.receipt_case(final, cards)
-        self.assertNotEqual(reply.returncode, 0, reply.stdout)
-        self.assertIn("k1", reply.stderr)
-        self.assertNotIn("Card open", reply.stdout)
-        self.assertNotIn("bump", reply.stderr)
-        self.assertTrue(self.last()["detail"])
-        self.assertEqual(self.last()["outcome"], "still-opening" if reply.returncode == 5 else "cli-error")
-
-    def test_running_without_question_is_not_asked(self):
-        self.check_unconfirmed({"status": "running"})
-        self.check_unconfirmed({"status": "waiting"}, [dict(CARD, runId="other")])
-
-    def test_failed_before_question_is_not_asked(self):
-        self.check_unconfirmed({"status": "failed"})
-        self.assertEqual(self.last()["t3_reply"], "failed")
-
-    def test_no_main_receipt_is_not_asked(self):
-        self.check_unconfirmed({"status": "completed", "result": {"outcome": "off-undelivered"}})
-        self.check_unconfirmed({"status": "completed", "result": {"outcome": "off", "key": "wrong"}})
-        sent = self.receipt_case({"status": "completed", "result": {"outcome": "off", "key": "k1"}})
-        self.assertEqual(sent.returncode, 0, sent.stderr)
-        self.assertIn("sent the question to Main", sent.stdout)
-
-    def test_repeat_finds_same_question_after_pending_start(self):
-        first = self.receipt_case({"status": "running"})
-        card = dict(CARD, request={"data": PAYLOAD})
-        again = self.receipt_case({"status": "waiting"}, [card])
-        self.assertEqual((first.returncode, again.returncode), (5, 0))
-        self.assertIn("not yet asked", first.stderr)
-        self.assertEqual(self.records()[0]["outcome"], "still-opening")
-        self.assertIn("run-1", again.stdout)
-        starts = [c["argv"] for c in self.t3_calls() if c["argv"][1] == "start"]
-        self.assertEqual({a[a.index("--key")+1] for a in starts}, {"k1"})
-        self.check_unconfirmed({"status": "waiting"}, [dict(CARD, request={"data": dict(PAYLOAD, replyThreadId="other")})])
+        t3_store.add(home, "workflow_runs", workflow="decision", idempotency_key="other")
+        for offline, expected in (("yes", "cli-error"), ("", "absent"), ("", "cli-error")):
+            reply = self.open(env={"OFFLINE": offline}, real=True)
+            self.assertEqual((reply.returncode, self.last()["outcome"]), (1, expected), reply.stderr)
+            self.assertEqual("start again with the same key" in reply.stderr, expected == "absent")
+            if expected == "absent":
+                t3_store.add(home, "workflow_runs", workflow="decision", idempotency_key="k1")
 
     def test_linked_job_returns_its_question_while_host_native_chats_still_open_locally(self):
         state = Path(self.env["XDG_STATE_HOME"]) / "agent-ops"
@@ -448,7 +430,7 @@ else:
         home = self.tmp / ".t3"
         for thread, source in (("local", {}), ("job", {"delegatedFrom": {"environmentId": "desktop", "threadId": "parent"}})):
             t3_store.add(home, "orchestration_v2_projection_threads", thread_id=thread, payload_json=json.dumps(source))
-        env = dict(self.replies(json.dumps({"id": "run-1", "status": "waiting"})), STEWARD_HOSTNAME="agent-host",
+        env = dict(self.replies(waiting()), STEWARD_HOSTNAME="agent-host",
                    T3CODE_THREAD_ID="job", ASK_OWNER_T3_DB=str(home / "userdata/statev2.sqlite"))
         card = dict(PAYLOAD, urgent=True, choices=[{"value": "keep", "requireReason": True}, "skip"])
         first = self.open(stdin=json.dumps(card), env=env)
@@ -467,11 +449,11 @@ else:
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7]), PAYLOAD)
         forwarded = route["message"].splitlines()[-1]
         for outcome, code in (("off", 0), ("off-undelivered", 1)):
-            result = json.dumps({"run": {"status": "completed", "result": {"outcome": outcome, "key": "k1"}}})
+            result = json.dumps({"run": {"runId": "r", "status": "completed", "result": {"outcome": outcome, "key": "k1"}}})
             desktop_env = dict(env, STEWARD_HOSTNAME="desktop", T3CODE_THREAD_ID="parent", FAKE_REPLY=result)
             reply = self.open(stdin=forwarded, env=desktop_env)
             self.assertEqual(reply.returncode, code, reply.stderr)
-            self.assertEqual("sent the question to Main" in reply.stdout, code == 0)
+            self.assertEqual("Main received" in reply.stdout, code == 0)
             self.assertNotIn("Card open", reply.stdout)
             self.assertEqual(json.loads([c for c in self.t3_calls() if c["argv"][1] == "start"][-1]["argv"][7]), dict(card, replyThreadId="job"))
         desktop = self.open(stdin=forwarded, env=dict(env, STEWARD_HOSTNAME="desktop", T3CODE_THREAD_ID="parent"))
@@ -480,22 +462,22 @@ else:
 
     def test_missing_quote_does_not_prevent_opening_a_correction(self):
         card = dict(PAYLOAD, correction=True)
-        result = self.open(stdin=json.dumps(card), env=self.replies(json.dumps({"id": "run-1", "status": "waiting"})))
+        result = self.open(stdin=json.dumps(card), env=self.replies(waiting()))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7]), card)
 
-    def test_the_envelope_and_the_flat_run_both_open_and_the_start_is_the_documented_command(self):
-        envelope = json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}, "steps": []})
+    def test_the_start_is_the_documented_command(self):
+        envelope = waiting()
         r = self.open(env=self.replies(envelope), real=True)
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, "Card open: run run-1."))
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "ok run run-1. Card open. Wait for Michael."))
         argv = self.t3_calls()[0]["argv"]
         self.assertEqual(argv[:6], ["workflow", "start", "decision", "--key", "k1", "--json"])
         self.assertEqual(json.loads(argv[7]), PAYLOAD)
-        r = self.open(env=self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})), real=True)
+        r = self.open(env=self.replies(waiting("run-2")), real=True)
         self.assertEqual((r.returncode, self.last()["outcome"]), (0, "ok"))
 
     def test_with_no_log_path_set_the_log_goes_under_the_state_dir(self):
-        envelope = json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}, "steps": []})
+        envelope = waiting()
         r = self.open(env={**self.replies(envelope), "DECISION_CLI_LOG": None})
         self.assertEqual(r.returncode, 0, r.stderr)
         default = Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "decision-cli.jsonl"
@@ -523,9 +505,9 @@ else:
         cited = dict(STORY, his_words='He asked ["make it fast"](t3-citation://v1/env/t1/m1).')
         top_level = {k: v for k, v in PAYLOAD.items() if k != "story"}
         top_level.update(cited)
-        result = self.open(json.dumps(top_level), env=self.replies(json.dumps({"id": "r-story-1", "status": "waiting"})))
+        result = self.open(json.dumps(top_level), env=self.replies(waiting("r-story-1")))
         self.assertEqual(result.returncode, 0, result.stderr)
-        sent_argv = self.t3_calls()[-2]["argv"]
+        sent_argv = self.t3_calls()[-1]["argv"]
         sent_payload = json.loads(sent_argv[sent_argv.index("--input") + 1])
         self.assertEqual(sent_payload["story"], cited)
 
@@ -559,7 +541,7 @@ else:
                 self.assertIn("the card has no recommendation", r.stderr)
 
     def test_a_first_sentence_of_120_characters_opens_and_121_is_refused_and_the_length_is_said(self):
-        opened = self.replies(json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}))
+        opened = self.replies(waiting())
         ok = "Merge " + "x" * 113 + "?"
         long = "Merge " + "x" * 114 + "?"
         self.assertEqual((len(ok), len(long)), (120, 121))
@@ -569,7 +551,7 @@ else:
         self.assertIn('the first sentence of "decision" is 121 characters; the limit is 120', r.stderr)
 
     def test_only_the_first_sentence_of_decision_is_measured(self):
-        opened = self.replies(json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}))
+        opened = self.replies(waiting())
         second = "Background: " + "word " * 60 + "end."
         r = self.open(json.dumps({**PAYLOAD, "decision": "Merge PR 12? " + second}), env=opened)
         self.assertEqual((r.returncode, self.last()["outcome"]), (0, "ok"), r.stderr)
@@ -609,46 +591,20 @@ else:
 
     def test_separate_opens_the_card_and_writes_a_dup_override_row(self):
         env = self.match_stub("echo '{\"gate\": \"run-g:approve-plan\", \"rule\": \"item\"}'")
-        r = self.run_cmd(OPEN, ["--separate"], stdin=json.dumps(PAYLOAD), env=self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})) | env)
-        self.assertEqual((r.returncode, len(self.t3_calls())), (0, 2), r.stderr)
+        r = self.run_cmd(OPEN, ["--separate"], stdin=json.dumps(PAYLOAD), env=self.replies(waiting("run-2")) | env)
+        self.assertEqual((r.returncode, len(self.t3_calls())), (0, 1), r.stderr)
         override = next(row for row in self.workflow_rows() if row["outcome"] == "dup-override")
         self.assertEqual((override["card"], override["run"], override["stage"]), ("run-2", "run-2", "decision-open"))
 
     def test_a_failing_match_opens_the_card_and_writes_dup_check_error(self):
         env = self.match_stub("echo 'open-items broke' >&2; exit 1")
-        r = self.open(env={**self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})), **env})
-        self.assertEqual((r.returncode, len(self.t3_calls())), (0, 2), r.stderr)
+        r = self.open(env={**self.replies(waiting("run-2")), **env})
+        self.assertEqual((r.returncode, len(self.t3_calls())), (0, 1), r.stderr)
         failed = next(row for row in self.workflow_rows() if row["outcome"] == "dup-check-error")
         self.assertEqual((failed["run"], failed["stage"], failed["item"]), (None, "decision-open", None))
         self.assertIn("open-items broke", failed["detail"])
         # the watchdog counts any outcome ending in -failed as a workflow failure; this row must not be one of them
         self.assertFalse(failed["outcome"].endswith("-failed"))
-
-    def test_off_exits_0_and_off_undelivered_exits_1(self):
-        off = json.dumps({"run": {"status": "completed", "endedAt": "2026-12-09T00:00:00Z", "result": {"outcome": "off", "key": "k1"}}})
-        r = self.open(env=self.replies(off))
-        self.assertEqual(r.returncode, 0)
-        self.assertEqual(self.last()["outcome"], "off")
-        undelivered = json.dumps({"run": {"status": "completed", "endedAt": None, "result": {"outcome": "off-undelivered"}}})
-        r = self.open(env=self.replies(undelivered))
-        self.assertEqual((r.returncode, self.last()["outcome"]), (1, "cli-error"))
-
-    def test_an_ended_run_exits_2_so_the_key_is_bumped(self):
-        cases = [{"status": "waiting", "endedAt": "2026-12-09T00:00:00Z"}] + [
-            {"status": s, "endedAt": None} for s in ("completed", "stopped", "skipped", "cancelled")]
-        for run in cases:
-            with self.subTest(run=run):
-                r = self.open(env=self.replies(json.dumps({"run": run})))
-                self.assertEqual(r.returncode, 2, r.stderr)
-                self.assertIn("bump n", r.stderr)
-                self.assertEqual(self.last()["outcome"], "already-ended")
-
-    def test_paused_or_unknown_status_fails_closed_with_1(self):
-        for status in ("paused", "queued-somewhere"):
-            with self.subTest(status=status):
-                r = self.open(env=self.replies(json.dumps({"run": {"status": status, "endedAt": None}})))
-                self.assertEqual(r.returncode, 1)
-                self.assertEqual(self.last()["outcome"], "cli-error")
 
     def test_a_t3_failure_or_a_reply_that_is_not_an_object_fails_closed_with_1(self):
         for env in (self.replies("{}", code=1, stderr="boom"), self.replies("not json"), self.replies("[1]"), self.replies("")):
@@ -682,14 +638,14 @@ else:
             self.assertIsNone(OPEN_MODULE.fix_choices(none), "whether there are choices at all is checked elsewhere")
 
     def test_the_command_starts_the_card_with_fixed_choices_and_refuses_one_with_no_value(self):
-        ok = self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}}))
+        ok = self.replies(waiting())
         r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=[{"label": "approve"}, "no"])), env=ok)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["choices"], [{"value": "approve"}, "no"])
         r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=["yes", {"description": "go"}])), env=ok)
         self.assertEqual(r.returncode, 64)
         self.assertIn("choice 2 has no value", r.stderr)
-        self.assertEqual(len(self.t3_calls()), 2, "a refused card never reaches t3")
+        self.assertEqual(len(self.t3_calls()), 1, "a refused card never reaches t3")
 
     def test_a_reply_thread_that_is_not_a_thread_id_is_refused_because_the_answer_would_be_lost(self):
         for bad in ("bad id", "%", "thread:delegated-task:command%3", "x" * 201):
@@ -700,12 +656,12 @@ else:
 
     def test_the_chat_of_a_delegated_task_can_get_the_answer(self):
         chat = "thread:delegated-task:command%3Amcp%3Aab-12%3Adelegate-task%3Acd-34"
-        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId=chat)), env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId=chat)), env=self.replies(waiting()))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["replyThreadId"], chat)
 
     def test_the_log_line_has_the_key_and_status_but_no_card_text(self):
-        self.open(env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
+        self.open(env=self.replies(waiting()))
         rec = self.last()
         self.assertEqual((rec["cmd"], rec["action"], rec["key"], rec["run_id"], rec["t3_reply"], rec["outcome"], rec["exit"]),
                          ("decision-open", "open", "k1", "run-1", "waiting", "ok", 0))
@@ -817,16 +773,16 @@ class WordsCheckOnTheCard(Base):
         })
 
     def open(self, card, args=(), real=False, open_cards=(), **fields):
-        dispatch = self.fake_t3(VISIBLE_QUESTION + DISPATCH)
+        dispatch = self.fake_t3(DISPATCH)
         env = {
             "DECISION_T3_BIN": str(dispatch),
-            "FAKE_START": json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}),
+            "FAKE_START": waiting(),
             "FAKE_QUESTIONS": json.dumps(list(open_cards)),
         }
         return self.run_cmd(OPEN, list(args), stdin=json.dumps({**card, **fields}), env=env, real=real)
 
     def sent(self):
-        call, = (call for call in self.t3_calls() if call["argv"][1] != "questions")
+        call, = (row for row in self.t3_calls() if row["argv"][:2] == ["workflow", "start"])
         return json.loads(call["argv"][call["argv"].index("--input") + 1])
 
     def checks(self):
@@ -1205,7 +1161,7 @@ class SupersedeBase(Base):
     def setUp(self):
         super().setUp()
         self.env["DECISION_T3_BIN"] = str(self.fake_t3(DISPATCH))
-        self.env["FAKE_START"] = json.dumps({"id": "new-run", "status": "waiting"})
+        self.env["FAKE_START"] = waiting("new-run")
         self.cards = []
 
     def argv_calls(self):
@@ -1223,18 +1179,16 @@ class SupersedeBase(Base):
 
     def open_card(self, payload, extra=None, real=False):
         env = {"FAKE_QUESTIONS": json.dumps(self.cards), **(extra or {})}
-        if "DECISION_T3_BIN" not in env:
-            env["DECISION_T3_BIN"] = str(self.fake_t3(VISIBLE_QUESTION + DISPATCH))
         return self.run_cmd(OPEN, [], stdin=json.dumps(payload), env=env, real=real)
 
 
 class Supersede(SupersedeBase):
-    def test_a_card_with_no_item_or_a_blank_one_only_checks_visibility(self):
+    def test_a_card_with_no_item_or_a_blank_one_only_starts_the_workflow(self):
         self.cards = [listed_card("a"), listed_card("b", item=""), listed_card("c", item="   ")]
         for payload in (open_card_payload("k9"), open_card_payload("k10", item="  ")):
             proc = self.open_card(payload)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.subcommands(), [["workflow", "start"], ["workflow", "questions"]] * 2, "only confirm each start")
+        self.assertEqual(self.subcommands(), [["workflow", "start"]] * 2)
         self.assertEqual(self.workflow_rows(), [])
 
     def test_two_different_questions_on_one_item_both_stay_open(self):
@@ -1250,12 +1204,12 @@ if argv[:2] == ["workflow", "start"]:
     key = payload["key"]
     existing = next((c for c in cards if c["request"]["data"]["key"] == key), None)
     if existing:
-        sys.stdout.write(json.dumps({{"id": existing["runId"], "status": "waiting"}}))
+        sys.stdout.write(json.dumps({{"id": existing["runId"], "status": "waiting", "steps": [{ASK!r}]}}))
     else:
         run_id = f"run-{{len(cards) + 1}}"
         cards.append({{"runId": run_id, "name": "decision", "request": {{"title": key, "data": payload}}}})
         path.write_text(json.dumps(cards), encoding="utf-8")
-        sys.stdout.write(json.dumps({{"id": run_id, "status": "waiting"}}))
+        sys.stdout.write(json.dumps({{"id": run_id, "status": "waiting", "steps": [{ASK!r}]}}))
     sys.exit(0)
 if argv[:2] == ["workflow", "questions"]:
     sys.stdout.write(path.read_text(encoding="utf-8"))
@@ -1282,7 +1236,7 @@ sys.exit(9)
 
     def test_a_same_key_rerun_withdraws_nothing(self):
         self.cards = [listed_card("k2-run", item="pr-12")]
-        proc = self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_START": json.dumps({"id": "k2-run", "status": "waiting"})})
+        proc = self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_START": waiting("k2-run")})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.withdraws(), [])
         self.assertEqual(self.workflow_rows(), [])
