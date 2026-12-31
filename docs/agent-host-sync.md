@@ -36,6 +36,10 @@ Only when memory blocks the desktop does the starter check the linked agent host
 
 The starting chat makes the native delegation using the exact call returned by the starter. The starter saves its request and destination in the existing dispatch record before returning that call. Repeating the starter checks the receipt on that host. An unconfirmed start remains reserved. Check the requesting chat and the host before clearing a reservation. A linked question keeps its reservation through the reply and the next spending reading.
 
+The fleet view lists every unconfirmed delegation with the request, starting chat, destination and time. The existing allowance scan includes each linked run once in the plan that ran it. It divides a shared meter increase by active time, so the amount for an individual job is an estimate.
+
+To exercise one approved start without adding load, prefix just its command with `LEAD_NEXT_FULL_ONCE=ITEM`, replacing ITEM with that lead’s board key. The starter still requires a memory reading and runs every other check. Repeating the command reconciles the saved request.
+
 Look for `placement` and `lead-rank` in the host sync log and `reserved`, `started` and `finished` in the job log. To keep new leads here, run `touch ~/.local/state/steward-checks/allowances/local-only`. Remove that file to allow placement again. Neither action moves an existing job or overrides a memory limit.
 
 ## Questions for held chats

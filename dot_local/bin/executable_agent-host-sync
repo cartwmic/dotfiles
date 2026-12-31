@@ -501,7 +501,7 @@ def lead_target(request):
 def placement(request):
     uid = os.getuid()
     group = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-t3code.slice")
-    if memory_room(group, DESKTOP_BYTES * (1 + request["local"]), desktop=True):
+    if memory_room(group, DESKTOP_BYTES * (1 + request["local"]), desktop=True) and not request.get("pretendFull"):
         return {"destination": "local"}
     if request["localOnly"]:
         return {"wait": "local memory"}

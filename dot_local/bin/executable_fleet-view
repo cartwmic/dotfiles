@@ -729,6 +729,22 @@ def state_dir():
     return Path(os.environ.get("FLEET_VIEW_STATE") or root / "agent-ops")
 
 
+def unconfirmed_leads():
+    path = state_dir().parent / "steward-checks/allowances/dispatch.json"
+    try:
+        starts = json.loads(path.read_text(encoding="utf-8"))["starts"]
+        return [
+            f"{s['item']} has no confirmed start on the agent host since {s['at']}. "
+            f"Check request {s['run']} in {s['link']['parent']} and on {s['link']['environmentId']}. "
+            "Repeat the original lead-next command to check the receipt. Do not send another delegation."
+            for s in starts if s.get("link") and not s.get("id") and not s.get("reported")
+        ]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ["Cannot check unconfirmed leads. Inspect the starter’s dispatch record before retrying."]
+
+
 def last_day(now):
     """(cutoff, until) of the 24 hours up to and including `now`, for fs.in_window. `until` is exclusive, so it is the next instant after `now`."""
     return now - WINDOW, now + timedelta.resolution
@@ -1752,6 +1768,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
     lines += data["db"].get("linked_questions", [])
+    lines += unconfirmed_leads()
     if main or thread == "cli":
         entry, read_error = last_allowances(state_dir() / "workflows.jsonl")
         row["pace_scan"] = entry.get("checkedAt") or entry.get("utc")

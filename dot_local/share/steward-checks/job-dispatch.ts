@@ -117,8 +117,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const first = history.reduce((min, h) => Math.min(min, Date.parse(h.at)), Infinity);
       state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
-      const measured = weekly
-        .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
       const sync = join(home, ".local/bin/agent-host-sync");
       const boardBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
       async function assign(item: string, id: string) {
@@ -132,9 +130,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       // A linked job has no local thread row. Only the requesting chat's
       // delegation receipt can turn its reservation into a confirmed start.
       for (const s of state.starts) {
-        if (!s.link || s.reported || (args.length && (args[0] !== "--start" || args[1] !== s.item))) continue;
+        if (!s.link) continue;
         const link = s.link;
-        const receipt = linkedReceipt(db, link.parent, link.environmentId, s.run);
+        const receipt = linkedReceipt(db, link.parent, link.environmentId, s.run, groups);
+        if (s.reported || (args.length && (args[0] !== "--start" || args[1] !== s.item))) continue;
         if (receipt && (!s.id || s.id === receipt.child)) {
           if (!s.id) {
             s.id = receipt.child;
@@ -146,15 +145,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             if (error) log("assignment-failed", { item: s.item, startRun: s.run, error });
             else { link.assigned = true; save(); }
           }
-          if (!args.length && link.assigned && measured.some(a => a.key === s.key && a.reflectedAt >= receipt.finishedAt)) {
-            s.reported = true;
-            save();
-            log("finished", { item: s.item, startRun: s.run, id: s.id, estimate: s.cost, partial: true });
-          }
         }
         if (args[0] === "--start" && args[1] === s.item)
           return s.id ? "Already started on agent-host. Check " + s.id : "Unconfirmed start on agent-host. Check request " + s.run + ". Do not start another copy.";
       }
+      const measured = weekly.map(a => forecast(a, groups.get(account(a)) ?? [], history, now));
       const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
       async function readStops() {
         try {
@@ -188,7 +183,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       // A launch sees a temporary reading. Only the scan that keeps that
       // reading can advance the account totals and settle a job.
       for (const s of args.length ? [] : state.starts) {
-        if (s.reported || !s.id || s.link) continue;
+        if (s.reported || !s.id || (s.link && !s.link.assigned)) continue;
         // Save each observed charge once, before its reading ages out.
         const totals = (s.totals ??= {});
         const used = activity.filter((a) => a.turns.some((t) => t.id === s.id));
@@ -251,7 +246,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         WHERE run_id=? AND kind='agent' AND (name LIKE 'review-%' OR name LIKE 'retry-%') AND turn_id IS NOT NULL`)
         .all(id).map(row => String(row.turn_id)));
       for (const s of state.starts) {
-        if (!s.link || s.reported) continue;
+        if (!s.link || s.reported || activity.some(a => a.turns.some(t => t.id === s.id))) continue;
         const meter = measured.find(a => a.key === s.key);
         if (meter) meter.setReviewHold(meter.reviewHold + s.cost);
       }
@@ -472,13 +467,14 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           const request = {
             caller, projectId: project, provider: selected.instanceId, model: selected.model, revision: status?.revision,
             localOnly: existsSync(localOnly),
+            pretendFull: process.env.LEAD_NEXT_FULL_ONCE === item,
             local: pending.filter(s => !s.link && (!s.id || ![...groups.values()].some(ts => ts.some(t => t.id === s.id)))).length,
             remote: pending.filter(s => s.link && !s.id).length,
           };
           const probe = await runCommandResult(sync, ["placement", JSON.stringify(request)], { timeout: 60000 });
           if (probe.code || probe.timedOut) return waitForStops("Wait. Cannot check memory.");
           const route = JSON.parse(probe.stdout);
-          log("placement", { item, local: request.local, remote: request.remote, localOnly: request.localOnly, ...route });
+          log("placement", { item, pretendFull: request.pretendFull, local: request.local, remote: request.remote, localOnly: request.localOnly, ...route });
           if (route.destination === "agent-host" && !request.localOnly
               && typeof route.environmentId === "string" && route.environmentId
               && typeof route.projectId === "string" && route.projectId

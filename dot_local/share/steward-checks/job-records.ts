@@ -75,8 +75,12 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
 
 // A question ends a delegated turn, not the job. Follow the same remote
 // thread through the answer and keep the reservation until its last result.
-export function linkedReceipt(db: DatabaseSync, parent: string, environment: string, request: string) {
+export function linkedReceipt(db: DatabaseSync, parent: string, environment: string, request: string, groups: Map<string, Turn[]>) {
   const rows = db.prepare(`SELECT json_extract(payload_json,'$.remoteChild.threadId') AS child,
+    json_extract(payload_json,'$.remoteChild.runId') AS run,
+    json_extract(payload_json,'$.startedAt') AS started,
+    json_extract(payload_json,'$.providerInstanceId') AS provider,
+    coalesce(json_extract(payload_json,'$.executedModel'),json_extract(payload_json,'$.modelSelection.model')) AS model,
     instr(json_extract(payload_json,'$.prompt'),?) AS matched,
     json_extract(payload_json,'$.status') AS status, json_extract(payload_json,'$.completedAt') AS completed,
     json_extract(payload_json,'$.remoteChild.stoppedThere') AS stopped,
@@ -85,7 +89,9 @@ export function linkedReceipt(db: DatabaseSync, parent: string, environment: str
     AND json_extract(payload_json,'$.remoteChild.environmentId')=?
     AND json_extract(payload_json,'$.remoteChild.runId') IS NOT NULL
     ORDER BY json_extract(payload_json,'$.startedAt'),rowid`).all("\nLaunch request: " + request + "\n", parent, environment);
-  return receiptStatus(rows);
+  const receipt = receiptStatus(rows);
+  if (receipt) includeLinkedTurns(groups, rows, receipt);
+  return receipt;
 }
 
 export function receiptStatus(rows: Record<string, unknown>[]) {
@@ -95,4 +101,19 @@ export function receiptStatus(rows: Record<string, unknown>[]) {
   const last = rows.findLast(row => row.child === child)!;
   const ended = (last.status === "completed" && !last.question) || (last.status === "cancelled" && last.stopped === 1);
   return { child, finishedAt: ended && typeof last.completed === "string" ? Date.parse(last.completed) : Infinity };
+}
+
+export function includeLinkedTurns(groups: Map<string, Turn[]>, rows: Record<string, unknown>[], receipt: {child: string; finishedAt: number}) {
+  const seen = new Set([...groups.values()].flatMap(turns => turns.map(t => t.turnId)));
+  for (const r of rows) {
+    if (r.child !== receipt.child || typeof r.run !== "string" || seen.has(r.run)) continue;
+    const start = Date.parse(String(r.started));
+    const end = r.completed ? Date.parse(String(r.completed)) : null;
+    if (!Number.isFinite(start) || (end !== null && !(end >= start)) || !r.provider || !r.model) continue;
+    const key = pool(String(r.provider), String(r.model));
+    const turns = groups.get(key) ?? [];
+    turns.push({ id: receipt.child, turnId: r.run, kind: "lead", start, end, finished: Number.isFinite(receipt.finishedAt) });
+    groups.set(key, turns);
+    seen.add(r.run);
+  }
 }

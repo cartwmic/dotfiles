@@ -445,7 +445,11 @@ cat "$HOME/route"
         self.assertIn("Failed to record pre-launch rank", failed.stderr)
         self.assertNotIn("delegate_task", failed.stdout)
         (self.dir / "rank-error").unlink()
+        env["LEAD_NEXT_FULL_ONCE"] = "JOB-1"
         offered = start()
+        del env["LEAD_NEXT_FULL_ONCE"]
+        probes = [json.loads(line) for line in (self.dir / "probes").read_text().splitlines()]
+        self.assertEqual([p["pretendFull"] for p in probes], [False, False, False, True])
         self.assertIn("delegate_task", offered.stdout, offered.stderr)
         call = json.loads(offered.stdout.splitlines()[-1])
         self.assertEqual((self.dir / "linked-rank").read_text().strip(), "lead-rank other JOB-1 10 false")

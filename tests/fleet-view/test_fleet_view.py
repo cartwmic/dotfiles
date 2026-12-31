@@ -1638,6 +1638,19 @@ class Allowances(FleetCase):
 
 
 class InFlightCLI(FleetCase):
+    def test_unconfirmed_start_stays_visible_until_the_remote_receipt_arrives(self):
+        path = self.state.parent / "steward-checks/allowances/dispatch.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        start = dict(run="request", item="TEST-1", at=NOW, id="", link=dict(parent="caller", environmentId="there"))
+        path.write_text(json.dumps(dict(starts=[start])))
+        report = self.view()
+        self.assertIn("TEST-1 has no confirmed start", report)
+        self.assertIn("Check request request in caller and on there", report)
+        self.assertIn("Do not send another delegation", report)
+        path.write_text(json.dumps(dict(starts=[dict(start, id="received")])))
+        self.assertNotIn("no confirmed start", self.view())
+
+
     """End-to-end fleet-view check-in renders # In flight with all four buckets and degrades gracefully on pace-check failure."""
 
     def test_linked_question_waits_for_the_original_job_to_receive_the_answer(self):
