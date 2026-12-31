@@ -2,8 +2,7 @@
 set -euo pipefail; umask 077
 name=$1; src=$2; shift 2
 root=${UNDO_ROOT:-$HOME/.local/state/polish-undo-points}; stop=${UNDO_STOP:-$HOME/.local/state/dotfiles-apply/stop}
-d=$root/$name; [ ! -e "$d" ] || { echo "exists: $d" >&2; exit 1; }
-mkdir -p "$d/files"; chmod 700 "$root" "$d"
+d=$root/$name
 start_record() {
   action=$1
   started=$(date -u +%FT%TZ)
@@ -15,7 +14,17 @@ finish_record() {
     --argjson exit "$1" --argjson seconds "$SECONDS" \
     '{id:$id,utc:$utc,action:$action,step:$step,exit:$exit,seconds:$seconds}' >> "$d/actions.jsonl"
 }
+mkdir -p "$root"
+if ! mkdir "$d"; then
+  if [[ -d $d && ! -L $d ]]; then
+    start_record backup
+    step=name-in-use
+  fi
+  echo "STOP: cannot create $d. Use a fresh name." >&2
+  exit 1
+fi
 start_record backup
+mkdir "$d/files"; chmod 700 "$root" "$d"
 sha=$(git -C "$src" rev-parse HEAD)
 { echo '#!/bin/bash'; echo 'set -euo pipefail'
   printf 'name=%q; d=%q\n' "$name" "$d"

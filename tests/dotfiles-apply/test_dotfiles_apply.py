@@ -54,6 +54,7 @@ for word in "$@"; do
 done
 if [ "$sub" = apply ] && [ -n "${SHIM_NOOP_APPLY:-}" ]; then exit 0; fi
 if [ "$sub" = diff ] && [ -n "${SHIM_STOP_ON_DIFF:-}" ]; then : > "$SHIM_STOP_ON_DIFF"; fi
+if [ "$sub" = diff ] && [ -n "${SHIM_INTERRUPT_DIFF:-}" ]; then echo partial; kill -TERM "$PPID"; exit 1; fi
 exec "$CHEZMOI_REAL" "$@"
 """
 
@@ -698,6 +699,34 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(self.read(".a"), "one\n")
         self.assertEqual(self.rev("HEAD"), self.base)
 
+    def test_interrupted_replacement_keeps_the_installable_preview(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        saved = {f: (self.receipts / f).read_bytes() for f in ("diff.txt", "list.txt")}
+        self.assertIn(b"two", saved["diff.txt"])
+        interrupted = subprocess.run(cmd, env={**self.env, "SHIM_INTERRUPT_DIFF": "1"}, capture_output=True)
+        self.assertEqual(interrupted.returncode, -15)
+        self.assertFalse(list(self.receipts.glob("new*")))
+        wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
+        subprocess.run(wait, env=self.env, check=True, capture_output=True, timeout=15)
+        self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
+        for name, data in saved.items():
+            self.assertEqual((self.receipts / name).read_bytes(), data)
+
+    def test_incomplete_preview_publication_cannot_be_installed(self):
+        cmd = self.installer()
+        subprocess.run(cmd, env=self.env, check=True, capture_output=True)
+        diff = self.receipts / "diff.txt"
+        diff.unlink()
+        diff.mkdir()
+        failed = subprocess.run(cmd, env=self.env, capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+        diff.rmdir()
+        refused = subprocess.run(cmd + ["go"], env=self.env, capture_output=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self.read(".a"), "one\n")
+        self.assertEqual(self.rev("HEAD"), self.base)
+
     def test_undo_restores_link_and_removes_new_file(self):
         self.installer()
         link = self.home / "link"
@@ -705,6 +734,11 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         new = self.home / "new"
         subprocess.run(["bash", str(ROOT / "scripts/undo-point.sh"), "snapshot", self.src, link, new],
                        env=self.env, check=True, capture_output=True)
+        duplicate = subprocess.run(["bash", str(ROOT / "scripts/undo-point.sh"), "snapshot", self.src, link, new],
+                                   env=self.env, capture_output=True)
+        self.assertNotEqual(duplicate.returncode, 0)
+        records = (self.tmp / "undo/snapshot/actions.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(row)["exit"] for row in records], [0, duplicate.returncode])
         link.unlink()
         link.symlink_to(".b")
         new.write_text("added")

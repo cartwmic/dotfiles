@@ -14,10 +14,10 @@ action=preview
 if [[ ${3:-} == go ]]; then action=install; fi
 detail=
 step=fetch
-unpacked=
+scratch=
 finish() {
     local status=$1
-    if [[ -n $unpacked ]]; then rm -rf -- "$unpacked"; fi
+    if [[ -n $scratch ]]; then rm -rf -- "$scratch"; fi
     jq -cn --arg id "$name-$$" --arg utc "$started" --arg revision "$sha" --arg action "$action" \
         --arg step "$step" --arg detail "$detail" --argjson exit "$status" --argjson seconds "$SECONDS" \
         '{id:$id,utc:$utc,revision:$revision,action:$action,step:$step,detail:$detail,exit:$exit,seconds:$seconds}' >> "$N/actions.jsonl"
@@ -31,6 +31,8 @@ trap 'finish "$?"' EXIT
 trap 'interrupted TERM 143' TERM
 trap 'interrupted INT 130' INT
 trap 'interrupted HUP 129' HUP
+exec 9< "$N"
+flock -n 9 || { step=name-in-use; echo "STOP: $name is in use. Wait or preview under a fresh name."; exit 1; }
 umask "$original_mask"
 undo_name=20261222-before-$name
 if [[ -e ${UNDO_ROOT:-$HOME/.local/state/polish-undo-points}/$undo_name ]]; then
@@ -39,7 +41,9 @@ if [[ -e ${UNDO_ROOT:-$HOME/.local/state/polish-undo-points}/$undo_name ]]; then
     exit 1
 fi
 git -C "$S" fetch -q origin main
-unpacked=$(mktemp -d "$N/new.XXXXXXXX")
+scratch=$(mktemp -d "$N/new.XXXXXXXX")
+unpacked=$scratch/source
+mkdir "$unpacked"
 step=archive
 tree=$(git -C "$S" rev-parse --verify "$sha^{tree}")
 git -C "$S" archive "$tree" | tar -x -C "$unpacked"
@@ -125,7 +129,6 @@ while IFS= read -r line; do
         args+=(--leave-pending "$HOME/$s")
     fi
 done < "$N/scripts.txt"
-step=run
 for s in "${run[@]}"; do
     contains "$HOME/$s" "${scripts[@]}" || { detail=$s; echo "STOP: $s is not waiting. Remove it from RUN and preview again."; exit 1; }
 done
@@ -142,14 +145,16 @@ done
 cat "$N/selected.txt"
 if [[ ${3:-} != go ]]; then
     step=preview
-    : > "$N/diff.txt"
+    : > "$scratch/diff.txt"
     if (( ${#files[@]} )); then
-        chezmoi --source "$unpacked" diff --exclude=scripts "${files[@]}" > "$N/diff.txt"
+        chezmoi --source "$unpacked" diff --exclude=scripts "${files[@]}" > "$scratch/diff.txt"
     fi
-    cp "$N/plan.txt" "$N/preview-plan.txt"
-    cp "$N/now.txt" "$N/preview.txt"
-    cp "$N/holds.txt" "$N/preview-holds.txt"
-    cp "$N/selected.txt" "$N/list.txt"
+    rm -f -- "$N/preview-plan.txt"
+    mv -T "$scratch/diff.txt" "$N/diff.txt"
+    mv -T "$N/now.txt" "$N/preview.txt"
+    mv -T "$N/holds.txt" "$N/preview-holds.txt"
+    mv -T "$N/selected.txt" "$N/list.txt"
+    mv -T "$N/plan.txt" "$N/preview-plan.txt"
     wc -l "$N/diff.txt"
     exit 0
 fi
