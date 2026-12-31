@@ -2,18 +2,32 @@
 
 Only the personal publishing computer starts work. There is no webhook, public runner or schedule. Never cancel GitHub’s job. Wait for GitHub to end it after at least 15 minutes and confirm that no Mac was assigned and no step started. A queued job, a manual cancellation or a missing confirmation cannot qualify. The Mini uses the existing login, so reviewed code can read its files even with a temporary home. Apple silicon can miss Intel faults.
 
-Use the trusted main checkout and the matching deployed landing client. Build the worker there with the pinned Blood compiler and put the resulting directory first on the private caller's PATH.
+Build from the same reviewed main checkout on the personal publishing computer and the Mini. Run this on each with its pinned compiler, outside any running job. The last move on the publishing computer enables private starts, so install there last.
 
 ```sh
+set -eu
+mkdir -p "$HOME/.local/bin"
 worker_dir=$(mktemp -d)
 (cd scripts/mini-worker && blood --db "$worker_dir/db" build --release -o "$worker_dir/mini-worker")
-previous_path=$PATH
-export PATH="$worker_dir:$PATH"
+install -m 755 "$worker_dir/mini-worker" "$HOME/.local/bin/mini-worker.new"
+mv "$HOME/.local/bin/mini-worker.new" "$HOME/.local/bin/mini-worker"
+```
+
+The Mini needs the main checkout, Python 3.14 and Node 24 under mise, and the same jq as the hosted Mac for the saved settings comparisons. Install jq for this worker only before enabling the publisher.
+
+```sh
+set -eu
+dest="$HOME/.local/share/mini-worker/bin"
+mkdir -p "$dest"
+curl -fLsS https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64 -o "$dest/jq.new"
+echo "2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e  $dest/jq.new" | shasum -a 256 -c -
+chmod 755 "$dest/jq.new"
+mv "$dest/jq.new" "$dest/jq"
 ```
 
 Both commands check the checkout before reserving an attempt. Use the GitHub HTTPS, `git@github.com:` or `ssh://git@github.com/` address for this repository, with or without `.git`.
 
-For a reviewed pull request to main, run the following privately as soon as GitHub confirms the unassigned cancellation. The final check, `ci-ok`, has five minutes from its own start after its dependencies finish. Setup and verification use part of that time. Submission alone cannot authorize a merge. If the check expires, start a new GitHub attempt. A result never carries over.
+While the private landing command waits for a required GitHub check, it tries the cancelled Mac job once. Listing ready changes never starts work. For a reviewed pull request outside that wait, run the following privately as soon as GitHub confirms the unassigned cancellation. The final check, `ci-ok`, has five minutes from its own start after its dependencies finish. Setup and verification use part of that time. Submission alone cannot authorize a merge. If the check expires, start a new GitHub attempt. A result never carries over.
 
 ```sh
 node "$HOME/.local/share/agent-harness/workflow_clients/land-ready.ts" mini-test PR_NUMBER
@@ -27,8 +41,8 @@ python3 scripts/blood_release.py prepare-mini RUN MERGED_PR DIR PACKAGE...
 
 Review the printed checksums alongside both Linux downloads in the normal pins change. From that reviewed checkout, use `python3 scripts/blood_release.py publish-mini RUN PINS_PR DIR`. The repository report and unanswered-comment selector always wait for GitHub. Only the confirmed missing job can be replaced. All other required results must pass.
 
-The private caller checks the repository, review, revision, run, attempt and job. Only the repository owner's account can attest to the result. A holder of that account's write token could impersonate it. The Mini receives a Git bundle and worker source over SSH without agent forwarding. It receives no publishing token. The worker checks coverage, the pooled commands, the sorted verbose skip lines from the hosted suite and the saved outputs. Review a changed skip list against a successful hosted run before updating its digest. Release preparation checks the personal archive set and records the selected files' manifest digest. Publication verifies individual pins again.
+The private caller checks the repository, review, revision, run, attempt and job. Only the repository owner's account can attest to the result. A holder of that account's write token could impersonate it. The Mini receives a Git bundle over SSH without agent forwarding. It receives no publishing token. The worker checks coverage, the pooled commands, the sorted verbose skip lines from the hosted suite and the saved outputs. Review a changed skip list against a successful hosted run before updating its digest. Release preparation checks the personal archive set and records the selected files' manifest digest. Publication verifies individual pins again.
 
-Only one job runs at once. Pacific quiet hours are 19:30–21:00 and 00:10–00:25. A job stops after 30 seconds of critical memory pressure, more than 3 GB additional swap, or less than 20 GB free disk. A stop or lost connection gives no pass. Check the landing action log for `mini-test`, the publisher's `~/.local/state/blood/mini-release.jsonl` for releases, and the matching commit statuses. A failure blocks the change until repaired.
+Only one job runs at once. Pacific quiet hours are 19:30–21:00 and 00:10–00:25. A job stops after 30 seconds of critical memory pressure, more than 3 GB additional swap, or less than 20 GB free disk. A stop or lost connection gives no pass. Read the private worker output in `~/.local/state/mini-worker/RUN-ATTEMPT-JOB.log`. Check the landing action log for `mini-test`, the publisher's `~/.local/state/blood/mini-release.jsonl` for releases, and the matching commit statuses. A failure blocks the change until repaired.
 
-To disable starts in this shell, run `export PATH="$previous_path"`. Leave outstanding attempts blocked and rerun on GitHub alone after resolving any failures.
+To disable starts on the publisher, run `mv ~/.local/bin/mini-worker ~/.local/bin/mini-worker.disabled`. Leave outstanding attempts blocked and rerun on GitHub alone after resolving any failures.

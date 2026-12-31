@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -84,6 +85,15 @@ class Release(unittest.TestCase):
             release.require_owner_status(731, [passed], "mini/blood-release/42/2/3", "a" * 64)
 
 
+    def test_text_file_cannot_pass_as_personal_binary(self):
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d) / "archive.tar.gz"
+            binary = Path(d) / "binary"
+            binary.write_text("not an executable")
+            _write_deterministic_tar_gz(file, "pace-check", binary)
+            with self.assertRaisesRegex(SystemExit, "executable"):
+                release.check_personal_archive("pace-check", file)
+
     def test_private_release(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -103,6 +113,12 @@ class Release(unittest.TestCase):
             pins.parent.mkdir()
             for script in ("blood_release.py", "blood.py"):
                 (root / "scripts" / script).write_bytes((ROOT / "scripts" / script).read_bytes())
+            for path in release.report_helpers(root).values():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture")
+            for name in ("scripts/ci-install-tool.sh", ".github/workflows/blood-release.yml"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("fixture")
             pins.write_text("")
             for name in ("pace-check", "repo-facts", "shx-waiting"):
                 pkg = root / "blood" / name
@@ -124,7 +140,14 @@ class Release(unittest.TestCase):
                 for name, stamp in stamps.items():
                     file = dest / f"{name}-{stamp[:12]}-{plat}.tar.gz"
                     binary = home / "binary"
-                    binary.write_text(name + plat)
+                    if plat == MAC:
+                        image = bytearray(188)
+                        struct.pack_into("<6I", image, 0, 0xfeedfacf, 0x0100000C, 0, 2, 1, 152)
+                        struct.pack_into("<II56xI", image, 32, 0x19, 152, 1)
+                        struct.pack_into("<16s16s8xQI12xI", image, 104, b"__text", b"__TEXT", 4, 184, 0x80000000)
+                        binary.write_bytes(image)
+                    else:
+                        binary.write_text(name + plat)
                     member = "libexec/repo-facts" if name == "repo-facts" else name
                     _write_deterministic_tar_gz(file, member, binary)
                     digest = hashlib.sha256(file.read_bytes()).hexdigest()
@@ -166,6 +189,7 @@ class Release(unittest.TestCase):
             terms.write_text("private")
             harness = home / ".local/share/agent-harness/workflow_clients"
             harness.mkdir(parents=True)
+            (harness.parent / "public-text-classes.json").write_text('{"classes":[]}')
             (harness / "land-io.ts").write_text(f'exports.readRecord=()=>({{rounds:[{{head:"{head}"}}]}})')
             (harness / "land-ready.ts").write_text("""
 exports.landReady=()=>({
@@ -175,6 +199,7 @@ exports.landReady=()=>({
 })
 """)
             (home / "bin").mkdir()
+            (home / ".local/bin").symlink_to(home / "bin")
             def exe(name, body):
                 path = home / "bin" / name
                 path.write_text("#!/bin/sh\nset -eu\n" + body)
@@ -189,7 +214,9 @@ test "$MINI_CONTEXT" = mini/blood-release/42/1/3
 test -z "$(ls -A "$4")"
 echo called >> "$HOME/calls"
 if test -f "$HOME/fail"; then exit 1; fi
-cp "$HOME"/mini/pace-check-* "$4/"
+(cd "$HOME/mini" && tar cf "$4/archives.tar" ./pace-check-*)
+if test -e "$HOME/incomplete"; then exit 0; fi
+echo "mini complete $2 $MINI_CONTEXT $MINI_PENDING_ID"
 """.replace("BUILD", build).replace("HEAD", head))
             save("posted", [status])
             exe("gh", """
@@ -281,6 +308,10 @@ esac
             self.assertNotEqual(prepare().returncode, 0)
             self.assertFalse((home / "started").exists())
             (home / "missing").rename(worker)
+            (home / "incomplete").touch()
+            self.assertNotEqual(prepare().returncode, 0)
+            self.assertFalse((home / "verified").exists())
+            (home / "incomplete").unlink()
             original = mac.read_bytes()
             mac.write_bytes(b"broken archive")
             self.assertNotEqual(prepare().returncode, 0)

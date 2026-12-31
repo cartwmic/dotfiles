@@ -457,7 +457,7 @@ let target=7;
 const invoke=(exit=0,extra='')=>{
  flush();
  for(const name of ['ran','sent','pending'])fs.rmSync(file(name),{force:true});
- fs.writeFileSync(worker,'#!/bin/sh\nset -eu\ntest -z "${GH_TOKEN:-}${OPENROUTER_API_KEY:-}" || exit 9\nif test "$1" = check-origin; then test ! -f bad-origin; exit; fi\necho "$@" > ran\n'+extra+'\nexit '+exit+'\n',{mode:0o755});
+ fs.writeFileSync(worker,'#!/bin/sh\nset -eu\ntest -z "${GH_TOKEN:-}${OPENROUTER_API_KEY:-}" || exit 9\nif test "$1" = check-origin; then test ! -f bad-origin; exit; fi\necho "$@" > ran\n'+extra+'\necho "mini complete $2 $MINI_CONTEXT $MINI_PENDING_ID"\nexit '+exit+'\n',{mode:0o755});
  return require('node:child_process').spawnSync(process.execPath,['--experimental-strip-types',path.join(clients,'land-ready.ts'),'mini-test',String(target)],
  {cwd:projectPath,encoding:'utf8',env:{...process.env,GH_TOKEN:'fixture'}});
 };
@@ -500,11 +500,26 @@ assert.notEqual(expired.status,0);
 assert.match(expired.stderr,/ci-ok/);
 assert.equal(sentState(),'error');
 function sentState(){return JSON.parse(fs.readFileSync(file('sent'))).state;}
+for(const fake of ["exit 0", "echo mini complete wrong; exit 0"]) {
+ const incomplete=invoke(0,fake);
+ assert.notEqual(incomplete.status,0);
+ assert.equal(sentState(),'error');
+}
 const ok=invoke();
 assert.equal(ok.status,0,ok.stderr);
 assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+merge+' '+base);
 const sent=()=>JSON.parse(fs.readFileSync(file('sent')));
 assert.deepEqual(sent(),{creator:owner,state:'success',context:'mini/mise-tests/33/2',description:'reviewed '+merge+' job 44'});
+const auto=require(path.join(clients,'land-ready.ts')).landReady({repo,projectPath});
+const watch=(wait)=>auto.ci({pr:7,head},{names:['ci-ok'],strict:true},[],wait);
+for(const name of ['ran','sent','pending'])fs.rmSync(file(name),{force:true});
+data.mini.watch=true; flush();
+await assert.rejects(watch(0),/Not finished/);
+assert(!fs.existsSync(file('pending')));
+await watch(30000);
+assert.equal(sent().state,'success');
+assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+merge+' '+base);
+data.mini.watch=false;
 assert.match(invoke(1).stderr,/Mini tests failed/); assert.equal(sent().state,'failure');
 job.completed_at='2020-12-28T19:13:59Z'; refused(/15 minutes/);
 job.completed_at='2020-12-28T19:14:07Z';

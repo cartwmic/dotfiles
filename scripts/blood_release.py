@@ -263,8 +263,8 @@ class MiniBuild(NamedTuple):
 
 MAC = "darwin-arm64"
 LINUX = ("linux-amd64", "linux-arm64")
-PERSONAL = {"decision-measures", "design-matrix", "lead-next", "pace-check", "shx-share",
-            "test-changed", "unread-results", "task-cost", "review-gaps"}
+PERSONAL = {"design-matrix", "lead-next", "pace-check", "shx-share",
+            "test-changed", "unread-results", "task-cost", "review-gaps", "plane-order"}
 NO_RUNNER = "The job was not acquired by Runner of type hosted even after multiple attempts"
 
 
@@ -386,7 +386,7 @@ def reviewed_main(root, build, pr, owner):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
-    subprocess.run(["mini-worker", "check-origin"], cwd=root, check=True, stdin=subprocess.DEVNULL,
+    subprocess.run([Path.home() / ".local/bin/mini-worker", "check-origin"], cwd=root, check=True, stdin=subprocess.DEVNULL,
                    env={"HOME": str(Path.home()), "PATH": os.environ["PATH"]})
     base = api("git/ref/heads/main")["object"]["sha"]
     if not re.fullmatch("[0-9a-f]{40}", base):
@@ -409,7 +409,7 @@ def reviewed_main(root, build, pr, owner):
         raise SystemExit("Expected a reviewed release from trusted main")
     if build != head:
         paths = ["scripts/blood.py", "scripts/ci-install-tool.sh", ".github/workflows/blood-release.yml",
-                 "blood/package.lock", "blood/common", "blood/components", "blood/sqlite"]
+                 "blood/package.lock", "blood/workspace.blood", "blood/common", "blood/components", "blood/sqlite"]
         paths.extend(f"blood/{name}" for name in sorted(PERSONAL)
                      if git("ls-tree", build, f"blood/{name}"))
         if git("diff", "--name-only", build, head, "--", *paths):
@@ -440,13 +440,37 @@ def check_personal_archive(name, file):
         member = bundle.getmember(name)
         if not member.isfile() or not member.size or not member.mode & 0o111:
             raise SystemExit("Invalid personal executable")
+        data = bundle.extractfile(member).read()
+        try:
+            (start, end), = instruction_ranges(data)
+            if data.startswith(b"\xcf\xfa\xed\xfe") and 0 < start < end <= len(data):
+                return
+        except (ValueError, struct.error):
+            pass
+        raise SystemExit("Invalid personal executable for Apple silicon")
 
 
-def prepare_mini(root, run, pr, directory, names):
+def unpack_personal(directory, expected):
+    remaining = set(expected)
+    with tarfile.open(directory / "archives.tar", "r:") as bundle:
+        for entry in bundle:
+            name = entry.name.removeprefix("./")
+            if not entry.isfile() or name not in remaining:
+                raise SystemExit("Unexpected or duplicate personal archive")
+            remaining.remove(name)
+            with (directory / name).open("xb") as output:
+                shutil.copyfileobj(bundle.extractfile(entry), output)
+    if remaining:
+        raise SystemExit("Expected the complete personal archive set")
+
+
+def prepare_mini(root, run, pr, directory, names, record=None):
     if not names or not names <= PERSONAL:
         raise SystemExit("Use hosted builds for work or unknown packages")
     mini = stalled_build(run, directory)
     owner = repository_owner(api())
+    if record is not None:
+        record.update(build=mini.build, attempt=mini.attempt, job=mini.job)
     base = reviewed_main(root, mini.build, pr, owner)
     require_no_failure(run, mini.build, owner)
     if any(s["context"].casefold() == context(run, mini) for s in statuses(mini.build)):
@@ -458,16 +482,23 @@ def prepare_mini(root, run, pr, directory, names):
     with tempfile.TemporaryDirectory(prefix="blood-mini-") as tmp:
         pending = post_result(run, mini, "pending", f"reviewed {mini.build} job {mini.job}")
         try:
-            result = subprocess.run(["mini-worker", "build", mini.build, base, tmp], cwd=root,
-                                    env={"HOME": str(Path.home()), "PATH": os.environ["PATH"],
-                                         "MINI_CONTEXT": context(run, mini), "MINI_PENDING_ID": str(pending["id"])},
-                                    stdin=subprocess.DEVNULL)
+            logs = Path.home() / ".local/state/mini-worker"
+            logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+            log = logs / f"{run}-{mini.attempt}-{mini.job}.log"
+            if record is not None:
+                record["log"] = str(log)
+            with log.open("ab") as stream:
+                result = subprocess.run([Path.home() / ".local/bin/mini-worker", "build", mini.build, base, tmp],
+                                        cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stream,
+                                        env={"HOME": str(Path.home()), "PATH": os.environ["PATH"],
+                                             "MINI_CONTEXT": context(run, mini), "MINI_PENDING_ID": str(pending["id"])})
             if result.returncode == 1:
                 post_result(run, mini, "failure", "Mini build failed")
                 pending = None
                 raise SystemExit("Mini build failed")
-            if result.returncode:
-                raise SystemExit("Mini unavailable")
+            receipt = f"mini complete {mini.build} {context(run, mini)} {pending['id']}\n".encode()
+            if result.returncode or result.stdout != receipt:
+                raise SystemExit("Mini unavailable or incomplete")
             inputs = subprocess.check_output(["git", "archive", mini.build, "blood", "scripts/ci-tool-pins.txt"],
                                              cwd=root)
             with tempfile.TemporaryDirectory() as source:
@@ -475,7 +506,8 @@ def prepare_mini(root, run, pr, directory, names):
                     bundle.extractall(source, filter="data")
                 stamps = expected_source_hashes(Path(source))
             expected = {f"{name}-{stamp[:12]}-{MAC}.tar.gz" for name, stamp in stamps.items() if name in PERSONAL}
-            if not names <= stamps.keys() or {f.name for f in Path(tmp).iterdir()} != expected:
+            unpack_personal(Path(tmp), expected)
+            if not names <= stamps.keys():
                 raise SystemExit("Expected the complete personal archive set")
             archives = []
             for name in sorted(names):
@@ -567,12 +599,13 @@ def private_release(action, run, pr, directory, *packages):
     started = datetime.now(timezone.utc)
     log = Path.home() / ".local/state/blood/mini-release.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
-    record = dict(action=action, run=run, pr=pr, started=started.isoformat(), outcome="interrupted")
+    record = dict(action=action, run=run, pr=pr, packages=packages, started=started.isoformat(), outcome="interrupted")
     try:
         if action == "prepare-mini":
-            result = prepare_mini(REPO, run, pr, Path(directory), set(packages))
+            result = prepare_mini(REPO, run, pr, Path(directory), set(packages), record)
         else:
             mini = stalled_build(run, Path(directory))
+            record.update(build=mini.build, attempt=mini.attempt, job=mini.job)
             result = publish_release(REPO, run, pr, mini=mini)
         record["outcome"] = "success"
         return result

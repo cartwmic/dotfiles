@@ -1,6 +1,7 @@
 // What `land` asks of a PR before it merges, and the look that finds every PR that is ready.
 // Nothing here merges, and no question for the owner opens unless the caller gives a way to open one.
 import { spawnSync } from "node:child_process";
+import { closeSync, mkdirSync, openSync } from "node:fs";
 import { homedir } from "node:os";
 import { appendAction } from "../change/actionlog.ts";
 import * as path from "node:path";
@@ -228,6 +229,7 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
     // Only the names carry over from the source PRs, never their results.
     const integration = !required && !pins.some(pin => pin.pr === target.pr);
     let checksExpected: boolean | undefined;
+    const attempted = new Set<number>();
     const expected = new Set<string>();
     if (integration) {
       for (const pin of pins) {
@@ -300,6 +302,18 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
         return;
       }
       if (Date.now() >= deadline) throw Error((wait ? "Timed out waiting for " : "Not finished yet: ") + pending.join(", ") + " on " + target.head);
+      if (wait > 0 && f.forge === "github" && p.repo === "cartwmic/dotfiles" && pending.includes("ci-ok") &&
+          !runs.some(c => c.conclusion === "failure")) {
+        const cancelled = runs.filter(c => c.name === "mise-tests" && c.app?.slug === "github-actions" &&
+          c.head_sha === target.head && c.status === "completed" && c.conclusion === "cancelled");
+        const job = cancelled[0]?.id;
+        if (cancelled.length === 1 && Number.isSafeInteger(job) && job > 0 && !attempted.has(job)) {
+          attempted.add(job);
+          try { await miniTest(target.pr, p.projectPath, { head: target.head, job }); }
+          catch (error) { console.error("Private Mac check:", (error as Error).message); }
+          continue;
+        }
+      }
       await timers.setTimeout(poll);
     }
   };
@@ -372,9 +386,9 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
   return { ...io, comments, admit, checkLaterNo, protection, ci, compose, look };
 }
 
-async function miniTest(pr: number) {
+async function miniTest(pr: number, projectPath = process.cwd(), expected?: { head: string; job: number }) {
   const repo = "cartwmic/dotfiles";
-  const gate = landReady({ repo, projectPath: process.cwd() });
+  const gate = landReady({ repo, projectPath });
   const { api, git } = gate;
   const started = Date.now();
   const details: Record<string, unknown> = { pr };
@@ -429,7 +443,8 @@ async function miniTest(pr: number) {
   const unassigned = (job: any) => job.runner_id === 0 && job.runner_name === "" &&
     job.runner_group_id === 0 && job.runner_group_name === "" && Array.isArray(job.steps) && !job.steps.length;
   const workerEnv = { HOME: gate.home, PATH: process.env.PATH };
-  if (spawnSync("mini-worker", ["check-origin"], { env: workerEnv, stdio: ["ignore", "inherit", "inherit"] }).status !== 0)
+  const executable = path.join(gate.home, ".local/bin/mini-worker");
+  if (spawnSync(executable, ["check-origin"], { cwd: projectPath, env: workerEnv, stdio: ["ignore", "inherit", "inherit"] }).status !== 0)
     throw Error("Check mini-worker and the trusted dotfiles checkout before starting");
   const reviewed = await admit();
   const { merge, head, branch, base, owner } = reviewed;
@@ -462,6 +477,7 @@ async function miniTest(pr: number) {
     return job;
   };
   const first = await latest();
+  if (expected && (head !== expected.head || first.id !== expected.job)) throw Error("Observed Mac job changed");
   const context = "mini/mise-tests/" + first.run_id + "/" + first.run_attempt;
   const description = "reviewed " + merge + " job " + first.id;
   Object.assign(details, { context, merge, job: first.id, queuedAt: first.created_at, cancelledAt: first.completed_at });
@@ -476,14 +492,27 @@ async function miniTest(pr: number) {
     return sent.id;
   };
   if ((await verdicts()).length) throw Error("Mini verdict already submitted");
+  const logs = path.join(gate.home, ".local/state/mini-worker");
+  mkdirSync(logs, { recursive: true, mode: 0o700 });
   const pending = await post("pending");
+  const file = path.join(logs, first.run_id + "-" + first.run_attempt + "-" + first.id + ".log");
+  details.log = file;
   log("started");
-  const worker = spawnSync("mini-worker", ["test", merge, base], {
-    env: { ...workerEnv, MINI_CONTEXT: context, MINI_PENDING_ID: String(pending) }, stdio: ["ignore", "inherit", "inherit"],
-  });
-  if (worker.status !== 0 && worker.status !== 1) {
+  const launch = () => {
+    const fd = openSync(file, "a", 0o600);
+    try {
+      return spawnSync(executable, ["test", merge, base], {
+        cwd: projectPath, encoding: "utf8",
+        env: { ...workerEnv, MINI_CONTEXT: context, MINI_PENDING_ID: String(pending) }, stdio: ["ignore", "pipe", fd],
+      });
+    } finally { closeSync(fd); }
+  };
+  const worker = launch();
+  const receipt = "mini complete " + merge + " " + context + " " + pending + "\n";
+  if (worker.status !== 1 && (worker.status !== 0 || worker.stdout !== receipt)) {
     await post("error");
-    throw Error("Mini unavailable. Start a new GitHub CI attempt");
+    log("unavailable");
+    throw Error("Mini unavailable. Check " + file + " before a new GitHub CI attempt");
   }
   const state = worker.status === 0 ? "success" : "failure";
   details.mini = state;
@@ -513,7 +542,7 @@ if (process.argv[1] === path.join(homedir(), ".local/share/agent-harness/workflo
     throw Error("Use land-ready.ts mini-test PR_NUMBER");
   const started = Date.now();
   miniTest(Number(number)).catch(error => {
-    if (!error.message.startsWith("DISAGREEMENT:")) appendAction({
+    appendAction({
       action: "mini-test", outcome: "refused", change_id: "cartwmic/dotfiles#" + number,
       ts: new Date().toISOString(), duration_ms: Date.now() - started,
       reason: error instanceof SyntaxError ? "Invalid JSON" : error.message,

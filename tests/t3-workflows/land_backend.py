@@ -190,6 +190,13 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                 if "mini" in data:
                     mini = data["mini"]
                     target = data[str(mini["run"]["pull_requests"][0]["number"])]
+                    if mini.get("watch") and "/check-runs?" in route:
+                        app = {"slug": "github-actions"}
+                        finished = (cwd / "sent").exists()
+                        aggregate = dict(mini["aggregate"][0], id=45, app=app)
+                        if finished:
+                            aggregate.update(status="completed", conclusion="success")
+                        emit([{"check_runs": [dict(mini["job"], app=app), aggregate]}])
                     if args[1] == "repos/cartwmic/dotfiles":
                         emit(mini["repository"])
                     if route == "user":

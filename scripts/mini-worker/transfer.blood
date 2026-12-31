@@ -49,8 +49,6 @@ pub fn check_pending(commit: str, pending: u64, context: str) needs { std.sys.Pr
 }
 
 pub fn dispatch(kind: str, commit: str, base: str, output: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env } fails { Problem, std.sys.IoError } {
-    let home = std.os.env("HOME") ?? fail Problem { what: "missing home" }
-    let source = "$home/.local/share/chezmoi/scripts/mini-worker"
     let host = "mac-mini"
     check_origin()?
     let pending = number(std.os.env("MINI_PENDING_ID") ?? fail Problem { what: "missing pending status" })?
@@ -76,28 +74,29 @@ pub fn dispatch(kind: str, commit: str, base: str, output: str) -> u8 needs { st
         let fields = pair.split(":")
         let _ = run(["git", "-C", "$tmp/git", "update-ref", "refs/heads/${fields[0]}", fields[1].clone()])?
     }
-    let _ = run(["git", "-C", "$tmp/git", "bundle", "create", "$tmp/input.bundle", "refs/heads/checked", "refs/heads/baseline", "^$common~1"])?
-    let dest = remote(host, "mktemp -d /private/tmp/mini.XXXXXXXX")?
-    if !dest.starts_with("/private/tmp/mini.") || !valid(dest[18..]) { fail Problem { what: "unknown temporary directory" } }
-    defer { let _ = remote(host, "rm -rf -- $dest") ?? "" }
-    let _ = run(["scp", "-q", "-oBatchMode=yes", "-oForwardAgent=no", "$tmp/input.bundle", "$source/main.blood", "$source/job.blood", "$source/transfer.blood", "$source/package.blood", "$host:$dest/"])?
-    let call = "cd $dest && mkdir -m 700 ~/.mini-worker-lock || exit 75; trap 'rmdir ~/.mini-worker-lock' EXIT; PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/nice -n 15 ~/.local/bin/blood --db $dest/db run -- worker $kind $commit $base"
-    let cmd = std.sys.argv_command(["ssh", "-oBatchMode=yes", "-oForwardAgent=no", host.clone(), call])
-    cmd.stdout = .Capture
+    let bundle: Vec<str> = ["git", "-C", "$tmp/git", "bundle", "create", "$tmp/input.bundle", "refs/heads/checked", "refs/heads/baseline", "^$common~1"]
+    if kind == "build" {
+        let tag = "refs/tags/blood-bins-${commit[..12]}"
+        let _ = run(["git", "-C", "$tmp/git", "fetch", "--no-tags", "https://github.com/cartwmic/dotfiles.git", "$tag:$tag"])?
+        if run(["git", "-C", "$tmp/git", "rev-parse", tag.clone()])? != commit { fail Problem { what: "release tag changed" } }
+        bundle.push(tag)
+    }
+    let _ = run(bundle)?
+    let call = "PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin exec /usr/bin/nice -n 15 ~/.local/bin/mini-worker serve $kind $commit $base"
+    let cmd = std.sys.argv_command(["/bin/bash", "-c", "exec ssh -oBatchMode=yes -oForwardAgent=no \"$$1\" \"$$2\" < input.bundle > result", "transfer", host, call])
+    std.sys.in_dir(mut cmd, tmp)
     cmd.stderr = .Inherit
     std.sys.timeout(mut cmd, 1_800_000_000_000)
     let out = std.sys.Process.run_status(cmd)?
-    std.sys.Stdio.eprintln(out.stdout)
     if out.timed_out { return 75 }
-    let failed = out.stdout.trim().ends_with("mini failure $commit")
     match out.status {
         .Code { code } if code == 0 => {}
-        .Code { code } if code == 1 && failed => return 1
+        .Code { code } if code == 1 => return 1
         _ => return 75
     }
-    if !out.stdout.trim().ends_with("mini complete $commit") { return 75 }
     if kind == "build" {
-        let _ = run(["scp", "-q", "-oBatchMode=yes", "-oForwardAgent=no", "$host:$dest/tmp/dist/*-darwin-arm64.tar.gz", output.clone()])?
-    }
+        let _ = run(["cp", "$tmp/result", "$output/archives.tar"])?
+    } else if run(["cat", "$tmp/result"])? != "mini complete $commit" { return 75 }
+    std.sys.Stdio.write_out("mini complete $commit $context $pending\n")?
     0
 }
