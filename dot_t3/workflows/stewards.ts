@@ -501,8 +501,8 @@ const FINDING_RULE =
   "When you report something, line 1 of your reply says in one plain sentence what you found, and line 2 what it needs from the Coordinator. Everything else goes below those two lines. The Coordinator gets your whole reply as one message.";
 const RETRO_FINDING_RULE =
   "Report to the Coordinator only. Never address the owner, ask for a decision or ask anyone to act on the owner’s behalf. " +
-  "Read ~/.local/share/coordinator-workspace/owner-calls.md locally each run. Apply the latest relevant answers to every suggested fix, including the summary. Never quote or forward the private record. " +
-  "Keep each finding and its evidence. Omit fixes the owner declined. If you cannot read the answers, say so and report evidence only. " +
+  "Read ~/.local/share/coordinator-workspace/owner-calls.md locally each run. Use the latest answer only for the decision it covers. Never quote or forward the private record. " +
+  "Keep each finding, its evidence and useful fixes. Silently omit declined proposals throughout, including the summary. If you cannot read the answers, say so and report evidence only. " +
   "Line 1 summarizes the findings. Line 2 gives a compatible fix if there is one, otherwise the evidence. " +
   "Before reporting a problem as open, check the current state on that computer with a read-only test or a later run. Give the evidence, which check you used, when it ran and its result. If you cannot check, say what is unknown. " +
   "If the behavior could be intentional, say ‘may be on purpose’ and name where the setting or text is recorded.";
