@@ -723,8 +723,11 @@ whether this repeat hangs.
 
 The runner skips a slot during the desktop backup, active cluster backups
 (including any active job in the `rustic` namespace),
-the weekly failover check or another running or waiting test. It checks again during the run and stops its own worker if a
-regular job arrives. Before disconnecting, the desktop asks the worker to
+or the weekly failover check. Ordinary tests can run alongside it. It
+checks again during the run and yields when a test needs space on its
+machine. A split worker that must use a different machine does not count.
+Quota waits are local to each client, so the check also leaves one shared
+slot and enough CPU quota for a job as large as the biggest worker. Before disconnecting, the desktop asks the worker to
 stop the tests and send any remaining failures. Interrupted tests do not
 count as hangs when the worker yields. A lost connection can prevent the
 last failures from reaching the desktop.

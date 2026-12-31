@@ -5651,7 +5651,6 @@ def idle_room(cluster, sensor, node):
                             capture_output=True, text=True, timeout=4, check=True)
     if backup.stdout.strip() != "inactive":
         return "backup"
-    # A quota refusal happens before there is a pod for the scheduler to place.
     state = state_dir()
     for entry in active_entries(state):
         try:
@@ -5667,15 +5666,31 @@ def idle_room(cluster, sensor, node):
         done.check_returncode()
         return json.loads(done.stdout)
 
+    # Other clients' quota refusals leave no pod. Leave one slot and enough
+    # shared CPU quota for any job that could fit on a single worker.
+    for quota in read(["resourcequotas", "-o", "json"])["items"]:
+        if quota["metadata"]["name"] != "kgate-cpu":
+            continue
+        usage = quota["status"]
+        nodes = read(["nodes", "-o", "json"])["items"]
+        largest = max(parse_qty(n["status"]["allocatable"]["cpu"]) for n in nodes)
+        for key, limit in usage["hard"].items():
+            if key == "requests.cpu" or key.endswith("/kgate-slot"):
+                if parse_qty(limit) - parse_qty(usage["used"][key]) < (largest if key == "requests.cpu" else 1):
+                    return "waiting for quota"
+
     pods = read(["pods", "-o", "json"])["items"]
+    placed = {p["metadata"].get("labels", {}).get("kgate-workflow") for p in pods
+              if p.get("spec", {}).get("nodeName") == node and p["status"]["phase"] in ("Pending", "Running")}
     for pod in pods:
         status = pod["status"]
         if status.get("phase") != "Pending" or pod.get("spec", {}).get("nodeName"):
             continue
-        if pod_shape(pod)["pin"] not in (None, node):
+        run = pod["metadata"].get("labels", {}).get("kgate-workflow")
+        if (run and run in placed) or pod_shape(pod)["pin"] not in (None, node):
             continue
-        if any(c.get("type") == "PodScheduled" and c.get("reason") == "Unschedulable"
-               for c in status.get("conditions") or []):
+        if any(c.get("type") == "PodScheduled" and c.get("status") == "False" and c.get("reason") == "Unschedulable"
+               and "Insufficient" in (c.get("message") or "") for c in status.get("conditions") or []):
             return "pod waiting for room"
     columns = "jsonpath={range .items[*]}{.metadata.namespace}{' '}{.metadata.name}{' '}{.status.active[*].name}{'\\n'}{end}"
     jobs = cluster.run(["get", "cronjobs", "-A", "-o", columns], timeout=5)
