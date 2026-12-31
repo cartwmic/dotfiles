@@ -54,10 +54,6 @@ function invalidCalendarDate(text: string): string | null {
 export function hisWordsOk(text: string): boolean {
   const s = cleanStory(text);
   if (!s) return false;
-  if (/^off-t3:/i.test(s)) {
-    const match = /^off-t3:([^|]+)\|(.+)$/i.exec(s);
-    return !!match && !isFiller(match[1]) && !isFiller(match[2]) && !/t3(?:-citation|-thread)?:/i.test(s.slice(7));
-  }
   for (const pat of [NO_SAID_LOOKED_RE, ORIGIN_NOT_FOUND_RE]) {
     const m = pat.exec(s);
     if (m) {
@@ -98,7 +94,7 @@ export function storyProblem(input: Record<string, unknown> | undefined | null, 
   const eventBody = cleanStory(story.happened.replace(ISO_DATE_RE, " ")).replace(/^[ .:\-—–]+|[ .:\-—–]+$/g, "");
   if (!eventBody || isFiller(eventBody)) return 'story field "happened" must describe what happened in addition to the YYYY-MM-DD date.';
   if (!hisWordsOk(story.his_words)) {
-    return 'story field "his_words" must include the owner\'s words with a message link (t3-citation:// or t3-thread://), use "off-t3: <named source> | <exact words>", or say "he has not said anything on this" / "Origin not found in the records, looked in <places>" after checking.';
+    return 'story field "his_words" must include the owner\'s words with a message link (t3-citation:// or t3-thread://), or say "he has not said anything on this" / "Origin not found in the records, looked in <places>" after checking.';
   }
   return null;
 }
@@ -132,7 +128,7 @@ export type Intent = {
   recommendation?: string;
   /** Writer context, outside the approved terms. Historical records may omit it. */
   background?: string;
-  /** Structured story fields (what, happened, his_words, today). */
+  /** Structured story fields (what, happened, his_words, today), outside the approved hash. */
   story?: Partial<CardStory>;
   what?: string;
   happened?: string;
@@ -198,10 +194,8 @@ export function intentBody(input: Intent): string {
     requireText(small.repaired, "one line in small.repaired: what was repaired, as the owner reads it afterwards");
     if (exceptions.length) throw Error("A request with exceptions is not small. Take out small and run change intent <file> --ask");
   }
-  const words = extractStory(input).his_words;
   // JSON.stringify drops an undefined field, so an intent without examples keeps its hash.
   return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples,
-    ...(input.digest && /^off-t3:/i.test(words) ? { his_words: words } : {}),
     ...(input.digest ? { digest: { question: input.digest.question, context: input.digest.context,
       approve: input.approve, reject: input.reject, recommendation: input.recommendation } } : {}),
     small: small && { reason: small.reason, repaired: small.repaired } });

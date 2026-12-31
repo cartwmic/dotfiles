@@ -13,7 +13,7 @@ import type { Loaded, Pin } from "./land-io.ts";
 
 export type Protection = { names: string[]; strict: boolean } | null;
 export type Combined = { base: string; head: string; tree: string };
-export type Question = { plane?: string; key: string; decision: string; background?: string; story?: CardStory; digest?: { question: string; context: string } };
+export type Question = { key: string; decision: string; background?: string; story?: CardStory; digest?: { question: string; context: string } };
 export type Override = ReturnType<typeof overrideTarget> | null;
 /** A PR that `land` leaves out, and why. */
 export type Left = { pr: number; reason: string };
@@ -54,7 +54,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     const background = formatStory(story);
     const [question, ...detail] = request.decision.split(/(?<=\?)\s+/);
     const context = [item.intent.digest?.context || story.what, hold, ...detail].join(" ");
-    return await openCard({ ...request, plane: item.intent.plane, story, background, digest: { question, context } });
+    return await openCard({ ...request, story, background, digest: { question, context } });
   };
   // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.
   const approved = async (id: string, request: Question, read?: string[], altDecisions?: Array<string | undefined>) => {

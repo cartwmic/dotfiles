@@ -25,7 +25,7 @@ compares the linked page(s) together against the owner's T3 messages linked on t
 the author first (exit 64, `refused-missing-words`) so they can repair the page. If the author re-runs with `--send-with-missing`
 after seeing that refusal and something is still missing, the card opens with one short `missing` line; when nothing is missing,
 nothing is added. If the fresh reader fails or takes over 60 seconds, the card still opens and the log records `reader_error`; on
-missing message pointers (unless the board names an outside source) or an unreadable item/page/store, no card opens (exit 1, `cli-error`).
+missing message pointers or an unreadable item/page/store, no card opens (exit 1, `cli-error`).
 
 Opening a card never withdraws other open cards that share the same `item`: two different questions on one board item both stay open. Use
 `decision-close ITEM --reason '...'` or `t3 workflow withdraw` when an older card is obsolete.
@@ -411,10 +411,8 @@ def do_open(call, separate=False, send_with_missing=False):
         else:
             payload.pop("missing", None)
     try:
-        payload["readerText"] = words_check.prepare_card(payload, checked=bool(plane_item and urls), body=visible, plane=plane_item)
-    except ValueError as exc:
-        return usage(call, str(exc))
-    except (IndexError, OSError, subprocess.SubprocessError) as exc:
+        payload["readerText"] = words_check.prepare_card(payload, checked=bool(plane_item and urls), body=visible)
+    except (ValueError, IndexError, OSError, subprocess.SubprocessError) as exc:
         print("Cannot open without the full record: " + type(exc).__name__, file=sys.stderr)
         return call.finish(EXIT_ERROR, "cli-error")
     labels = payload.pop("digest").get("labels", {})
@@ -460,7 +458,7 @@ def report_open(call, run, key, separate, item):
 HELP_EPILOG = """\
 stdin JSON (quoted heredoc):
   decision-open <<'DECISION_INPUT_END'
-  {"key":"<short-name>-<yyyymmdd>-<n>","what":"<what it is and does for the owner>","happened":"YYYY-MM-DD <what happened and when>","his_words":"<his words with t3-citation:// or t3-thread:// link, off-t3: <named source> | <exact words>, or 'he has not said anything on this, looked in Main chat and Plane'>","today":"<what is true today>","decision":"<question>","digest":{"context":"<why, what exists, evidence>"},"recommendation":"<advice and why>","choices":[{"value":"yes","description":"<what changes>"},{"value":"no","description":"<what stays>"}],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
+  {"key":"<short-name>-<yyyymmdd>-<n>","what":"<what it is and does for the owner>","happened":"YYYY-MM-DD <what happened and when>","his_words":"<his words with t3-citation:// or t3-thread:// link, or 'he has not said anything on this, looked in Main chat and Plane'>","today":"<what is true today>","decision":"<question>","digest":{"context":"<why, what exists, evidence>"},"recommendation":"<advice and why>","choices":[{"value":"yes","description":"<what changes>"},{"value":"no","description":"<what stays>"}],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
   DECISION_INPUT_END
 
 Notes:
@@ -468,11 +466,11 @@ Notes:
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
   - Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
   - Supply each choice as {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
-  - Required story fields (either top-level or under "story"): "what" (what it is and does), "happened" (what happened and when, with real YYYY-MM-DD dates), "his_words" (his words with a t3-citation:// or t3-thread:// link, off-t3: <named source> | <exact words>, or "he has not said anything on this, looked in <places>" / "Origin not found in the records, looked in <places>"), and "today" (what is true today); plus top-level "choices". Generic filler is refused.
-  - For words outside chat, set item and use "his_words": "off-t3: GitHub issue #4 | Keep my old files." Record those words before "Said: off-t3: GitHub issue #4" on the board. The named source appears on the card. Use a chat link if the board links to chat.
+  - Required story fields (either top-level or under "story"): "what" (what it is and does), "happened" (what happened and when, with real YYYY-MM-DD dates), "his_words" (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this, looked in <places>" / "Origin not found in the records, looked in <places>"), and "today" (what is true today); plus top-level "choices". Generic filler is refused.
+  - For requests made outside chat, ask the Coordinator to get confirmation through Main first. Cite the confirmation.
   - Prefer short context and advice. Never drop the effect, cost or way back to make it shorter.
   - Required: "decision" (first sentence at most 120 characters) and "recommendation" (advice and why).
-  - Required: put the short background in digest.context for the visible card. Leave codes, commands and chat links in the linked story. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
+  - Required: put the short background in digest.context for the visible card. Leave codes, commands and sources in the linked story. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
   - Use "urgent":false only for routine cards. For a correction set "correction":true and include the earlier text in "original".
   - Links need a non-blank label and an http or https url.
   - When "item" names a Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card. If the reader fails or takes over 60 seconds, the card opens and the log records it.

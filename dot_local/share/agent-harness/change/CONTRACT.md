@@ -56,13 +56,7 @@ preferably in one sentence, for example "Yes: the
 page gets shorter and one revert undoes it." `what` says what the thing is and
 does for the owner; `happened` says what happened and when (with real
 `YYYY-MM-DD` dates); `his_words` quotes the owner with a `t3-citation://` or
-`t3-thread://` message link. For words outside chat, use
-`off-t3: GitHub issue #4 | Keep my old files.` in `his_words`. Give the board key
-in `item` for ordinary questions and `plane` for changes. Record the exact words
-in the description or a comment before a line reading `Said: off-t3: GitHub issue #4`.
-The card shows “Source outside chat: GitHub issue #4”. Use the actual source
-name in both places. If the board links to chat, use the chat citation instead.
-When no words were found, write `"he has not said anything on this, looked in …"` (or
+`t3-thread://` message link, or says `"he has not said anything on this, looked in …"` (or
 `"Origin not found in the records, looked in …"`) after checking; `today` says
 what is true today. Keep the owner's words in `lines` verbatim, even when
 they start with a long sentence. Write the short question in `digest.question`.
@@ -71,8 +65,8 @@ Its first sentence can have up to 120 characters. Put the background in
 
 For a formatted request, changing the question, context, either consequence
 or the recommendation changes the approval key. Run `change intent <file> --ask`
-again for the revised request. Changing an outside quotation or its source also changes the key.
-Other story edits leave the key unchanged. Reusing a key leaves the existing card as it was.
+again for the revised request. Editing only the four story fields leaves
+the key unchanged. Reusing a key leaves the existing card as it was.
 
 Before opening a new card, `change intent <file> --ask` runs a fresh reader
 (`workflow_clients/words_check.py`) that reads the board item's `Said:` T3
@@ -85,7 +79,10 @@ the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
 (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and `links`
 contains one or more shartifacts page URLs. The reader's model comes from
 `seat-models get lead --json` (never hardcoded in code); explicit `off-t3:`
-items skip the comparison with owner messages. The reader still checks
+items skip the comparison with owner messages. A source outside chat alone
+cannot supply a message link. Ask the Coordinator to have Main confirm the
+request with the owner in chat first. Cite the confirmation. Never invent a
+source or say the owner said nothing when you know their words. The reader still checks
 the visible wording and can suggest improvements without blocking the card. If the reader fails or takes over 60 seconds, the card
 still opens and the log records `outcome: "reader-error"`. The first failure
 adds nothing. A refused request keeps a random `retryRef` in its file until it opens.
