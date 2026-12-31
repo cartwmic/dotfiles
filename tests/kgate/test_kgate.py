@@ -7797,11 +7797,14 @@ esac
                 with self.subTest(sig=sig):
                     case = root / sig.name
                     case.mkdir()
+                    (case / "active").write_text("0\n")
+                    os.mkfifo(case / "block")
                     hook = stop_at_launch(case, sys.executable, first_arg=os.path.abspath(SCRIPT), sig=sig)
                     pid = case / "launch-hook/pid"
                     try:
-                        with mock.patch.dict(env, hook):
+                        with mock.patch.dict(env, hook, HOME=str(case), XDG_STATE_HOME=str(case)):
                             attempt()
+                            (Path(env["HOME"]) / "started").touch()
                         with self.assertRaises(ProcessLookupError):
                             os.kill(int(pid.read_text()), 0)
                     except BaseException:

@@ -675,6 +675,23 @@ exec /usr/bin/perl "$@"
         with self.assertRaises(ProcessLookupError):
             os.killpg(p.pid, 0)
 
+    def test_stop_during_setup_and_launch_with_a_full_log(self):
+        self.logs.mkdir()
+        self.env.update(QMD_REFRESH_LOG_DATE="2026-06-15", QMD_REFRESH_LOG_MAX_BYTES="64")
+        day = self.logs / "qmd-refresh-2026-06-15.log"
+        day.write_text("x" * 64)
+        shim = self.root / "mkfifo"
+        shim.write_text('#!/bin/sh\nkill -TERM "$PPID"\n')
+        shim.chmod(0o755)
+        self.assertEqual(self.run_(PATH=str(self.root) + ":" + self.env["PATH"]), 143)
+        status = self.logs / "last-overflow"
+        self.assertIn("rc=143", status.read_text())
+        self.assertEqual(self.day, "x" * 64)
+        self.check_launch_stop()
+        self.assertIn("rc=42", status.read_text())
+        self.assertEqual(len(status.read_text().splitlines()), 1)
+        self.assertEqual(self.day, "x" * 64)
+
     def test_stop_during_pipe_setup(self):
         shim = self.root / "mkfifo"
         for target in ("$PPID", "0"):
@@ -708,6 +725,10 @@ exec /usr/bin/perl "$@"
         self.assertEqual(list(self.logs.glob(".run.*")), [])
 
     def test_stop_before_the_runner_saves_the_refresh_pid(self):
+        self.check_launch_stop()
+        self.assertIn("end rc=42", self.day)
+
+    def check_launch_stop(self):
         os.mkfifo(self.fake / "armed")
         runner = self.root / "scheduled"
         source = RUNNER.read_text()
@@ -722,7 +743,6 @@ exec /usr/bin/perl "$@"
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.fake / "pid").read_text()), 0)
         self.assert_group_gone(p)
-        self.assertIn("end rc=42", self.day)
         self.assertEqual(list(self.logs.glob(".run.*")), [])
 
     def test_term_reaches_qmd_refresh_and_its_status_is_kept(self):
