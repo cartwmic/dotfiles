@@ -601,8 +601,10 @@ def prepare_card(payload, *, checked=False, preview=False, body=None):
                    outcome="hint-check", question_sha256=receipt["QUESTION_SHA256"], request_sha256=receipt["REQUEST_SHA256"], key=payload["key"])
         check_readability(body, rec)
         append_log(rec)
-    fields = [body, "## Decision as recorded", payload["decision"], card_story.format_story(card_story.extract_story(payload)),
-              payload.get("background"), payload["recommendation"]]
+    story = card_story.format_story(card_story.extract_story(payload))
+    background = payload.get("background") or ""
+    fields = [body, "## Decision as recorded", payload["decision"], story,
+              background if flat(background) != flat(story) else "", payload["recommendation"]]
     if payload.get("correction"):
         original = (payload.get("original") or "").strip()
         fields.append("Correction. Original: " + original if original else "Correction (original not given).")

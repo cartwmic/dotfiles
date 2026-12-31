@@ -741,6 +741,8 @@ class WordsCheckOnTheCard(Base):
         self.assertIn("- **No:** Keep the loop running", raw["readerText"])
         self.assertNotIn("Repository:", raw["readerText"])
         self.assertIn("off switch", raw["decision"])
+        record = (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text()
+        self.assertEqual(record.count(raw["background"]), 1)
         self.assertEqual(len(self.checks()), 1)
 
     def test_shartifact_card_clean_opens_with_nothing_added(self):
