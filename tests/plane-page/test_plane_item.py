@@ -18,6 +18,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -63,7 +64,7 @@ class FakePlane(BaseHTTPRequestHandler):
         state["requests"].append((method, parsed.path))
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
-        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/WORK-") and not state.get("legacy"):
+        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/" + state.get("identifier", "WORK") + "-") and not state.get("legacy"):
             seq = int(parsed.path.rstrip("/").split("-")[-1])
             for item in state["items"]:
                 if item["sequence_id"] == seq:
@@ -206,6 +207,50 @@ class PlaneItemTests(unittest.TestCase):
         self.log = Path(self.tmp.name) / "log.jsonl"
         self.state = self.server.state
         self.reviewers = reviewer_stub.Reviewers(self.tmp.name)
+
+    def test_progress_matches_the_turn_for_each_direct_test_and_each_held_message(self):
+        root = Path(self.tmp.name)
+        (root / "pace-check").mkdir()
+        (root / "pace-check/queue.json").write_text(json.dumps(dict(held_threads=[], held=[
+            dict(thread="second", messages=[dict(ts="2026-04-01T01:10:00Z"), dict(ts="2026-04-01T02:10:00Z")])])))
+        (root / "kgate/active").mkdir(parents=True)
+        entry = root / "kgate/active/test.json"
+        entry.write_text(json.dumps(dict(thread="second", pid=os.getpid(), job=None,
+            start=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19], dispatched="2026-04-01T01:20:00Z")))
+        for hour in range(1, 4):
+            t3_store.add(root, "orchestration_v2_projection_runs", thread_id="second", run_id=hour,
+                status="completed", payload_json=json.dumps({"startedAt": f"2026-04-01T0{hour}:00:00Z"}),
+                completed_at=f"2026-04-01T0{hour}:30:00Z")
+            t3_store.add(root, "orchestration_v2_projection_run_attempts", run_id=hour, attempt_id=hour)
+            t3_store.add(root, "orchestration_v2_projection_provider_turns", run_attempt_id=hour, provider_turn_id=str(hour))
+        t3_store.add(root, "workflow_runs", workflow="review", input_json="{}", ended_at="01", status="completed")
+        t3_store.add(root, "orchestration_v2_projection_threads", payload_json="{}")
+        adapter = runpy.run_path(str(SCRIPT))
+        with closing(sqlite3.connect((root / "userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            refs, workflows, pick, since = adapter["progress_inputs"](root, db)
+            self.assertEqual(since, "2026-04-01")
+            self.assertCountEqual(refs, [("1", "held", "second"), ("2", "held", "second"), ("1", "testing", "second")])
+            entry.unlink()
+            self.assertCountEqual(adapter["progress_inputs"](root, db)[0], [("1", "held", "second"), ("2", "held", "second")])
+
+    def test_progress_changes_only_its_own_labels_once(self):
+        self.state["identifier"] = "AGENT"
+        self.state["labels"].extend([{"id": "pass", "name": "May pass the pace"},
+                                     {"id": "old", "name": "Waiting"}, {"id": "now", "name": "Working now"},
+                                     {"id": "step", "name": "Step 2: building"}, {"id": "custom", "name": "Step 2: drafting"}])
+        self.state["items"][0].update(labels=["custom", "old", "lb-ops", "pass"])
+        def write(labels):
+            return inproc.run(SCRIPT, "progress", "AGENT", input=json.dumps([{"key": "AGENT-1", "labels": labels}]), env=self.env())
+        for _ in range(2):
+            done = write(["Working now", "Step 2: building"])
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotEqual(write(["May pass the pace"]).returncode, 0)
+        self.assertEqual(self.state["patches"], [("item-1", {"labels": ["custom", "lb-ops", "now", "pass", "step"]})])
+        self.assertEqual(self.rows()[0]["changed"], ["AGENT-1"])
+
+        self.state["items"][0].update(state="s-done", labels=["custom", "now", "pass", "lb-ops", "step"])
+        self.assertEqual(write([]).returncode, 0)
+        self.assertEqual(self.state["patches"][-1], ("item-1", {"labels": ["custom", "lb-ops", "pass"]}))
 
     def test_the_history_says_whose_priority_it_is(self):
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")

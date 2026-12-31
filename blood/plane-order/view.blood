@@ -1,0 +1,55 @@
+namespace planeorder
+
+@derive(std.Json)
+pub struct Work {
+    pub turn: bool = false
+    pub testing: bool = false
+    pub reviewing: bool = false
+    pub installing: bool = false
+    pub held: bool = false
+    pub manual: bool = false
+    pub picked: bool = false
+    pub building: bool = false
+}
+
+@derive(std.Json)
+pub struct Change {
+    pub key: str
+    pub labels: Vec<str>
+}
+
+priv const STATUS: [str; 5] = ["Working now", "Waiting", "Paused until room opens", "Next", "Not started"]
+priv const STEPS: [str; 3] = ["Step 1: just started", "Step 2: building", "Step 3: in review or going live"]
+
+pub fn card(job: Job, work: Work) -> Vec<str> {
+    let labels: Vec<str> = []
+    if !is_open(job) { return labels }
+    let started = !job.lead.is_empty() || work.turn
+    if work.testing || work.installing || work.reviewing || work.turn { labels.push(STATUS[0].clone()) }
+    else if is_paused(job) || work.manual { labels.push(STATUS[1].clone()) }
+    else if work.held || std.text.ascii_lower_str(job.handoff).starts_with("waits for:") { labels.push(STATUS[2].clone()) }
+    else if work.picked { labels.push(STATUS[3].clone()) }
+    else if !started && !work.building && (job.group == "unstarted" || job.group == "backlog") { labels.push(STATUS[4].clone()) }
+    if work.reviewing || work.installing { labels.push(STEPS[2].clone()) }
+    else if work.testing || work.building { labels.push(STEPS[1].clone()) }
+    else if started { labels.push(STEPS[0].clone()) }
+    labels
+}
+
+pub fn refresh(jobs: [Job]) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    for job in jobs {
+        let .Some(work) = job.work else { continue }
+        let wanted = card(job, work)
+        let before: Vec<str> = []
+        for label in job.labels {
+            for name in STATUS { if name == label { before.push(label.clone()) } }
+            for name in STEPS { if name == label { before.push(label.clone()) } }
+        }
+        before.sort()
+        let sorted = wanted.clone()
+        sorted.sort()
+        if before != sorted { changes.push(Change { key: job.key.clone(), labels: wanted }) }
+    }
+    changes
+}

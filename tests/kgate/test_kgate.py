@@ -2861,7 +2861,6 @@ class Black(unittest.TestCase):
         self.assertIn("kgate cancel --list", done.stdout)
         self.assertEqual(self.kgate("--", "true").returncode, 0)
 
-    @pruned
     def test_the_active_entry_exists_while_the_job_runs_and_is_gone_after(self):
         proc = self.start_job("echo up; sleep infinity")
         entries = list(self.active().glob("*.json"))
@@ -2869,6 +2868,7 @@ class Black(unittest.TestCase):
         e = json.loads(entries[0].read_text())
         self.assertEqual((e["pid"], e["job"], e["node"], e["id"]), (proc.pid, "20261104T000000Z-abcdef", "fake-node", entries[0].stem))
         self.assertEqual(e["thread"], "thread:test-1")   # stop_running_jobs.py matches a running job to its thread by this
+        self.assertRegex(e["dispatched"], r"^\d{4}-\d{2}-\d{2}T.*\+00:00$")
         proc.terminate()
         proc.stdout.read()
         self.assertEqual(proc.wait(timeout=30), 143)

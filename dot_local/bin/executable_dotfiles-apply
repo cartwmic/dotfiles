@@ -86,6 +86,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 INSTALL_STEP = ".install-password-manager.sh"
@@ -886,7 +887,23 @@ def main(argv):
                 raise Usage("--allow-open-run takes a run id, not an empty value")
             args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
             home, source = check_profile()
-            code = apply(args, record, home, source, argv)
+            thread = os.environ.get("T3CODE_THREAD_ID")
+            if thread and not args.dry_run and sys.platform == "linux":
+                directory = os.path.join(state_dir(), "active")
+                os.makedirs(directory, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=directory, mode="w") as entry:
+                    with open("/proc/self/stat") as proc:
+                        identity = proc.read().rsplit(")", 1)[1].split()[19]
+                    json.dump(dict(pid=os.getpid(), start=identity, thread=thread,
+                                   dispatched=datetime.datetime.fromtimestamp(started, datetime.timezone.utc).isoformat()), entry)
+                    entry.flush()
+                    os.link(entry.name, entry.name + ".json")
+                    try:
+                        code = apply(args, record, home, source, argv)
+                    finally:
+                        os.unlink(entry.name + ".json")
+            else:
+                code = apply(args, record, home, source, argv)
     except Usage as usage:
         (wake_record if wake_mode else record).update(outcome="usage", reason=str(usage)[:300])
         print("dotfiles-apply: wrong usage: %s (see --help)" % usage, file=sys.stderr)

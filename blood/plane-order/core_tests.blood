@@ -191,3 +191,32 @@ test "the pass counts only while nothing but marked jobs stands first in the cha
     marked.priority = "urgent"
     assert order([job("A-2", "low", "one"), marked], [], [], [], "t")[0].top
 }
+
+test "a quiet chat has no activity label and a wait ends when its reason does" {
+    let j = job("A-1", "high", "one")
+    assert card(j, Work {}) == ["Step 1: just started"]
+    assert card(j, Work { reviewing: true }) == ["Working now", "Step 3: in review or going live"]
+    assert card(j, Work { installing: true }) == card(j, Work { reviewing: true })
+    assert card(j, Work { manual: true })[0] == "Waiting"
+    assert card(j, Work { held: true })[0] == "Paused until room opens"
+    j.handoff = "Waits for: delivery: test, until 2027-01-01"
+    assert card(j, Work { picked: true })[0] == "Waiting"
+    j.handoff = ""
+    assert card(j, Work { picked: true })[0] == "Next"
+    j.lead = ""
+    assert card(j, Work {}).is_empty()
+    j.group = "unstarted"
+    assert card(j, Work {}) == ["Not started"]
+}
+
+test "a held second chat keeps the job priority without taking its pass" {
+    let j = job("A-1", "high", "lead")
+    j.labels = [PASS_LABEL]
+    j.chats = ["second"]
+    j.work = .Some(Work { held: true })
+    assert refresh([j.clone()])[0].labels[0] == "Paused until room opens"
+    let entries = order([j.clone()], [], [], [], "now")
+    let second = entries[place(entries, "second")]
+    assert second.rank == priority_rank("high") && !second.top
+    assert leads([j]).contains("second")
+}

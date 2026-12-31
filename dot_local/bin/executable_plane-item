@@ -350,23 +350,27 @@ def family(plane, project_id, item_ref, states, item=None):
     return item, states.get(item.get("state"), {}), parent, [brief(e) for e in children], [brief(e) for e in below]
 
 
-def json_lines(path):
-    """The rows of a log. A log that is not there has none, and a line that is not JSON is passed over."""
-    rows = []
+def event_rows(path, marker=b""):
+    """Stream whole JSON objects. A concurrent writer can still be appending the last row."""
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with path.open("rb") as stream:
+            for line in stream:
+                if marker not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    yield row
     except FileNotFoundError:
-        return rows
+        return
     except OSError as exc:
         raise Failure("cannot read %s (%s)" % (path, type(exc).__name__))
-    for line in lines:
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
+
+
+def json_lines(path):
+    return list(event_rows(path))
 
 
 def requests_of(item_ref):
@@ -1226,6 +1230,147 @@ def with_comments(plane, project_id, rows, entries, since):
     return [row for _, _, row in done]
 
 
+def progress_inputs(root, db):
+    refs = []
+    days = [datetime.now(timezone.utc).date().isoformat()]
+    def match(thread, at, field):
+        if not thread or not at:
+            return
+        found = db.execute("""
+            SELECT DISTINCT r.run_id,t.provider_turn_id FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_run_attempts a USING(run_id)
+            JOIN orchestration_v2_projection_provider_turns t ON t.run_attempt_id=a.attempt_id
+            WHERE r.thread_id=? AND julianday(json_extract(r.payload_json,'$.startedAt'))<=julianday(?)
+              AND (r.completed_at IS NULL OR julianday(r.completed_at)>=julianday(?))""", (thread, at, at)).fetchall()
+        if len({run for run, turn in found}) == 1:
+            days.append(at[:10])
+            refs.extend((turn, field, thread) for run, turn in found)
+
+    queue = json.loads((Path(os.environ.get("PACE_CHECK_STATE_DIR") or root / "pace-check") / "queue.json").read_text())
+    held = set()
+    for chat in queue["held"]:
+        thread = chat["thread"]
+        held.add(thread)
+        for message in chat["messages"]:
+            match(thread, message["ts"], "manual" if thread in queue["held_threads"] else "held")
+    for thread, turn in db.execute("""
+            SELECT r.thread_id,t.provider_turn_id FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_run_attempts a USING(run_id)
+            JOIN orchestration_v2_projection_provider_turns t ON t.run_attempt_id=a.attempt_id
+            WHERE r.status IN ('queued','preparing','starting','running','waiting')
+              AND r.status='running' AND r.completed_at IS NULL"""):
+        if thread not in held:
+            refs.append((turn, "turn", thread))
+    for program, field in (("kgate", "testing"), ("dotfiles-apply", "installing")):
+        for path in (root / program / "active").glob("*.json"):
+            try:
+                entry = json.loads(path.read_text())
+                proc = Path("/proc") / str(int(entry["pid"])) / "stat"
+                if proc.read_text().rsplit(")", 1)[1].split()[19] == str(entry["start"]):
+                    match(entry.get("thread"), entry.get("dispatched"), field)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+    workflows = db.execute("""
+            SELECT workflow,json_extract(input_json,'$.repo'),json_extract(input_json,'$.pr'),json_extract(input_json,'$.prs')
+            FROM workflow_runs WHERE ended_at IS NULL AND workflow IN ('review','land')
+            AND status IN ('running','waiting')""").fetchall()
+    workflows.extend(db.execute("""
+            SELECT DISTINCT 'open',json_extract(p.value,'$.repository'),json_extract(p.value,'$.number'),NULL
+            FROM orchestration_v2_projection_threads t,json_each(t.payload_json,'$.pullRequests') p
+            WHERE json_extract(p.value,'$.snapshot.state')='open'"""))
+    pick = None
+    for row in event_rows(root / "agent-ops/lead-next.jsonl"):
+        if row.get("action") == "lead-next":
+            pick = row.get("pick_item") if row.get("outcome") == "picked" else None
+    return sorted(refs), workflows, pick, min(days)
+
+
+def work_inputs():
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    store = Path.home() / ".t3/userdata/statev2.sqlite"
+    with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
+        return root, progress_inputs(root, db)
+
+
+def progress_stamp(root, inputs):
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def add_work(rows, root, inputs):
+    refs, workflows, pick, since = inputs
+    facts = {row["key"]: {} for row in rows}
+    if pick in facts:
+        facts[pick]["picked"] = True
+    keys = {}
+    for row in event_rows(root / "coordinator/actions.jsonl", b'"evidence"'):
+        if row.get("action") != "review" or row.get("stage") != "evidence":
+            continue
+        digest = row.get("intent") or ""
+        if re.fullmatch("[a-f0-9]{64}", digest):
+            keys[row["repo"], row["pr"]] = digest
+    tickets = {}
+    for pair, digest in keys.items():
+        path = root / "coordinator/intents" / (digest + ".json")
+        if path.exists():
+            key = json.loads(path.read_text()).get("plane", "").removeprefix("Plane: ").strip()
+            if key in facts:
+                tickets[pair] = key
+    for name, repo, pr, prs in workflows:
+        for number in json.loads(prs) if prs else [pr]:
+            if (repo, number) in tickets:
+                facts[tickets[repo, number]][{"review": "reviewing", "land": "installing", "open": "building"}[name]] = True
+    unknown = []
+    if refs:
+        today = datetime.now(timezone.utc).date().isoformat()
+        result = subprocess.run(["task-cost", "--turns", "--since", since, "--until", today],
+                                capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            raise Failure("could not read job references")
+        jobs = dict(line.split("\t")[:2] for line in result.stdout.splitlines())
+        chats = {}
+        for turn, field, thread in refs:
+            key = jobs.get(turn)
+            if key in facts:
+                facts[key][field] = True
+                chats.setdefault(key, set()).add(thread)
+            else:
+                unknown.append(turn)
+    for row in rows:
+        row["work"] = facts[row["key"]]
+        if refs and row["key"] in chats:
+            row["chats"] = sorted(chats[row["key"]])
+    return unknown
+
+
+def update_progress(plane, project, changes, extra):
+    """Re-read each affected item before applying the label delta. Keep every unrelated label."""
+    project_id = plane.project(project)
+    labels = {label["name"]: label["id"] for label in plane.labels(project_id)}
+    closed = {state["id"] for state in plane.states(project_id) if state["group"] in ("completed", "cancelled")}
+    statuses = {"Working now", "Waiting", "Not started", "Paused until room opens", "Next"}
+    steps = {"Step 1: just started", "Step 2: building", "Step 3: in review or going live"}
+    managed = {v for k, v in labels.items() if k in statuses | steps}
+    extra["changed"] = []
+    extra["requested"] = [change["key"] for change in changes]
+    def write(change):
+        key, wanted = change["key"], change["labels"]
+        if not ITEM.fullmatch(key) or not key.startswith(project + "-") or not isinstance(wanted, list) or any(labels.get(n) not in managed for n in wanted):
+            raise Failure("unrecognised job or progress label for " + key)
+        found, item = plane.lookup(key)
+        if found != project_id or "labels" not in item:
+            raise Failure("cannot confirm project and labels for " + key)
+        old = {v["id"] if isinstance(v, dict) else v for v in item["labels"]}
+        if item.get("completed_at") or item.get("state") in closed:
+            wanted = []
+        new = (old - managed) | {labels[n] for n in wanted}
+        if new != old:
+            plane.change(project_id, item["id"], {"labels": sorted(new)})
+            extra["changed"].append(key)
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(write, changes))
+
+
 def newest_change(plane, project):
     """When anything in `project` last changed: one small read, for a program that asks every minute."""
     page = plane.call("GET", "/api/v1/workspaces/%s/projects/%s/issues/?per_page=1&order_by=-updated_at&fields=id,updated_at" % (quote(plane.workspace), quote(plane.project(project))))
@@ -1356,7 +1501,7 @@ def put_back(plane, item_ref, priority, wrong):
     return who_set_priority(item_ref, item["id"], wrong, at) if at else []
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, progress=False):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -1371,6 +1516,10 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
     rows = []
     for entry in sorted(entries, key=lambda e: (e.get("sequence_id") is None, e.get("sequence_id") or 0)):
         state = state_by_id.get(entry.get("state"), {})
+        if progress and state.get("group") in ("completed", "cancelled"):
+            rows.append({"key": "%s-%s" % (project.upper(), entry["sequence_id"]), "group": state["group"],
+                         "labels": [label_by_id.get(v, "") if isinstance(v, str) else v.get("name", "") for v in entry.get("labels") or []]})
+            continue
         if wanted_state is not None and entry.get("state") != wanted_state and not (leads and state.get("group") in ("started", "completed")) and not (include_backlog and state.get("group") == "backlog"):
             continue
         if leads and state.get("group") == "completed":
@@ -1576,6 +1725,8 @@ def log(args, started, outcome, error, extra=None):
     path = log_path()
     record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action_id": uuid.uuid4().hex[:12], "script": "plane-item", "command": args.command, "item": args.item,
               "state": getattr(args, "state", None), "outcome": outcome, "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
+    if getattr(args, "reader_run", None):
+        record["reader_run"] = args.reader_run
     if args.command == "list":
         record["format"] = "json" if getattr(args, "json", False) else "text"
     if extra:
@@ -1628,7 +1779,12 @@ def parser():
     p.add_argument("--newest", action="store_true", help="print only when anything in the project last changed")
     p.add_argument("--snapshot", action="store_true", help="return open items with descriptions and no comments as JSON in one pass")
     p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
+    p.add_argument("--reader-run", help="match this read to the order log")
+    p.add_argument("--progress", action="store_true", help="include local work facts or their change stamp")
     p.add_argument("--priorities-since", metavar="TIME", help="for plane-order: with --json, add who set the priority to each open item changed since this UTC time")
+    p = sub.add_parser("progress", help="update only progress labels from the board reader on stdin")
+    p.add_argument("item", choices=["AGENT"])
+    p.add_argument("--reader-run", help="match this write to the order log")
     p = sub.add_parser("priority", help="print who set the item's priority, or change it on the owner's word")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--set", choices=PRIORITIES, help="set it because the owner said so; needs --said")
@@ -1671,12 +1827,16 @@ def main(argv=None):
                 raise Usage("--state must name a state")
             if args.comments_since is not None and (not re.fullmatch(r"\d{4}-\d\d-\d\d", args.comments_since) or args.handoffs or args.leads or args.snapshot):
                 raise Usage("--comments-since takes a day such as 2026-12-14, without --handoffs, --leads or --snapshot")
-        elif not ITEM.fullmatch(args.item):
+        elif args.command != "progress" and not ITEM.fullmatch(args.item):
             raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
         if args.command == "transition" and not args.state.strip():
             raise Usage("--state must name a state")
         plane = Plane(os.environ.get("PLANE_BASE_URL", DEFAULT_BASE), os.environ.get("PLANE_WORKSPACE_SLUG", "personal"), api_key())
-        if args.command == "nightly":
+        if args.command == "progress":
+            extra = {}
+            update_progress(plane, args.item, json.load(sys.stdin), extra)
+            outcome = "updated"
+        elif args.command == "nightly":
             count = report_nightly(plane, args.item, args.log, args.revision)
             outcome = "reported"
             print(f"recorded {count} nightly failures")
@@ -1696,15 +1856,30 @@ def main(argv=None):
                 if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
                     raise Usage("expected previous handoffs by key")
                 args.json = True
+            extra = {}
             if args.newest:
-                print(newest_change(plane, args.item))
-                log(args, started, "listed", None)
+                stamp = ""
+                if args.progress:
+                    try:
+                        stamp = "|" + progress_stamp(*work_inputs())
+                    except (OSError, sqlite3.Error, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, Failure) as exc:
+                        extra["work_error"] = {"type": type(exc).__name__, "source": Path(exc.filename).name if getattr(exc, "filename", None) else getattr(exc, "sqlite_errorname", None)}
+                        stamp = "|unavailable"
+                print(newest_change(plane, args.item) + stamp)
+                log(args, started, "listed", None, extra)
                 return 0
             if args.snapshot or args.comments_since:
                 args.json = True
-            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, progress=args.progress)
+            if args.progress:
+                try:
+                    extra["unlinked"] = add_work(rows, *work_inputs())
+                except (OSError, sqlite3.Error, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, Failure) as exc:
+                    extra["work_error"] = {"type": type(exc).__name__, "source": Path(exc.filename).name if getattr(exc, "filename", None) else getattr(exc, "sqlite_errorname", None)}
+                    for row in rows:
+                        row.pop("work", None)
             args.item, outcome = args.item.upper(), "listed"
-            extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
+            extra.update(count=len(rows), keys=[row["key"] for row in rows], waits_for_owner=[row["key"] for row in rows if row.get("waits_for_owner")])
             extra["released"] = [row["key"] for row in rows if row.get("released")]
             if args.json:
                 print(json.dumps(rows))
@@ -1743,6 +1918,10 @@ def main(argv=None):
                 print("Added to the closing text. Send these lines up, so that the owner sees them:\n" + "\n".join(added))
         log(args, started, outcome, None, extra)
         return 0
+    except (OSError, sqlite3.Error, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+        if args.command != "progress" and not getattr(args, "progress", False):
+            raise
+        error, code = "cannot read or apply work facts (" + type(exc).__name__ + ")", 1
     except Usage as exc:
         error, code = str(exc), 2
     except NotFound as exc:

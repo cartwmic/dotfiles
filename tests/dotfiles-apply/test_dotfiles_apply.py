@@ -409,6 +409,16 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertIn("nothing to do", r.stdout)
         self.assertEqual(self.log()[-1]["outcome"], "nothing-to-do")
 
+    @unittest.skipUnless(sys.platform == "linux", "the board runs on Linux")
+    def test_only_a_running_installation_has_a_dispatch_record(self):
+        self.install("ci-main-status", GATE.replace('echo "$*"', 'cat "$XDG_STATE_HOME"/dotfiles-apply/active/*.json > "$HOME/ref"\necho "$*"'))
+        result = self.apply("--contains", self.base, T3CODE_THREAD_ID="lead")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ref = json.loads(self.read("ref"))
+        self.assertEqual(ref["thread"], "lead")
+        self.assertTrue(ref["dispatched"].endswith("+00:00"))
+        self.assertFalse(list((self.state / "active").glob("*.json")))
+
     def test_nothing_to_do_names_the_tested_commit_and_the_run_and_logs_them(self):
         """The first real run after a restart's start script has already applied the change: it must still say which tested commit and run it stands on."""
         self.write("dot_a", "two\n")
