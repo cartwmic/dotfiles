@@ -740,12 +740,12 @@ def unconfirmed_leads():
                 warnings.append(f"{s['item']} is unclear on {link['environmentId']}: {link['unclear']}. Check {s['id']} and request {s['run']} in {link['parent']}. Do not start another copy.")
             if link.get("uncertain") and not s.get("reported"):
                 warnings.append(f"{s['item']} needs host confirmation for run {link['uncertain']} on {link['environmentId']}. Check {s['id']} before retrying.")
-            if link.get("boardPending"):
-                warnings.append(f"{s['item']} needs a board update for {s['id']}. Check the assignment before changing it.")
+            if link and s.get("id") and not s.get("reported") and not (link.get("unclear") or link.get("uncertain")):
+                warnings.append(f"{s['item']} reserved on {link['environmentId']} since {s['at']}. Check {s['id']} in the starting chat {link['parent']}.")
         return warnings + [
-            f"{s['item']} has no confirmed start on the agent host since {s['at']}. "
+            f"{s['item']} has no confirmed start on the agent host since {s['at']}. Status unclear. "
             f"Check request {s['run']} in {s['link']['parent']} and on {s['link']['environmentId']}. "
-            "Repeat the original lead-next command to check the receipt. Do not send another delegation."
+            "Repeat lead-next to check desktop records only. Check the host separately. Do not send another delegation."
             for s in starts if s.get("link") and not s.get("id") and not s.get("reported")
         ]
     except FileNotFoundError:

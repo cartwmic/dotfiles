@@ -567,30 +567,12 @@ it("keeps a linked lead reserved through a question until the answer finishes th
   assert.equal(receiptStatus([question, { ...answer, matched: 1 }]), undefined);
 });
 
-it("counts a linked run once on its executed plan and shares a meter change with local work", async () => {
-  const { includeLinkedTurns } = await import("../../dot_local/share/steward-checks/job-records.ts");
-  const groups = new Map<string, Turn[]>([["codex", [done]]]);
-  const remote = {child:"linked", run:"remote-run", started:time(-2), completed:time(0), provider:"codex", model:"example"};
-  const receipt = {child:"linked", finishedAt:now};
-  includeLinkedTurns(groups, [remote, remote, {...remote, child:"wrong", run:"elsewhere"}], receipt);
-  includeLinkedTurns(groups, [remote], receipt);
-  assert.equal(groups.get("codex")?.length, 2);
-  const meter = forecast(row, groups.get("codex")!, history, now);
-  assert.equal(meter.jobs.get("linked")?.points, 1);
-  assert.equal(meter.jobs.get("done")?.points, 1);
-  assert.equal(meter.measured, 2);
-  includeLinkedTurns(groups, [{...remote, run:"reply", provider:"antigravity", model:"claude-example"}], receipt);
-  assert.equal(groups.get("antigravity/Claude and GPT")?.length, 1);
-});
-
-it("keeps incomplete linked accounting visible even when another run has a model", async () => {
-  const { includeLinkedTurns } = await import("../../dot_local/share/steward-checks/job-records.ts");
-  const receipt = {child:"lead", finishedAt:now};
+it("requires complete receipts without assigning the meter to individual linked turns", async () => {
+  const { missingRunDetails } = await import("../../dot_local/share/steward-checks/job-records.ts");
   const first = {child:"lead", run:"first", provider:"codex", model:"example", started:time(-2), completed:time(-1)};
+  const last = {...first, status:"completed", run:"last", started:time(-1), completed:time(0)};
   for (const bad of [{model:null}, {provider:""}, {started:null}, {completed:null}, {run:null}]) {
-    const groups = new Map<string, Turn[]>();
-    const last = {...first, status:"completed", run:"last", started:time(-1), completed:time(0), ...bad};
-    assert.match(includeLinkedTurns(groups, [first, last], receipt)!, /missing/);
-    assert.equal(groups.get("codex")!.length, 1);
+    assert.match(missingRunDetails([first, {...last, ...bad}], "lead")!, /missing/);
+    assert.equal(missingRunDetails([first, last], "lead"), undefined);
   }
 });

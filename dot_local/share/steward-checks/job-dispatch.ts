@@ -14,7 +14,7 @@ import type { HistoryLine } from "./burn-rate.ts";
 
 type Start = Commitment & {
   reviews?: string[];
-  link?: { parent: string; environmentId: string; projectId: string; assigned?: boolean; boardPending?: boolean; moved?: boolean; uncertain?: string; unclear?: string; admission?: object };
+  link?: { parent: string; environmentId: string; projectId: string; completed?: boolean; uncertain?: string; unclear?: string; admission?: object };
   pending?: boolean;
   run: string;
   kind: string;
@@ -115,7 +115,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       }
       if (!history.length) return "Wait for measured use";
       const first = history.reduce((min, h) => Math.min(min, Date.parse(h.at)), Infinity);
-      state.starts = state.starts.filter((s) => !s.reported || s.link?.boardPending || Date.parse(s.at) >= first);
+      state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const sync = join(home, ".local/bin/agent-host-sync");
       const boardBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
@@ -127,69 +127,50 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (noted.code) errors.push("comment failed (exit " + noted.code + "): " + (noted.stderr || noted.stdout).trim());
         return errors.join("; ") || undefined;
       }
-      async function reconcileBoard(s: Start) {
-        const link = s.link!;
-        const board = (args: string[]) => runCommandResult(boardBin, args, { timeout: 30000 });
-        const shown = await board(["show", s.item]);
-        if (shown.code) return false;
-        const item = JSON.parse(shown.stdout);
-        if (item.key !== s.item || !Array.isArray(item.comments)) return false;
-        const note = "Given to: " + s.id;
-        if (["completed", "cancelled"].includes(item.group) ||
-            item.comments.some((c: {text: string}) => c.text === note)) return true;
-        if (["backlog", "unstarted"].includes(item.group)) {
-          if (link.moved) return true;
-          if ((await board(["transition", s.item, "--state", "In Progress", "--group", "started"])).code) return false;
-        } else if (item.group !== "started") return false;
-        link.moved = true;
-        save();
-        return !(await board(["comment", s.item, "--text", note])).code;
-      }
+      const measured = weekly.map(a => forecast(a, groups.get(account(a)) ?? [], history, now));
       for (const s of state.starts) {
         if (!s.link) continue;
-        const link = s.link;
-        const receipt = linkedReceipt(db, link.parent, link.environmentId, s.run, groups);
-        if (s.reported && receipt?.uncertain && receipt.child === s.id)
-          for (const turns of groups.values()) for (const t of turns) if (t.id === s.id) t.finished = true;
-        if (args.length && (args[0] !== "--start" || args[1] !== s.item)) continue;
-        if (!s.reported) {
-          const unclear = !receipt || (s.id && receipt.child !== s.id)
-            ? (s.id ? "missing or conflicting receipt" : undefined) : receipt.unclear;
-          if (link.unclear !== unclear) {
-            link.unclear = unclear;
-            save();
-            log("lead-record", { item: s.item, startRun: s.run, reason: unclear ?? "restored" });
-          }
+        if (s.reported) {
+          if (s.link.completed && args[0] === "--start" && args[1] === s.item)
+            return "Already completed on agent-host. Check " + s.id + ". Do not start another copy.";
+          continue;
         }
-        if (receipt && (!s.id || s.id === receipt.child)) {
+        const link = s.link;
+        const receipt = linkedReceipt(db, link.parent, link.environmentId, s.run);
+        const sameItem = args[0] === "--start" && args[1] === s.item;
+        if (!receipt || (s.id && receipt.child !== s.id)) {
+          if (s.id) link.unclear = "missing or conflicting receipt";
+        } else {
           if (!s.id) {
             s.id = receipt.child;
-            save();
             log("started", { item: s.item, id: s.id, startRun: s.run, environmentId: link.environmentId, account: s.key });
           }
-          if (!s.reported && receipt.uncertain) {
-            link.uncertain = receipt.uncertain;
-            const check = await runCommandResult(sync, ["lead-ended", link.environmentId, s.id, receipt.uncertain], { timeout: 20000 });
-            if (!check.code && check.stdout.trim() === "ended") {
-              for (const turns of groups.values()) for (const t of turns) if (t.id === s.id) t.finished = true;
-              delete link.uncertain;
+          link.unclear = receipt.unclear;
+          link.uncertain = receipt.uncertain;
+          if (!args.length && !link.unclear) {
+            let end = receipt.finishedAt;
+            if (link.uncertain) {
+              const check = await runCommandResult(sync, ["lead-ended", link.environmentId, s.id, link.uncertain], { timeout: 20000 });
+              if (!check.code && check.stdout.trim() === "ended") {
+                end = receipt.completedAt;
+                delete link.uncertain;
+              }
             }
-            log("lead-status", { item: s.item, startRun: s.run, confirmed: !link.uncertain });
-            save();
-          } else if (!s.reported) delete link.uncertain;
-          if (!link.assigned && (!s.reported || link.boardPending)) {
-            try { link.assigned = await reconcileBoard(s); } catch { link.assigned = false; }
-            link.boardPending = !link.assigned;
-            if (!link.assigned) log("assignment-failed", { item: s.item, startRun: s.run });
-            save();
+            const meter = measured.find(a => a.key === s.key);
+            if (meter && meter.at > end && !link.uncertain) {
+              s.reported = true;
+              link.completed = receipt.completed;
+              log("linked-finished", { item: s.item, id: s.id, startRun: s.run, account: s.key, reading: meter.at });
+            }
           }
         }
-        if (!s.reported && args[0] === "--start" && args[1] === s.item)
-          return link.unclear ? "Already started or unclear on agent-host. Check " + s.id + " for " + link.unclear + ". Do not start another copy."
-            : link.uncertain ? "Check the unresolved run " + link.uncertain + " on agent-host. Do not start another copy."
-            : s.id ? "Already started on agent-host. Check " + s.id : "Unconfirmed start on agent-host. Check request " + s.run + ". Do not start another copy.";
+        save();
+        if (sameItem) {
+          const check = link.unclear || link.uncertain;
+          return (s.id ? "Already started on agent-host. Check " + s.id : "Unconfirmed start on agent-host. Check request " + s.run)
+            + (check ? " (" + check + ")" : "") + ". Check the original chat and host. Do not start another copy. Read the plan meter again before the next start.";
+        }
       }
-      const measured = weekly.map(a => forecast(a, groups.get(account(a)) ?? [], history, now));
       const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
       async function readStops() {
         try {
@@ -223,7 +204,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       // A launch sees a temporary reading. Only the scan that keeps that
       // reading can advance the account totals and settle a job.
       for (const s of args.length ? [] : state.starts) {
-        if (s.reported || !s.id) continue;
+        if (s.link || s.reported || !s.id) continue;
         // Save each observed charge once, before its reading ages out.
         const totals = (s.totals ??= {});
         const used = activity.filter((a) => a.turns.some((t) => t.id === s.id));
@@ -241,7 +222,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           total.partial ||= job.partial;
           if (!job.turn.end || a.reflectedAt < job.turn.end) final = false;
         }
-        if (s.link?.unclear || s.link?.uncertain || (s.link && !used.length)) continue;
         if (
           used.length
             ? used.some((a) => a.turns.some((t) => t.id === s.id && !t.finished))
@@ -287,7 +267,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         WHERE run_id=? AND kind='agent' AND (name LIKE 'review-%' OR name LIKE 'retry-%') AND turn_id IS NOT NULL`)
         .all(id).map(row => String(row.turn_id)));
       for (const s of state.starts) {
-        if (!s.link || s.reported || activity.some(a => a.turns.some(t => t.id === s.id))) continue;
+        if (!s.link || s.reported) continue;
         const meter = measured.find(a => a.key === s.key);
         if (meter) meter.setReviewHold(meter.reviewHold + s.cost);
       }
@@ -486,6 +466,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (context.code) throw Error("Cannot read the requesting thread");
         const project = JSON.parse(context.stdout).thread.projectId;
         const chosen = launchCandidates.find((a) => a.key === pick.key)!;
+        if (state.starts.some(s => s.link && !s.reported && s.key === pick.key && !(chosen.at > Date.parse(s.at))))
+          return waitForStops("Wait. Read the plan meter again before the next start.");
         const reviewAccounts = plans.get(chosen)?.accounts;
         if (Date.now() >= chosen.expires || measured.some(m => reviewAccounts?.includes(m.key) && Date.now() >= m.expires)) {
           log("wait", { kind, item, reason: "renewal during lookup" });
@@ -570,7 +552,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           Object.assign(start.link.admission!, { target, digest: createHash("sha256").update(task).digest("hex") });
           save();
           log("reserved", { item, environmentId: target.environmentId, projectId: target.projectId });
-          return "Call delegate_task once now with this exact JSON. Repeat the same lead-next command to check receipt, even if the reply was lost. Do not send a second request or start locally.\n" + JSON.stringify(call);
+          return "The agent host has room. The starting chat must call delegate_task once with this JSON and update the board. Read the plan meter again before the next start. Repeating lead-next checks desktop records only. If the reply is missing, check the original chat and the host. Do not start another copy.\n" + JSON.stringify(call);
         }
         save();
         const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });

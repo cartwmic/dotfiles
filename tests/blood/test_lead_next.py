@@ -454,6 +454,9 @@ cat "$HOME/route"
         probes = [json.loads(line) for line in (self.dir / "probes").read_text().splitlines()]
         self.assertEqual([p["pretendFull"] for p in probes], [False, False, False, True])
         self.assertIn("delegate_task", offered.stdout, offered.stderr)
+        self.assertIn("Read the plan meter again before the next start", offered.stdout)
+        self.assertIn("update the board", offered.stdout)
+        self.assertIn("desktop records only", offered.stdout)
         call = json.loads(offered.stdout.splitlines()[-1])
         self.assertEqual((self.dir / "linked-rank").read_text().strip(), "lead-rank other JOB-1 10 false")
         self.assertEqual(call["target"]["environmentId"], "other")
@@ -506,10 +509,20 @@ cat "$HOME/route"
             self.assertEqual(hook.returncode, 10 if allowed else 2, hook.stderr)
             self.assertEqual(json.loads((self.dir / "admission").read_text()), call)
         route.write_text(json.dumps(dict(destination="local")))
+        def select(run, *prior):
+            result = subprocess.run(["node","--experimental-strip-types",str(share / "steward-checks/allowance-check.ts"),
+                                     "--review",run,*prior],env={**os.environ,**env},text=True,capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
         for parent, host in [("wrong", "other"), ("parent", "wrong"), ("parent", "other")]:
             t3_store.add(self.t3_home, "orchestration_v2_projection_subagents", thread_id=parent, origin="app_owned",
                          payload_json=json.dumps(dict(prompt=call["task"], status="running",
                                                      remoteChild=dict(environmentId=host, threadId="linked", runId="accepted"))))
+            if (parent, host) == ("parent", "other"):
+                select("review")
+                saved = json.loads(dispatch.read_text())["starts"][-1]
+                self.assertEqual(saved["id"], "linked")
+                self.assertNotIn("totals", saved)
             receipt = start()
             self.assertIn("Already started" if (parent, host) == ("parent", "other") else "Unconfirmed start",
                           receipt.stdout, receipt.stderr)
@@ -543,11 +556,6 @@ subprocess.run([os.environ["ASK_OWNER_T3_BIN"], "delegate", "task"], input=json.
         self.assertIn('"reason": "permitted"', (self.dir / ".local/state/agent-harness/guard.jsonl").read_text())
         saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         self.assertEqual(sorted(saved["reviews"]), ["claudeAgent", "codex"])
-        def select(run, *prior):
-            result = subprocess.run(["node","--experimental-strip-types",str(share / "steward-checks/allowance-check.ts"),
-                                     "--review",run,*prior],env={**os.environ,**env},text=True,capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return json.loads(result.stdout)
         import sqlite3
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google])))
         t3_store.add(self.t3_home, "workflow_runs", run_id="page", workflow="vouch",
@@ -829,15 +837,7 @@ fi
         self.assertEqual(outcomes.count("refused"),1)
 
         env["LEAD_NEXT_PLANE_BIN"] = str(self.plane_bin)
-        self.plane_bin.write_text("""#!/bin/sh
-echo "$1" >> "$HOME/assignment-log"
-case "$1" in
- show) cat "$HOME/board" ;;
- transition) echo '{"key":"JOB-3","group":"started","comments":[]}' > "$HOME/board" ;;
- comment) echo '{"key":"JOB-3","group":"started","comments":[{"text":"Given to: child"}]}' > "$HOME/board"; exit 1 ;;
-esac
-""")
-        (self.dir / "board").write_text(json.dumps(dict(key="JOB-3", group="unstarted", comments=[])))
+        self.plane_calls.write_text("")
         _write_fake_bin(sync, 'test "$1" = lead-ended && test -e "$HOME/confirmed" && echo ended')
         entry = dict(key="codex", kind="lead", at=at(-110), cost=2, id="", run="retry", item="JOB-3",
                      link=dict(parent="parent", environmentId="other"))
@@ -849,21 +849,21 @@ esac
                          remoteChild=dict(environmentId="other", threadId="child", runId="failed-run"))))
         scan(21)
         saved = json.loads(path.read_text())["starts"][0]
-        self.assertTrue(saved["link"]["boardPending"])
-        self.assertIn("codex", saved["totals"])
+        self.assertNotIn("totals", saved)
         self.assertFalse(saved.get("reported"))
         self.assertEqual(saved["link"]["uncertain"], "failed-run")
         (self.dir / "confirmed").touch()
         scan(22)
         saved = json.loads(path.read_text())["starts"][0]
         self.assertTrue(saved["reported"])
-        self.assertTrue(saved["link"]["assigned"])
-        self.assertEqual((self.dir / "assignment-log").read_text().splitlines(), ["show", "transition", "comment", "show"])
+        self.assertNotIn("totals", saved)
+        self.assertNotIn("transition", self.plane_calls.read_text())
+        self.assertNotIn("comment", self.plane_calls.read_text())
 
         for status in ("failed", "completed"):
             child = "unknown-" + status
             entry = dict(key="codex", kind="lead", at=at(-110), cost=2, id="", run=child, item="JOB-4",
-                         link=dict(parent="parent", environmentId="other", assigned=True))
+                         link=dict(parent="parent", environmentId="other"))
             path.write_text(json.dumps(dict(since=at(-240), starts=[entry])))
             t3_store.add(self.t3_home, "orchestration_v2_projection_subagents", thread_id="parent", origin="app_owned",
                          payload_json=json.dumps(dict(prompt=f"Job: JOB-4\nLaunch request: {child}\nWork", status=status,
@@ -875,6 +875,40 @@ esac
             self.assertIn("model", saved["link"]["unclear"])
             self.assertFalse(saved.get("totals"))
             self.assertEqual(saved["id"], child)
+
+        mixed = dict(entry, item="JOB-1", run="mixed", link=dict(parent="mixed-parent", environmentId="other"))
+        path.write_text(json.dumps(dict(since=at(-240), starts=[mixed])))
+        def part(run, begin, end):
+            return dict(status="completed", startedAt=at(begin), completedAt=at(end), providerInstanceId="codex",
+                        remoteChild=dict(environmentId="other", threadId="mixed-child", runId=run))
+        question = dict(part("question", -90, -80), prompt="Job: JOB-1\nLaunch request: mixed\nWork",
+                        result="Linked question for owner", executedModel="example")
+        reply = dict(part("reply", -70, 25), prompt="answer")
+        table = "orchestration_v2_projection_subagents"
+        for record in (question, reply):
+            t3_store.add(self.t3_home, table, thread_id="mixed-parent", origin="app_owned", payload_json=json.dumps(record))
+        scan(26)
+        held = json.loads(path.read_text())["starts"][0]
+        self.assertIn("model", held["link"]["unclear"])
+        self.assertFalse(held.get("reported"))
+        self.assertNotIn("totals", held)
+        t3_store.update(self.t3_home, table, "payload_json", json.dumps(reply), payload_json=json.dumps(dict(reply, executedModel="example")))
+        scan(27)
+        restored = json.loads(path.read_text())["starts"][0]
+        self.assertNotIn("unclear", restored["link"])
+        self.assertFalse(restored.get("reported"))
+        accounts[0]["limits"]["checkedAt"] = at(28)
+        accounts[0]["limits"]["windows"][0]["usedPercent"] += 1
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        scan(28)
+        scan(29)
+        closed = json.loads(path.read_text())["starts"][0]
+        self.assertTrue(closed["reported"])
+        self.assertNotIn("totals", closed)
+        finishes = [r for r in map(json.loads, self.workflows_log.read_text().splitlines())
+                    if r.get("startRun") == "mixed" and r["outcome"] == "linked-finished"]
+        self.assertEqual(len(finishes), 1)
+        self.assertIn("Already completed on agent-host", start().stdout)
 
     def test_shared_titles_previous_lead_and_utc(self):
         self._add_thread("first", "claudeAgent", "2026-12-22T01:00:00Z", "2026-12-23T01:00:00Z", title="JOB-3")

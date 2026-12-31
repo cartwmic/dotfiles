@@ -38,17 +38,19 @@ The Codex proxy reports unknown sign-in status even on successful turns. This pr
 
 The starting chat makes the native delegation using the exact call returned by the starter. The starter saves its request and destination in the existing dispatch record before returning that call. Before sending, the launch hook matches the caller, brief and target to the reservation. It checks the host again under the dispatch lock and admits the request once. The request identifier and the launch line each trigger this check. The hook reads the current pace before and after checking the host. Only the saved priority override can bypass pace. Stops apply to every start.
 
-A definite refusal before sending releases the unused reservation under the same lock. Repeat the starter for a fresh request. An expired allowance, a changed stop revision or an ordinary plan over pace invalidates the old request. If the host is unreachable or records disagree, the reservation stays visible. An incomplete receipt names the missing run, model or timing in the fleet view. Check the original chat and the host before retrying. Never assign the cost to a guessed plan.
+A definite refusal before sending releases the unused reservation under the dispatch lock. Repeat the starter for a fresh request. An expired allowance, changed stop revision or ordinary plan over pace invalidates the old request. If the host is unreachable or records disagree, the reservation stays visible.
 
-Repeating the starter checks the receipt on that host. An unconfirmed start remains reserved. Check the requesting chat and the host before clearing a reservation. A linked question keeps its reservation through the reply and the next spending reading.
+The fleet view shows an unconfirmed reservation as unclear from the time it was saved. There is no automatic retry or expiry. Once a desktop receipt identifies the child, the same reservation belongs to that child. A linked question keeps the reservation until the reply finishes. A missing model or time keeps it open. After a failed or interrupted receipt, the allowance scan checks that the same run ended on the host.
 
-If the desktop reports a failed or interrupted run, the next scan checks whether the same run ended on the host. If the host cannot confirm it, check the remote thread before retrying. A board outage leaves a visible assignment warning. Spending records continue. Each retry reads the board first to avoid posting the assignment twice or reopening completed work.
+### Known limits
 
-The fleet view lists every unconfirmed delegation with the request, starting chat, destination and time. The existing allowance scan includes each linked run once in the plan that ran it. It divides a shared meter increase by active time, so the amount for an individual job is an estimate.
+- Read the plan meter again before the next start. Spending is measured for the plan as a whole. There is no separate charge estimate for an individual remote lead after it runs. The reservation lasts until the final receipt is complete and the plan has a newer reading.
+- The starting chat updates the board with the confirmed child and result. The starter makes no remote assignment updates.
+- The starting chat handles a lost reply. Repeating the starter only searches desktop receipts. Check the original chat and the remote job separately. Never start another copy while the outcome is unclear.
 
 To exercise one approved start without adding load, prefix just its command with `LEAD_NEXT_FULL_ONCE=ITEM`, replacing ITEM with that lead’s board key. The starter still requires a memory reading and runs every other check. Repeating the command reconciles the saved request.
 
-Look for `placement` and `lead-rank` in the host sync log and `reserved`, `started` and `finished` in the job log. To keep new leads here, run `touch ~/.local/state/steward-checks/allowances/local-only`. Remove that file to allow placement again. Neither action moves an existing job or overrides a memory limit.
+Look for `placement` and `lead-rank` in the host sync log and `reserved`, `started` and `linked-finished` in the job log. To keep new leads here, run `touch ~/.local/state/steward-checks/allowances/local-only`. Remove that file to allow placement again. Neither action moves an existing job or overrides a memory limit.
 
 ## Questions for held chats
 
