@@ -412,6 +412,7 @@ def main(args):
     reports_ok = True
     sync = Path.home()/'.local/bin/agent-host-sync'
     if sync.is_file():
+        ok = subprocess.run([sync, 'questions']).returncode == 0 and ok
         reports_ok = subprocess.run([sync, 'reports']).returncode == 0
     return 0 if ok and reports_ok else 1
 
