@@ -1515,7 +1515,7 @@ class SeatFilesRefreshTest(unittest.TestCase):
             apply()
             skill_everywhere("playbook-one")  # a first clone
             add_skill("playbook-two")
-            git("push", "-q", str(bare), "HEAD:master", cwd=upstream)
+            git("push", "-q", str(bare), "HEAD", cwd=upstream)
             out = apply("--refresh-externals=always")
             self.assertTrue((env.home / ".local/share/agent-harness/external-skills/axon-agents-playbook/skills/playbook-two/SKILL.md").is_file())  # the pull happened
             skill_everywhere("playbook-two")  # in the same apply, and script 20 (not in this copy) did not run
