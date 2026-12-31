@@ -620,6 +620,12 @@ def _evaluate_rule(
     )
 
 
+def effective_stop_mode(name: str, mode: CheckMode, claims_mode: Optional[CheckMode]) -> CheckMode:
+    if name != "unverified-assertion" or mode in (CheckMode.OFF, CheckMode.COUNT):
+        return mode
+    return claims_mode or mode
+
+
 def run_stop_check(
     *,
     message_text: str,
@@ -651,9 +657,7 @@ def run_stop_check(
     active_indices: List[int] = []
     for idx, name in enumerate(target_names):
         spec = STOP_RULES[name]
-        mode = state.get_mode(spec.name, spec.default_mode)
-        if name == "unverified-assertion" and claims_mode and mode not in (CheckMode.OFF, CheckMode.COUNT):
-            mode = claims_mode
+        mode = effective_stop_mode(name, state.get_mode(spec.name, spec.default_mode), claims_mode)
         skip = "skipped-off" if mode == CheckMode.OFF else (seat_skip or stop_skip(name, claims))
         slot_info.append((spec, mode, skip))
         if skip is None:

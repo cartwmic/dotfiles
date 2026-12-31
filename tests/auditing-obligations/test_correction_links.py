@@ -43,14 +43,20 @@ class CorrectionLinks(unittest.TestCase):
         first = f"m{w.n}"
         w.msg(world.iso(w.window(0)[0]), "chat", "Second reply", role="assistant")
         second = f"m{w.n}"
-        for _ in range(4):
-            w.chat(0, "chat")
-        info = w.inputs(0)
-        a, b, c, _ = self.listed(info)
-        w.assertion_ok(self.capture(info, (a, ["linked", first, second]), (b, ["not certain"]), (c, None)))
+        w.msg("2030-01-02T23:59:59.999Z", "chat")
+        w.msg("2030-01-03T00:00:00.000Z", "chat")
+        for _ in range(3):
+            w.chat(1, "chat")
+        info = w.inputs(1)
+        a, b, c, d, _ = self.listed(info)
+        w.assertion_ok(self.capture(info, (a, ["linked", first, second]), (b, ["linked", second]),
+                                    (c, ["not certain"]), (d, None)))
         command = info["text"].split("Use standing.py ")[1].replace("--list", "--daily")
         daily = json.loads(world.stand(*shlex.split(command)).stdout)
-        self.assertEqual(list(daily.values()), [dict(messages=4, linked=1, uncertain=1, dismissed=1, unread=1)])
+        self.assertEqual(daily, {
+            "2030-01-02": dict(messages=1, linked=1, uncertain=0, dismissed=0, unread=0),
+            "2030-01-03": dict(messages=4, linked=1, uncertain=1, dismissed=1, unread=1),
+        })
 
     def test_abandoned_replaced_twice_and_storage_outages(self):
         for failures in range(3):

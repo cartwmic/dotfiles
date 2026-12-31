@@ -456,10 +456,7 @@ def main(
 
             def _run_main_reply_guard(reply_text: str, *, is_retry: bool) -> str | None:
                 try:
-                    clients_dir = str(Path(__file__).resolve().parents[2] / "workflow_clients")
-                    if clients_dir not in sys.path:
-                        sys.path.insert(0, clients_dir)
-                    import main_reply_guard
+                    from workflow_clients import main_reply_guard
                     return main_reply_guard.check_main_reply(
                         reply_text,
                         thread_id=tid or None,
