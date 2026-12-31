@@ -1,10 +1,12 @@
 """Offline, zero-mock tests for Blood toolchain setup, builds, profile gating, work byte parity, and CI filtering."""
 from __future__ import annotations
 
+import datetime
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,6 +44,25 @@ def tree_hashes(root: Path) -> dict[str, str]:
 
 
 class NightlyTimerTests(unittest.TestCase):
+    slots = [f"{minute // 60:02}:{minute % 60:02}" for minute in range(315, 436, 15)]
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "needs the systemd calendar parser")
+    def test_pacific_timer_and_service_cover_the_whole_window(self):
+        units = ROOT / "dot_config/systemd/user"
+        service = (units / "nightly-full-check.service.tmpl").read_text()
+        self.assertIn("Environment=TZ=America/Los_Angeles", service.splitlines())
+        timer = (units / "nightly-full-check.timer").read_text()
+        for day in ("2027-01-03", "2027-07-04"):
+            starts = []
+            for rule in re.findall(r"^OnCalendar=(.*)$", timer, re.M):
+                output = subprocess.check_output(
+                    ["systemd-analyze", "calendar", "--base-time=" + day + " 00:00", "--iterations=10", rule],
+                    env=dict(os.environ, TZ="America/Los_Angeles", LC_ALL="C"), text=True)
+                starts.extend(re.findall(r"(?:Next elapse|Iteration #\d+): \w+ " + day + r" (\d+:\d+:\d+)", output))
+            self.assertCountEqual(starts, [slot + ":00" for slot in self.slots])
+        minutes = int(re.search(r"^TimeoutStartSec=(\d+)min$", service, re.M)[1])
+        self.assertGreaterEqual(minutes, 140)
+
     @unittest.skipUnless(sys.platform == "linux", "desktop timer uses GNU date")
     def test_nightly_disables_the_timer_and_skips_the_worker_without_an_early_catch(self):
         compiler = os.environ.get("BLOOD_BIN") or shutil.which("blood")
@@ -66,6 +87,7 @@ class NightlyTimerTests(unittest.TestCase):
 *) exec /usr/bin/date "$@";;
 esac""")
             exe(root / "kgate", '''echo "$TODAY $SLOT" >>"$HOME/calls"
+echo "$TODAY $4" >>"$HOME/deadlines"
 if [ "$OUTCOME" = stop ]; then kill -TERM "$SCHEDULER"; exit 143; fi
 if [ "$OUTCOME" = long ]; then touch "$HOME/finished"; exit 1; fi
 if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
@@ -73,20 +95,18 @@ exit "$OUTCOME"''')
             exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
             exe(root / "systemctl", 'echo "$@" >>"$HOME/calls"')
             def run(day, slot="05:30", outcome="busy", expected=0):
-                env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY=day, SLOT=slot, OUTCOME=outcome)
+                env = dict(os.environ, HOME=tmp, TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY=day, SLOT=slot, OUTCOME=outcome)
                 result = subprocess.run([binary], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 return result.stderr
-            run("2027-01-03", "02:25")
+            for slot in ("00:15", "02:25", "05:00", "07:30"):
+                run("2027-01-03", slot)
             self.assertFalse((root / "calls").exists())
-            # Busy first slot does not mark day done; second slot succeeds and stops later slots that day.
-            self.assertIn("not run: backup", run("2027-01-03", "05:15", "busy"))
-            run("2027-01-03", "05:30", "0")
-            run("2027-01-03", "05:45", "0")
-            # Next day retries after busy, reports failure, and stops later slots that day.
-            self.assertIn("not run: backup", run("2027-01-04", "05:15"))
-            run("2027-01-04", "05:30", "1", expected=1)
-            run("2027-01-04", "05:45", "0")
+            for day, outcome in (("2027-01-03", "0"), ("2027-01-04", "1")):
+                self.assertIn("not run: backup", run(day, "05:15"))
+                run(day, "05:30", outcome, expected=int(outcome))
+                for slot in self.slots[2:]:
+                    self.assertIn(f"not run: {day} {slot} already completed", run(day, slot, "0"))
             state = root / ".local/state/nightly-full-check"
             self.assertEqual((state / "until").read_text(), "2027-01-17")
             (state / "confirmed").write_text("early catch: AGENT-N")
@@ -101,14 +121,21 @@ exit "$OUTCOME"''')
                 day = f"2027-01-{18 + idx}"
                 run(day, outcome=code, expected=1)
                 self.assertEqual((root / "calls").read_text().splitlines()[-2:], [f"{day} 05:30", "reported"])
-            env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-20", SLOT="05:15", OUTCOME="stop")
+            env = dict(os.environ, HOME=tmp, TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-20", SLOT="05:15", OUTCOME="stop")
             stopped = subprocess.run(["sh", "-c", 'export SCHEDULER=$$; exec "$1"', "test", binary],
                                      cwd=repo, env=env, capture_output=True, timeout=60)
             self.assertEqual(stopped.returncode, -15, stopped.stderr)
             self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-20 05:15")
+            for slot in self.slots:
+                self.assertIn("not run: backup", run("2027-07-04", slot))
+            for record in (root / "deadlines").read_text().splitlines():
+                day, epoch = record.split()
+                hour = 14 if day == "2027-07-04" else 15
+                expected = datetime.datetime.fromisoformat(f"{day}T{hour}:30:00+00:00")
+                self.assertEqual(int(epoch), int(expected.timestamp()))
             log = run("2027-01-21", "05:15", "long", expected=1)
-            self.assertIn("not run: 05:30", log)
-            self.assertIn("not run: 07:15", log)
+            for slot in self.slots[1:]:
+                self.assertIn(f"not run: {slot} occupied by the 05:15 check", log)
             self.assertNotIn("not run: 05:15", log)
 
 

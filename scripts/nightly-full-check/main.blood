@@ -2,10 +2,14 @@ namespace nightly
 
 priv struct Problem { pub what: str }
 
+priv fn timeout_ns(program: str) -> u64 {
+    if program == "env" { 8_200_000_000_000 } else { 60_000_000_000 }
+}
+
 priv fn run(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(program)
     for arg in args { std.sys.arg(mut command, arg) }
-    std.sys.timeout(mut command, if program == "env" { 2_200_000_000_000 } else { 60_000_000_000 })
+    std.sys.timeout(mut command, timeout_ns(program))
     std.sys.Process.run_status(command)?
 }
 
@@ -41,6 +45,7 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
     if now.len() != 2 || !slot(now[1]) { return 0 }
     let finished_day = "$state/done"
     if std.sys.Fs.exists(finished_day)? && std.sys.Fs.read_text(finished_day)?.trim() == now[0] {
+        std.sys.Stdio.eprintln("not run: ${now[0]} ${now[1]} already completed")
         return 0
     }
     defer {
@@ -115,11 +120,17 @@ test "only the nine approved minutes" {
     assert slot("05:15") && slot("05:30") && slot("05:45")
     assert slot("06:00") && slot("06:15") && slot("06:30")
     assert slot("06:45") && slot("07:00") && slot("07:15")
-    assert !slot("07:30") && !slot("02:25") && !slot("12:15")
+    assert !slot("00:15") && !slot("07:30") && !slot("02:25") && !slot("12:15")
 }
 
 test "fourteen nights unless an early catch was confirmed" {
     assert !expired("2027-01-11", "2027-01-12", false)
     assert expired("2027-01-12", "2027-01-12", false)
     assert !expired("2027-01-12", "2027-01-12", true)
+}
+
+test "launcher outlasts the earliest start through worker shutdown" {
+    assert timeout_ns("env") > 135 * 60 * 1_000_000_000
+    assert timeout_ns("env") < 140 * 60 * 1_000_000_000
+    assert timeout_ns("git") == 60_000_000_000
 }

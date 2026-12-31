@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -7744,7 +7745,8 @@ case "$last" in
       echo '{"items":[{"status":{"phase":"Pending"},"metadata":{"name":"ordinary"}}]}'
     else echo '{"items":[]}'; fi ;;
   *'get cronjobs'*) echo 'failover-check failover-check ' ;;
-  *'get jobs'*) ;;
+  *'get jobs'*) test "${last%"$JOBS"}" != "$last" || exit 2
+    cat "$HOME/active" ;;
   *'get --raw'*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
   *'get namespace '*) touch "$HOME/started"; exec cat "$HOME/block" ;;
   *'touch /out/nightly-stop'*) touch "$HOME/request"; exit 1 ;;
@@ -7755,9 +7757,22 @@ esac
                 (root / f).chmod(0o755)
             env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", PATH=tmp + ":" + os.environ["PATH"])
             log = root / "job.log"
-            result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(int(time.time()) + 600), log],
-                                    env=env, cwd=repo, capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 75, result.stderr + log.read_text())
+            env["JOBS"] = shlex.join(["get", "jobs", "-n", "rustic", "-o",
+                                      r"jsonpath={range .items[*]}{.status.active}{'\n'}{end}"])
+            def attempt():
+                result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(int(time.time()) + 600), log],
+                                        env=env, cwd=repo, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 75, result.stderr + log.read_text())
+                return result
+
+            active = root / "active"
+            active.write_text("0\n1\n")
+            self.assertIn("maintenance or backup", attempt().stderr)
+            self.assertFalse((root / "started").exists())
+            self.assertEqual(log.read_text(), "")
+            active.write_text("0\n")
+            result = attempt()
+            self.assertTrue((root / "started").exists())
             self.assertIn("another pod", result.stderr)
             self.assertIn("SIGTERM", log.read_text())
             self.assertTrue((root / "request").exists())

@@ -5666,9 +5666,6 @@ def idle_room(cluster, sensor, pid):
             continue
         if pod["metadata"]["name"] not in own:
             return "another pod"
-    # The Sunday failover does not set the test quota hold. Read its own
-    # active jobs and the overlapping database backups, including hourly ones
-    # and any active job in the rustic backup namespace.
     columns = "jsonpath={range .items[*]}{.metadata.namespace}{' '}{.metadata.name}{' '}{.status.active[*].name}{'\\n'}{end}"
     jobs = cluster.run(["get", "cronjobs", "-A", "-o", columns], timeout=5)
     jobs.check_returncode()
