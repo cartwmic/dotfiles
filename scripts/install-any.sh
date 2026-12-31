@@ -159,10 +159,15 @@ if [[ ${3:-} != go ]]; then
     exit 0
 fi
 step=compare-preview
+detail=plan
 cmp "$N/plan.txt" "$N/preview-plan.txt" || { echo "STOP: tree, scripts, backup paths or first files changed. Repeat the preview."; exit 1; }
+detail=status
 cmp "$N/now.txt" "$N/preview.txt"
+detail=holds
 cmp "$N/holds.txt" "$N/preview-holds.txt"
+detail=selection
 cmp "$N/selected.txt" "$N/list.txt"
+detail=
 (( ${#files[@]} + ${#scripts[@]} )) || { step=nothing-to-install; echo "nothing to install"; exit 0; }
 step=workflows
 list=$(t3 workflow list)

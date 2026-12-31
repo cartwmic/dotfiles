@@ -758,6 +758,10 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         subprocess.run(wait, env=self.env, capture_output=True, check=True, timeout=15)
         self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
 
+        records = [json.loads(line) for line in (self.receipts / "actions.jsonl").read_text().splitlines()]
+        refused = [r for r in records if r["action"] == "install" and r["exit"]]
+        self.assertEqual([r["detail"] for r in refused], ["holds"])
+
     def test_explicit_request_cannot_run_held_generator(self):
         cmd = self.installer()
         env = {**self.env, "RUN": "10_mark.sh"}
@@ -780,7 +784,12 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.set_green(self.base)
         result = subprocess.run(cmd + ["go"], env=self.env, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertTrue((self.receipts / "apply.txt").exists())
+        self.assertIn("does not approve", (self.receipts / "apply.txt").read_text())
+        record = json.loads((self.receipts / "actions.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((record["action"], record["step"], record["exit"]), ("install", "apply", result.returncode))
+        self.assertEqual(record["revision"], cmd[-1])
+        self.assertEqual(self.rev("HEAD"), self.base)
+        self.assertEqual(self.read(".a"), "one\n")
         self.assertFalse(list(self.receipts.glob("new*")))
 
     def test_interrupted_install_cleans_its_own_copy(self):
