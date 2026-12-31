@@ -53,7 +53,7 @@ class PlaneOrder(unittest.TestCase):
 
     def run_it(self, *args, board=None):
         (self.dir / "newest").write_text(self.newest + "\n")
-        (self.dir / "board").write_text(json.dumps(self.jobs))
+        (self.dir / "board").write_text(json.dumps(dict(jobs=self.jobs, no_job=getattr(self,"missing", []))))
         env = dict(PATH=os.environ["PATH"], HOME=str(self.dir), XDG_STATE_HOME=str(self.dir / "state"), XDG_CONFIG_HOME=str(self.dir / "config"),
                    PLANE_ORDER_PLANE_ITEM=board or str(self.dir / "plane-item"), PACE_CHECK_BIN=str(self.dir / "pace-check"), T3_BIN=str(self.dir / "t3"))
         return subprocess.run([str(self.binary), *(args or ("run",))], env=env, capture_output=True, text=True, timeout=30)
@@ -68,35 +68,35 @@ class PlaneOrder(unittest.TestCase):
         path = self.dir / "sent"
         return path.read_text() if path.exists() else ""
 
-    def test_live_activity_is_independent_of_the_priority_refresh(self):
-        self.script("plane-item", 'case "$1" in activity) cat > "$D/changes"; test ! -f "$D/deny";; list) case "$*" in *--newest*) cat "$D/newest";; *) cat "$D/board";; esac;; esac')
-        self.jobs[0].update(waiting=True, working=True)
-        self.jobs[1].update(group="backlog", lead="")
-        self.jobs[2].update(labels=["Working now"])
-        self.jobs[3].update(labels=["Paused"])
-        self.script("pace-check", 'echo \'{"stopped_threads":["mcp:a"],"held_threads":["mcp:b"],"held":[]}\'')
-        changes = self.dir / "changes"
-        def read():
+    def test_assignments_refresh_without_label_writes_even_on_a_quiet_board(self):
+        self.jobs[2].update(labels=["May pass the pace"], workers=["x", "y"])
+        self.script("pace-check", 'echo \'{"held_threads":["x"],"stopped_threads":["y"],"ranks":[{"thread":"old"}]}\'')
+        self.assertEqual(self.run_it().returncode, 0)
+        def ranks():
+            return {e["thread"]:(e["rank"], e["top"]) for e in json.loads(self.ranks.read_text())["entries"]}
+        self.assertEqual(ranks()["mcp:b"], (20, True))
+        self.assertEqual([ranks()[key] for key in ("x","y")], [(20,False)] * 2)
+        self.jobs[2].update(lead="x", workers=["y"])
+        self.missing = ["mcp:b"]
+        notice = self.dir / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
+        notice.parent.mkdir(parents=True)
+        notice.write_text("import sys\nopen(%r,'a').write(sys.stdin.read())\n" % str(self.dir / "alerts"))
+        for _ in range(2):
             self.assertEqual(self.run_it().returncode, 0)
-            return {c["key"]: c["label"] for c in json.loads(changes.read_text())}
-        self.assertEqual(read(), {"JOB-1":"Working now", "JOB-2":"Not started", "JOB-3":"Paused", "JOB-4":""})
-        self.jobs[0]["working"] = False
-        self.assertEqual(read()["JOB-1"], "Paused")
-        self.script("pace-check", 'echo \'{"held":[{"thread":"mcp:a"}]}\'')
-        self.jobs[0]["lead"] = "a"
-        self.assertEqual(read()["JOB-1"], "Paused")
-        self.script("pace-check", 'echo \'{"held":[]}\'')
-        (self.dir / "deny").touch()
-        self.assertEqual(self.run_it().returncode, 1)
-        (self.dir / "deny").unlink()
-        changes.unlink()
-        self.assertEqual(read()["JOB-1"], "Waiting")
+        self.assertEqual(ranks()["mcp:b"], (50,False))
+        self.assertEqual(ranks()["x"], (20,True))
+        self.assertEqual(ranks()["y"], (20,False))
+        self.assertIn("mcp:b [no job]", self.run_it("show").stdout)
+        self.assertEqual((self.dir / "alerts").read_text().count("mcp:b"), 1)
+        calls = (self.dir / "calls").read_text()
+        self.assertNotIn("activity", calls)
+        for chat in ("x","y","old"):
+            self.assertIn("--chat " + chat, calls)
         before = self.ranks.read_bytes()
         self.script("pace-check", "exit 1")
         self.newest = "2026-12-30T10:06:00Z"
-        changes.unlink()
         self.assertEqual(self.run_it().returncode, 1)
-        self.assertFalse(changes.exists())
+        self.assertFalse((self.dir / "changes").exists())
         self.assertEqual(before, self.ranks.read_bytes())
 
     def test_a_raised_job_goes_first_and_its_chat_is_told_once(self):
@@ -157,7 +157,7 @@ class PlaneOrder(unittest.TestCase):
         self.jobs[2]["history_failed"] = False
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.order()[0], "mcp:a")
-        self.assertIn("activity AGENT", (self.dir / "calls").read_text())
+        self.assertNotIn("activity AGENT", (self.dir / "calls").read_text())
 
     def test_a_change_whose_history_cannot_be_read_waits(self):
         self.jobs[0]["priority"] = "urgent"
@@ -260,11 +260,9 @@ class PlaneOrder(unittest.TestCase):
         self.newest = "2026-12-30T11:00:00Z"
         self.run_it()
         (self.dir / "warned").unlink()
-        self.script("plane-item", 'case "$1" in activity) exit 1;; list) case "$*" in *--newest*) cat "$D/newest";; *) cat "$D/board";; esac;; esac')
+        self.script("pace-check", "echo invalid")
         self.half_an_hour()
-        warning = (self.dir / "warned").read_text()
-        self.assertIn("activity labels", warning)
-        self.assertNotIn("has no effect", warning)
+        self.assertIn("pace list", (self.dir / "warned").read_text())
 
     def half_an_hour(self, **board):
         self.run_it(**board)
@@ -283,6 +281,73 @@ class PlaneOrder(unittest.TestCase):
         self.run_it()
         self.assertEqual(self.order(), ["item:JOB-9", "mcp:b", "mcp:a", "mcp:loose"])
         self.assertFalse(any(e["top"] for e in json.loads(self.ranks.read_text())["entries"]))
+
+    def check_next_turns(self, chats, allowed):
+        from test_pace_check import PaceCheckCli
+        if not hasattr(self, "pace_fixture"):
+            PaceCheckCli.setUpClass()
+            self.addCleanup(PaceCheckCli.tearDownClass)
+            self.pace_fixture = PaceCheckCli
+        pace = self.pace_fixture()
+        try:
+            pace.setUp()
+            pace.state_dir.mkdir(exist_ok=True)
+            (pace.state_dir / "ranks.json").write_bytes(self.ranks.read_bytes())
+            pace._write_history([
+                dict(at="2026-12-28T02:00:00Z", account="acc-codex", usedPercent=40, resetsAt="2026-12-30T06:00:00Z"),
+                dict(at="2026-12-28T06:00:00Z", account="acc-codex", usedPercent=52, resetsAt="2026-12-30T06:00:00Z"),
+            ])
+            for thread in chats:
+                pace._add_thread(thread, "codex", "gpt-6.3-astra", thread)
+                pace._add_run("run-" + thread, thread, "codex", "gpt-6.3-astra", "2026-12-28T02:00:00Z", "2026-12-28T06:00:00Z")
+            for thread in [*allowed, *(t for t in chats if t not in allowed)]:
+                result = pace.run_cli("hook", "codex", stdin='{"prompt":"work"}', extra_env={"T3CODE_THREAD_ID": thread})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if thread in allowed:
+                    self.assertEqual(result.stdout.strip(), "", thread)
+                else:
+                    self.assertEqual(json.loads(result.stdout)["decision"], "block", thread)
+        finally:
+            pace.doCleanups()
+
+    def test_next_turn_after_priority_changes_and_lead_reassignment(self):
+        for minute, priority, allowed in (("01", "low", "mcp:b"), ("02", "urgent", "mcp:a"), ("03", "low", "mcp:b")):
+            self.newest = f"2026-12-30T10:{minute}:00Z"
+            self.jobs[0]["priority"] = priority
+            self.history(priority, (self.newest, priority, "owner"))
+            result = self.run_it()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.check_next_turns(["mcp:a", "mcp:b"], [allowed])
+        job = self.jobs[2]
+        job.update(labels=["May pass the pace"])
+        chats = ["mcp:b", "helper", "other"]
+        for lead in chats[:2]:
+            job.update(lead=lead, workers=[t for t in chats if t != lead])
+            result = self.run_it()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entries = json.loads(self.ranks.read_text())["entries"]
+            self.assertCountEqual([e["thread"] for e in entries if e["rank"] == 20], chats)
+            self.assertEqual([e["thread"] for e in entries if e["top"]], [lead])
+            self.check_next_turns(chats, [lead])
+            self.check_next_turns(chats + ["mcp:a"], chats)
+
+    def test_off_clears_interrupted_histories_without_board_access(self):
+        folder = self.dir / "state/agent-harness/plane-priority-history"
+        folder.mkdir(parents=True)
+        for name in ["a" * 64, "b" * 64 + "." + "c" * 32, "keep"]:
+            (folder / name).write_text("saved")
+        client = PKG_DIR.parents[1] / "dot_local/bin/executable_plane-item"
+        result = self.run_it("off", board=str(client))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(folder.iterdir()), [folder / "keep"])
+
+    def test_switching_off_during_the_read_preserves_manual_order(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        before = self.ranks.read_bytes()
+        self.script("plane-item", 'case "$*" in *--newest*) cat "$D/newest";; *) mkdir -p "$D/config/agent-harness"; touch "$D/config/agent-harness/plane-order.off"; cat "$D/board";; esac')
+        self.jobs[2]["lead"] = "replacement"
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertEqual(self.ranks.read_bytes(), before)
 
     def test_switched_off_it_changes_nothing(self):
         self.run_it()

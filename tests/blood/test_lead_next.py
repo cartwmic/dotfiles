@@ -654,6 +654,9 @@ fi
         self.assertIn("over pace per pace-check", over_res.stdout)
         self.assertFalse((self.dir/"received").exists())
         # --top still starts even while pace-check reports over_pace, and pace-check off also allows normal starts.
+        player_over = self.run_cli("--player", "JOB-1", str(brief), "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
+        self.assertIn("over pace per pace-check", player_over.stdout)
+        self.assertFalse((self.dir/"received").exists())
         top_over_res = self.run_cli("--start", "JOB-1", str(brief), "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
         self.assertIn("Started new", top_over_res.stdout, top_over_res.stderr)
         (meters/"dispatch.json").unlink()

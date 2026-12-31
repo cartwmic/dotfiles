@@ -15,6 +15,7 @@ import type { HistoryLine } from "./burn-rate.ts";
 type Start = Commitment & {
   reviews?: string[];
   pending?: boolean;
+  caller?: string;
   run: string;
   kind: string;
   item: string;
@@ -282,7 +283,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const usable = accounts.filter(a => a.usable);
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
-      const isTopStart = args.includes("--top");
+      const isTopStart = kind === "lead" && args.includes("--top");
       const canStart = (key: string) => !stoppedPlans.has(key) && (isTopStart || !overPacePlans.has(key));
       const ready = available.filter(a => canStart(a.key) && choose([a], kind, plans));
       const launchable = usable.filter(a => {
@@ -298,7 +299,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         let top = false;
         for (let i = 0; i < rest.length; i++) {
           if (rest[i] === "--top") {
-            top = true;
+            top = isTopStart;
           } else {
             throw Error("Unknown option: " + rest[i]);
           }
@@ -414,6 +415,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           return "Wait for a fresh reading after renewal";
         }
         const start = {
+          caller,
           run,
           key: pick.key,
           resetsAt: chosen.resetsAt,
