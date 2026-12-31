@@ -118,6 +118,52 @@ def view_of(**over):
 class Text(unittest.TestCase):
     """The rules of the text, on records in memory."""
 
+    def test_deadlines_break_ties_only_within_each_priority(self):
+        needs = [dict(n=n, urgent=n in (2, 4, 5, 6)) for n in range(1, 8)]
+        ordered = fleet_view.ordered_questions(needs, {2: THEN, 5: THEN, 3: THEN - timedelta(days=1)})
+        self.assertEqual([q["n"] for q in ordered], [2, 5, 4, 6, 3, 1, 7])
+
+    def test_saved_correction_and_grouped_deadline(self):
+        body = "**Release?**\n\nHold.\n- **Advice:** Wait\n[Full record](https://example.org)"
+        card = dict(card_entry("c", "Old?"), readerText=body, urgent=True, story={"today":"Due Friday"})
+        gate = gate_entry("g", "approve-plan", "Plan?", folded=[card, card_entry("old", "Earlier?")])
+        gate["choices"] = [dict(value="approve"), dict(value="revise", requireReason=True), dict(value="stop")]
+        grouped = fleet_view.need_of(gate, {"c": body})
+        grouped["n"] = 9
+        shown = "\n".join(fleet_view.need_lines(grouped, THEN))
+        for text in ["Plan?", "Earlier?", "- approve", "- revise (needs a reason)", "- stop"]:
+            self.assertIn(text, shown)
+        answer = "\n".join(fleet_view.answer_lines(grouped, {"utc": gate["askedAt"]}))
+        self.assertIn("--run 'g' --wait 'approve-plan'", answer)
+        self.assertNotIn("Yes →", answer)
+        self.assertEqual(grouped["today"], "Due Friday")
+        self.assertTrue(grouped["urgent"])
+        updated = body.replace("Hold.", "Waiting.")
+        self.assertEqual(fleet_view.need_of(card, {"c": updated})["readerText"], updated)
+
+    def test_chat_and_undelivered_preserve_correction_and_missing(self):
+        item = dict(runId="q", key="k", title="Card", endedAt=None,
+                    asked=dict(readerText="**Release?**", correction=True, original="Wait", missing="Cost"))
+        need = fleet_view.need_of(fleet_view.undelivered_row(item))
+        self.assertTrue(need["urgent"])
+        for visible in [fleet_view.chat_decision_item(item), need["readerText"]]:
+            self.assertIn("Correction. Original: Wait", visible)
+            self.assertIn("Missing: Cost", visible)
+
+    def test_saved_question_keeps_urgency_answers_and_chat_text(self):
+        body = "**Release?**\n\nWaiting for permission.\n\n- **Yes:** Release"
+        row = dict(card_entry("new", body), readerText=body, urgent=True,
+                   choices=[dict(value="approve", description="Release"), dict(value="other", requireReason=True)])
+        need = fleet_view.need_of(row)
+        need["n"] = 12
+        old = fleet_view.need_of(card_entry("old", "Older?", asked="2020-01-01T00:00:00Z"))
+        self.assertIs(fleet_view.order_needs([old, need])[0], need)
+        self.assertIn("urgent", fleet_view.need_lines(need, THEN)[0].lower())
+        answer = "\n".join(fleet_view.answer_lines(need, {"utc": row["askedAt"]}))
+        self.assertIn("Yes → approve", answer)
+        self.assertIn("other (needs a reason)", answer)
+        self.assertIn(body, fleet_view.chat_decision_item({"asked": row}))
+
     def test_every_line_break_survives_markdown(self):
         self.assertEqual(fleet_view.markdown(["**A: 1**", "- one", "", "**B: 0**"]), "**A: 1**  \n- one\n\n**B: 0**\n")
 
@@ -344,6 +390,69 @@ class CheckIn(FleetCase):
         self.assertEqual(lines[1:9], ["1. Water the beds.", "", "Repository: someone/garden", "Needs your yes for: spend, work-machine", "", "→ No recommendation yet.",
                                       "Also: Plan:", "- Delete the old hose."])
 
+    def test_reader_views_leave_private_context_in_the_material(self):
+        self.busy_day()
+        self.assertIn("Owner context", self.view())
+        card = self.view("--card", "201").strip()
+        for args in (("--batch", "7"), ("--clarify", "201")):
+            text = self.view(*args)
+            self.assertNotIn("Owner context", text)
+            self.assertIn(card, text)
+        self.assertIn("Owner context", self.view("--item", "201"))
+
+    def test_deadline_change_does_not_skip_unseen_questions(self):
+        self.busy_day()
+        self.view()
+        first = self.view("--batch", "1", "--due", "201=2027-01-02")
+        self.assertIn("Start the pump", first)
+        following = self.view("--batch", "1", "--shown", "201", "--due", "202=2027-01-01", "--due", "201=2027-01-02")
+        self.assertIn("Paint the shed", following)
+        self.assertNotIn("Start the pump", following)
+        self.assertIn("5 more", following)
+
+    def test_first_batch_and_clarification_keep_urgency_and_every_choice(self):
+        def question(key, urgent):
+            body = f"**Repair {key}?**\n\nThe switch failed.\n\n- **Yes:** Repair now.\n- **No:** Wait.\n- **Advice:** Repair.\n\n[Full record](https://example.org/{key})"
+            return dict(card_entry(key, body, recommendation="Repair."), readerText=body, urgent=urgent)
+        cards = [question("pump", False), question("fan", True), question("lamp", True), question("shed", True)]
+        self.oi["json"]["stdout"] = json.dumps(cards)
+        self.view()
+        ids = {c["runId"]: str(c["n"]) for c in json.loads(next((self.state / "check-ins").glob("*.json")).read_text())["needs"]}
+        args = ["--due", ids["pump"] + "=2027-01-01T08:00Z", "--due", ids["fan"] + "=2027-01-02T10:00Z",
+                "--due", ids["lamp"] + "=2027-01-02T01:00-08:00"]
+        text = self.view("--batch", "3", *args)
+        self.assertLess(text.index("Repair lamp?"), text.index("Repair fan?"))
+        self.assertLess(text.index("Repair fan?"), text.index("Repair shed?"))
+        self.assertNotIn("Repair pump?", text)
+        self.assertIn("1 more", text)
+        self.assertEqual(self.view("--batch", "3", *args), text)
+        last = self.view("--batch", "3", "--shown", ids["lamp"], ids["fan"], ids["shed"], *args)
+        self.assertIn(cards[0]["readerText"], last)
+        self.assertNotIn("more waiting", last)
+        self.assertEqual(self.rows()[-1]["numbers"], [int(ids["pump"])])
+        promoted = self.view("--batch", "1", "--urgent", ids["pump"], *args)
+        self.assertIn(cards[0]["readerText"], promoted)
+        self.assertIn(", urgent**", promoted)
+        self.assertNotIn("Repair lamp?", promoted)
+        self.assertIn(", urgent**", self.view("--clarify", ids["pump"], "--urgent", ids["pump"]))
+        self.assertNotIn(", urgent**", self.view("--item", ids["pump"]))
+        self.assertEqual(self.view("--batch", "1", "--urgent", ids["pump"], *args), promoted)
+        self.assertEqual(self.view("--batch", "3", *args), text)
+        self.assertIn("Repair pump?", self.view("--batch", "1", "--urgent", ids["pump"], "--shown", ids["lamp"], *args))
+        reply = self.view("--clarify", ids["lamp"], ids["fan"])
+        self.assertLess(reply.index("Repair lamp?"), reply.index("Repair fan?"))
+        self.assertIn("Which", reply)
+        for c in cards[1:3]:
+            self.assertIn(c["readerText"], reply)
+            self.assertIn(c["readerText"], text)
+        self.assertNotIn("decision-answer", reply)
+        self.assertNotIn("Repair shed?", reply)
+        self.assertNotIn("Repair pump?", reply)
+        for invalid in (("--clarify", ids["lamp"], "999"), ("--batch", "0"), ("--batch", "2", "--due", ids["fan"] + "=bad")):
+            result = self.run_view(*invalid)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(result.stdout)
+
     def test_a_number_means_the_list_that_was_shown_also_after_a_new_question(self):
         self.busy_day()
         self.view()
@@ -403,6 +512,53 @@ class CheckIn(FleetCase):
         self.assertIn("Waits for the owner: not known", text)
         self.assertIn("questions and requests, threads and jobs", text)
         self.assertIsNone(self.rows()[-1]["needs"])
+
+    def test_bad_chat_does_not_hide_urgent_decisions(self):
+        import sqlite_fixture
+        self.add_thread("bad", "Unreadable", "Unrelated")
+        sqlite_fixture.set_payload(self.con, "bad", "[]")
+        self.oi["json"]["stdout"] = json.dumps([dict(card_entry("pump", "Repair the pump?"), urgent=True)])
+        for args in (("--questions-only",), ()):
+            self.assertIn("Could not be read: some threads.", self.view(*args))
+            self.assertEqual(self.rows()[-1]["outcome"], "partial")
+            self.assertIn("Repair the pump?", self.view("--batch", "1"))
+
+    def test_unreadable_saved_wording_cannot_be_pasted_as_a_complete_question(self):
+        self.oi["json"]["stdout"] = json.dumps([card_entry("pump", "Old question")])
+        path = self.state / "card-paragraphs.json"
+        body = "**Repair the pump?**\n\nA leak.\n\n- **Yes:** Fix\n- **No:** Wait\n- **Advice:** Fix\n\n[Full record](https://example.org/pump)"
+        path.write_text(json.dumps({"pump": body}))
+        self.view("--questions-only")
+        self.assertIn(body, self.view("--batch", "1"))
+        for broken in (b"{", b"[]", b"\xff"):
+            path.write_bytes(broken)
+            failure = self.run_view("--questions-only")
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn("older card background", failure.stderr)
+            self.assertEqual(failure.stdout, "")
+            self.assertIn(body, self.view("--clarify", "201"))
+        self.assertIn("older card background", self.view())
+        for args in (("--batch", "1"), ("--clarify", "201"), ("--item", "201")):
+            self.assertNotEqual(self.run_view(*args).returncode, 0)
+        path.write_text(json.dumps({"pump": body}))
+        self.view("--questions-only")
+        self.assertIn(body, self.view("--batch", "1"))
+
+    def test_partial_refresh_keeps_previous_questions_and_never_gives_a_total(self):
+        self.busy_day()
+        self.view()
+        original = self.view("--batch", "2")
+        self.oi["json"] = {"exit": 2, "stdout": "[]", "stderr": "open-items: Gate table missing: /x\n"}
+        missing = self.run_view("--questions-only")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("who must answer", missing.stderr)
+        self.assertFalse(missing.stdout)
+        self.assertEqual(self.view("--batch", "2"), original)
+        self.oi["json"] = {"stdout": "[]"}
+        locked = self.run_view("--questions-only", FLEET_VIEW_T3_DB=str(self.dir / "missing"))
+        self.assertNotEqual(locked.returncode, 0)
+        self.assertIn("threads and jobs", locked.stderr)
+        self.assertEqual(self.view("--batch", "2"), original)
 
     def test_a_missing_gate_table_is_said_and_its_gates_need_you(self):
         self.oi["json"] = {"exit": 2, "stdout": json.dumps([gate_entry("r-g", "ask", "Which hose?", mover="unknown")]), "stderr": "open-items: Gate table missing: /x\n"}
@@ -669,6 +825,11 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         self.assertIn("Slow starts report", first)
 
         saved_before_bg = json.loads((self.state / "unread-results.json").read_text())["last_shown"]["thread-main"]
+        self.oi["json"]["stdout"] = json.dumps([card_entry("fresh", "Replace the pump?")])
+        self.assertIn("Replace the pump?", self.view("--questions-only", **env))
+        self.assertIn("Replace the pump?", self.view("--batch", "1", **env))
+        self.assertEqual(saved_before_bg, json.loads((self.state / "unread-results.json").read_text())["last_shown"]["thread-main"])
+        self.oi["json"]["stdout"] = "[]"
         bg = self.view("--no-save-shown", "--since", hours_ago(3), **env)
         self.assertIn("What is TextFold", bg)
         saved_after_bg = json.loads((self.state / "unread-results.json").read_text())["last_shown"]["thread-main"]
@@ -1658,6 +1819,13 @@ class InFlightCLI(FleetCase):
         self.assertIn(f"Question from job job on host, passed to parent, since {NOW}. No answer sent yet.", report)
         self.assertNotIn("private text", report)
         self.assertEqual(self.rows()[-1]["linked_questions"], 4)
+        refresh = self.view("--questions-only")
+        self.assertEqual(refresh.count("No answer sent yet."), 4)
+        self.assertNotIn("private text", refresh)
+        batch = self.view("--batch", "3")
+        self.assertIn("4 questions without cards", batch)
+        self.assertNotIn("linked-", batch)
+        self.assertNotIn("are waiting", batch)
         result(prompt=answer)
         result(sender=COORDINATOR, prompt=f"Answer {key[:-1]}b card Main: yes")
         result(prompt=f"Answer {key[:-1]}c card {'1'*32}: withdrawn")
@@ -2026,7 +2194,16 @@ class InFlightCLI(FleetCase):
         (corrupt_st / "card-numbers.json").write_text("", encoding="utf-8")
         with self.assertRaises(ValueError):
             cs.assign_card_numbers(corrupt_st, ["run-x"])
-        # Structured story on a card and gate keep live question visible, mark [VERBATIM], and suppress WRITE NEW
+        visible = "**Enable backups?**\n\nOne copy exists.\n\n- **Yes:** Copy\n- **No:** Wait\n- **Advice:** Copy\n\n[Full record](https://example.org/view/x)"
+        for supplied, stored in [(visible, {}), (None, {"run-b": visible})]:
+            card = dict(kind="card", runId="run-b", name="decision", askedAt="2026-12-25T10:00:00Z",
+                        question="old question", background="private story", recommendation="old advice",
+                        readerText=supplied, choices=[], links=[])
+            entry = fleet_view.need_of(card, paragraphs=stored)
+            entry["n"] = 209
+            lines = fleet_view.need_lines(entry, datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc))
+            self.assertEqual("\n".join(lines[1:]), visible)
+        # Structured story on a card and gate keep live question visible, omit the old copy instruction, and suppress WRITE NEW
         story_text = "Nightly backup\n\nNightly backup copies app data to S3. 2026-12-30 Collided with tests. he has not said anything on this. Still finishes late."
         cs.save_card_story(tmp_st, "run-b", story_text)
         gate_row = {
@@ -2039,7 +2216,7 @@ class InFlightCLI(FleetCase):
         need["n"] = 2
         need["memo_tag"] = "key@hash"
         lines = "\n".join(fleet_view.need_lines(need, datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)))
-        self.assertIn("[VERBATIM — copy word for word]", lines)
+        self.assertNotIn("[VERBATIM — copy word for word]", lines)
         self.assertNotIn("[WRITE NEW", lines)
         self.assertIn("Approve live gate rollout?", lines)
         self.assertIn("Nightly backup copies app data to S3.", lines)
@@ -2077,7 +2254,7 @@ class InFlightCLI(FleetCase):
         r_ok = self.run_view("--card", "202", **extra_env)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertIn("**202. Question", r_ok.stdout)
-        self.assertIn("[VERBATIM — copy word for word]", r_ok.stdout)
+        self.assertNotIn("[VERBATIM — copy word for word]", r_ok.stdout)
         self.assertIn("After your answer: Pump repair lead (AGENT-801)", r_ok.stdout)
         self.assertIn("Missing: Need cost note", r_ok.stdout)
         self.assertIn("Also: Also check logs", r_ok.stdout)

@@ -26,6 +26,7 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
+| `digest` | For an owner question, put `question` and `context` inside `digest`. Put `approve`, `reject` and `recommendation` alongside it. Older requests without a digest keep their original hash. |
 | `small` | Only for a small repair of our own tests or agent set-up, or an update of an outside library that closes known security flaws, that the owner would not notice and that one step undoes: `{"reason": "why the owner would not notice it", "repaired": "what was repaired, in one plain sentence"}`. Leave it out otherwise |
 
 A request with `small` needs no card, also in a shared repository, because the
@@ -50,20 +51,45 @@ intent without it. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
 
 `--ask` also needs `recommendation` and the four structured story fields
-(`what`, `happened`, `his_words`, `today`). `recommendation` is one plain
-sentence that tells the owner what you advise and why, for example "Yes: the
+(`what`, `happened`, `his_words`, `today`). `recommendation` gives your advice and why on one line,
+preferably in one sentence, for example "Yes: the
 page gets shorter and one revert undoes it." `what` says what the thing is and
 does for the owner; `happened` says what happened and when (with real
 `YYYY-MM-DD` dates); `his_words` quotes the owner with a `t3-citation://` or
 `t3-thread://` message link, or says `"he has not said anything on this, looked in …"` (or
 `"Origin not found in the records, looked in …"`) after checking; `today` says
-what is true today. The owner's check-in shows a request as the first sentence
-of line 1, this assembled story and this recommendation, so `--ask` also
-refuses a line 1 whose first sentence is over 120 characters. When the owner's
-own words start with a longer one, put a short sentence in front of them. None
-of these fields are hashed, so they change no intent that is already approved,
-and only `--ask` reads them. A card that is already open for the same request
-text stays as it is, with or without the fields.
+what is true today. Keep the owner's words in `lines` verbatim, even when
+they start with a long sentence. Write the short question in `digest.question`.
+Its first sentence can have up to 120 characters. Put the background in
+`digest.context`.
+
+For a formatted request, changing the question, context, either consequence
+or the recommendation changes the approval key. Run `change intent <file> --ask`
+again for the revised request. Editing only the four story fields leaves
+the key unchanged. Reusing a key leaves the existing card as it was.
+
+When opening a new question, set the top-level `urgent` field to `true` for
+a time-sensitive decision or leave it `false` for a routine one. Put any
+deadline in `digest.context` in Pacific time. Changing only `urgent` leaves
+the approval key unchanged. Asking again returns the same card with its
+original priority. If an open question becomes urgent, tell the Coordinator,
+who tells Main. Do not open a second question.
+
+| Where a new decision opens | Priority |
+| --- | --- |
+| `decision-open` with ordinary or custom choices | The writer sets `urgent`. A correction is always urgent. |
+| `change intent FILE --ask` | The request's `urgent` value. |
+| `land PR` for spending, an irreversible action or both | The approved request's priority affects ordering only. Keep the existing release question and permission choices unchanged. |
+| `land PR` for an objection to a change or a small repair | The request's priority. Use `--objection-urgent` or `--objection-routine` to change it for this objection alone. |
+| `change settle PR FINDING` for a cut, declined finding or follow-up | The request's priority. Use `--urgent` or `--routine` to change it for this question alone. Put a new deadline in `--context`. |
+| `land PR` after the merge differs from what was tested | Always urgent. |
+
+These routes all enter the decision workflow. A priority change applies only
+when opening a question. If timing changes before a separate release question,
+update only `urgent` in the request and run `change verify-intent FILE` to
+save it. This does not change an open card. The original build background
+stays visible. Tell the Coordinator if a deadline has moved so Main can give
+the current time with the question.
 
 Before opening a new card, `change intent <file> --ask` runs a fresh reader
 (`workflow_clients/words_check.py`) that reads the board item's `Said:` T3
@@ -76,7 +102,11 @@ the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
 (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and `links`
 contains one or more shartifacts page URLs. The reader's model comes from
 `seat-models get lead --json` (never hardcoded in code); explicit `off-t3:`
-items skip the reader. If the reader fails or takes over 60 seconds, the card
+items skip the comparison with owner messages. A source outside chat alone
+cannot supply a message link. Ask the Coordinator to have Main confirm the
+request with the owner in chat first. Cite the confirmation. Never invent a
+source or say the owner said nothing when you know their words. The reader still checks
+the visible wording and can suggest improvements without blocking the card. If the reader fails or takes over 60 seconds, the card
 still opens and the log records `outcome: "reader-error"`. The first failure
 adds nothing. A refused request keeps a random `retryRef` in its file until it opens.
 Preserve it when editing the request. Cards with linked pages use their unique
@@ -108,8 +138,8 @@ costs cents and seconds, so no average of them is a reason on its own. Way back
 is `git revert`.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
-rewrites the owner's words. The card shows the exact record, and the
-answer goes to the thread that ran `--ask`. The owner can
+rewrites the owner's words. The card shows the short question, context,
+choices and advice. Full record opens the underlying request. The answer goes to the thread that ran `--ask`. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
 `decision-answer send --owner-message <id>` using a nonblank user message
 sent in Main from mobile or web, or by the outside sign-in whose id is in
@@ -420,10 +450,24 @@ one, use `change settle 42 <finding-id>` with one answer.
   these references. The comment links the change and its approval if needed.
   Check the linked release and keep small delays on the list until answered.
 
+For owner questions include `digest: {question, context}` in the request,
+with `approve`, `reject` and `recommendation` describing consequences and advice.
+Write a question the owner can answer by name, then preferably one or two sentences
+about what already exists, why it matters and the measured effect or unknowns.
+Never drop the effect, cost or way back to make it shorter. For example,
+“An update broke the checks that prevent edits in read-only chats. They also
+keep paused chats stopped. The checks work again. You can undo this change.”
+The same text goes to the decision, catch-up and Main. Keep the four story
+fields for the internal linked record. Never include secrets. The existing
+reader suggests clearer wording separately from checking missing owner requests.
+To update an already open question, keep its run and number. Import the lead's
+finished Markdown including the full record link with `decision-open --import-stories`.
+This changes the catch-up only. The original workflow title is fixed.
+
 Only small cuts may land without approval. Serious risks, weaker proof or
 safety, noticeable losses and added costs always need approval. When a `cut`
 or `--owner` settlement opens an owner card, pass a plain-English question and
-both answer meanings (`--question "..."`, `--approve "..."`, `--reject "..."`,
+a short `--context` (why, current situation and evidence) and both answer meanings (`--question "..."`, `--approve "..."`, `--reject "..."`,
 addressed to "you" with no repo names or PR numbers) alongside the story fields
 `--happened "YYYY-MM-DD ..."` and `--today "..."` (plus optional `--what`,
 `--his-words`, or `--story-file FILE`; `what` and `his_words` default from the

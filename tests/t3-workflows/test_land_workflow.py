@@ -95,6 +95,16 @@ exec < "$r" || exit 1
 ` + """ + json.dumps(READ_REPLY) + r""";
 const writeClient = to => { fs.mkdirSync(path.dirname(to), {recursive:true}); fs.writeFileSync(to, backendClient); fs.chmodSync(to, 0o755); };
 writeClient(path.join(ghDirForLand,'gh'));
+fs.mkdirSync(bin,{recursive:true});
+fs.writeFileSync(path.join(bin,'shartifact-publish'),'#!/bin/sh\ncat >"'+scratchHome+'/decision-record"\necho https://shartifacts.example.org/view/record\n',{mode:0o755});
+const checkQuestion=(...visible)=>{
+ const card=JSON.parse(fs.readFileSync(file('decision')));
+ const published=fs.readFileSync(path.join(scratchHome,'decision-record'),'utf8');
+ for(const text of visible) assert(card.readerText.includes(text),text+' missing from '+card.readerText);
+ for(const text of [card.decision,card.background,card.recommendation,...card.choices.map(c=>c.description),...visible])
+   assert(published.includes(text),text+' missing from '+published);
+};
+process.env.SEAT_MODELS_BIN='/bin/false';
 for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
@@ -102,7 +112,7 @@ for (const name of ['hooks/pr_plane_key.py','hooks/parity_table.py','hooks/shart
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
-for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
+for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py','card_story.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
 Object.assign(process.env,{PATH:bin+':'+ghDirForLand+':'+process.env.PATH,
   MERGE_GATE_WAIT_MS:'5000',AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',OPENROUTER_API_KEY:'test-land',AGENT_CHECK_DISABLE_OP:'1'});
 const server = require('node:http').createServer((req,res)=>{
@@ -125,6 +135,7 @@ async function endStanding(){
 }
 try {
 const database=path.join(scratchHome,'.t3/userdata/statev2.sqlite');
+process.env.T3CODE_HOME=path.join(scratchHome,'.t3');
 fs.mkdirSync(path.dirname(database),{recursive:true});
 // The service transcript belongs to this test. Read-only views expose just
 // the fields selected by the production reader. No T3 tables are mutated.
@@ -139,8 +150,8 @@ CREATE VIEW projection_projects AS SELECT 'p' project_id, '${alias}' workspace_r
 CREATE VIEW auth_sessions AS SELECT 'device' session_id, 'mobile' client_device_type, NULL revoked_at
  UNION ALL SELECT 'desktop-device','desktop',NULL;
 CREATE VIEW workflow_runs AS SELECT event->>'$.id' run_id, 'decision' workflow, coalesce(event->>'$.status','completed') status,
- event->>'$.request' input_json,event->>'$.result' result_json FROM transcript WHERE kind='decision'
- UNION ALL SELECT event->>'$.id','review','completed',event->>'$.request',NULL FROM transcript WHERE kind='review';
+ event->>'$.request' input_json,event->>'$.result' result_json,event->>'$.request.key' idempotency_key FROM transcript WHERE kind='decision'
+ UNION ALL SELECT event->>'$.id','review','completed',event->>'$.request',NULL,NULL FROM transcript WHERE kind='review';
 CREATE VIEW workflow_steps AS SELECT event->>'$.id' run_id,coalesce(event->>'$.name','decision') name,kind,
  '2026-12-19T00:01:00Z' started_at,'completed' status,event->>'$.thread' thread_id,event->>'$.turn' turn_id,event->>'$.answer' result_json
  FROM transcript WHERE kind IN ('agent','decision','step');
@@ -176,6 +187,7 @@ const saveRecord=r=>{
 };
 const recordDir=pr=>path.join(tmpState,'coordinator/reviews',repo.replace('/','-')+'-'+pr);
 const record={repo,source:'owner-1',story:{what:'Order search keeps spaces across both files.',happened:'2026-01-01 A large list delayed 3 searches.',his_words:'he has not said anything on this, looked in Main chat and Plane',today:'No fix is proved yet.'},lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
+  digest:{question:'Preserve spaces in both files?',context:'Three searches were delayed and the fix is unproved.'},approve:'Keep spaces',reject:'Leave both files unchanged',
   plane:'Plane: AGENT-467',design:'design: skipped A revert undoes it.',exceptions:[],recommendation:'Yes: one revert undoes it.',card:'card'};
 record.sha256=hashIntent(record);
 function decision(id, request, choice, message, reason='', evidence={}) {
@@ -191,7 +203,7 @@ const personal = repo==='cartwmic/scratch';
 const declareNoCI=()=>fs.writeFileSync(path.join(bin,'ci-main-status'),
  "def repos(): return {'sample': {'github': '"+repo+"', 'no_ci': True}}\n");
 if (personal) delete record.card;
-else decision('card',question(record),'approve','  approve\n');
+const initialAnswer=()=>decision('card',question(record),'approve','  approve\n');
 const kit=path.join(scratchHome,'.local/share/agent-kit/bin/change');
 copy(path.join(repoRoot,'dot_local/share/agent-kit/bin/executable_change'),kit);
 const cli = (...args)=>command(kit,...args);
@@ -204,6 +216,7 @@ if (proveIntent) {
   fs.writeFileSync(file('intent.json'),JSON.stringify(record));
   if (personal) assert(!cli('intent','intent.json').includes('Card:'));
   else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
+  if (!personal) initialAnswer();
   assert.match(cli('verify-intent','intent.json'),new RegExp(record.sha256));
   assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Check your diff[^]*The lead checks the whole change[^]*Then run the change once on a real case[^]*Only then run change review[^]*Show a reported fault failing before you repair it/);
   assert.deepEqual(JSON.parse(fs.readFileSync(saved)),record);
@@ -211,7 +224,7 @@ if (proveIntent) {
   assert.deepEqual(JSON.parse(fs.readFileSync(file('intent.json'))),record);
 } else {
   fs.mkdirSync(path.dirname(saved),{recursive:true,mode:0o700});
-  if (!personal) fs.writeFileSync(file('decision-ids'),JSON.stringify(initialCards));
+  if (!personal) { initialAnswer(); fs.writeFileSync(file('decision-ids'),JSON.stringify(initialCards)); }
   for (const target of [file('intent.json'),saved]) fs.writeFileSync(target,JSON.stringify(record,null,2)+'\n',{mode:0o600});
 }
 const log=()=>fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
@@ -300,7 +313,7 @@ async function going(name,payload,id){
  return out;
 }
 // Where a kill can cut land off: before this gh call, counted from the start, or right after it.
-const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],'last-pin':['pulls/7',6],'last-look':['/issues/7/',3],merge:['commits/main',3],sent:['merge',1,true]};
+const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['commits/main',2],integration:['--head',1],'full-ci':['check-runs',1],'publish-status':['statuses/',1],'last-pin':['pulls/7',1,false,'/issues/7/'],'last-look':['/issues/7/',3],merge:['commits/main',3],sent:['merge',1,true]};
 // Start a run that stops at this step or reviewer, as T3 then lists it. `resume` lets it go on from there.
 // Inside land's one step the stop is a gh or t3 call that never answers, unless `answer` lets it: what a killed T3 leaves.
 async function stopAt(name,workflow,prs=[7],extra={}){
@@ -312,10 +325,10 @@ async function stopAt(name,workflow,prs=[7],extra={}){
 async function pauseAt(name,workflow,prs,extra){
  flush(); script.replayJournal=null;
  if(workflow==='land'&&cuts[name]){
-  const id='cut-'+(++seq), [text,count,after]=cuts[name];
+  const id='cut-'+(++seq), [text,count,after,following]=cuts[name];
   const payload={project:'p',projectPath,repo,change_id:id,notifyThreadId:'lead-thread',prs,heads:heads(prs),override:'',...(prs.length>1&&{ready:true}),...extra};
   fs.writeFileSync(file('calls'),''); fs.rmSync(file('held'),{force:true});
-  fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after}));
+  fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after,following}));
   const rest=going('land',payload,id); standing.push(rest);
   let watch;
   const reached=new Promise(done=>{
@@ -423,6 +436,148 @@ const run=()=>{ const {prs,heads,ready}=started(); return land('',prs,'',{change
 
     def journey(self, code, repo="cartwmic/dotfiles", *, prove_intent=False):
         self.assertTrue(run_harness(self._testMethodName, f"const landRepo='{repo}', proveIntent={str(prove_intent).lower()};\n" + SETUP + code + END)["ok"])
+
+    def test_release_requires_ci_ok_from_the_cancelled_mac_suite(self):
+        self.journey(r"""
+const releaseGate=require(path.join(clients,'land-ready.ts')).landReady({repo, projectPath});
+const releasePin={pr:7,head};
+reviewed(7);
+data.macSuite=71; flush();
+publishCheck();
+await assert.rejects(releaseGate.ci(releasePin,null,[releasePin],0),/mise-tests/);
+data.macSuite=72; flush();
+assert.throws(publishCheck,/mise-tests/);
+data.macSuite=71; data.macResult='failure'; flush();
+assert.throws(publishCheck,/mise-tests/);
+""")
+
+    def test_private_mac_verdict(self):
+        self.journey(r"""
+const owner={id:8123}, source={full_name:repo,owner};
+const merge=git('commit-tree',git('rev-parse',head+'^{tree}'),'-p',base,'-p',head,'-m','merge');
+git('push','-q','origin',merge+':refs/pull/7/merge');
+Object.assign(data[7],{number:7,user:owner,merge_commit_sha:merge,base:{ref:'main',repo:source,sha:base},
+ head:{ref:'price',repo:source,sha:head}});
+const run={id:33,run_number:91,run_attempt:2,path:'.github/workflows/ci.yml',event:'pull_request',head_sha:head,
+ head_branch:'price',head_repository:source,actor:owner,triggering_actor:owner,status:'in_progress',
+ pull_requests:[{number:7,base:{sha:base},head:{sha:head}}]};
+const job={id:44,name:'mise-tests',run_id:33,run_attempt:2,head_sha:head,status:'queued',conclusion:null,
+ labels:['macos-15-intel'],runner_id:0,runner_name:'',runner_group_id:0,runner_group_name:'',steps:[],
+ created_at:'2020-12-28T18:59:07Z',completed_at:'2020-12-28T19:14:09Z'};
+data.mini={repository:source,account:owner.id,run,job};
+const worker=path.join(bin,'mini-worker');
+let target=7;
+const invoke=(exit=0,extra='')=>{
+ flush();
+ for(const name of ['ran','sent','pending'])fs.rmSync(file(name),{force:true});
+ fs.writeFileSync(worker,'#!/bin/sh\nset -eu\ntest -z "${GH_TOKEN:-}${OPENROUTER_API_KEY:-}" || exit 9\nif test "$1" = check-origin; then test ! -f bad-origin; exit; fi\necho "$@" > ran\n'+extra+'\necho "mini complete $2 $MINI_CONTEXT $MINI_PENDING_ID"\nexit '+exit+'\n',{mode:0o755});
+ return require('node:child_process').spawnSync(process.execPath,['--experimental-strip-types',path.join(clients,'land-ready.ts'),'mini-test',String(target)],
+ {cwd:projectPath,encoding:'utf8',env:{...process.env,GH_TOKEN:'fixture'}});
+};
+const refused=(match)=>{
+ const r=invoke(); assert.notEqual(r.status,0,r.stdout); assert.match(r.stderr,match);
+ assert(!fs.existsSync(file('ran')) && !fs.existsSync(file('sent')));
+};
+refused(/no review/);
+reviewed(7);
+fs.writeFileSync(file('bad-origin'),'');
+refused(/trusted dotfiles/);
+assert(!fs.existsSync(file('pending')));
+fs.unlinkSync(file('bad-origin'));
+refused(/15 minutes/);
+assert(!fs.existsSync(file('pending')));
+Object.assign(job,{status:'completed',conclusion:'success'}); refused(/15 minutes/);
+job.conclusion='failure'; refused(/15 minutes/);
+job.conclusion='cancelled';
+data.mini.external=true; refused(/15 minutes/); data.mini.external=false;
+job.steps=[{}]; refused(/15 minutes/); job.steps=[];
+data.mini.account=1; refused(/owner/); data.mini.account=owner.id;
+data.mini.repository={...source,full_name:'other/dotfiles'}; refused(/owner/);
+for (const id of [null,0,-1,1.5,'8123',8124]) {
+ data.mini.repository={...source,owner:{id}}; refused(/owner/);
+}
+data.mini.repository=source;
+data[7].head.repo={full_name:'fork/dotfiles',owner}; refused(/same-repo/); data[7].head.repo=source;
+data[7].merge_commit_sha=member; refused(/merge/i); data[7].merge_commit_sha=merge;
+job.run_attempt=1; refused(/job/i); job.run_attempt=2;
+job.runner_id=12; refused(/15 minutes/); job.runner_id=0;
+const created=job.created_at; job.created_at=new Date().toISOString(); refused(/15 minutes/); job.created_at=created;
+data.mini.statuses=[{context:'mini/mise-tests/33/2'}]; refused(/already/); data.mini.statuses=[];
+const aggregate={name:'ci-ok',run_id:33,run_attempt:2,head_sha:head,status:'completed',conclusion:'timed_out'};
+data.mini.aggregate=[aggregate]; refused(/ci-ok/);
+data.mini.aggregate=[]; run.status='completed'; refused(/ci-ok/);
+run.status='in_progress';
+data.mini.aggregate=[{...aggregate,status:'in_progress',conclusion:null}];
+const expired=invoke(0,"sed 's/\"in_progress\"/\"completed\"/g' snapshot > closed && mv closed snapshot");
+assert.notEqual(expired.status,0);
+assert.match(expired.stderr,/ci-ok/);
+assert.equal(sentState(),'error');
+function sentState(){return JSON.parse(fs.readFileSync(file('sent'))).state;}
+for(const fake of ["exit 0", "echo mini complete wrong; exit 0"]) {
+ const incomplete=invoke(0,fake);
+ assert.notEqual(incomplete.status,0);
+ assert.equal(sentState(),'error');
+}
+const ok=invoke();
+assert.equal(ok.status,0,ok.stderr);
+assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+merge+' '+base);
+const sent=()=>JSON.parse(fs.readFileSync(file('sent')));
+assert.deepEqual(sent(),{creator:owner,state:'success',context:'mini/mise-tests/33/2',description:'reviewed '+merge+' job 44'});
+const auto=require(path.join(clients,'land-ready.ts')).landReady({repo,projectPath});
+const watch=(wait)=>auto.ci({pr:7,head},{names:['ci-ok'],strict:true},[],wait);
+for(const name of ['ran','sent','pending'])fs.rmSync(file(name),{force:true});
+data.mini.watch=true; flush();
+await assert.rejects(watch(0),/Not finished/);
+assert(!fs.existsSync(file('pending')));
+await watch(30000);
+assert.equal(sent().state,'success');
+assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+merge+' '+base);
+const previous={...sent(),state:'failure',context:'mini/mise-tests/33/1',description:'reviewed '+merge+' job 11'};
+data.mini.history={[merge]:[previous]}; flush();
+await assert.rejects(watch(0),/Mini tests failed.*new commit.*new merge/);
+data[7].merge_commit_sha=git('commit-tree',git('rev-parse',head+'^{tree}'),'-p',member,'-p',head,'-m','new merge');
+flush();
+await watch(0);
+data[7].merge_commit_sha=merge;
+data.mini.watch=false;
+refused(/Mini tests failed.*new commit.*new merge/);
+data.mini.history={[merge]:[{...previous,state:'error'}]};
+assert.equal(invoke().status,0);
+delete data.mini.history;
+assert.match(invoke(1).stderr,/Mini tests failed/); assert.equal(sent().state,'failure');
+job.completed_at='2020-12-28T19:13:59Z'; refused(/15 minutes/);
+job.completed_at='2020-12-28T19:14:07Z';
+assert.equal(invoke().status,0);
+assert.notEqual(invoke(2).status,0); assert.equal(sent().state,'error');
+const unreviewed=invoke(0,"sed 's/\"price\"/\"renamed\"/g' snapshot > changed && mv changed snapshot");
+assert.notEqual(unreviewed.status,0);
+assert.equal(sent().state,'error');
+const moved=invoke(0,"sed 's/\"run_attempt\":2/\"run_attempt\":3/g' snapshot > moved && mv moved snapshot");
+assert.notEqual(moved.status,0); assert.equal(sent().state,'error');
+
+// A combined PR has no review record of its own. Its members do.
+target=9;
+Object.assign(data[8],{number:8,user:owner,head:{ref:'additional',sha:member,repo:source},base:data[7].base});
+const tree=git('merge-tree','--write-tree',head,member);
+const combined=git('commit-tree',tree,'-p',head,'-p',member,'-m','Compose #8');
+const tested=git('commit-tree',tree,'-p',base,'-p',combined,'-m','merge');
+git('push','-q','origin',combined+':refs/heads/land/example',tested+':refs/pull/9/merge');
+const members='Integrates #7 at '+head+'\nIntegrates #8 at '+member;
+data[9]={...data[7],number:9,head:{ref:'land/example',sha:combined,repo:source},
+ merge_commit_sha:tested,body:members+'\n\n'+record.plane};
+Object.assign(run,{head_sha:combined,head_branch:'land/example',pull_requests:[{number:9,base:{sha:base},head:{sha:combined}}]});
+job.head_sha=combined; data.mini.aggregate[0].head_sha=combined;
+refused(/no review/);
+reviewed(8);
+const batch=invoke();
+assert.equal(batch.status,0,batch.stderr);
+assert.equal(fs.readFileSync(file('ran'),'utf8').trim(),'test '+tested+' '+base);
+data[9].body='Integrates #7 at '+head+'\n\n'+record.plane;
+refused(/tree|combined/i);
+data[9].body=members.replace(member,base)+'\n\n'+record.plane;
+refused(/head|member/i);
+
+""")
 
     def test_stop_observes_a_marker_already_written_before_watch(self):
         self.journey(r"""
@@ -547,7 +702,7 @@ fs.writeFileSync(saved,JSON.stringify({...record,design:''}));
 await reject('',/design/);
 for(const design of ['design: skipped','design: skipped one. two.'])assert.throws(()=>hashIntent({...record,design}));
 assert.throws(()=>hashIntent({...record,plane:'wrong'}));
-const reserved={...record,exceptions:['spend'],card:'spend'};
+const reserved={...record,lines:['1. Buy a disk for $12.','2. Include the second file.'],approve:'Order the disk today.',exceptions:['spend'],card:'spend'};
 reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
 fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
@@ -972,10 +1127,17 @@ await reject('',/owner's comments.*#7 .*Resolve any thread/);
 await reject('red',/^Main is red: /,[7,8]);
 await reject('race',/Fix-forward/);
 const fixCard=JSON.parse(fs.readFileSync(file('decision')));
+assert.match(fixCard.readerText,/\*\*Repair the unexpected merge in dotfiles now\?\*\*[\s\S]*Price[\s\S]*differs from the tested version[\s\S]*Full record/);
+checkQuestion('Price','differs from the tested version');
 const snap7=JSON.parse(fs.readFileSync(file('snapshot')))[7];
 assert.equal(fixCard.key,'land-fix-'+snap7.merge_commit_sha);
 assert.match(fixCard.background,/^\d{4}-\d\d-\d\d .*merge check.*not verified/);
 assert.equal(fixCard.decision,'Fix forward '+repo+'? The merged commit did not match what was tested.');
+data[8].title='Search the catalog';
+await reject('race',/Fix-forward/,[8]);
+const other=JSON.parse(fs.readFileSync(file('decision')));
+assert.match(other.readerText,/Search the catalog/);
+assert(!other.readerText.includes('Price'));
 const failed=await reject('race',/Fix forward/,[7,8]);
 const tested=failed.trace.find(r=>r.outcome==='tested');
 assert.equal(tested.pr,9);
@@ -1291,18 +1453,21 @@ same(got,want);
     def test_executable_change_forwards_notify_thread_id(self):
         self.journey(r"""
 flush();
-execFileSync(path.join(bin, 'land'), ['7'], {
+execFileSync(path.join(bin, 'land'), ['7','--objection-routine'], {
   cwd: projectPath,
   env: { ...process.env, T3CODE_THREAD_ID: 'lead-thread-123' },
 });
 const launch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
 assert.equal(launch.notifyThreadId, 'lead-thread-123');
+assert.equal(launch.objectionUrgent,false);
+const payload=registered.find(w=>w.name==='land').opts.payload;
+for(const field of Object.keys(launch)) assert(field in payload,field+' is missing from the land workflow input');
 """)
 
     def test_the_answer_to_a_card_goes_to_the_thread_that_asked(self):
         self.journey(r"""
 const asked=()=>JSON.parse(fs.readFileSync(file('decision')));
-const reserved={...record,exceptions:['protected-paths','spend'],card:'spend'};
+const reserved={...record,lines:['1. Buy a disk for $12.','2. Include the second file.'],approve:'Order the disk today.',exceptions:['protected-paths','spend'],card:'spend'};
 reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
 fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
@@ -1310,16 +1475,23 @@ data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
 for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
  await reject('',/Await owner decision/,[7],'',{notifyThreadId});
- assert.match(asked().decision,/spend/);
-assert.match(asked().background,/PR #7 .*separate approval/); assert.doesNotMatch(asked().background,/protected-paths/); assert.equal(asked().replyThreadId,notifyThreadId);
+ assert.equal(asked().decision,'Allow spend for this change?');
+ assert.equal(asked().choices[0].description,'Allow spend and continue');
+ assert.match(asked().background,/PR #7 .*separate approval/);
+ assert.doesNotMatch(asked().background,/protected-paths/);
+ assert.equal(asked().replyThreadId,notifyThreadId);
 }
 for(const extra of [{},{notifyThreadId:'not a thread'}]){
  await reject('',/Await owner decision/,[7],'',extra);
  assert(!('replyThreadId' in asked()),JSON.stringify(extra));
 }
+event('decision',{id:'already-open',status:'waiting',request:asked()});
+await reject('',/Await owner decision/,[7]);
 reviewed(7,withFinding({serious:true}));
-const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--question','Keep this behavior as it is?','--approve','Merge now with this behavior','--reject','Hold the merge and change it','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior.','--today','Waiting for your decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
+const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--question','Keep this behavior as it is?','--context','The reviewer found a change in the search order.','--approve','Merge now with this behavior','--reject','Hold the merge and change it','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior.','--today','Waiting for your decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
+checkQuestion(record.story.what,'It loses a space.','It is meant to.','change in the search order');
+assert.match(asked().readerText,/\*\*Keep this behavior as it is\?\*\*[\s\S]*change in the search order[\s\S]*Full record/);
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
 assert.match(asked().background,/Order search keeps spaces.*2026-01-02 Reviewer flagged keeping line 2 behavior/);
 settle({});
@@ -1817,7 +1989,9 @@ same(declined.sends.map(s=>s.thread),['coord-thread',mainThread]);
 assert(declined.sends[1].body.endsWith('\nFindings left as they are:\n#7 (serious): '+first.name+' misses line 2. (It is meant to.)'),declined.sends[1].body);
 // The work computer.
 const approve=(name,exceptions)=>{
- const intent={...record,exceptions,card:name}; intent.sha256=hashIntent(intent); decision(name,question(intent),'approve','approve');
+ const intent={...record,exceptions,card:name,lines:['1. Buy a disk.','2. Erase the old disk.'],
+   approve:'Prepare only. Ask separately before paying.'};
+ intent.sha256=hashIntent(intent); decision(name,question(intent),'approve','approve');
  fs.writeFileSync(path.join(dir,'intents',intent.sha256+'.json'),JSON.stringify(intent));
  data[7]={...pin(head),body:pin(head).body.replace(record.sha256,intent.sha256)};
 };
@@ -1827,12 +2001,15 @@ assert.equal(work.outcome,'merged',JSON.stringify(work));
 approve('prot',['protected-paths']);
 const prot=await land(); noCard();
 assert.equal(prot.outcome,'merged',JSON.stringify(prot));
-approve('both',['work-machine','protected-paths','spend']);
-await reject('',/Await owner decision reserved/);
-assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Allow spend for /);
-approve('door',['one-way-door']);
-await reject('',/Await owner decision reserved/);
-assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Allow one-way-door for /);
+for(const actions of ['spend','one-way-door','spend, one-way-door']){
+ approve('reserved-'+actions,['work-machine','protected-paths',...actions.split(', ')]);
+ await reject('',/Await owner decision reserved/);
+ const card=JSON.parse(fs.readFileSync(file('decision')));
+ assert.equal(card.decision,'Allow '+actions+' for this change?');
+ same(card.choices,[{value:'approve',description:'Allow '+actions+' and continue'},
+                    {value:'reject',description:'Block '+actions+' and hold this change'}]);
+ assert(!card.readerText);
+}
 """)
 
     def test_two_reviewers_who_doubt_ask_the_owner_once(self):
@@ -1851,6 +2028,7 @@ assert.match(cli('settle','7'),new RegExp(doubt(first)+' \\| NOT MARKED \\| seri
 settle('declined',doubt(first)); cli('settle','7',doubt(second),'wrong','The page was asked for.','price.py:1');
 await reject('',/reviewers said it does not fit what the owner approved\. Await owner decision fits,/,[7],'',{change:null});
 const ask=asked();
+checkQuestion(record.story.what,'It drops line 2.', 'It adds a page.');
 assert.equal(ask.recommendation,'The lead would merge it. The reason: Line 2 is in. The page was asked for.');
 assert.match(ask.decision,new RegExp('Reviewer '+first.name+' says: It drops line 2\\. Reviewer '+second.name+' says: It adds a page\\.'));
 // The card may have another wording, but the owner has to have read each open doubt on it.
@@ -1862,8 +2040,9 @@ await merges();
 data.base=commit('main-moved',base,{unrelated:'from main\n'});
 git('switch','-q','price'); git('merge','-q','--no-edit',data.base); push();
 assert.equal((await review()).agents.length,0);
-await merges(); assert.equal(asked().key,ask.key);
-assert.match(asked().background,/PR #7 .*reviewers/);
+await merges(); assert(!fs.existsSync(file('decision')));
+assert.equal(ask.key,R.fitsQuestion(readRecord(repo,7)).key);
+assert.match(ask.background,/PR #7 .*reviewers/);
 settle('fixed',doubt(first));
 change("print('a  b')\n");
 says=name=>name===second.name?unfit('It adds two pages.'):{};
@@ -1935,7 +2114,7 @@ assert(!fs.existsSync(file('decision')),'the lead approves personal work');
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
 const {reservedQuestion}=core('intent');
 const answer=(card,ask,choice)=>{ sql("DELETE FROM transcript WHERE event->>'$.id'='"+card+"'"); if(choice) decision(card,ask,choice,choice); };
-const reserved={...record,exceptions:['spend'],card:'spend'};
+const reserved={...record,lines:['1. Buy a disk for $12.','2. Include the second file.'],approve:'Order the disk today.',exceptions:['spend'],card:'spend'};
 reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
 fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
@@ -1962,7 +2141,7 @@ for(const open of Object.keys(all)){
 }
 // After a "no" nothing more is asked.
 for(const card of Object.keys(all)) answer(card);
-answer('reserved',ask,'reject'); assert.equal(await tried(),no); assert.equal(lastAsked(),ask.key);
+answer('reserved',ask,'reject'); assert.equal(await tried(),no); assert(!fs.existsSync(file('decision')));
 answer('reserved'); answer('risk',risk,'reject');
 assert.equal(await tried(),first7+' '+incomplete(id+': '+no)); assert.equal(lastAsked(),ask.key);
 // Nor while the review itself is not done.
@@ -1974,7 +2153,7 @@ for(const [change,why] of [[r=>both(withFinding({serious:true})(r)),/is not mark
 reviewed(7,ready);
 for(const card of Object.keys(all)) answer(card,all[card],'approve');
 // The check just before the merge says the same.
-const run=await stopAt('full-ci','land');
+const run=await stopAt('full-ci','land',[7]);
 for(const card of Object.keys(all)) answer(card);
 const {result}=await run.answer();
 assert.equal(result.summary,first7+' '+incomplete(id+': '+wait('risk'),unfit+wait('fits'))); assert(!calls().some(c=>c[1]==='merge'));
@@ -2088,7 +2267,8 @@ const questionAsked=()=>JSON.parse(fs.readFileSync(file('decision')));
         self.cut_journey(r"""
 reviewed(7,doubted([first]));
 await reject('',/fit|marked/,[7],'',{change:null});
-cut(doubt(first),'proof');
+cut(doubt(first),'proof','No saved receipt.');
+checkQuestion(record.story.what,'No saved receipt.','Waiting');
 decision('risk',questionAsked(),'reject','no');
 addEntry(repo,7,()=>({type:'answer',round:1,reviewer:answerOf(first,{fits:false,fitsReason:'Another gap.'}),findings:[]}));
 assert.throws(()=>cli('settle','7',doubt(first),'wrong','Detail present','price.py:1'),/owner was asked/);
@@ -2259,6 +2439,7 @@ assert.match(cli('settle','7',id,'declined','It is meant to.','--owner','--quest
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left as it is/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
 assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner','--question','Leave this risk left for a follow-up?','--approve','Merge now and fix next week','--reject','Hold until fixed','--happened','2026-01-02 Reviewer flagged follow-up.','--today','Awaits your decision.'),/Asked the owner: card risk/);
+checkQuestion(record.story.what,'Fix it next week.');
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left for a follow-up/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
 assert.throws(publishCheck,/Await owner decision risk/);
@@ -2818,6 +2999,7 @@ data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256);
 reviewed(7,doubted([first,'declined']));
 await reject('',/Await owner decision fits,/,[7],'',{change:null});
 const ask=JSON.parse(fs.readFileSync(file('decision')));
+checkQuestion(request.small.repaired,record.story.what,'You were not asked before');
 assert.match(ask.decision,/^Merge this repair although a reviewer objects\? You were not asked before, because the lead called it a small repair\./);
 decision('fits',ask,'reject','no');
 await reject('',/answered owner card/,[7],'',{change:null});

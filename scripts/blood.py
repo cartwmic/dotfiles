@@ -962,7 +962,8 @@ def cmd_check() -> int:
 
     smoke_dir = REPO / "tests/blood/smoke"
     workspace = REPO / "blood"
-    pkg_dirs = [smoke_dir, workspace, *find_packages(REPO)]
+    scopes = (smoke_dir, REPO / "scripts/mini-worker", workspace)
+    pkg_dirs = [*scopes, *find_packages(REPO)]
     checked: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="blood-check-") as scratch:
@@ -974,7 +975,7 @@ def cmd_check() -> int:
             print(f"[blood] checking {rel}")
             # Blood checks and tests the whole workspace even from a member.
             # Fetch and test once, then still link every command separately.
-            check_scope = pkg in (smoke_dir, workspace)
+            check_scope = pkg in scopes
             if check_scope and not fetch_locked_deps(blood_bin, pkg):
                 msg = f"blood pkg fetch failed in {rel}"
                 log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)

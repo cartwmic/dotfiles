@@ -1,9 +1,13 @@
 // What `land` asks of a PR before it merges, and the look that finds every PR that is ready.
 // Nothing here merges, and no question for the owner opens unless the caller gives a way to open one.
+import { spawnSync } from "node:child_process";
+import { closeSync, mkdirSync, openSync } from "node:fs";
+import { homedir } from "node:os";
+import { appendAction } from "../change/actionlog.ts";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import * as timers from "node:timers/promises";
-import { answered, extractStory, formatStory, legacyReservedDecision, legacyShortReservedDecision, reservedQuestion, storyProblem } from "../change/intent.ts";
+import { answered, extractStory, formatStory, legacyReservedDecision, legacyShortReservedDecision, questionUrgency, reservedQuestion, storyProblem } from "../change/intent.ts";
 import type { CardStory } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
 import { fitsKey, fitsQuestion, legacyMarkDecision, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
@@ -13,7 +17,10 @@ import type { Loaded, Pin } from "./land-io.ts";
 
 export type Protection = { names: string[]; strict: boolean } | null;
 export type Combined = { base: string; head: string; tree: string };
-export type Question = { key: string; decision: string; background?: string; story?: CardStory };
+export type Question = {
+  key: string; decision: string; recommendation: string; choices: { value: string; description: string }[];
+  background?: string; story?: CardStory; digest?: { question: string; context: string };
+};
 export type Override = ReturnType<typeof overrideTarget> | null;
 /** A PR that `land` leaves out, and why. */
 export type Left = { pr: number; reason: string };
@@ -23,11 +30,25 @@ export function about<T>(pr: number, task: Promise<T>): Promise<T> {
   return task.catch(error => { throw Object.assign(error, { pr }); });
 }
 
-export function landReady(p: { repo: string; projectPath: string }, openCard?: (request: Question) => Promise<string>) {
+const miniFailure = "Mini tests failed on this merge. Retrying cannot clear it. Push a new commit or wait for a new merge after main moves.";
+
+// Like the release check, a failure sticks to the tested commit across all attempts.
+async function miniStatuses(api: ReturnType<typeof landIo>["api"], merge: string, owner: number) {
+  if (!Number.isSafeInteger(owner) || owner <= 0) throw Error("Cannot verify the repository owner");
+  const pages = await api("commits/" + sha(merge) + "/statuses?per_page=100", "--paginate", "--slurp");
+  const rows = pages.flat();
+  if (rows.some((s: any) => s.context.toLowerCase().startsWith("mini/mise-tests/") &&
+      s.state === "failure" && s.creator.id === owner)) {
+    throw Object.assign(Error(miniFailure), { red: true });
+  }
+  return rows;
+}
+
+export function landReady(p: { repo: string; projectPath: string; objectionUrgent?: boolean }, openCard?: (request: Question & { urgent: boolean }) => Promise<string>) {
   const io = landIo(p);
   const { home, run, git, api, evidence, current } = io;
   // The card with this question. Without a way to open one, only a card that has its answer counts.
-  const asked = async (item: Loaded, request: Question, happenedDetail: string, todayDetail: string): Promise<string> => {
+  const asked = async (item: Loaded, request: Question, happenedDetail: string, todayDetail: string, kind: "release" | "objection"): Promise<string> => {
     const { pr } = item;
     if (!openCard) {
       const id = (await evidence("answer", request.key))?.id;
@@ -52,7 +73,11 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       throw Error("Cannot open owner card for #" + pr + ": " + problem + " Add story fields (what, happened, his_words, today) on the intent first.");
     }
     const background = formatStory(story);
-    return await openCard({ ...request, story, background });
+    const urgent = questionUrgency(item.intent, kind === "objection" ? p.objectionUrgent : undefined);
+    if (kind === "release") return await openCard({ ...request, story, background, urgent });
+    const [question, ...detail] = request.decision.split(/(?<=\?)\s+/);
+    const context = [...new Set([story.what, item.intent.small?.repaired, item.intent.digest?.context && "About the build: " + item.intent.digest.context, "The release is paused until you settle the objection.", ...detail].filter(Boolean))].join(" ");
+    return await openCard({ ...request, story, background, urgent, digest: { question, context } });
   };
   // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.
   const approved = async (id: string, request: Question, read?: string[], altDecisions?: Array<string | undefined>) => {
@@ -115,7 +140,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         ? "a reviewer objected to landing this as a small repair without asking you."
         : "reviewers questioned whether this change delivers what you approved (" + (doubts.join("; ") || "fit disputed") + ").";
       const todayDetail = "PR #" + item.pr + " is paused waiting for your yes or no on whether it fits.";
-      await (override ? laterNo(fitsKey(record), override) : asked(item, request, happenedDetail, todayDetail).then(id => approved(id, request, doubts))).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
+      await (override ? laterNo(fitsKey(record), override) : asked(item, request, happenedDetail, todayDetail, "objection").then(id => approved(id, request, doubts))).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
     }
     return reasons;
   };
@@ -128,7 +153,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     const waiting: string[] = [];
     const request = reservedQuestion(loaded.intent, pr, head);
     const reservedActions = loaded.intent.exceptions.filter(a => a !== "work-machine" && a !== "protected-paths");
-    if (request) await asked(loaded, request, "the approved request includes reserved action(s) (" + reservedActions.join(", ") + ") that require separate approval before merging.", "PR #" + pr + " is paused until you approve or reject those reserved action(s).").then(id => approved(id, request, undefined, [legacyReservedDecision(loaded.intent, pr, head), legacyShortReservedDecision(loaded.intent, pr, head)])).catch(error => {
+    if (request) await asked(loaded, request, "the approved request includes reserved action(s) (" + reservedActions.join(", ") + ") that require separate approval before merging.", "PR #" + pr + " is paused until you approve or reject those reserved action(s).", "release").then(id => approved(id, request, undefined, [legacyReservedDecision(loaded.intent, pr, head), legacyShortReservedDecision(loaded.intent, pr, head)])).catch(error => {
       if (!unanswered(error.message)) throw error;
       waiting.push("#" + pr + ": " + error.message + ".");
     });
@@ -191,12 +216,18 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
     }
     return workflows.some((w: any) => w.state === "active");
   };
-  const signals = async (head: string, runs: any[]) => {
+  const signals = async (head: string, runs: any[], release = false) => {
+    // Publication also checks every other signal. Only the same workflow's
+    // successful aggregate can account for a cancelled hosted Mac.
+    const aggregate = release && p.repo === "cartwmic/dotfiles" && runs.find(c =>
+      c.name === "ci-ok" && c.app?.slug === "github-actions" && c.status === "completed" && c.conclusion === "success");
     const results: { name: string; state: string; optional?: boolean }[] = [];
     for (const check of runs) {
       if (check.name === "land/reviewed") continue;
       if (check.head_sha !== head) throw Error("Unexpected check head");
       const state = check.status === "completed" ? check.conclusion : "pending";
+      if (state === "cancelled" && check.name === "mise-tests" && check.app?.slug === "github-actions" &&
+          aggregate && aggregate.check_suite?.id && check.check_suite?.id === aggregate.check_suite.id) continue;
       results.push({ name: "check " + check.name, state, optional: state === "neutral" || state === "skipped" });
     }
     // Statuses arrive newest first. A later success supersedes an earlier failure.
@@ -210,7 +241,7 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
     return results;
   };
   // With no time to wait, tests that have not ended are a refusal. A `red` refusal says that they failed.
-  const ci = async (target: Pin, required: Protection, pins: Pin[], wait = Number(process.env.MERGE_GATE_WAIT_MS) || 30 * 60_000) => {
+  const ci = async (target: Pin, required: Protection, pins: Pin[], wait = Number(process.env.MERGE_GATE_WAIT_MS) || 30 * 60_000, release = false) => {
     const started = Date.now();
     const deadline = started + wait;
     const giteaIntegrationDeadline = Math.min(deadline, started + (Number(process.env.MERGE_GATE_GITEA_INTEGRATION_WAIT_MS) || 30_000));
@@ -219,6 +250,7 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
     // Only the names carry over from the source PRs, never their results.
     const integration = !required && !pins.some(pin => pin.pr === target.pr);
     let checksExpected: boolean | undefined;
+    const attempted = new Set<number>();
     const expected = new Set<string>();
     if (integration) {
       for (const pin of pins) {
@@ -234,7 +266,7 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
       const f = await io.forge();
       if (!required) {
         const missing = new Set(expected);
-        const results = await signals(target.head, runs);
+        const results = await signals(target.head, runs, release);
         for (const { name, state, optional } of results) {
           missing.delete(name);
           if (optional && !expected.has(name)) continue;
@@ -284,6 +316,11 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
         else if (check.conclusion !== "success") throw failed("Require successful GitHub Actions " + name + " on " + target.head);
       }
       if (!pending.length) {
+        if (f.forge === "github" && p.repo === "cartwmic/dotfiles" && !release) {
+          const info = await api("pulls/" + target.pr);
+          if (info.head.sha !== target.head) throw Error("Pull request changed during checks");
+          if (!info.merged) await miniStatuses(api, info.merge_commit_sha, info.base.repo.owner.id);
+        }
         if (f.forge === "gitea" && required) {
           await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
             .catch(err => { throw Object.assign(Error("Gitea merge gate failed for #" + target.pr + " on " + target.head + ": " + String(err?.message || err)), { red: false }); });
@@ -291,6 +328,18 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
         return;
       }
       if (Date.now() >= deadline) throw Error((wait ? "Timed out waiting for " : "Not finished yet: ") + pending.join(", ") + " on " + target.head);
+      if (wait > 0 && f.forge === "github" && p.repo === "cartwmic/dotfiles" && pending.includes("ci-ok") &&
+          !runs.some(c => c.conclusion === "failure")) {
+        const cancelled = runs.filter(c => c.name === "mise-tests" && c.app?.slug === "github-actions" &&
+          c.head_sha === target.head && c.status === "completed" && c.conclusion === "cancelled");
+        const job = cancelled[0]?.id;
+        if (cancelled.length === 1 && Number.isSafeInteger(job) && job > 0 && !attempted.has(job)) {
+          attempted.add(job);
+          try { await miniTest(target.pr, p.projectPath, { head: target.head, job }); }
+          catch (error) { console.error("Private Mac check:", (error as Error).message); }
+          continue;
+        }
+      }
       await timers.setTimeout(poll);
     }
   };
@@ -361,4 +410,170 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
     return { pins, left };
   };
   return { ...io, comments, admit, checkLaterNo, protection, ci, compose, look };
+}
+
+async function miniTest(pr: number, projectPath = process.cwd(), expected?: { head: string; job: number }) {
+  const repo = "cartwmic/dotfiles";
+  const gate = landReady({ repo, projectPath });
+  const { api, git } = gate;
+  const started = Date.now();
+  const details: Record<string, unknown> = { pr };
+  const log = (outcome: string) => appendAction({
+    action: "mini-test", outcome, change_id: repo + "#" + pr, ts: new Date().toISOString(),
+    duration_ms: Date.now() - started, ...details,
+  });
+  const admit = async () => {
+    const repository = JSON.parse(await gate.run("gh", ["api", "repos/" + repo]));
+    const owner = repository.owner?.id;
+    if (repository.full_name !== repo || !Number.isSafeInteger(owner) || owner <= 0)
+      throw Error("Cannot verify the repository owner");
+    const account = JSON.parse(await gate.run("gh", ["api", "user"]));
+    if (account.id !== owner) throw Error("Sign in as the repository owner");
+    const info = await api("pulls/" + pr);
+    const pin = gate.toPin(info);
+    if (pin.pr !== pr || !pin.branch || info.user.id !== owner || info.head.repo.owner.id !== owner ||
+        info.base.repo.full_name !== repo || info.base.repo.owner.id !== owner) throw Error("Expected the owner's branch");
+    // A temporary integration PR has no intent or review of its own. Rebuild
+    // its tree from the reviewed members in the same order as land().
+    const batch = pin.branch.startsWith("land/");
+    const members: Pin[] = [];
+    if (batch) {
+      for (const line of pin.body.split("\n\n", 1)[0].split("\n")) {
+        const row = /^Integrates #([1-9]\d*) at ([0-9a-f]{40})$/.exec(line);
+        if (!row) throw Error("Expected the combined change's reviewed members");
+        const number = Number(row[1]);
+        if (!Number.isSafeInteger(number) || number === pr || members.some(item => item.pr === number))
+          throw Error("Invalid combined member");
+        const source = await api("pulls/" + number);
+        const item = gate.toPin(source);
+        if (item.pr !== number || source.user.id !== owner || source.head.repo.owner.id !== owner ||
+            source.base.repo.full_name !== repo || source.base.repo.owner.id !== owner || item.head !== row[2])
+          throw Error("Combined member or head changed");
+        members.push(item);
+      }
+    } else members.push(pin);
+    const base = await gate.fetchAll(members);
+    for (const item of members) await gate.admit(item, base);
+    const merge = sha(info.merge_commit_sha);
+    await git("fetch", "--no-tags", "origin", "refs/pull/" + pr + "/merge");
+    if (info.base.sha !== base || await git("--no-replace-objects", "show", "-s", "--format=%P", merge) !== base + " " + pin.head ||
+        await git("rev-parse", "FETCH_HEAD") !== merge) throw Error("Expected the current merge of main and the reviewed head");
+    if (batch) {
+      const combined = await gate.compose(members, { names: ["ci-ok"], strict: true });
+      if (combined.base !== base || combined.tree !== await git("rev-parse", merge + "^{tree}") ||
+          combined.tree !== await git("rev-parse", pin.head + "^{tree}"))
+        throw Error("Combined tree differs from the reviewed changes");
+    }
+    return { merge, base, head: pin.head, branch: pin.branch, owner, body: pin.body };
+  };
+  const unassigned = (job: any) => job.runner_id === 0 && job.runner_name === "" &&
+    job.runner_group_id === 0 && job.runner_group_name === "" && Array.isArray(job.steps) && !job.steps.length;
+  const workerEnv = { HOME: gate.home, PATH: process.env.PATH };
+  const executable = path.join(gate.home, ".local/bin/mini-worker");
+  if (spawnSync(executable, ["check-origin"], { cwd: projectPath, env: workerEnv, stdio: ["ignore", "inherit", "inherit"] }).status !== 0)
+    throw Error("Check mini-worker and the trusted dotfiles checkout before starting");
+  const reviewed = await admit();
+  const { merge, head, branch, base, owner } = reviewed;
+  const latest = async () => {
+    const page = await api("actions/workflows/ci.yml/runs?event=pull_request&head_sha=" + head + "&per_page=100");
+    const runs = page.workflow_runs;
+    if (!runs.length || page.total_count !== runs.length) throw Error("Cannot identify the latest CI run");
+    const newest = Math.max(...runs.map((r: any) => r.run_number));
+    const [run, duplicate] = runs.filter((r: any) => r.run_number === newest);
+    const [link, other] = run.pull_requests;
+    if (duplicate || other || link?.number !== pr || link.head.sha !== head || link.base.sha !== base ||
+        run.event !== "pull_request" || run.path !== ".github/workflows/ci.yml" || run.head_sha !== head ||
+        run.head_branch !== branch || run.head_repository.full_name !== repo || run.head_repository.owner.id !== owner ||
+        run.actor.id !== owner || run.triggering_actor.id !== owner) throw Error("CI does not match the reviewed pull request");
+    const jobs = await api("actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100");
+    const [job, extra] = jobs.jobs.filter((j: any) => j.name === "mise-tests");
+    if (jobs.total_count !== jobs.jobs.length || !job || extra || job.run_id !== run.id || job.run_attempt !== run.run_attempt ||
+        job.head_sha !== head || job.labels.length !== 1 || job.labels[0] !== "macos-15-intel" ||
+        ![run.id, run.run_attempt, job.id].every(n => Number.isSafeInteger(n) && n > 0)) throw Error("Ambiguous Mac job");
+    const [gate, duplicateGate] = jobs.jobs.filter((j: any) => j.name === "ci-ok");
+    const open = ["queued", "in_progress"].includes(run.status) && !duplicateGate &&
+      (!gate || (gate.run_id === run.id && gate.run_attempt === run.run_attempt && gate.head_sha === head &&
+        gate.conclusion === null && ["queued", "waiting", "pending", "in_progress"].includes(gate.status)));
+    if (!open) throw Error("Cannot confirm ci-ok is still open. Start a new GitHub CI attempt");
+    if (job.status !== "completed" || job.conclusion !== "cancelled" || !unassigned(job) ||
+        !(Date.parse(job.completed_at) - Date.parse(job.created_at) >= 900_000) ||
+        !(await api("check-runs/" + job.id + "/annotations")).some((n: any) =>
+          n.message === "The job was not acquired by Runner of type hosted even after multiple attempts"))
+      throw Error("Wait for GitHub to give up after at least 15 minutes without assigning a Mac or starting any step");
+    return job;
+  };
+  const first = await latest();
+  if (expected && (head !== expected.head || first.id !== expected.job)) throw Error("Observed Mac job changed");
+  const context = "mini/mise-tests/" + first.run_id + "/" + first.run_attempt;
+  const description = "reviewed " + merge + " job " + first.id;
+  Object.assign(details, { context, merge, job: first.id, queuedAt: first.created_at, cancelledAt: first.completed_at });
+  const verdicts = async () => {
+    const statuses = await miniStatuses(api, merge, owner);
+    return statuses.filter((s: any) => s.context.toLowerCase() === context);
+  };
+  const post = async (state: string) => {
+    const sent = await api("statuses/" + merge, "-f", "context=" + context, "-f", "description=" + description, "-f", "state=" + state);
+    if (sent.creator.id !== owner || sent.context !== context || sent.description !== description || sent.state !== state)
+      throw Error("Cannot confirm the Mini verdict on GitHub");
+    return sent.id;
+  };
+  if ((await verdicts()).length) throw Error("Mini verdict already submitted");
+  const logs = path.join(gate.home, ".local/state/mini-worker");
+  mkdirSync(logs, { recursive: true, mode: 0o700 });
+  const pending = await post("pending");
+  const file = path.join(logs, first.run_id + "-" + first.run_attempt + "-" + first.id + ".log");
+  details.log = file;
+  log("started");
+  const launch = () => {
+    const fd = openSync(file, "a", 0o600);
+    try {
+      return spawnSync(executable, ["test", merge, base], {
+        cwd: projectPath, encoding: "utf8",
+        env: { ...workerEnv, MINI_CONTEXT: context, MINI_PENDING_ID: String(pending) }, stdio: ["ignore", "pipe", fd],
+      });
+    } finally { closeSync(fd); }
+  };
+  const worker = launch();
+  const receipt = "mini complete " + merge + " " + context + " " + pending + "\n";
+  if (worker.status !== 1 && (worker.status !== 0 || worker.stdout !== receipt)) {
+    await post("error");
+    log("unavailable");
+    throw Error("Mini unavailable. Check " + file + " before a new GitHub CI attempt");
+  }
+  const state = worker.status === 0 ? "success" : "failure";
+  details.mini = state;
+  try {
+    const again = await admit();
+    if (again.owner !== owner || again.merge !== merge || again.base !== base || again.head !== head || again.branch !== branch || again.body !== reviewed.body)
+      throw Error("Reviewed change moved. Start a new GitHub CI attempt");
+    const rows = await verdicts();
+    if (rows.length !== 1 || rows[0].id !== pending || rows[0].state !== "pending" || rows[0].creator.id !== owner)
+      throw Error("Mini verdict changed");
+    const job = await latest();
+    if (job.id !== first.id || job.run_id !== first.run_id || job.run_attempt !== first.run_attempt)
+      throw Error("Mac job changed. Check the new attempt");
+  } catch (error) {
+    await post(state === "success" ? "error" : "failure");
+    throw error;
+  }
+  await post(state);
+  log("submitted");
+  if (state === "failure") throw Error(miniFailure);
+  console.log("Mini pass submitted. Require successful ci-ok for this attempt before landing.");
+}
+
+if (process.argv[1] === path.join(homedir(), ".local/share/agent-harness/workflow_clients/land-ready.ts")) {
+  const [, , command, number] = process.argv;
+  if (command !== "mini-test" || process.argv.length !== 4 || !/^[1-9]\d*$/.test(number) || !Number.isSafeInteger(Number(number)))
+    throw Error("Use land-ready.ts mini-test PR_NUMBER");
+  const started = Date.now();
+  miniTest(Number(number)).catch(error => {
+    appendAction({
+      action: "mini-test", outcome: "refused", change_id: "cartwmic/dotfiles#" + number,
+      ts: new Date().toISOString(), duration_ms: Date.now() - started,
+      reason: error instanceof SyntaxError ? "Invalid JSON" : error.message,
+    });
+    console.error(error.message);
+    process.exitCode = 1;
+  });
 }

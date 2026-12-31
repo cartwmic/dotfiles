@@ -103,6 +103,14 @@ class FakePlaneServer:
 
 
 class ItemContextPureTests(unittest.TestCase):
+    def test_decision_context_survives_closure_and_uses_updated_links(self):
+        closed = dict(n=2, board_keys=["SHOP-1"])
+        prior = dict(n=3, board_keys=["SHOP-2"])
+        fresh = dict(n=3, board_keys=["SHOP-3"])
+        for need, expected in ((fresh, fresh), (dict(n=3), prior)):
+            shot = dict(answer_context=[closed, prior], needs=[need, dict(n=4)])
+            self.assertEqual(ic.decision_context(shot), [closed, expected, dict(n=4)])
+
     def test_parse_plane_description_modern_legacy_and_elsewhere_answered(self):
         desc = (
             "<p>Michael, 24 December 2026, 20:13Z: \"Why do we only have 10?\"</p>"
@@ -776,8 +784,14 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
 
                 # Background `--no-save-shown` MUST NOT overwrite check-ins/main-1.json
                 shot_raw = (state_dir / "check-ins/main-1.json").read_text(encoding="utf-8")
+                cards = json.loads(cards_file.read_text())
+                cards[0]["readerText"] = "**Switch on the second reader?**"
+                cards_file.write_text(json.dumps(cards))
                 r_bg = subprocess.run([sys.executable, str(FLEET_VIEW), "--no-save-shown", "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env, check=False)
                 self.assertEqual(r_bg.returncode, 0, r_bg.stderr)
+                first_result = section(r_bg.stdout, "Unread results and answers")
+                self.assertIn("stop made-up claims from reaching me", first_result)
+                self.assertNotIn("Owner context (AGENT-725): same subject as above", first_result)
                 self.assertEqual((state_dir / "check-ins/main-1.json").read_text(encoding="utf-8"), shot_raw)
 
                 # After Run 1 saved shot1 (with board_keys), active_decisions already reflects Run 1 immediately (1-astra-11)
@@ -798,6 +812,14 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 # After Run 2 saves its new 0-card check-in, active_decisions immediately clears to [] (1-astra-11)!
                 cards_file.write_text("[]", encoding="utf-8")
                 env2 = {**env, "FLEET_VIEW_NOW": "2026-12-27T06:10:00Z"}
+                for _ in range(2):
+                    refresh = subprocess.run([sys.executable, str(FLEET_VIEW), "--questions-only"], capture_output=True, text=True, env=env2)
+                    self.assertEqual(refresh.returncode, 0, refresh.stderr)
+                refreshed = json.loads((state_dir / "check-ins/main-1.json").read_text())
+                self.assertFalse(refreshed["needs"])
+                self.assertIsNone(ic.save_active_decisions_to_cache(state_dir / "plane-context-cache.json", refreshed, None))
+                before_sync = json.loads((state_dir / "plane-context-cache.json").read_text())
+                self.assertEqual(before_sync["active_decisions"], cache_closed["active_decisions"])
                 r2 = subprocess.run([sys.executable, str(FLEET_VIEW), "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env2, check=False)
                 self.assertEqual(r2.returncode, 0, r2.stderr)
                 cache_after = json.loads((state_dir / "plane-context-cache.json").read_text(encoding="utf-8"))
