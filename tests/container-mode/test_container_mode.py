@@ -166,8 +166,28 @@ class ContainerHome(Scratch):
         self.assertNotIn("hook.ts", json.dumps(self.settings["hooks"]))
 
 
+class CodexSteward(Scratch):
+    MORE = "  containerCodex: true\n" + FOLLOWS_NOT
+
+    def test_managed_codex_without_agent_host_duties(self):
+        self.assertTrue({CODEX_PIN, CODEX_FILE, "96_container_codex.sh", ".codex/AGENTS.md"} <= self.managed)
+        self.assertFalse({"95_agent_host_coordinator_thread_id.sh", ".codex/config.toml", ".codex/hooks.json"} & self.managed)
+        settings = json.loads((self.home / ".t3/userdata/settings.json").read_text())
+        self.assertEqual(settings["providerInstances"]["codex"]["config"], {"setupMode": "existing"})
+        config = tomllib.loads((self.home / CODEX_FILE).read_text())
+        self.assertTrue(config["hooks"])
+        self.assertIn(KEY_FILE, config["model_providers"][config["model_provider"]]["auth"]["args"][-1])
+
+    def test_no_management_key_lookup_on_apply_or_verify(self):
+        for action in ("apply", "verify"):
+            result = self.chezmoi(action, "--exclude=scripts,externals")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("management key", result.stderr)
+            self.assertNotIn("op_read_cached.sh", result.stderr)
+
+
 class AgentHost(Scratch):
-    """The agent host itself while it follows this computer: a container where STEWARD_HOSTNAME is agent-host. It has Codex, which no steward's pod has."""
+    """The agent host itself while it follows this computer: a container where STEWARD_HOSTNAME is agent-host. It gets Codex without an explicit opt-in."""
     STEWARD, MORE = "agent-host", FOLLOWS
 
     def test_codex_is_all_that_the_agent_host_has_more(self):
