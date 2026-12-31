@@ -191,3 +191,25 @@ test "the pass counts only while nothing but marked jobs stands first in the cha
     marked.priority = "urgent"
     assert order([job("A-2", "low", "one"), marked], [], [], [], "t")[0].top
 }
+
+test "one activity per job, from current facts only" {
+    let j = job("A-1", "medium", "lead")
+    j.group = "unstarted"
+    assert activity([j.clone()], []).is_empty()
+    j.lead = ""
+    assert activity([j.clone()], [])[0].label == "Not started"
+    j.group = "backlog"
+    assert activity([j.clone()], [])[0].label == "Not started"
+    j.waiting = true
+    assert activity([j.clone()], [])[0].label == "Waiting"
+    j.lead = "lead"
+    assert activity([j.clone()], ["lead"])[0].label == "Paused"
+    j.working = true
+    assert activity([j.clone()], ["lead"])[0].label == "Working now"
+    j.labels = [PASS_LABEL, "Working now"]
+    assert activity([j.clone()], []).is_empty()
+    j.labels.push("Paused")
+    assert activity([j.clone()], [])[0].label == "Working now"
+    j.group = "cancelled"
+    assert activity([j], ["lead"])[0].label == ""
+}

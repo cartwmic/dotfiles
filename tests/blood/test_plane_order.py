@@ -68,6 +68,36 @@ class PlaneOrder(unittest.TestCase):
         path = self.dir / "sent"
         return path.read_text() if path.exists() else ""
 
+    def test_live_activity_is_independent_of_the_priority_refresh(self):
+        self.script("plane-item", 'case "$1" in activity) cat > "$D/changes"; test ! -f "$D/deny";; list) case "$*" in *--newest*) cat "$D/newest";; *) cat "$D/board";; esac;; esac')
+        self.jobs[0].update(waiting=True, working=True)
+        self.jobs[1].update(group="backlog", lead="")
+        self.jobs[2].update(labels=["Working now"])
+        self.jobs[3].update(labels=["Paused"])
+        self.script("pace-check", 'echo \'{"stopped_threads":["mcp:a"],"held_threads":["mcp:b"],"held":[]}\'')
+        changes = self.dir / "changes"
+        def read():
+            self.assertEqual(self.run_it().returncode, 0)
+            return {c["key"]: c["label"] for c in json.loads(changes.read_text())}
+        self.assertEqual(read(), {"JOB-1":"Working now", "JOB-2":"Not started", "JOB-3":"Paused", "JOB-4":""})
+        self.jobs[0]["working"] = False
+        self.assertEqual(read()["JOB-1"], "Paused")
+        self.script("pace-check", 'echo \'{"held":[{"thread":"mcp:a"}]}\'')
+        self.assertEqual(read()["JOB-1"], "Paused")
+        self.script("pace-check", 'echo \'{"held":[]}\'')
+        (self.dir / "deny").touch()
+        self.assertEqual(self.run_it().returncode, 1)
+        (self.dir / "deny").unlink()
+        changes.unlink()
+        self.assertEqual(read()["JOB-1"], "Waiting")
+        before = self.ranks.read_bytes()
+        self.script("pace-check", "exit 1")
+        self.newest = "2026-12-30T10:06:00Z"
+        changes.unlink()
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertFalse(changes.exists())
+        self.assertEqual(before, self.ranks.read_bytes())
+
     def test_a_raised_job_goes_first_and_its_chat_is_told_once(self):
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.order(), ["mcp:b", "mcp:a", "mcp:loose"])
