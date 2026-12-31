@@ -1,0 +1,83 @@
+namespace planeorder
+
+/// Local facts are independent of the last labels written to Plane.
+@derive(std.Json)
+pub struct Work {
+    pub turn: bool = false
+    pub testing: bool = false
+    pub reviewing: bool = false
+    pub installing: bool = false
+    pub held: bool = false
+    pub building: bool = false
+    pub reviewed: bool = false
+    pub live: bool = false
+    pub total: u64 = 0
+    pub remaining: u64 = 0
+}
+
+pub const ACTIVE: str = "Working now"
+pub const PAUSED: str = "Paused until room opens"
+pub const WAITING: str = "Waiting"
+pub const UNSTARTED: str = "Not started"
+pub const NEAR: str = "Nearly done, keeps its place"
+
+@derive(std.Json)
+pub struct Change {
+    pub key: str
+    pub labels: Vec<str>
+}
+
+/// The same decision drives the visible promise and eligibility for a switch.
+pub fn nearly_finished(job: Job, work: Work) -> bool {
+    work.total > 0 && work.remaining == 0 && !work.reviewing && !is_paused(job)
+}
+
+pub fn progress(job: Job, work: Work) -> u64 {
+    if nearly_finished(job, work) { return 5 }
+    if work.live { return 4 }
+    if work.reviewing || work.reviewed || work.installing { return 3 }
+    if work.testing || work.building { return 2 }
+    if work.turn || !job.lead.is_empty() { return 1 }
+    0
+}
+
+pub fn card(job: Job, work: Work) -> Vec<str> {
+    let step = progress(job, work)
+    let active = work.turn || work.testing || work.reviewing || work.installing
+    let status = if active { ACTIVE }
+        else if is_paused(job) { WAITING }
+        else if work.held || std.text.ascii_lower_str(job.handoff).starts_with("waits for:") { PAUSED }
+        else if step == 0 { UNSTARTED }
+        else { WAITING }
+    let labels: Vec<str> = [status.clone()]
+    if step > 0 { labels.push(joborder.STEPS[step - 1].clone()) }
+    if step == 5 { labels.push(NEAR.clone()) }
+    labels
+}
+
+pub fn refresh(mut jobs: Vec<Job>) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    for i in 0..jobs.len() {
+        let j = jobs[i].clone()
+        let .Some(work) = j.work else { continue }
+        let wanted = card(j, work)
+        let before: Vec<str> = []
+        let keep: Vec<str> = []
+        for label in j.labels {
+            if managed(label) { before.push(label.clone()) } else { keep.push(label.clone()) }
+        }
+        let same = before.len() == wanted.len()
+        for label in wanted {
+            if !before.contains(label) { same = false }
+            keep.push(label.clone())
+        }
+        if !same { changes.push(Change { key: j.key.clone(), labels: wanted }) }
+        jobs[i].labels = keep
+    }
+    changes
+}
+
+priv fn managed(label: str) -> bool {
+    for step in joborder.STEPS { if label == step { return true } }
+    label == ACTIVE || label == PAUSED || label == WAITING || label == UNSTARTED || label == NEAR
+}

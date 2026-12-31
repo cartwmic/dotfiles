@@ -16,6 +16,7 @@ priv struct LogRow {
     pub outcome: str
     pub newest: str = ""
     pub chats: u64 = 0
+    pub cards: Vec<Change> = []
     pub moved: Vec<str> = []
     pub told: u64 = 0
     pub put_back: Vec<str> = []
@@ -102,7 +103,7 @@ priv fn command(program: str, args: [str], limit_ns: u64) -> str needs { std.sys
 
 priv fn read_jobs(p: Paths, checked: str) -> Vec<Job> needs { std.sys.Process } fails { Bad } {
     let since = try { check_from(checked)? } catch { std.Malformed { .. } => fail Bad { detail: "Plane named no readable time" } }
-    let text = command(p.plane_item, ["list", BOARD, "--leads", "--include-backlog", "--state", "Todo", "--json", "--priorities-since", since], FULL_NS)?
+    let text = command(p.plane_item, ["list", BOARD, "--leads", "--progress", "--include-backlog", "--state", "Todo", "--json", "--priorities-since", since], FULL_NS)?
     let jobs = try { std.json.decode<Vec<Job>>(text)? } catch { std.json.Bad { .. } => fail Bad { detail: "the board list is not readable" } }
     if jobs.is_empty() { fail Bad { detail: "the board list is empty" } }
     for i in 0..jobs.len() { jobs[i].lead = chat_id(jobs[i].lead) }
@@ -137,7 +138,7 @@ priv fn write_order(p: Paths, jobs: [Job], had_job: Vec<str>, utc: str) -> u64 n
 priv fn send(program: str, args: [str], text: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, QUICK_NS)
+    std.sys.timeout(mut cmd, if !args.is_empty() && args[0] == "progress" { FULL_NS } else { QUICK_NS })
     let started: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(child) = started else { return false }
     let wrote = try { child.write_all(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
@@ -207,9 +208,11 @@ priv fn save(p: Paths, state: State) needs { std.sys.Fs } fails { Bad } {
 }
 
 priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
-    let newest = command(p.plane_item, ["list", BOARD, "--newest"], QUICK_NS)?.trim().clone()
+    let newest = command(p.plane_item, ["list", BOARD, "--newest", "--progress"], QUICK_NS)?.trim().clone()
     if newest.is_empty() { fail Bad { detail: "Plane named no newest change" } }
     row.newest = newest.clone()
+    let stamps = newest.split("|")
+    let board_time = stamps[0].clone()
     if needs_full_read(state, newest, now_ms) {
         let jobs = read_jobs(p, state.checked)?
         end_waits(mut jobs, row.utc)
@@ -217,6 +220,7 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         let again = keep_owner_priorities(p, mut jobs, state.priorities, std.sys.Clock.wall().ns / 1_000_000, mut state.unsent, mut row)
         // The notes about a put-back are saved first: when the order cannot be written, the next read no longer sees what was put back.
         save(p, state)?
+        row.cards = refresh(mut jobs)
         row.chats = write_order(p, jobs, state.leads, row.utc)?
         let after = priorities(jobs)
         for key in after.keys_view() {
@@ -225,9 +229,13 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         state.unsent = notices(jobs, state.priorities, state.unsent)
         state.leads = leads(jobs)
         state.newest = if again { "" } else { newest.clone() }
-        if !again { state.checked = newest }
+        if !again { state.checked = board_time }
         state.full_at_ms = now_ms
         state.priorities = after
+        if !row.cards.is_empty() && !send(p.plane_item, ["progress", BOARD], std.json.encode(row.cards)) {
+            row.failed.push("update progress labels")
+            state.newest = ""
+        }
         save(p, state)?
         row.outcome = "written"
     }

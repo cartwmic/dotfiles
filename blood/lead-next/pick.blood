@@ -14,7 +14,6 @@ pub struct QueueItem {
     pub dependency_done: bool = false
     pub lead: str = ""
     pub wake_id: str = ""
-    pub sort_order: Option<f64> = .None
     pub priority: str = "none"
     pub target_date: Option<str>
     pub start_date: Option<str>
@@ -162,20 +161,11 @@ pub fn row_reading_ns(row: AllowanceRow, scan_ns: i64) -> i64 {
     scan_ns - pre_ns
 }
 
-priv fn priority_level(priority: str) -> u64 {
-    match priority {
-        "urgent" => 1
-        "high" => 2
-        "medium" => 3
-        "low" => 4
-        _ => 5
-    }
-}
 
-/// Priority in Plane is the only order. Among equals the job that waits longest goes first.
+/// Priority in Plane is the only order. Progress breaks ties before age.
 priv fn cmp_items(a: QueueItem, b: QueueItem) -> Ordering {
-    let level_a = priority_level(a.priority)
-    let level_b = priority_level(b.priority)
+    let level_a = joborder.rank(a.priority, joborder.step(a.labels))
+    let level_b = joborder.rank(b.priority, joborder.step(b.labels))
     if level_a != level_b { return if level_a < level_b { .Less } else { .Greater } }
     if a.created_at.is_empty() != b.created_at.is_empty() { return if a.created_at.is_empty() { .Greater } else { .Less } }
     let c_ts = std.text.cmp(a.created_at, b.created_at)

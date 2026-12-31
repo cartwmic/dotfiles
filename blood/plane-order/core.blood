@@ -3,8 +3,6 @@ namespace planeorder
 
 /// The label on a job the owner let past the pace in their own words. It counts only while the job is open.
 pub const PASS_LABEL: str = "May pass the pace"
-/// Ranks are spaced so that a job's step can order jobs of the same priority.
-pub const RANK_SPACING: u64 = 10
 
 @derive(std.Json)
 pub struct Job {
@@ -20,6 +18,7 @@ pub struct Job {
     pub dependency_done: bool = false
     pub updated_at: str = ""
     /// Given for a job changed since the last check, unless reading it failed.
+    pub work: Option<Work> = .None
     pub priority_history: Option<History> = .None
     pub history_failed: bool = false
 }
@@ -64,16 +63,9 @@ pub struct Notice {
     pub tries: u64 = 0
 }
 
-pub fn priority_rank(priority: str) -> u64 {
-    let level: u64 = match priority {
-        "urgent" => 1
-        "high" => 2
-        "medium" => 3
-        "low" => 4
-        _ => 5
-    }
-    level * RANK_SPACING
-}
+pub fn priority_rank(priority: str) -> u64 { joborder.priority_rank(priority) }
+
+priv fn job_rank(job: Job) -> u64 { joborder.rank(job.priority, joborder.step(job.labels)) }
 
 /// A note such as "Given to: mcp:abc, for part B" leaves its comma on the chat's id.
 pub fn chat_id(raw: str) -> str {
@@ -147,14 +139,14 @@ pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], 
     let best: Map<str, RankEntry> = Map.new()
     for job in jobs {
         if !is_open(job) || job.lead.is_empty() { continue }
-        let rank = if is_paused(job) { priority_rank("none") } else { priority_rank(job.priority) }
+        let rank = if is_paused(job) { priority_rank("none") } else { job_rank(job) }
         let top = has_pass(job)
-        let known = best.lookup(job.lead)
-        let entry = match known {
-            // The pass counts only while nothing but marked jobs stands first in the chat: an ordinary one in front or beside would go past the pace too.
-            .Some(e) if rank < e.rank => RankEntry { thread: job.lead.clone(), rank, top }
-            .Some(e) => RankEntry { thread: job.lead.clone(), rank: e.rank, top: e.top && (top || rank > e.rank) }
-            .None => RankEntry { thread: job.lead.clone(), rank, top }
+        let entry = RankEntry { thread: job.lead.clone(), rank, top }
+        if best.lookup(job.lead) is .Some(e) {
+            // A later step can move the chat up, but never give an ordinary job a pass.
+            if e.rank < rank { entry.rank = e.rank }
+            if (rank + 9) / 10 == (e.rank + 9) / 10 { entry.top = e.top && top }
+            else if e.rank < rank { entry.top = e.top }
         }
         best.insert(job.lead.clone(), entry)
     }
@@ -170,7 +162,7 @@ pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], 
         }
         if best.contains(e.thread) { continue }
         // It stays in the list, last: `pace-check` lets a chat it does not know run.
-        if had_job.contains(e.thread) || e.rank < RANK_SPACING || age_ms(e.since, utc) >= START_PLACE_MS {
+        if had_job.contains(e.thread) || e.rank < joborder.rank("urgent", 5) || age_ms(e.since, utc) >= START_PLACE_MS {
             best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: priority_rank("none") })
         } else { best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: e.rank, top: e.top && age_ms(e.since, utc) < START_PASS_MS, since: e.since.clone() }) }
     }
@@ -213,8 +205,8 @@ priv fn notice(jobs: [Job], key: str, was: str) -> Option<Notice> {
         for j in jobs { if j.lead == moved.lead && is_open(j) && !is_paused(j) { mine.push(j.clone()) } }
         if mine.len() < 2u64 { return .None }
         mine.sort_by { a, b =>
-            let x = priority_rank(a.priority)
-            let y = priority_rank(b.priority)
+            let x = job_rank(a)
+            let y = job_rank(b)
             if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal }
         }
         let lines: Vec<str> = []

@@ -1,0 +1,36 @@
+namespace joborder
+
+pub const STEPS: [str; 5] = [
+    "Step 1: just started",
+    "Step 2: building",
+    "Step 3: in review or going live",
+    "Step 4: part live",
+    "Step 5: only the last check left"
+]
+
+pub fn priority_rank(priority: str) -> u64 {
+    match priority {
+        "urgent" => 10
+        "high" => 20
+        "medium" => 30
+        "low" => 40
+        _ => 50
+    }
+}
+
+/// Ambiguous or missing labels never buy a place ahead of verified progress.
+pub fn step(labels: Vec<str>) -> u64 {
+    let found: u64 = 0
+    for i in 0..STEPS.len() {
+        if labels.contains(STEPS[i]) {
+            if found != 0 { return 0 }
+            found = i + 1
+        }
+    }
+    found
+}
+
+pub fn rank(priority: str, progress: u64) -> u64 {
+    let base = priority_rank(priority)
+    if base == 50 || progress > STEPS.len() { base } else { base - progress }
+}

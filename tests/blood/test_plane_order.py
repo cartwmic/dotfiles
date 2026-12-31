@@ -42,7 +42,7 @@ class PlaneOrder(unittest.TestCase):
             dict(key="JOB-3", title="Three", group="started", priority="high", labels=[], lead="mcp:b"),
             {"key": "JOB-4", "group": "completed"},
         ]
-        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *--put-back*) echo \'["mcp:changer"]\';; *) cat "$D/board";; esac')
+        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in progress*) cat > "$D/changes"; test ! -e "$D/refuse";; *--newest*) cat "$D/newest";; *--put-back*) echo \'["mcp:changer"]\';; *) cat "$D/board";; esac')
         self.script("pace-check", 'echo \'{"unranked":[{"thread":"mcp:loose"}]}\'')
         self.script("t3", 'echo "$3" >> "$D/sent"; cat >> "$D/sent"')
 
@@ -67,6 +67,24 @@ class PlaneOrder(unittest.TestCase):
     def sent(self):
         path = self.dir / "sent"
         return path.read_text() if path.exists() else ""
+
+    def test_work_changes_without_a_board_edit_and_a_failed_write_is_retried(self):
+        self.newest += "|first"
+        self.jobs[2]["work"] = {"testing": True}
+        (self.dir / "refuse").touch()
+        self.assertEqual(self.run_it().returncode, 0)
+        changes = self.dir / "changes"
+        self.assertEqual(json.loads(changes.read_text()), [{"key": "JOB-3", "labels": ["Working now", "Step 2: building"]}])
+        state = self.dir / "state/plane-order/state.json"
+        self.assertEqual(json.loads(state.read_text())["checked"], self.newest.split("|")[0])
+        (self.dir / "refuse").unlink()
+        changes.unlink()
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertTrue(changes.is_file())
+        self.jobs[2]["work"] = {"held": True, "building": True}
+        self.newest = self.newest.replace("|first", "|second")
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertEqual(json.loads(changes.read_text())[0]["labels"], ["Paused until room opens", "Step 2: building"])
 
     def test_a_raised_job_goes_first_and_its_chat_is_told_once(self):
         self.assertEqual(self.run_it().returncode, 0)

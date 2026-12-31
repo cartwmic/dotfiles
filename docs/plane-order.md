@@ -2,7 +2,17 @@
 
 The priority field in Plane is the only order. Urgent goes first, then High, Medium, Low, and jobs without a priority last. `lead-next` starts new jobs in this order. `pace-check` uses it to decide which chats wait when a plan is over its pace.
 
-`plane-order run` starts every minute (`plane-order.timer`). It asks Plane when anything changed last. After a change, or when ten minutes have passed without one, it reads the whole board and writes `~/.local/state/pace-check/ranks.json`, the file `pace-check` reads. While it runs, nobody writes ranks by hand: the next run would replace them.
+`plane-order run` starts every minute (`plane-order.timer`). It asks Plane when anything changed last. After a change to the board or to the work recorded on this computer, or when ten minutes have passed without one, it reads the whole board and writes `~/.local/state/pace-check/ranks.json`, the file `pace-check` reads. While it runs, nobody writes ranks by hand: the next run would replace them.
+
+## Reading the board
+
+Show labels on the work items. Filter by **Working now** to see the jobs with a running turn, review, test or installation. The pass label distinguishes exceptions to the pace. **Paused until room opens** means the job can return when the pace permits. **Waiting** means a quiet job or a recorded wait. Open the ticket for the handoff. **Not started** means there is no lead or work record.
+
+The five steps show the most advanced evidence available on each ticket. A lead assignment starts the first step. A build brief or tests show building. A review or delivery shows the third step. A successful installation of a merged change shows part live. The last step reads **Nearly done, keeps its place**. It requires the reviewed change to have cleared checks for every remaining line of the open requests. A new review or outstanding work removes the mark. The mark will govern automatic switches in the next change.
+
+The same state can appear on several jobs in a chat, but a turn tagged with one job counts only for that job. An untagged turn in a shared chat cannot establish which job is active. Among jobs at the same priority, the later step goes first. Missing or conflicting steps give no advantage.
+
+## Updating the order
 
 - A chat with several jobs takes the highest priority among those that are not paused. When one of them moves, the chat gets one message with the new order; one that did not arrive is sent again a minute later.
 - A paused job stays paused whatever its priority. A wait whose day has come, or whose item is finished, is over. A chat whose jobs are all paused goes last.
@@ -18,3 +28,6 @@ Commands: `plane-order show` prints the order and when Plane was last read.
 Undo: `plane-order off`. The last order stays in force and `pace-check mark` gives ranks by hand again. `plane-order on` goes back.
 
 Log: one JSON line per run in `~/.local/state/plane-order/log.jsonl`, with the jobs that moved and why a run failed.
+
+
+The board reader joins the running turns and workflows, active cluster jobs, held chats, reviews, merges and installation receipts. It writes only changes to progress and activity labels. A failed write leaves the priority order in force and triggers another read. Look for `cards` and `failed` in the run log and `changed` or `work_error` in the board command log. If local work records are unavailable the last labels remain visible and priority updates continue.

@@ -18,6 +18,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -63,7 +64,7 @@ class FakePlane(BaseHTTPRequestHandler):
         state["requests"].append((method, parsed.path))
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
-        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/WORK-") and not state.get("legacy"):
+        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/" + state.get("identifier", "WORK") + "-") and not state.get("legacy"):
             seq = int(parsed.path.rstrip("/").split("-")[-1])
             for item in state["items"]:
                 if item["sequence_id"] == seq:
@@ -206,6 +207,72 @@ class PlaneItemTests(unittest.TestCase):
         self.log = Path(self.tmp.name) / "log.jsonl"
         self.state = self.server.state
         self.reviewers = reviewer_stub.Reviewers(self.tmp.name)
+
+    def test_progress_uses_the_exact_reviewed_change_and_live_work(self):
+        env = self.records(scope=("WORK-1", "approve", "ok"))
+        root = Path(env["XDG_STATE_HOME"])
+        (root / "coordinator/intents/scope.json").write_text(json.dumps(
+            {"repo": "owner/app", "plane": "Plane: WORK-1", "lines": ["one", "two"]}))
+        self.state["comments"]["item-1"] = [{"id": "assign", "created_at": "1", "comment_html": "Given to: mcp:one"}]
+        self.state["comments"]["item-2"] = [{"id": "assign", "created_at": "1", "comment_html": "Given to: mcp:two"}]
+        (root / "pace-check").mkdir()
+        (root / "pace-check/queue.json").write_text(json.dumps({"held": [{"thread": "mcp:two"}], "held_threads": []}))
+        dbfile = Path(self.tmp.name) / ".t3/userdata/statev2.sqlite"
+        dbfile.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(dbfile)) as db, db:
+            db.executescript("""
+                CREATE TABLE orchestration_v2_projection_runs(thread_id,status,completed_at,payload_json);
+                CREATE TABLE orchestration_v2_projection_messages(thread_id,message_id,search_text);
+                CREATE TABLE orchestration_v2_projection_subagents(thread_id,child_thread_id,status);
+                CREATE TABLE workflow_runs(run_id,workflow,input_json,status,ended_at);
+                INSERT INTO workflow_runs VALUES ('run','review','{"notifyThreadId":"mcp:one","pr":0,"repo":"owner/app"}','running',NULL);
+                INSERT INTO orchestration_v2_projection_runs VALUES ('mcp:two','queued',NULL,'{}');
+            """)
+        def read():
+            result = self.run_script("list", "WORK", "--leads", "--progress", "--json", **env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return [r["work"] for r in json.loads(result.stdout)[:2]]
+
+        review = dict(action="review", repo="owner/app", pr=0, head="c0", covers=[1])
+        land = dict(action="land", repo="owner/app", prs=[0], run="one")
+        log = root / "coordinator/actions.jsonl"
+        log.write_text("")  # Start before the first merge attempt in the shared fixture.
+        def append(*rows):
+            with log.open("a") as stream:
+                for row in rows:
+                    print(json.dumps(row), file=stream)
+        append(review)
+        first, second = read()
+        self.assertTrue(first["reviewing"])
+        self.assertEqual(first["remaining"], 2)
+        self.assertEqual(second, {"held": True})
+        with closing(sqlite3.connect(dbfile)) as db, db:
+            db.execute("UPDATE workflow_runs SET ended_at='done'")
+        append(dict(land, outcome="sending", pins=[dict(pr=0, head="c0")]),
+               dict(land, stage="result", outcome="merged", merge_sha="merged"))
+        (root / "dotfiles-apply").mkdir()
+        (root / "dotfiles-apply/log.jsonl").write_text(json.dumps(dict(commit="merged", action="apply", exit=0, outcome="applied")))
+        first, _ = read()
+        self.assertTrue(first["live"])
+        self.assertEqual(first["remaining"], 1)
+        self.assertNotIn("reviewing", first)
+        append(dict(review, head="other", covers=[1, 2]))
+        self.assertEqual(read()[0]["remaining"], 2)
+
+    def test_progress_changes_only_its_own_labels_once(self):
+        self.state["identifier"] = "AGENT"
+        self.state["labels"].extend([{"id": "pass", "name": "May pass the pace"},
+                                     {"id": "old", "name": "Waiting"}, {"id": "now", "name": "Working now"},
+                                     {"id": "step", "name": "Step 2: building"}])
+        self.state["items"][0].update(labels=["old", "lb-ops", "pass"])
+        def write(labels):
+            return inproc.run(SCRIPT, "progress", "AGENT", input=json.dumps([{"key": "AGENT-1", "labels": labels}]), env=self.env())
+        for _ in range(2):
+            done = write(["Working now", "Step 2: building"])
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotEqual(write(["May pass the pace"]).returncode, 0)
+        self.assertEqual(self.state["patches"], [("item-1", {"labels": ["lb-ops", "now", "pass", "step"]})])
+        self.assertEqual(self.rows()[0]["changed"], ["AGENT-1"])
 
     def test_the_history_says_whose_priority_it_is(self):
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
