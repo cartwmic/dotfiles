@@ -123,7 +123,7 @@ export type Intent = {
   /** What the owner will be able to do. Absent only on intents approved before the field existed. */
   examples?: string[];
   small?: { reason: string; repaired: string };
-  /** What the owner's card advises. It is not hashed, and only `change intent --ask` needs it. */
+  urgent?: boolean;
   digest?: { question: string; context: string };
   recommendation?: string;
   /** Writer context, outside the approved terms. Historical records may omit it. */
@@ -222,7 +222,6 @@ export function firstSentence(text: string): string {
   return flat.split(/(?<=[.!?])\s+(?=[A-Z"'`(])/)[0];
 }
 
-/** The owner's check-in shows a request as the first sentence of line 1 and the recommendation. This refuses a request that has no such pair. */
 export function checkAsk(intent: Intent): void {
   const { recommendation, lines } = intent;
   if (typeof recommendation !== "string" || !recommendation.trim() || /[\r\n]/.test(recommendation.trim())) {

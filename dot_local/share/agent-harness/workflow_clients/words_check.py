@@ -474,6 +474,8 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
     }
 
     visible = os.environ.get("WORDS_CHECK_VISIBLE")
+    if request := os.environ.get("WORDS_CHECK_REQUEST"):
+        rec["request_sha256"] = text_digest(request)
     if visible:
         rec["question_sha256"] = text_digest(visible)
 
@@ -500,7 +502,7 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
             if item.get("off_t3") is True:
                 if visible:
                     check_readability(visible, rec)
-                return finish(0, "off_t3", {"status": "off_t3", "missing": ""}, loss=False)
+                return finish(0, "reader-error" if rec.get("error") else "off_t3", {"status": "off_t3", "missing": ""}, loss=False)
             raise CheckError(
                 '%s has no T3 pointers in Said:. Attach first: plane-item add %s --said t3:<thread_id>/<message_id>'
                 % (item_key, item_key),
@@ -513,8 +515,6 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         p_digest = pointers_digest(pointers)
         rec["text_sha256"] = digest
         rec["pointers_sha256"] = p_digest
-        if request := os.environ.get("WORDS_CHECK_REQUEST"):
-            rec["request_sha256"] = text_digest(request)
         if send_with_missing and not has_prior_refusal(read_log_rows(), item_key, digest, p_digest, rec.get("request_sha256")):
             print(
                 "words-check: --send-with-missing requires seeing the reader's finding on this exact text and message set first. "

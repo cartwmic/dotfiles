@@ -27,6 +27,8 @@ const noteOf = (repo: string, { pr, head, title, branch, body, repaired }: Pin) 
 export function clients(p: Payload) {
   const openCard = async (request: Question): Promise<string> => {
     // The answer goes to the thread that started land. Without one the Coordinator gets it.
+    const existing = await io.evidence("decision-key", request.key);
+    if (existing) return existing.runId;
     const starter = readThreadId(p.notifyThreadId);
     const { digest, ...data } = request;
     let readerText: string | undefined;

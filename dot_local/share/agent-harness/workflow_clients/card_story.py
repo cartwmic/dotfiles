@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import sqlite3
 
 STORY_FIELDS = ("what", "happened", "his_words", "today")
 NO_SAID_LOOKED_RE = re.compile(r"^he has not said anything on this\b.*?\blooked in\s+(.+)$", re.I)
@@ -214,6 +215,24 @@ def parse_stories_markdown(md_text: str) -> list[tuple[str, str, str]]:
             cur_lines.append(raw_line.rstrip())
     _flush()
     return entries
+
+
+def decision_by_key(db, key):
+    row = db.execute("""SELECT run_id, status, result_json FROM workflow_runs
+                        WHERE workflow='decision' AND idempotency_key=?""", (key,)).fetchone()
+    if row:
+        return {"runId": row[0], "status": row[1], "result": json.loads(row[2] or "{}")}
+
+
+def existing_decision(key):
+    path = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata/statev2.sqlite"
+    if not path.is_file():
+        return None
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        return decision_by_key(db, key)
+    finally:
+        db.close()
 
 
 def imported_question(text: str) -> str | None:

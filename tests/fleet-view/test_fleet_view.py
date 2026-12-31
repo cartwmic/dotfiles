@@ -118,6 +118,25 @@ def view_of(**over):
 class Text(unittest.TestCase):
     """The rules of the text, on records in memory."""
 
+    def test_saved_correction_and_grouped_deadline(self):
+        body = "**Release?**\n\nHold.\n- **Advice:** Wait\n[Full record](https://example.org)"
+        card = dict(card_entry("c", "Old?"), readerText=body, urgent=True, story={"today":"Due Friday"})
+        grouped = fleet_view.need_of(gate_entry("g", "approve-plan", "Plan?", folded=[card]))
+        self.assertTrue(fleet_view.saved_question(grouped))
+        self.assertEqual(grouped["today"], "Due Friday")
+        self.assertTrue(grouped["urgent"])
+        updated = body.replace("Hold.", "Waiting.")
+        self.assertEqual(fleet_view.need_of(card, {"c": updated})["readerText"], updated)
+
+    def test_chat_and_undelivered_preserve_correction_and_missing(self):
+        item = dict(runId="q", key="k", title="Card", endedAt=None,
+                    asked=dict(readerText="**Release?**", correction=True, original="Wait", missing="Cost"))
+        need = fleet_view.need_of(fleet_view.undelivered_row(item))
+        self.assertTrue(need["urgent"])
+        for visible in [fleet_view.chat_decision_item(item), need["readerText"]]:
+            self.assertIn("Correction. Original: Wait", visible)
+            self.assertIn("Missing: Cost", visible)
+
     def test_saved_question_keeps_urgency_answers_and_chat_text(self):
         body = "**Release?**\n\nWaiting for permission.\n\n- **Yes:** Release"
         row = dict(card_entry("new", body), readerText=body, urgent=True,

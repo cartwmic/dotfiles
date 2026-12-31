@@ -382,6 +382,7 @@ def attach_folds(entries, folded):
                     "runId": run_id,
                     "rule": rule,
                     "question": by_run[run_id]["question"],
+                    **{k: by_run[run_id][k] for k in ("urgent", "readerText") if by_run[run_id].get(k)},
                     **({"background": by_run[run_id]["background"]} if by_run[run_id].get("background") else {}),
                     **({"story": by_run[run_id]["story"]} if by_run[run_id].get("story") else {}),
                     **({"card_key": by_run[run_id]["card_key"]} if by_run[run_id].get("card_key") else {}),

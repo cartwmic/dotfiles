@@ -248,13 +248,13 @@ def find_missing_cards(
     open_numbers = set(rendered_cards.keys())
     initial, ambiguous_low = extract_open_numbers_with_ambiguous(reply_text, open_numbers, rendered_cards=rendered_cards)
     # A named question may have no number. Check its choices and advice too.
-    named = set()
+    named = {}
     for number, rendered in rendered_cards.items():
         body = owner_facing_card_text(rendered)
         title = body.partition("\n")[0]
         if title.startswith("**") and "- **Advice:**" in body and title in reply_text:
-            named.add(number)
-    initial.extend(sorted(named.difference(initial)))
+            named[number] = title
+    initial.extend(sorted(set(named).difference(initial)))
     if not initial:
         return [], [], ambiguous_low
     norm_reply = normalize_ws(reply_text)
@@ -276,7 +276,8 @@ def find_missing_cards(
         if tokens:
             remainder = re.sub(r"\s+".join(tokens), " ", remainder)
     outside_refs, amb_after = extract_open_numbers_with_ambiguous(remainder, open_numbers, rendered_cards=rendered_cards)
-    mentioned = sorted(present | named | set(outside_refs))
+    remaining_titles = {n for n, title in named.items() if title in remainder}
+    mentioned = sorted(present | remaining_titles | set(outside_refs))
     missing = [n for n in mentioned if n not in present]
     return mentioned, missing, sorted(set(amb_after) - present)
 

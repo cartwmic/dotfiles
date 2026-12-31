@@ -92,7 +92,7 @@ class Base(unittest.TestCase):
         self.calls = self.tmp / "t3-calls.jsonl"
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("DECISION_T3_BIN", "T3CODE_CLI_PATH", "AGENT_COORDINATOR_THREAD_ID", "DECISION_CLI_LOG", "XDG_STATE_HOME")}
-        self.env.update(DECISION_CLI_LOG=str(self.log), XDG_STATE_HOME=str(self.tmp / "state"), FAKE_T3_LOG=str(self.calls))
+        self.env.update(T3CODE_HOME=str(self.tmp / ".t3"), DECISION_CLI_LOG=str(self.log), XDG_STATE_HOME=str(self.tmp / "state"), FAKE_T3_LOG=str(self.calls))
         self.t3 = self.fake_t3(FAKE_REPLY)
         self.env["DECISION_T3_BIN"] = str(self.t3)
         # open-items --match stands in as "no open gate" (decision-open checks for a duplicate before it starts a card); nothing reaches host state.
@@ -328,6 +328,15 @@ class Open(Base):
                        dict(PAYLOAD, digest={"question":"Different?", **DIGEST})]:
             r = self.open(json.dumps(broken))
             self.assertEqual(r.returncode, 64, r.stderr)
+        self.assertEqual(self.t3_calls(), [])
+
+    def test_retry_reads_the_key_before_publishing(self):
+        home = self.tmp / "t3-home"
+        t3_store.add(home, "workflow_runs", run_id="existing", workflow="decision", status="waiting",
+                     idempotency_key="k1", result_json=None)
+        result = self.open(env={**self.replies("{}"), "T3CODE_HOME": str(home)}, real=True)
+        self.assertFalse((self.tmp / "state/published-record").exists())
+        self.assertEqual(result.stdout.strip(), "Card open: run existing.")
         self.assertEqual(self.t3_calls(), [])
 
     def test_custom_label_travels_with_the_answer_value(self):
@@ -653,6 +662,7 @@ class WordsCheckOnTheCard(Base):
         super().setUp()
         self.api_base = f"http://127.0.0.1:{self.__class__.port}"
         t3_home = self.tmp / "t3-home"
+        t3_store.add(t3_home, "workflow_runs", run_id="other", workflow="decision", status="waiting", idempotency_key="different-key", result_json=None)
         t3_store.add(t3_home, "orchestration_v2_projection_messages", message_id="msg-2", thread_id="thread-1", role="user",
                      created_at="2030-01-01T10:00:00.000Z", payload_json=json.dumps({"createdBy": "user", "text": "Keep it small and add an off switch."}))
         seat_file = self.tmp / "seat-models.json"
@@ -714,10 +724,11 @@ class WordsCheckOnTheCard(Base):
         self.assertIn(raw["story"]["happened"], (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text())
 
     def test_intent_shows_digest_and_preserves_the_approved_terms(self):
-        r, path, _ = self.request(digest={"question": "Install a switch?", "context": "Your loop needs a stop."},
+        r, path, _ = self.request(urgent=True, digest={"question": "Install a switch?", "context": "Your loop needs a stop."},
                                   approve="Install the switch", reject="Keep the loop running")
         self.assertEqual(r.returncode, 0, r.stderr)
         raw = self.sent()
+        self.assertTrue(raw["urgent"])
         self.assertIn("**Install a switch?**", raw["readerText"])
         self.assertIn("- **No:** Keep the loop running", raw["readerText"])
         self.assertNotIn("Repository:", raw["readerText"])
@@ -975,6 +986,16 @@ class WordsCheckOnTheCard(Base):
                 r, _, _ = self.request(digest={"question":sentence, **DIGEST}, lines=["1. " + sentence + " Keep the off switch.", "2. " + "y" * 300])
                 self.assertEqual((r.returncode, len(self.starts())), (code, started), r.stderr)
         self.assertIn("The first sentence of digest.question is 121 characters and the limit is 120.", r.stderr)
+
+    def test_answered_request_does_not_publish_or_read_again(self):
+        r, path, _ = self.request(ask=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        key = "land-intent-" + json.loads(path.read_text())["sha256"]
+        t3_store.add(self.tmp / "t3-home", "workflow_runs", run_id="earlier", workflow="decision",
+                     status="completed", idempotency_key=key, result_json='{"outcome":"answered"}')
+        r, path, _ = self.request()
+        self.assertEqual((r.returncode, self.starts(), self.checks()), (0, [], []), r.stderr)
+        self.assertEqual(json.loads(path.read_text())["card"], "earlier")
 
     def test_a_card_that_is_already_open_stays_usable_without_rerunning_reader(self):
         draft = {"lines": ["1. Keep it small."], "recommendation": None}

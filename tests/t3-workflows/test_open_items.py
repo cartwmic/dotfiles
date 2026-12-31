@@ -629,6 +629,15 @@ class Fold(OpenItems):
         entries = {e["key"]: e for e in json.loads(same.stdout)}
         self.assertEqual(entries["run-p:approve-plan"]["also_recommended"], [], "identical text is one entry, so no also row")
 
+    def test_folded_question_retains_urgency_and_visible_text(self):
+        c = card("k", "Old?", run_id="run-c")
+        c["request"]["data"].update(urgent=True, readerText="**Plan?**", item="run-p:approve-plan")
+        c["request"]["title"] = "**Plan?**"
+        self.fixture_with(all_items=[c, gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)])
+        folded = json.loads(self.run_open_items(args=["--json"]).stdout)[0]["folded_cards"][0]
+        self.assertTrue(folded["urgent"])
+        self.assertEqual(folded["readerText"], "**Plan?**")
+
     def test_an_old_card_with_a_free_text_item_folds_by_its_link(self):
         url = "https://example.test/plan"
         c = card("k-old", "A decision?", run_id="run-c", links=[{"label": "Plan", "url": url}])

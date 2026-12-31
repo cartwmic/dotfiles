@@ -31,6 +31,11 @@ class Readable(unittest.TestCase):
                        choices=[dict(value="no", description=NO), dict(value="yes", description=YES)])
         self.assertEqual(card_story.reader_text(payload, RECORD), BODY)
 
+    def test_shared_release_title_is_not_a_request_for_every_release(self):
+        other = BODY.replace(CONTEXT, "Another release is paused.").replace(RECORD, RECORD + "2")
+        self.assertEqual(guard.find_missing_cards(BODY, {209: BODY, 211: other})[:2], ([209], []))
+        self.assertEqual(guard.find_missing_cards(BODY + "\n" + other.replace(NO, "Changed"), {209: BODY, 211: other})[1], [211])
+
     def test_second_named_card_still_needs_all_choices(self):
         second = BODY.replace(QUESTION, "Keep waiting?")
         reply = BODY + "\n\n" + second.replace(NO, "Changed")

@@ -204,6 +204,11 @@ def owner_message(db, mid, before):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "decision-key":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from card_story import existing_decision
+        print(json.dumps(existing_decision(sys.argv[2])))
+        sys.exit(0)
     db_path = Path.home() / ".t3/userdata/statev2.sqlite"
     with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
         print(json.dumps(evidence(db, sys.argv[1], sys.argv[2:])))

@@ -128,6 +128,7 @@ async function endStanding(){
 }
 try {
 const database=path.join(scratchHome,'.t3/userdata/statev2.sqlite');
+process.env.T3CODE_HOME=path.join(scratchHome,'.t3');
 fs.mkdirSync(path.dirname(database),{recursive:true});
 // The service transcript belongs to this test. Read-only views expose just
 // the fields selected by the production reader. No T3 tables are mutated.
@@ -142,8 +143,8 @@ CREATE VIEW projection_projects AS SELECT 'p' project_id, '${alias}' workspace_r
 CREATE VIEW auth_sessions AS SELECT 'device' session_id, 'mobile' client_device_type, NULL revoked_at
  UNION ALL SELECT 'desktop-device','desktop',NULL;
 CREATE VIEW workflow_runs AS SELECT event->>'$.id' run_id, 'decision' workflow, coalesce(event->>'$.status','completed') status,
- event->>'$.request' input_json,event->>'$.result' result_json FROM transcript WHERE kind='decision'
- UNION ALL SELECT event->>'$.id','review','completed',event->>'$.request',NULL FROM transcript WHERE kind='review';
+ event->>'$.request' input_json,event->>'$.result' result_json,event->>'$.request.key' idempotency_key FROM transcript WHERE kind='decision'
+ UNION ALL SELECT event->>'$.id','review','completed',event->>'$.request',NULL,NULL FROM transcript WHERE kind='review';
 CREATE VIEW workflow_steps AS SELECT event->>'$.id' run_id,coalesce(event->>'$.name','decision') name,kind,
  '2026-12-19T00:01:00Z' started_at,'completed' status,event->>'$.thread' thread_id,event->>'$.turn' turn_id,event->>'$.answer' result_json
  FROM transcript WHERE kind IN ('agent','decision','step');
@@ -901,6 +902,7 @@ await reject('',/owner's comments.*#7 .*Resolve any thread/);
 await reject('red',/^Main is red: /,[7,8]);
 await reject('race',/Fix-forward/);
 const fixCard=JSON.parse(fs.readFileSync(file('decision')));
+assert.match(fixCard.readerText,/\*\*Repair the unexpected merge now\?\*\*[\s\S]*differs from the tested version[\s\S]*Full record/);
 const snap7=JSON.parse(fs.readFileSync(file('snapshot')))[7];
 assert.equal(fixCard.key,'land-fix-'+snap7.merge_commit_sha);
 assert.match(fixCard.background,/^\d{4}-\d\d-\d\d .*merge check.*not verified/);
@@ -1255,9 +1257,13 @@ for(const extra of [{},{notifyThreadId:'not a thread'}]){
  assert(result.sends.some(s=>s.thread==='coordinator-thread' && s.body.includes('Explain the price.')), JSON.stringify(result.sends));
  assert(!('replyThreadId' in asked()),JSON.stringify(extra));
 }
+event('decision',{id:'already-open',status:'waiting',request:asked()});
+const retry=await reject('',/Await owner decision/,[7]);
+assert(!retry.sends.some(s=>s.body.includes('Explain the price.')));
 reviewed(7,withFinding({serious:true}));
-const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--question','Keep this behavior as it is?','--approve','Merge now with this behavior','--reject','Hold the merge and change it','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior.','--today','Waiting for your decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
+const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--question','Keep this behavior as it is?','--context','The reviewer found a change in the search order.','--approve','Merge now with this behavior','--reject','Hold the merge and change it','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior.','--today','Waiting for your decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
+assert.match(asked().readerText,/\*\*Keep this behavior as it is\?\*\*[\s\S]*change in the search order[\s\S]*Full record/);
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
 assert.match(asked().background,/Order search keeps spaces.*2026-01-02 Reviewer flagged keeping line 2 behavior/);
 settle({});
@@ -1800,8 +1806,9 @@ await merges();
 data.base=commit('main-moved',base,{unrelated:'from main\n'});
 git('switch','-q','price'); git('merge','-q','--no-edit',data.base); push();
 assert.equal((await review()).agents.length,0);
-await merges(); assert.equal(asked().key,ask.key);
-assert.match(asked().background,/PR #7 .*reviewers/);
+await merges(); assert(!fs.existsSync(file('decision')));
+assert.equal(ask.key,R.fitsQuestion(readRecord(repo,7)).key);
+assert.match(ask.background,/PR #7 .*reviewers/);
 settle('fixed',doubt(first));
 change("print('a  b')\n");
 says=name=>name===second.name?unfit('It adds two pages.'):{};
@@ -1900,7 +1907,7 @@ for(const open of Object.keys(all)){
 }
 // After a "no" nothing more is asked.
 for(const card of Object.keys(all)) answer(card);
-answer('reserved',ask,'reject'); assert.equal(await tried(),no); assert.equal(lastAsked(),ask.key);
+answer('reserved',ask,'reject'); assert.equal(await tried(),no); assert(!fs.existsSync(file('decision')));
 answer('reserved'); answer('risk',risk,'reject');
 assert.equal(await tried(),first7+' '+incomplete(id+': '+no)); assert.equal(lastAsked(),ask.key);
 // Nor while the review itself is not done.

@@ -359,6 +359,8 @@ def need_of(row, paragraphs=None):
                 item_key = cand
                 break
     stories = []
+    visible = []
+    timing = []
     has_story = False
     for card in [row, *(row.get("folded_cards") or [])]:
         if not isinstance(card, dict):
@@ -375,16 +377,22 @@ def need_of(row, paragraphs=None):
             has_story = True
         else:
             note = card.get("background") if isinstance(card.get("background"), str) else ""
+        body = (card_story.imported_question(note) if card_story and note else None) or card.get("readerText")
+        if body and body not in visible:
+            visible.append(body)
+        today = flat(card["story"].get("today") or "") if isinstance(card.get("story"), dict) else ""
+        if today and today not in timing:
+            timing.append(today)
         if note and note.strip() and note.strip() not in stories:
             stories.append(note.strip())
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
         "urgent": any(c.get("urgent") for c in [row, *(row.get("folded_cards") or [])] if isinstance(c, dict)),
-        "today": flat((row.get("story") or {}).get("today") or "") if isinstance(row.get("story"), dict) else "",
+        "today": " ".join(timing),
         "item": item_key,
         "background": stories,
-        "readerText": row.get("readerText") or next((body for s in stories if card_story and (body := card_story.imported_question(s))), None),
+        "readerText": "\n\n".join(visible) or None,
         "has_story": has_story,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
@@ -395,13 +403,25 @@ def need_of(row, paragraphs=None):
     }
 
 
+def chat_question(asked):
+    body = asked.get("readerText")
+    if not body:
+        return None
+    if asked.get("correction"):
+        original = (asked.get("original") or "").strip()
+        body += "\n\n" + ("Correction. Original: " + original if original else "Correction (original not given).")
+    if asked.get("missing"):
+        body += " Missing: " + flat(asked["missing"])
+    return body
+
+
 def undelivered_row(decision):
     """A question that ended because it could not reach the owner, as the card it should have been. `reply_to` is the thread that asked, "" when
     the question names none."""
     asked = decision["asked"]
     return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
             "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
-            "urgent": asked.get("urgent"), "readerText": asked.get("readerText"), "background": asked.get("background"), "item": flat(asked.get("item") or ""),
+            "urgent": asked.get("urgent") or asked.get("correction"), "readerText": chat_question(asked), "background": asked.get("background"), "item": flat(asked.get("item") or ""),
             "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or "",
             **({"story": asked["story"]} if isinstance(asked.get("story"), dict) else {}),
             **({"card_key": decision["key"]} if decision.get("key") else {}),
@@ -477,7 +497,7 @@ def chat_decision_item(decision):
     asked = decision.get("asked") if isinstance(decision.get("asked"), dict) else {}
     if asked.get("readerText"):
         target = flat(asked.get("replyThreadId") or "the Coordinator")
-        return asked["readerText"] + "\n(reply via t3_thread_send to " + target + ")"
+        return chat_question(asked) + "\n(reply via t3_thread_send to " + target + ")"
     q = flat(asked.get("decision") or decision.get("title") or "")
     rec = flat(asked.get("recommendation") or "")
     raw_choices = asked.get("choices") or []
@@ -607,25 +627,26 @@ def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
 
 
 def saved_question(need):
-    return need.get("readerText") and not need.get("is_gate") and not need.get("folds")
+    return bool(need.get("readerText"))
 
 
 def need_lines(need, now, *, expand_cached=False):
     """Always include the full question. Saved wording is only a writing aid."""
     asked = fs.parse_time(need["askedAt"])
     age = ", %s old" % ago(now - asked) if asked else ""
-    has_story = bool(need.get("has_story") and need.get("background"))
-    tag = None if (expand_cached or has_story) else need.get("memo_tag")
-    saved = None if (expand_cached or has_story) else need.get("cached_text")
-    suffix = " [WRITE NEW — save as === %s ===]" % tag if tag and not saved else ""
     urgency = ", urgent" if need.get("urgent") else ""
-    out = ["**%d. %s%s%s**%s" % (need["n"], need["kind"].capitalize(), age, urgency, suffix)]
+    header = "**%d. %s%s%s**" % (need["n"], need["kind"].capitalize(), age, urgency)
     if saved_question(need):
         # No cache hints or author notes belong in the saved question.
         body = need["readerText"]
         if need.get("missing") and need["missing"] not in body:
             body += "\n\nMissing: " + need["missing"]
-        return [out[0].removesuffix(suffix)] + body.splitlines()
+        return [header] + body.splitlines()
+    has_story = bool(need.get("has_story") and need.get("background"))
+    tag = None if (expand_cached or has_story) else need.get("memo_tag")
+    saved = None if (expand_cached or has_story) else need.get("cached_text")
+    suffix = " [WRITE NEW — save as === %s ===]" % tag if tag and not saved else ""
+    out = [header + suffix]
     if saved:
         out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
 
@@ -688,9 +709,11 @@ def answer_lines(need, shot):
     mapping = []
     if saved_question(need):
         mapping = ["", "Answer values for Main (do not paste):"]
+        if need.get("is_gate"):
+            mapping.append("This answers the approval gate: " + need["question"].splitlines()[0])
         for choice in need["choices"]:
             value = choice["value"]
-            label = card_story.CHOICE_LABELS.get(value) if card_story else None
+            label = card_story.CHOICE_LABELS.get(value) if card_story and not need.get("is_gate") else None
             reason = " (needs a reason)" if choice.get("requireReason") else ""
             description = flat(choice.get("description") or "")
             mapping.append("- " + (label + " → " if label else "") + value + reason + (": " + description if description else ""))
