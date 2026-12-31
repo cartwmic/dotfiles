@@ -82,6 +82,20 @@ export function ticketKey(raw: string | undefined) {
   return match ? match[1]!.toUpperCase() + "-" + match[2] : undefined;
 }
 
+export function launchBrief(brief: string, item: string, kind: "lead" | "player", model: string, hard: boolean) {
+  const [header, ...rest] = brief.split(/\r?\n\r?\n/);
+  const body = header!.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b/i, "").split(/\r?\n/)
+    .filter(line => !line.startsWith("Job: ") && !(line.startsWith("Board item: ") &&
+      ticketKey(line.slice(12).trim().replace(/ \(hard-build\)$/, "")) === item));
+  return [
+    "Seat: " + (kind === "lead" ? "Lead" : "Test Player") + " — " + model,
+    "Job: " + item,
+    "Board item: " + item + (hard ? " (hard-build)" : ""),
+    "",
+    [body.join("\n"), ...rest].join("\n\n").trimStart(),
+  ].join("\n");
+}
+
 export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
   const dbFile = join(home, ".t3/userdata/statev2.sqlite");
   const lock = join(dir, "dispatch.lock");
@@ -437,19 +451,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           selected.model,
           ...selected.options.flatMap((o) => ["--option", o.id + "=" + o.value]),
         ];
-        const body = brief.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b/i, "").replace(/^Job: .*\n?/gm, "").trimStart();
-        const text =
-          "Seat: " +
-          (kind === "lead" ? "Lead" : "Test Player") +
-          " — " +
-          selected.label +
-          "\nBoard item: " +
-          item +
-          (kind === "lead" && next.hard ? " (hard-build)" : "") +
-          "\nJob: " +
-          item +
-          "\n" +
-          body;
+        const text = launchBrief(brief, item, kind, selected.label, kind === "lead" && next.hard);
         // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and
         // a rank-save failure stops before launching any worker (nothing running is ever cut).
         const preMark = await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });

@@ -695,6 +695,9 @@ fi
         self.assertNotIn("transition JOB-1", self.plane_calls.read_text())
         self.assertNotIn("comment JOB-1", self.plane_calls.read_text())
         self.assertTrue((self.dir/"received").read_text().startswith("Seat: Test Player"))
+        lines = (self.dir/"received").read_text().splitlines()
+        self.assertEqual(lines[1:3], ["Job: JOB-1", "Board item: JOB-1"])
+        self.assertEqual(lines.count("Board item: JOB-1"), 1)
         self.assertIn("Try the retry button and report the result here.", (self.dir/"received").read_text())
         (meters/"dispatch.json").unlink()
         def scan(minutes=0):

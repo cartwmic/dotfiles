@@ -6,7 +6,7 @@ The timer runs every minute. It checks assignments even when nothing changed on 
 
 ## Which job a chat works on
 
-The starter records the ticket and the chat it launched. For other chats, put `Job: KEY` in the opening brief. Only the first such line in the opening header counts. A child without a job of its own inherits its parent's job at creation. Moving the parent later leaves the child where it was.
+The starter records the ticket and the chat it launched. For other chats, put `Job: KEY` in the opening brief. Use the spelling on the ticket. For example, `work-007` and `WORK-7` both mean `WORK-7`. The starter writes the launch ticket into the brief. For a chat started elsewhere, only the first Job line in the opening header counts. If the saved launch and opening Job line name different tickets, the reader leaves the chat unassigned until an explicit handover. A child without a job of its own inherits its parent's job at creation. Moving the parent later leaves the child where it was.
 
 To move a chat, the assigning lead or Coordinator sends it a message with `Job: KEY` on the first line. Use the actual ticket key. Send `Job: none` to clear it. A mention, a program's footer or a wake leaves the assignment alone. A chat with no open ticket shows as **no job** in `plane-order show`, goes last and has no pass. The Coordinator gets a list of chats to assign.
 
@@ -20,9 +20,9 @@ A manual hold belongs to one chat. Whoever placed it can run `pace-check release
 
 ## Whose priority counts
 
-Agents use their own account. When an agent changes a priority the owner set, the reader uses the owner's choice and attempts to restore it in Plane. On success it leaves a comment and tells the chat that made the change when the call can be identified. If the write fails, the reader retries. The read warning does not cover a refused write. History before the separate agent account on 30 December 2026 at 17:48 UTC is excluded.
+Agents use their own account. When an agent changes a priority the owner set, the reader uses the owner's choice and attempts to restore it in Plane. On success it leaves a comment and tells the chat that made the change when the call can be identified. If the write fails, the reader retries. The read warning does not cover a refused write. If the board still shows the wrong priority, check the logs below for a failed correction and tell the Coordinator which ticket needs attention. History before the separate agent account on 30 December 2026 at 17:48 UTC is excluded.
 
-For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD/MESSAGE`. Check that the owner named this ticket and priority before you cite the message. The command records the reference without verifying the words. A cleared priority can still be replaced. To put a job below Medium, choose Low.
+For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD/MESSAGE`. Check that the owner named this ticket and priority before you cite the message. The command records the reference without verifying the words. If the owner clears a priority, ask the Coordinator before changing it. The reader can still replace a cleared priority. To put a job below Medium, choose Low.
 
 ## Check or stop the reader
 
