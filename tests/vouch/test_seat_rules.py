@@ -236,8 +236,11 @@ class SeatRules(unittest.TestCase):
 
     def test_one_lead_owns_each_job_large_or_small_and_builders_are_only_for_parallel_parts(self):
         self.need("coordinator", ("Give each job, large or small, to one lead, who owns it from start to finish", "Start one new lead for each job, as a top-level thread in `personal hq`",
-                                  "two or three small items when they belong together", "then the board item (whose `Said:` message pointers carry the owner's own words"))
-        self.need("lead", ("Own one job, large or small, from the owner's request to the closeout", "build it yourself", "Use a builder only for a part that can run beside other work; the job stays yours",
+                                  "Use one ticket for two or three small items when they belong together",
+                                  "Each chat works on one ticket at a time", "A board note alone does not move a chat",
+                                  "then the board item (whose `Said:` message pointers carry the owner's own words"))
+        self.need("lead", ("Own one job, large or small, from the owner's request to the closeout", "build it yourself",
+                           "Work on one ticket per chat at a time", "Use a builder only for a part that can run beside other work; the job stays yours",
                            "send the landing thread named in your brief one message"))
         for seat in ("coordinator", "lead"):
             self.assertNotRegex(rules(seat), r"(?i)ordinary change|to one agent|new agent for each|in a project|without a lead")
