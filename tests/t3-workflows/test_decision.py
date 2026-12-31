@@ -127,7 +127,10 @@ const a = process.argv.slice(2);
 require('fs').appendFileSync(${JSON.stringify(rlog)}, JSON.stringify(a) + '\\n');
 if (process.env.RULE_T3_EXIT === '1') { process.stderr.write('t3: refused\\n'); process.exit(1); }   // RULE_T3_EXIT=1 plays T3 refusing the command
 if (a[1] === 'start') process.stdout.write(JSON.stringify({ run: { id: 'run-k', status: 'waiting', endedAt: null }, steps: [] }) + '\\n');
-else if (a[1] === 'questions') process.stdout.write('[]\\n');
+else if (a[1] === 'questions') {
+  const start = JSON.parse(require('fs').readFileSync(${JSON.stringify(rlog)},'utf8').split('\\n')[0]);
+  process.stdout.write(JSON.stringify([{runId:'run-k',name:'decision',request:{data:JSON.parse(start[start.indexOf('--input')+1])}}]));
+}
 else process.stdout.write('Delivered.\\n');
 process.exit(0);
 `, { mode: 0o755 });
@@ -144,6 +147,7 @@ const runRuleCommandStatus = (command, refuse = false) => {
   const after = strays();
   if (after.join() !== before.join()) fail(`the command left a temp file behind: ${after.filter((f) => !before.includes(f))}`);
   const got = fs.readFileSync(rlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  if (got[0]?.[1] === 'start' && !refuse) same(got.pop(),['workflow','questions','--kind','decision','--json'],'check the open question');
   if (got.length !== 1) fail(`the command called t3 ${got.length} times: ${command.slice(0, 200)} STDERR ${res.stderr} STATUS ${res.status}`);
   const open = /STILL-OPEN:(\d+)\s*$/.exec(res.stdout || '');
   if (!open) fail(`the command closed the shell it ran in (no STILL-OPEN after it): ${JSON.stringify(res.stdout)}`);

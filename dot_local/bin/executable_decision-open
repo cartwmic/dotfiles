@@ -30,7 +30,7 @@ Opening a card never withdraws other open cards that share the same `item`: two 
 
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
 1 cli-error (fail closed: t3 failed, board item pointers/page could not be read, or the run is paused or in a status this does not know), 2 already-ended (the key was used
-before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main; pass --separate for a different question),
+before, bump n only for a new question), 3 refused-duplicate (the gate already has its line in Main; pass --separate for a different question),
 4 linked request prepared (waiting for parent), 64 usage-error, refused-question (missing background or recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
 agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON or owner text. open-items is OPEN_ITEMS_BIN,
@@ -62,7 +62,7 @@ CHECK_SECONDS = 180   # fresh reader timeout plus Plane/T3/shartifacts read over
 EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_LINKED, EXIT_USAGE = 0, 1, 2, 3, 4, 64
 PROG = "decision-open"
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
-OPEN_STATUSES = ("waiting", "running")
+ACTIVE_STATUSES = ("waiting", "running")
 THREAD_ID_SHAPE = re.compile(r"(?=.{1,200}$)(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+")  # the same shape as THREAD_ID_SHAPE in ask-owner.ts
 PLANE_KEY_ONLY = re.compile(r"^([A-Za-z][A-Za-z0-9]*-[1-9]\d*)(?:-[A-Za-z][A-Za-z0-9._-]*)?$")
 PLANE_PREFIX = re.compile(r"^plane:\s*", re.I)
@@ -292,20 +292,47 @@ def run_of(obj):
     return run if isinstance(run, dict) else obj
 
 
-def classify_open(run):
-    """(exit code, outcome) for a started decision run. The order is the one the prose relies on."""
+def open_questions(call):
+    code, out, err = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
+    call.rec["t3_exit"] = code
+    cards = parse_object(out) if code == 0 else None
+    if not isinstance(cards, list):
+        raise ValueError(err.strip() or "cannot read open decision cards")
+    return cards
+
+
+def classify_open(call, run, payload):
+    key, run_id = call.rec["key"], call.rec["run_id"]
+    status = run.get("status")
+    already_ended = status in ENDED_STATUSES or (status == "waiting" and run.get("endedAt"))
+    if status in ACTIVE_STATUSES and not already_ended and run_id:
+        for card in open_questions(call):
+            if not isinstance(card, dict) or card.get("runId") != run_id or card.get("name") != "decision":
+                continue
+            request = card.get("request")
+            data = request.get("data") if isinstance(request, dict) else None
+            if not isinstance(data, dict) or data.get("key") != key:
+                continue
+            target = (payload.get("replyThreadId") or "").strip()
+            if target and data.get("replyThreadId") != target:
+                raise ValueError("the open card belongs to another reply thread")
+            return EXIT_OK, "ok"
+        # Main delivery may have finished while the questions were being read.
+        code, out, _ = run_t3(["workflow", "show", run_id, "--json"])
+        call.rec["t3_exit"] = code
+        current = run_of(parse_object(out)) if code == 0 else None
+        if not current or (current.get("runId") or current.get("id")) != run_id:
+            raise ValueError("cannot verify the original run")
+        run = current
     result = run.get("result")
-    result_outcome = result.get("outcome") if isinstance(result, dict) else None
-    if result_outcome == "off":
+    outcome = result.get("outcome") if isinstance(result, dict) else None
+    if outcome == "off" and run.get("status") == "completed" and result.get("key") == key:
         return EXIT_OK, "off"
-    if result_outcome == "off-undelivered":
-        return EXIT_ERROR, "cli-error"
-    status, ended = run.get("status"), run.get("endedAt")
-    if status in OPEN_STATUSES and ended in (None, ""):
-        return EXIT_OK, "ok"
-    if ended not in (None, "") or status in ENDED_STATUSES:
+    if outcome in ("off", "off-undelivered"):
+        raise ValueError("Main delivery was not confirmed")
+    if already_ended:
         return EXIT_ALREADY_ENDED, "already-ended"
-    return EXIT_ERROR, "cli-error"
+    raise ValueError("no open card or Main receipt (workflow %s)" % run.get("status"))
 
 
 def read_input():
@@ -447,15 +474,19 @@ def do_open(call, separate=False, send_with_missing=False):
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code
     if code != 0:
-        print((err.strip() or "t3 workflow start failed with exit %s." % code), file=sys.stderr)
+        print(f"Decision {key} unconfirmed: " + (err.strip() or "t3 workflow start failed with exit %s." % code), file=sys.stderr)
         return call.finish(EXIT_ERROR, "cli-error")
     run = run_of(parse_object(out))
     if run is None:
-        print("decision-open: t3 did not print the run as a JSON object; not opened (fail closed).", file=sys.stderr)
+        print(f"Decision {key} unconfirmed: t3 did not print the run as a JSON object; not opened (fail closed).", file=sys.stderr)
         return call.finish(EXIT_ERROR, "cli-error")
     status = run.get("status")
     call.rec.update(run_id=run.get("id") or run.get("runId"), t3_reply=status if isinstance(status, str) else None)
-    exit_code, outcome = classify_open(run)
+    try:
+        exit_code, outcome = classify_open(call, run, payload)
+    except ValueError as error:
+        print(f"Decision {key} is unconfirmed: {error}. Keep waiting. Check the same key before retrying.", file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
     if outcome == "ok" and separate:
         append_row({"workflow": "decision-open", "run": call.rec["run_id"], "stage": "decision-open", "outcome": "dup-override",
                     "card": call.rec["run_id"], "item": item})
@@ -469,9 +500,7 @@ def do_open(call, separate=False, send_with_missing=False):
     elif outcome == "off":
         print("The decision inbox is off: decision sent the question to Main.")
     elif outcome == "already-ended":
-        print("Key %s was already used (its run has ended): bump n and open a new card (next n)." % key, file=sys.stderr)
-    else:
-        print("decision-open: run status %r is not one this opens (fail closed); not opened." % (status,), file=sys.stderr)
+        print("Key %s was already used (its run has ended): do not retry with a different key. Only for a new question, bump n." % key, file=sys.stderr)
     return call.finish(exit_code, outcome)
 
 
@@ -497,7 +526,7 @@ Notes:
 Exit codes:
   0  ok (card open) or off (inbox off; question sent to Main)
   1  cli-error (fail closed; stop and tell Main)
-  2  already-ended (key used before; bump n and open a new card)
+  2  already-ended (do not retry under a different key. Only for a new question, bump n.)
   3  refused-duplicate (open owner gate; pass --separate for a different question)
   4  linked job waiting. Call t3_thread_send once with the JSON on stdout unchanged. Wait for the original
      parent to return the desktop command result. Only exit 0 confirms a card opened or Main received the
@@ -514,14 +543,10 @@ def do_import_stories(call, md_path):
         md_text = Path(md_path).read_text(encoding="utf-8")
     except OSError as error:
         return usage(call, "cannot read stories file %s: %s" % (md_path, error))
-    code, out, err = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
-    call.rec["t3_exit"] = code
-    if code != 0:
-        print((err.strip() or "t3 workflow questions failed with exit %s." % code), file=sys.stderr)
-        return call.finish(EXIT_ERROR, "cli-error")
-    qs = parse_object(out)
-    if not isinstance(qs, list):
-        print("decision-open: t3 workflow questions did not return a JSON list.", file=sys.stderr)
+    try:
+        qs = open_questions(call)
+    except ValueError as error:
+        print(error, file=sys.stderr)
         return call.finish(EXIT_ERROR, "cli-error")
     run_ids = [str(q.get("runId") or "").strip() for q in qs if isinstance(q, dict) and q.get("runId")]
     mapping, errors = card_story.resolve_story_imports(md_text, run_ids)
