@@ -841,8 +841,14 @@ for (const [fault,prs] of [['unprotected-none',[7]],['unprotected-empty',[7,8]]]
  const target=result.trace.find(r=>r.outcome==='tested').head;
  assert(![head,member].includes(target));
  const events=calls();
- const lookup=events.findIndex(a=>a[1]?.includes('/actions/workflows'));
- assert(lookup>=0 && lookup<events.findIndex(a=>a.includes('context=land/reviewed')));
+ const published=events.findIndex(a=>a.includes('context=land/reviewed'));
+ const merged=events.findIndex(a=>a[1]==='merge');
+ assert(published>0 && merged>published);
+ for (const phase of [events.slice(0,published),events.slice(published+1,merged)]) {
+  for (const route of [target+'/check-runs',target+'/statuses?','/actions/workflows']) {
+   assert.equal(phase.filter(a=>a[1]?.includes(route)).length,1,fault+' '+route);
+  }
+ }
 }
 """,repo='cartwmic/scratch')
 
