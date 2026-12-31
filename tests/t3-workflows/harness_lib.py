@@ -2813,6 +2813,14 @@ const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
   await stewardScan('five minutes down after a long run', 'homelab-steward: 0 of 1 replicas ready');
   if (sends().at(-1).stdin.includes('restart storm')) fail('readiness message reported repeated crashes');
   same(newestScan().stewardFaults, 2, 'only readiness faults after a long run');
+  setK8s(1, failedRun(1440, 6));
+  await stewardScan('the same outage at six minutes stays quiet');
+  fresh12();
+  setK8s(1, { readySinceMin: 0.5, restarts: 1 });
+  await stewardScan('briefly ready between crashes');
+  setK8s(1, { ...failedRun(1, 0.1), restarts: 2, waiting: 'CrashLoopBackOff' });
+  await stewardScan('backoff immediately after brief readiness', 'homelab-steward: restart storm');
+  await stewardScan('the same backoff stays quiet');
   await k8sFault('short repeated failures during recovery', 1, failedRun(2, 1), 'homelab-steward: restart storm');
   await k8sFault('explicit backoff after a long run', 1, { ...failedRun(1440, 1), waiting: 'CrashLoopBackOff' }, 'homelab-steward: restart storm');
   fresh12();
