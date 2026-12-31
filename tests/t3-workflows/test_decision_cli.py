@@ -329,6 +329,67 @@ class Open(Base):
     def open(self, stdin=json.dumps(PAYLOAD), env=None, real=False):
         return self.run_cmd(OPEN, stdin=stdin, env=env, real=real)
 
+    def two_linked_jobs(self, mode):
+        home = self.tmp / ".t3"
+        for thread in ("mcp:launch:first", "mcp:launch:second"):
+            t3_store.add(home, "orchestration_v2_projection_subagents", thread_id="parent", origin="app_owned",
+                         child_thread_id=None, payload_json=json.dumps({"remoteChild": {
+                             "label": "agent-host", "threadId": thread, "environmentId": "computer-a"}}))
+        t3_store.add(home, "orchestration_v2_projection_threads", thread_id="parent")
+        self.fake_t3("""
+from pathlib import Path
+store = Path(os.environ["FAKE_T3_LOG"]).with_suffix(".runs")
+runs = json.loads(store.read_text()) if store.exists() else {}
+if sys.argv[2] == "start":
+    key = sys.argv[sys.argv.index("--key")+1]
+    payload = json.loads(sys.argv[sys.argv.index("--input")+1])
+    runs.setdefault(key, {"runId":str(len(runs)+1), "name":"decision","request":{"data":payload}})
+    store.write_text(json.dumps(runs))
+    run = runs[key]
+    reply = {"runId":run["runId"],"status":"waiting"}
+    if os.environ["MODE"] == "off":
+        reply.update(status="completed",result={"outcome":"off","key":run["request"]["data"]["key"]})
+    print(json.dumps(reply))
+elif sys.argv[2] == "questions":
+    print(json.dumps(list(runs.values())))
+else:
+    sys.exit(8)
+""")
+        env = dict(MODE=mode, STEWARD_HOSTNAME="desktop", ASK_OWNER_T3_DB=str(home / "userdata/statev2.sqlite"))
+        ids = []
+        for child in ("first", "second", "first"):
+            r = self.open(json.dumps(dict(PAYLOAD, replyThreadId="mcp:launch:"+child)), env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            ids.append(self.last()["run_id"])
+        self.assertEqual(ids, ["1", "2", "1"])
+        other = self.tmp / "other-computer"
+        t3_store.add(other, "orchestration_v2_projection_threads", thread_id="parent")
+        t3_store.add(other, "orchestration_v2_projection_subagents", thread_id="parent", origin="app_owned",
+                     child_thread_id=None, payload_json=json.dumps({"remoteChild": {
+                         "label": "agent-host", "threadId": "mcp:launch:first", "environmentId": "computer-b"}}))
+        rerun = self.open(json.dumps(dict(PAYLOAD, replyThreadId="mcp:launch:first")),
+                          dict(env, ASK_OWNER_T3_DB=str(other / "userdata/statev2.sqlite")))
+        self.assertEqual((rerun.returncode, self.last()["run_id"]), (0, "3"), rerun.stderr)
+
+    def test_two_linked_jobs_inbox_on(self):
+        self.two_linked_jobs("on")
+
+    def test_two_linked_jobs_inbox_off(self):
+        self.two_linked_jobs("off")
+
+    def test_question_appears_between_list_and_show(self):
+        self.fake_t3("""
+if sys.argv[2] == 'questions':
+    with open(os.environ['FAKE_T3_LOG']) as log:
+        ready = any(json.loads(line)['argv'][1]=='show' for line in log)
+    print(os.environ['CARDS'] if ready else '[]')
+else:
+    print(json.dumps({'runId':'run-1','status':'waiting' if sys.argv[2]=='show' else 'running'}))
+""")
+        reply = self.open(env={"CARDS":json.dumps([dict(CARD,request={"data":PAYLOAD})])})
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertIn("run-1", reply.stdout)
+
     def receipt_case(self, final, cards=()):
         self.fake_t3("""
 action = sys.argv[2]
@@ -349,6 +410,8 @@ else:
         self.assertIn("k1", reply.stderr)
         self.assertNotIn("Card open", reply.stdout)
         self.assertNotIn("bump", reply.stderr)
+        self.assertTrue(self.last()["detail"])
+        self.assertEqual(self.last()["outcome"], "still-opening" if reply.returncode == 5 else "cli-error")
 
     def test_running_without_question_is_not_asked(self):
         self.check_unconfirmed({"status": "running"})
@@ -356,6 +419,7 @@ else:
 
     def test_failed_before_question_is_not_asked(self):
         self.check_unconfirmed({"status": "failed"})
+        self.assertEqual(self.last()["t3_reply"], "failed")
 
     def test_no_main_receipt_is_not_asked(self):
         self.check_unconfirmed({"status": "completed", "result": {"outcome": "off-undelivered"}})
@@ -368,7 +432,9 @@ else:
         first = self.receipt_case({"status": "running"})
         card = dict(CARD, request={"data": PAYLOAD})
         again = self.receipt_case({"status": "waiting"}, [card])
-        self.assertEqual((first.returncode, again.returncode), (1, 0))
+        self.assertEqual((first.returncode, again.returncode), (5, 0))
+        self.assertIn("not yet asked", first.stderr)
+        self.assertEqual(self.records()[0]["outcome"], "still-opening")
         self.assertIn("run-1", again.stdout)
         starts = [c["argv"] for c in self.t3_calls() if c["argv"][1] == "start"]
         self.assertEqual({a[a.index("--key")+1] for a in starts}, {"k1"})

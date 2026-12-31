@@ -726,7 +726,8 @@ const [q] = sim.questions('decision');
 same([q.request.data.replyThreadId,q.request.data.urgent,q.request.choices.map(c=>c.value)], [child,true,['pick','merge','dismissed','other']], 'one unchanged question');
 process.env.TEST_LINK = 'offline';
 T3.sleep = (name, duration) => mkYieldable(() => {
-  same(duration,'10 minutes','durable pause');
+  if (name === 'linked-reconnect-0' || name === 'linked-reconnect-3') same(duration,'10 minutes','back off while offline');
+  else if (!duration.endsWith('seconds')) fail('slow receipt check: '+duration);
   if(name === 'linked-reconnect-0') {
     same(toThread(parent).length,0,'no forwarding while offline');
     delete process.env.TEST_LINK;

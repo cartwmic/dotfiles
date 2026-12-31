@@ -480,7 +480,8 @@ workflow(
         if (receipt.detail === "received") break;
         warned = receipt.warned;
         queued = queued || receipt.detail === "parent-queued";
-        yield* T3.sleep("linked-reconnect-" + attempt, "10 minutes");
+        const awaitingReceipt = receipt.detail === "parent-queued" || receipt.detail === "busy";
+        yield* T3.sleep("linked-reconnect-" + attempt, awaitingReceipt ? "30 seconds" : "10 minutes");
       }
     }
 
