@@ -20,7 +20,7 @@ while [ $SECONDS -lt $end ]; do
     [ "$(git -C ~/.local/share/chezmoi ls-remote origin refs/heads/main | cut -f1)" = "$sha" ] || { echo "STOP: main moved"; exit 1; }
     last=install
     echo "$(date -u +%TZ) start"; BLOCK='review|land|change|vouch|merge-gate|watchdog-hourly|steward-[^ ]+' bash "$(dirname "$0")/install-any.sh" "$name" "$sha" go; r=$?; echo "$(date -u +%TZ) install exit $r"
-    grep -h "Workflows registered" ~/.t3/userdata/logs/boot-service.log | tail -2; exit $r
+    exit "$r"
   fi
   sleep 10
 done

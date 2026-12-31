@@ -32,6 +32,12 @@ trap 'interrupted TERM 143' TERM
 trap 'interrupted INT 130' INT
 trap 'interrupted HUP 129' HUP
 umask "$original_mask"
+undo_name=20261222-before-$name
+if [[ -e ${UNDO_ROOT:-$HOME/.local/state/polish-undo-points}/$undo_name ]]; then
+    step=name-in-use
+    echo "STOP: $name already has a backup. Preview again with a fresh name and use it for installation."
+    exit 1
+fi
 git -C "$S" fetch -q origin main
 unpacked=$(mktemp -d "$N/new.XXXXXXXX")
 step=archive
@@ -82,6 +88,14 @@ while IFS= read -r line; do
         if [[ $path == "$HOME/$d/"* ]]; then args+=(--leave-pending "$HOME/$d"); break; fi
     done
 done < "$N/dirs.txt"
+step=run
+for s in "${run[@]}"; do
+    if contains "$s" "${held[@]}"; then
+        detail=$s
+        echo "STOP: $s is held. Remove it from RUN and preview again."
+        exit 1
+    fi
+done
 scripts=()
 while IFS= read -r line; do
     s=${line:3}
@@ -103,7 +117,7 @@ while IFS= read -r line; do
             fi
             continue ;;
     esac
-    if contains "$s" "${run[@]}" && ! contains "$s" "${held[@]}"; then
+    if contains "$s" "${run[@]}"; then
         scripts+=("$HOME/$s")
         echo "selected script: $s"
     else
@@ -113,7 +127,7 @@ while IFS= read -r line; do
 done < "$N/scripts.txt"
 step=run
 for s in "${run[@]}"; do
-    contains "$HOME/$s" "${scripts[@]}" || { detail=$s; echo "STOP: $s is held or not waiting"; exit 1; }
+    contains "$HOME/$s" "${scripts[@]}" || { detail=$s; echo "STOP: $s is not waiting. Remove it from RUN and preview again."; exit 1; }
 done
 step=first
 for f in "${first[@]}"; do
@@ -123,6 +137,7 @@ done
     echo "$tree"
     for s in "${scripts[@]}"; do echo "run $s"; done
     for f in "${first[@]}"; do echo "first $f"; done
+    for f in "${save[@]}"; do echo "save $f"; done
 } > "$N/plan.txt"
 cat "$N/selected.txt"
 if [[ ${3:-} != go ]]; then
@@ -139,7 +154,7 @@ if [[ ${3:-} != go ]]; then
     exit 0
 fi
 step=compare-preview
-cmp "$N/plan.txt" "$N/preview-plan.txt" || { echo "STOP: tree, scripts or first files changed. Repeat the preview."; exit 1; }
+cmp "$N/plan.txt" "$N/preview-plan.txt" || { echo "STOP: tree, scripts, backup paths or first files changed. Repeat the preview."; exit 1; }
 cmp "$N/now.txt" "$N/preview.txt"
 cmp "$N/holds.txt" "$N/preview-holds.txt"
 cmp "$N/selected.txt" "$N/list.txt"
@@ -151,7 +166,7 @@ if grep -E "^\S+ +(running|paused|waiting|queued|pending|starting) +(${BLOCK:-la
     exit 1
 fi
 step=undo
-bash "$(dirname "$0")/undo-point.sh" "20261222-before-$name" "$S" "${files[@]}" "${save[@]}"
+bash "$(dirname "$0")/undo-point.sh" "$undo_name" "$S" "${files[@]}" "${save[@]}"
 date -u +%FT%TZ > "$N/start.txt"
 step=apply
 installed=()
@@ -162,10 +177,10 @@ for f in "${first[@]}"; do
         if [[ $path != "$HOME/$f" ]] && ! contains "$path" "${installed[@]}"; then later+=(--leave-pending "$path"); fi
     done
     while IFS= read -r line; do later+=(--leave-pending "$HOME/${line:3}"); done < "$N/dirs.txt"
-    dotfiles-apply --contains "$sha" --expected-tree "$tree" "${args[@]}" "${later[@]}" "$HOME/$f" >> "$N/apply-first.txt" 2>&1 || { tail -20 "$N/apply-first.txt"; exit 1; }
+    dotfiles-apply --contains "$sha" --expected-tree "$tree" "${args[@]}" "${later[@]}" "$HOME/$f" >> "$N/apply-first.txt" 2>&1 || { tail -20 "$N/apply-first.txt"; echo "Preview again with a fresh name before retrying."; exit 1; }
     installed+=("$HOME/$f")
 done
-dotfiles-apply --contains "$sha" --expected-tree "$tree" "${args[@]}" "${files[@]}" "${scripts[@]}" > "$N/apply.txt" 2>&1 || { tail -20 "$N/apply.txt"; exit 1; }
+dotfiles-apply --contains "$sha" --expected-tree "$tree" "${args[@]}" "${files[@]}" "${scripts[@]}" > "$N/apply.txt" 2>&1 || { tail -20 "$N/apply.txt"; echo "Preview again with a fresh name before retrying."; exit 1; }
 echo "apply exit 0"
 if printf '%s\n' "${files[@]}" | grep -E '/\.local/share/agent-harness/(workflow_clients|change|seats)/.*\.(ts|json)$' >/dev/null && ! printf '%s\n' "${files[@]}" | grep '/\.t3/workflows/' >/dev/null; then
     touch "$HOME/.t3/workflows/land.ts"

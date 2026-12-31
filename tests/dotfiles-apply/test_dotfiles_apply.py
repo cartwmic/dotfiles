@@ -547,6 +547,18 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertIn(selected, result.stdout)
         self.assertIn("Preview again", result.stdout)
         self.assertEqual(self.log()[-1]["outcome"], "preview-changed")
+        cmd[-1] = self.rev("HEAD", self.author)
+        duplicate = subprocess.run(cmd, env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(duplicate.returncode, 0, duplicate.stdout)
+        self.assertIn("fresh name", duplicate.stdout)
+        self.assertIn("fresh name", result.stdout)
+        cmd[-2] = "retry"
+        subprocess.run(cmd, env=self.env, capture_output=True, check=True)
+        subprocess.run(cmd + ["go"], env=self.env, capture_output=True, check=True)
+        self.assertEqual(self.read(".a"), "three\n")
+        self.assertIn("two", (self.receipts / "diff.txt").read_text())
+        self.assertIn("three", (self.home / "tmp/apply-retry/diff.txt").read_text())
+        self.assertEqual(len(list((self.tmp / "undo").glob("*/restore.sh"))), 2)
 
     def test_cannot_request_an_automatic_script_as_a_named_target(self):
         cmd = self.installer()
@@ -565,15 +577,26 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
     def test_previewed_script_can_run_alone_after_wait(self):
         cmd = self.installer()
         self.holds.write_text(".b\n")
-        env = {**self.env, "SKIP": "all", "RUN": "10_mark.sh"}
+        env = {**self.env, "SKIP": "all", "RUN": "10_mark.sh", "SAVE": str(self.home / "generated")}
         preview = subprocess.run(cmd, env=env, capture_output=True, check=True, text=True)
         self.assertIn("selected script: 10_mark.sh", preview.stdout)
         wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
+        for install in (cmd + ["go"], wait):
+            refused = subprocess.run(install, env={**env, "SAVE": ""}, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertEqual(self.read("generated"), "protected")
+            self.assertFalse((self.home / "script-ran").exists())
         result = subprocess.run(wait, env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.read("script-ran"), "changed\n")
         self.assertEqual(self.read("generated"), "replaced\n")
         self.assertEqual((self.read(".a"), self.read(".b")), ("one\n", "one\n"))
+
+        undo, = (self.tmp / "undo").glob("*/restore.sh")
+        subprocess.run(["bash", undo], env=self.env, check=True, capture_output=True)
+        self.assertEqual(self.read("generated"), "protected")
+        records = [json.loads(line) for line in (undo.parent / "actions.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["action"], r["exit"]) for r in records], [("backup", 0), ("restore", 0)])
 
     def test_install_cannot_add_or_drop_a_previewed_script(self):
         cmd = self.installer()
@@ -700,6 +723,17 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.holds.write_text(".b\n10_mark.sh\ngenerated\n")
         subprocess.run(wait, env=self.env, capture_output=True, check=True, timeout=15)
         self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
+
+    def test_explicit_request_cannot_run_held_generator(self):
+        cmd = self.installer()
+        env = {**self.env, "RUN": "10_mark.sh"}
+        for args in (cmd, cmd + ["go"]):
+            result = subprocess.run(args, env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("10_mark.sh is held", result.stdout)
+            self.assertEqual(self.read("generated"), "protected")
+            self.assertFalse((self.home / "script-ran").exists())
+            self.assertEqual(self.rev("HEAD"), self.base)
 
     def test_held_script_and_failed_install_leave_no_copy(self):
         cmd = self.installer()
