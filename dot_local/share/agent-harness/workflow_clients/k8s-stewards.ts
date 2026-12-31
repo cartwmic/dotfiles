@@ -16,7 +16,6 @@ export interface StewardState {
   unread: boolean;
 }
 
-// A restart is no fault until a pod stays not Ready for longer than this. Nightly restarts of 25 to 29 December 2026 took up to 3 minutes.
 const K8S_RESTART_MS = 5 * 60_000;
 const K8S_STORM_RESTARTS = 3;
 const K8S_STORM_WINDOW_MS = 30 * 60_000;
@@ -135,7 +134,6 @@ export function stewardState(spec: K8sStewardSpec, json: unknown, now: number): 
     ? items.filter((i) => i.kind === "Pod" && wantedEntries.every(([k, v]) => i.metadata?.labels?.[k] === v))
     : [];
   const readyOf = (p: Record<string, any>) => (p.status?.conditions ?? []).find((c: Record<string, any>) => c.type === "Ready");
-  // Kubernetes records when a pod last became Ready or stopped being it, for a new pod and for a container that restarts inside an old one.
   const changing = (p: Record<string, any>) => now - Date.parse(String(readyOf(p)?.lastTransitionTime ?? p.metadata?.creationTimestamp ?? "")) < K8S_RESTART_MS;
   let restarts = 0;
   let storm = "";
@@ -149,11 +147,10 @@ export function stewardState(spec: K8sStewardSpec, json: unknown, now: number): 
       const term = c.lastState?.terminated;
       const started = Date.parse(String(term?.startedAt ?? ""));
       const last = Date.parse(String(term?.finishedAt ?? ""));
-      const healthyRun = term?.exitCode === 0 && Number.isFinite(started) && Number.isFinite(last) && last - started >= K8S_STORM_WINDOW_MS;
-      if (c.state?.waiting?.reason === "CrashLoopBackOff" || (!healthyRun && Number(c.restartCount ?? 0) >= K8S_STORM_RESTARTS && now - last < K8S_STORM_WINDOW_MS)) storm ||= `${p.metadata?.name}/${c.name} restarted ${c.restartCount} times (last ${Number.isFinite(last) ? Math.round((now - last) / 60_000) + " min ago" : "unknown"})`;
+      const longRun = Number.isFinite(started) && Number.isFinite(last) && last - started >= K8S_STORM_WINDOW_MS;
+      if (c.state?.waiting?.reason === "CrashLoopBackOff" || (!longRun && Number(c.restartCount ?? 0) >= K8S_STORM_RESTARTS && now - last < K8S_STORM_WINDOW_MS)) storm ||= `${p.metadata?.name}/${c.name} restarted ${c.restartCount} times (last ${Number.isFinite(last) ? Math.round((now - last) / 60_000) + " min ago" : "unknown"})`;
     }
   }
-  // One pod that changes does not excuse another that is down or was never made, and a workload that is whole again has recovered: its next outage is a new one.
   const rolling = notReady.length === 0 && pods.length >= desired && pods.some(changing) && !(ready >= desired && pods.every((p) => readyOf(p)?.status === "True"));
   if (wantedEntries.length === 0) {
     faults.set(`${spec.name}|bad-selector`, `${spec.name}: ${spec.kind} ${spec.workload} has no selector.matchLabels`);

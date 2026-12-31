@@ -553,10 +553,9 @@ same([...crashing.faults.keys()], ['budget-steward|restarts'], 'short crashing r
 const shortExitZero = stewardState(k8sSpec, k8sPod({ restartCount: 3, lastState: { terminated: { exitCode: 0, startedAt: '2026-12-28T11:18:00Z', finishedAt: '2026-12-28T11:19:00Z' } } }), k8sNow);
 same([...shortExitZero.faults.keys()], ['budget-steward|restarts'], 'short exit-0 loop still raises storm');
 const longNonZero = stewardState(k8sSpec, k8sPod({ restartCount: 3, lastState: { terminated: { exitCode: 137, startedAt: '2026-12-27T11:17:00Z', finishedAt: '2026-12-28T11:19:00Z' } } }), k8sNow);
-same([...longNonZero.faults.keys()], ['budget-steward|restarts'], 'long run ending non-zero still raises storm');
+same([...longNonZero.faults.keys()], [], 'one failure after a day of running rules out repeated recent crashes');
 const loopBackoff = stewardState(k8sSpec, k8sPod({ restartCount: 1, state: { waiting: { reason: 'CrashLoopBackOff' } } }), k8sNow);
 same([...loopBackoff.faults.keys()], ['budget-steward|restarts'], 'CrashLoopBackOff stays an alarm');
-// 29 December 2026: the nightly update ended the container of a pod 37 hours old, and the scan during the restart woke the Coordinator.
 const k8sAt = (readySince, now, container = {}, ready = 'False') => {
   const doc = k8sPod({ restartCount: 1, ready: ready === 'True', lastState: { terminated: { exitCode: 0, startedAt: '2026-12-27T22:10:00Z', finishedAt: '2026-12-29T11:18:55Z' } }, ...container });
   doc.items[0].status.readyReplicas = 0;

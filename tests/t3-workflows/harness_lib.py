@@ -283,7 +283,7 @@ function k8sDoc(kind, name, o = {}) {
   if (!noWorkload) items.push({ kind, metadata: { name }, spec: { replicas: desired, selector: matchLabels === null ? {} : { matchLabels } }, status: { readyReplicas: ready } });
   items.push({
     kind: 'Pod', metadata: { name: `${name}-0`, labels: { app: name }, creationTimestamp: minsAgo(ageMin) },
-    status: { phase, conditions: [{ type: 'Ready', status: podReady ? 'True' : 'False', ...(readySinceMin === null ? {} : { lastTransitionTime: minsAgo(readySinceMin) }) }], containerStatuses: [{ name: 'main', ready: podReady, restartCount: restarts, state: waiting ? { waiting: { reason: waiting } } : { running: {} }, lastState: lastTerminatedMinAgo === null ? {} : { terminated: { finishedAt: minsAgo(lastTerminatedMinAgo) } } }] },
+    status: { phase, conditions: [{ type: 'Ready', status: podReady ? 'True' : 'False', ...(readySinceMin === null ? {} : { lastTransitionTime: minsAgo(readySinceMin) }) }], containerStatuses: [{ name: 'main', ready: podReady, restartCount: restarts, state: waiting ? { waiting: { reason: waiting } } : { running: {} }, lastState: o.lastState ?? (lastTerminatedMinAgo === null ? {} : { terminated: { finishedAt: minsAgo(lastTerminatedMinAgo) } }) }] },
   });
   if (jobPod) items.push({ kind: 'Pod', metadata: { name: `${name}-backup-1`, labels: { 'job-name': 'backup' }, creationTimestamp: minsAgo(900) }, status: { phase: 'Succeeded', conditions: [{ type: 'Ready', status: 'False' }], containerStatuses: [{ name: 'b', ready: false, restartCount: 0 }] } });
   return { items };
@@ -2800,7 +2800,21 @@ const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
   await k8sFault('a replica that was never made, beside a pod that has just changed', 1, { desired: 2, readySinceMin: 1 }, 'homelab-steward: 1 of 2 replicas ready');
   await k8sFault('a crash loop that is Ready for a moment', 1, { readySinceMin: 0.5, restarts: 3, lastTerminatedMinAgo: 1 }, 'homelab-steward: restart storm, homelab-steward-0/main restarted 3 times');
   await k8sFault('a crash loop that is Ready for a moment, while the workload still counts 0', 1, { ready: 0, readySinceMin: 0.5, restarts: 3, lastTerminatedMinAgo: 1 }, 'homelab-steward: restart storm, homelab-steward-0/main restarted 3 times');
-  // an outage, a recovery two minutes before the look, and a second outage: the second one is told too
+  fresh12();
+  const failedRun = (minutes, ago) => ({
+    ageMin: 3 * 1440, restarts: 3, ready: 0, podReady: false, readySinceMin: ago,
+    lastState: { terminated: { startedAt: minsAgo(minutes + ago), finishedAt: minsAgo(ago), exitCode: 137 } },
+  });
+  setK8s(1, failedRun(1440, 1));
+  await stewardScan('one failure after a day with two older restarts');
+  setK8s(1, failedRun(1440, 4));
+  await stewardScan('still within the readiness wait');
+  setK8s(1, failedRun(1440, 5));
+  await stewardScan('five minutes down after a long run', 'homelab-steward: 0 of 1 replicas ready');
+  if (sends().at(-1).stdin.includes('restart storm')) fail('readiness message reported repeated crashes');
+  same(newestScan().stewardFaults, 2, 'only readiness faults after a long run');
+  await k8sFault('short repeated failures during recovery', 1, failedRun(2, 1), 'homelab-steward: restart storm');
+  await k8sFault('explicit backoff after a long run', 1, { ...failedRun(1440, 1), waiting: 'CrashLoopBackOff' }, 'homelab-steward: restart storm');
   fresh12();
   setK8s(1, { ready: 0, podReady: false, readySinceMin: 8 });
   await stewardScan('the first outage', 'homelab-steward: 0 of 1 replicas ready');
