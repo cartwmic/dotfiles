@@ -130,7 +130,9 @@ fi""")
             self.assertEqual((root / "calls").read_text().splitlines(),
                              ["2027-01-03 05:15", "2027-01-03 05:30",
                               "2027-01-04 05:15", "2027-01-04 05:30", "reported", "--user disable --now nightly-full-check.timer"])
-            if manager:
+            with self.subTest(check="timer disabled at expiry"):
+                if not manager:
+                    self.skipTest("systemctl required to verify removal of the timer startup link")
                 self.assertFalse(enabled.is_symlink())
             (state / "confirmed").write_text("early catch: AGENT-123")
             run("2027-01-17")

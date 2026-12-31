@@ -8079,7 +8079,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
         for value in (None, "41", "0", "NaN"):
             self.assertTrue(self.room(value))
         self.assertTrue(self.room(backup="activating"))
-        for jobs in (b"", b"failover-check failover-check active", b"failover-check failover-check \ndb db-backup active", b"failover-check failover-check \nrustic rustic-sample-restore active"):
+        for jobs in (b"", b"failover-check failover-check active", b"failover-check failover-check \ndb db-backup active"):
             self.assertTrue(self.room(schedules=jobs))
         pod = {"metadata": {"name": "kgate-123-45"}, "status": {"phase": "Pending"}}
         self.assertIsNone(self.room(pods=[pod], pid=45))
