@@ -598,3 +598,13 @@ test "after a desktop choice the cleared local stop leaves every waiting chat to
     assert desktop_decides(q, ranks, "codex")
     assert q.ranked_waiters.contains("late")
 }
+
+test "only the complete recorded release after inline context is unwrapped" {
+    let body = "[pace-check-release:1-123]\nwork"
+    let input = "Context handoff (full_thread_summary):\nsummary\n\nUser message:\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$body"
+    assert release_after_context(input, body) == body
+    assert release_after_context(input, input) == input
+    assert release_after_context(input, "[pace-check-release:1-124]\nwork") == input
+    assert release_after_context("$input extra", body) == "$input extra"
+    assert release_after_context("Quote: $body", body) == "Quote: $body"
+}

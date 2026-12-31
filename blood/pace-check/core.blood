@@ -217,9 +217,20 @@ pub fn sender_label(sender_thread: str, created_by: str, coord_id: str) -> str {
     "message"
 }
 
+priv fn t3_tool_prefix() -> str {
+    "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
+}
+
+pub fn release_after_context(prompt: str, recorded: str) -> str {
+    if recorded.starts_with("[pace-check-release:") && prompt.trim().ends_with("\n\nUser message:\n${t3_tool_prefix()}\n\n${recorded.trim()}") {
+        return recorded.clone()
+    }
+    prompt.clone()
+}
+
 pub fn strip_t3_wrapper(prompt: str) -> str {
     let s = prompt.trim()
-    let prefix = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
+    let prefix = t3_tool_prefix()
     if s.starts_with(prefix) {
         let rest = std.text.strip_prefix(s, prefix) ?? s
         return rest.trim()
