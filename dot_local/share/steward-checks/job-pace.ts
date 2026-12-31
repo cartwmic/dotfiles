@@ -27,7 +27,7 @@ export function account(a: Judged) {
 }
 const overlap = (t: Turn, a: number, b: number) => Math.max(0, Math.min(t.end ?? b, b) - Math.max(t.start, a));
 
-export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: number) {
+export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: number, linked: { start: number; end: number }[] = []) {
   const at = Date.parse(a.readingAt!);
   const reset = Date.parse(a.expected?.resetsAt ?? a.resetsAt!);
   const remaining = Math.max(0, a.left! - (a.expected?.keep ?? a.heldBack ?? 0));
@@ -49,6 +49,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   }
   let reflectedAt = samples.length ? Date.parse(samples[0]!.at) : at,
     renewedAt = 0;
+  let sharedPoints = 0;
   let points = 0,
     runtime = 0,
     sessionPoints = 0,
@@ -79,6 +80,11 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     const from = reflectedAt;
     reflectedAt = to;
     const active = turns.filter((t) => t.start < to && (t.end ?? now) > from);
+    if (linked.some(span => span.start < to && span.end > from)) {
+      sharedPoints += delta;
+      for (const t of active) jobs.get(t.id)!.partial = true;
+      continue;
+    }
     const total = active.reduce((sum, t) => sum + overlap(t, from, to), 0);
     if (!total) continue;
     points += delta;
@@ -210,7 +216,8 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     reviewBudget,
     setReviewHold(points: number) { reviewHold = points; },
     get reviewHold() { return reviewHold; },
-    measured: points,
+    measured: points + sharedPoints,
+    sharedPoints,
     other: entries.filter((j) => j.turn.kind === "other").reduce((n, j) => n + j.points, 0),
   };
 }

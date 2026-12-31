@@ -1679,6 +1679,32 @@ class Allowances(FleetCase):
 
 
 class InFlightCLI(FleetCase):
+    def test_unconfirmed_start_stays_visible_until_the_remote_receipt_arrives(self):
+        path = self.state.parent / "steward-checks/allowances/dispatch.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        start = dict(run="request", item="TEST-1", at=NOW, id="", link=dict(parent="caller", environmentId="there"))
+        path.write_text(json.dumps(dict(starts=[start])))
+        report = self.view()
+        self.assertIn("TEST-1 has no confirmed start", report)
+        self.assertIn("Check request request in caller and on there", report)
+        self.assertIn("Do not send another delegation", report)
+        path.write_text(json.dumps(dict(starts=[dict(start, id="received")])))
+        self.assertNotIn("no confirmed start", self.view())
+        self.assertIn("reserved on there", self.view())
+        start["link"].update(uncertain="their-run")
+        path.write_text(json.dumps(dict(starts=[dict(start, id="received")])))
+        report = self.view()
+        self.assertIn("needs host confirmation for run their-run", report)
+        self.assertNotIn("reserved on there", report)
+        for reason in ("missing provider or model for run", "missing or conflicting receipt"):
+            start["link"].update(unclear=reason)
+            path.write_text(json.dumps(dict(starts=[dict(start, id="received")])))
+            report = self.view()
+            self.assertIn(reason, report)
+            self.assertIn("Check received and request request in caller", report)
+            self.assertIn("Do not start another copy", report)
+
+
     """End-to-end fleet-view check-in renders # In flight with all four buckets and degrades gracefully on pace-check failure."""
 
     def test_linked_question_waits_for_the_original_job_to_receive_the_answer(self):
@@ -1703,6 +1729,11 @@ class InFlightCLI(FleetCase):
         result(sender=COORDINATOR, prompt=f"Answer {key[:-1]}b card Main: yes")
         result(prompt=f"Answer {key[:-1]}c card {'1'*32}: withdrawn")
         self.assertEqual(self.view().count("No answer sent yet."), 1)
+        receipt = self.state / "held-questions/answered" / fs.question_id(("host", "job"), key[:-1]+"d", "parent")
+        receipt.parent.mkdir(parents=True)
+        receipt.touch()
+        self.assertNotIn("No answer sent yet.", self.view())
+        receipt.unlink()
         result(status="cancelled", completedAt="2027-01-01T00:00:00Z")
         self.assertNotIn("No answer sent yet.", self.view())
 

@@ -72,3 +72,50 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
   }
   return groups;
 }
+
+export function linkedReceipt(db: DatabaseSync, parent: string, environment: string, request: string) {
+  const rows = db.prepare(`SELECT json_extract(payload_json,'$.remoteChild.threadId') AS child,
+    json_extract(payload_json,'$.remoteChild.runId') AS run,
+    json_extract(payload_json,'$.startedAt') AS started,
+    json_extract(payload_json,'$.providerInstanceId') AS provider,
+    coalesce(json_extract(payload_json,'$.executedModel'),json_extract(payload_json,'$.modelSelection.model')) AS model,
+    instr(json_extract(payload_json,'$.prompt'),?) AS matched,
+    json_extract(payload_json,'$.status') AS status, json_extract(payload_json,'$.completedAt') AS completed,
+    json_extract(payload_json,'$.remoteChild.stoppedThere') AS stopped,
+    instr(char(10) || json_extract(payload_json,'$.result'),char(10) || 'Linked question ') AS question
+    FROM orchestration_v2_projection_subagents WHERE thread_id=? AND origin='app_owned'
+    AND json_extract(payload_json,'$.remoteChild.environmentId')=?
+    ORDER BY json_extract(payload_json,'$.startedAt'),rowid`).all("\nLaunch request: " + request + "\n", parent, environment);
+  const receipt = receiptStatus(rows);
+  if (!receipt) return;
+  const unclear = missingRunDetails(rows, receipt.child);
+  const last = rows.findLast(row => row.child === receipt.child)!;
+  const plans = rows.filter(row => row.child === receipt.child && row.provider && row.model)
+    .map(row => pool(String(row.provider), String(row.model)));
+  return { ...receipt, plans, unclear, completed: last.status === "completed", completedAt: Date.parse(String(last.completed)) };
+}
+
+export function receiptStatus(rows: Record<string, unknown>[]) {
+  const matches = rows.filter(row => row.matched);
+  if (matches.length !== 1 || typeof matches[0]!.child !== "string" || !matches[0]!.child) return;
+  const child = matches[0]!.child;
+  const last = rows.findLast(row => row.child === child)!;
+  const ended = (last.status === "completed" && !last.question) || (last.status === "cancelled" && last.stopped === 1);
+  if (!ended && ["failed", "interrupted", "cancelled"].includes(String(last.status)) && typeof last.run === "string")
+    return { child, finishedAt: Infinity, uncertain: last.run };
+  return { child, finishedAt: ended && typeof last.completed === "string" ? Date.parse(last.completed) : Infinity };
+}
+
+export function missingRunDetails(rows: Record<string, unknown>[], child: string) {
+  for (const r of rows) {
+    if (r.child !== child) continue;
+    if (typeof r.run !== "string" || !r.run) return "missing run";
+    if (typeof r.provider !== "string" || !r.provider.trim() || typeof r.model !== "string" || !r.model.trim())
+      return "missing provider or model for " + r.run;
+    const start = Date.parse(String(r.started));
+    const end = r.completed ? Date.parse(String(r.completed)) : null;
+    if (!Number.isFinite(start) || (end !== null && !(end >= start)) ||
+        (end === null && ["completed", "failed", "interrupted", "cancelled"].includes(String(r.status))))
+      return "missing or invalid timing for " + r.run;
+  }
+}

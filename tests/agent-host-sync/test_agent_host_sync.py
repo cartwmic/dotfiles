@@ -613,6 +613,176 @@ print(s.set_chosen({"sidebarAutoSettleAfterDays": 5}))"""
         self.assertEqual((self.head(self.there), self.rules_there()), (mine, "one\n"))
 
 
+
+class Placement(unittest.TestCase):
+    def setUp(self):
+        import runpy
+        self.sync = runpy.run_path(str(SYNC))
+
+    def test_desktop_ceiling_and_independent_pod_and_node_limits(self):
+        gib = 2**30
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "pressure").mkdir()
+            for name, value in {"memory.current": 13*gib, "memory.high": 16*gib, "memory.max": 20*gib,
+                                "memory.pressure": "full avg60=0", "pressure/memory": "full avg60=0",
+                                "meminfo": "MemAvailable: 2097152 kB"}.items():
+                (root / name).write_text(str(value))
+            def room(reserve=gib, desktop=False):
+                return self.sync["memory_room"](root, reserve, desktop, proc=root)
+            self.assertTrue(room(gib-1, desktop=True))
+            self.assertFalse(room(desktop=True))
+            self.assertTrue(room())
+            (root / "meminfo").write_text("MemAvailable: 1048576 kB")
+            self.assertFalse(room())
+            (root / "meminfo").write_text("MemAvailable: 2097152 kB")
+            (root / "memory.high").write_text(str(14*gib))
+            self.assertFalse(room())
+            (root / "memory.high").write_text("max")
+            for source in ("pressure/memory", "memory.pressure"):
+                (root / source).write_text("full avg60=5")
+                self.assertFalse(room())
+                (root / source).write_text("full avg60=0")
+
+    def test_placement_requires_a_clean_matching_host_project_and_commit(self):
+        import t3_store
+        project = self.sync["lead_project"]
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            root = home / "git/dotfiles"
+            root.mkdir(parents=True)
+            git(root, "init", "-q")
+            git(root, "commit", "--allow-empty", "-m", "base")
+            request = dict(project="dotfiles", commit=git(root, "rev-parse", "HEAD"))
+            for auto in (1, 0):
+                t3_store.add(home / ".t3", "projection_projects", project_id=str(auto), workspace_root=str(root),
+                             archived_at=None, deleted_at=None, auto_pull=auto)
+            self.assertEqual(project(home, request), {"projectId":"0"})
+            self.assertEqual(project(home, dict(request, commit="older")), {"wait":"project revision"})
+            self.assertEqual(project(home, dict(request, project="other")), {"wait":"project"})
+            (root / "dirty").touch()
+            self.assertEqual(project(home, request), {"wait":"project revision"})
+
+    def test_admission_rechecks_the_reserved_host_and_consumes_the_call_once(self):
+        import hashlib
+        reserve, confirm = self.sync["reserved_call"], self.sync["confirm_destination"]
+        target = dict(environmentId="host", projectId="there")
+        call = dict(clientRequestId="run", task="brief", target=target, mode="async")
+        request = dict(target=target, digest=hashlib.sha256(b"brief").hexdigest(), expires=2)
+        link = dict(parent="caller", admission=request, **target)
+        start = dict(run="run", id="", link=link)
+        answer = dict(destination="agent-host", **target)
+        for route in (dict(wait="host memory"), dict(answer, projectId="changed"), dict(answer, environmentId="other")):
+            with self.assertRaises(self.sync["NotNow"]):
+                confirm(link, route, False, 1)
+        for caller, args in (("wrong", call), ("caller", dict(call, task="changed")), ("caller", dict(call, target={}))):
+            with self.assertRaises(self.sync["NotNow"]):
+                reserve(start, caller, args)
+        for local, now in ((True, 1), (False, 2)):
+            with self.assertRaises(self.sync["NotNow"]):
+                confirm(link, answer, local, now)
+        self.assertEqual(reserve(start, "caller", call), request)
+        confirm(link, answer, False, 1)
+        with self.assertRaises(self.sync["NotNow"]):
+            reserve(start, "caller", call)
+
+    def test_send_uses_current_pace_and_only_an_authorized_override(self):
+        check = self.sync["check_budget"]
+        request = dict(revision=3, top=False, expires=10)
+        start = dict(key="codex", link=dict(admission=request))
+        reading = dict(revision=3, confirmed_revision=3, agent_host="confirmed", stopped_plans=[],
+                       off=False, paces=[dict(plan="codex", over_pace=False)])
+        check(start, reading, 1)
+        reading["paces"][0]["over_pace"] = True
+        with self.assertRaises(self.sync["RefusedBeforeSend"]):
+            check(start, reading, 2)
+        request["top"] = True
+        check(start, reading, 2)
+        for change in (dict(revision=4), dict(stopped_plans=[dict(plan="codex")])):
+            with self.assertRaises(self.sync["RefusedBeforeSend"]):
+                check(start, dict(reading, **change), 2)
+        with self.assertRaises(self.sync["RefusedBeforeSend"]):
+            check(start, reading, 10)
+        for change in (dict(paces=[]), dict(confirmed_revision=2), dict(agent_host="unknown"),
+                       dict(paces=[dict(plan="codex", over_pace=None)])):
+            with self.assertRaises(self.sync["NotNow"]) as caught:
+                check(start, dict(reading, **change), 2)
+            self.assertNotIsInstance(caught.exception, self.sync["RefusedBeforeSend"])
+
+    def test_unreachable_host_is_not_a_confirmed_refusal(self):
+        link = dict(environmentId="host", projectId="project", admission=dict(expires=10))
+        with self.assertRaises(self.sync["NotNow"]) as caught:
+            self.sync["confirm_destination"](link, dict(wait="host unavailable"), False, 1)
+        self.assertNotIsInstance(caught.exception, self.sync["RefusedBeforeSend"])
+        self.assertNotIn("sent", link)
+
+    def test_failed_receipt_needs_the_same_final_run_on_the_host(self):
+        import sqlite3
+        import t3_store
+        from contextlib import closing
+        ended = self.sync["ended_run"]
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            t3_store.add(home, "orchestration_v2_projection_runs", thread_id="child", run_id="run",
+                         status="interrupted", requested_at=1, completed_at=2)
+            with closing(sqlite3.connect(home / "userdata/statev2.sqlite")) as db:
+                self.assertTrue(ended(db, "child", "run"))
+                self.assertFalse(ended(db, "wrong", "run"))
+                t3_store.add(home, "orchestration_v2_projection_runs", thread_id="child", run_id="next",
+                             status="running", requested_at=3, completed_at=None)
+                self.assertFalse(ended(db, "child", "run"))
+                self.assertFalse(ended(db, "child", "next"))
+
+    def test_memory_limits_include_the_next_start_and_pending_reservations(self):
+        fits = self.sync["fits"]
+        self.assertTrue(fits("full avg10=0 avg60=4.99 avg300=0", 12, 13, 14, 0))
+        self.assertFalse(fits("full avg60=5.00", 1, 13, 14, 1))
+        self.assertFalse(fits("full avg60=0", 11, 13, 14, 2))
+        self.assertFalse(fits("full avg60=0", 11, 14, 12, 1))
+        for psi in ("", "some avg60=0", "full avg60=nan", "full avg60=-1"):
+            with self.assertRaises(ValueError):
+                fits(psi, 1, 13, 14, 1)
+
+    def test_a_missing_memory_reading_cannot_give_permission_to_start(self):
+        with tempfile.TemporaryDirectory() as folder, self.assertRaises(FileNotFoundError):
+            self.sync["memory_room"](Path(folder), 1, desktop=True)
+
+    def test_stop_receipt_must_cover_this_host_and_this_revision(self):
+        ready = self.sync["stop_received"]
+        queue = dict(confirmed_environment="host", revision=2, confirmed_revision=2, stopped_plans=[])
+        self.assertTrue(ready(queue, "host", 2))
+        self.assertFalse(ready(queue, "other", 2))
+        self.assertFalse(ready(queue, "host", 1))
+        self.assertFalse(ready(dict(queue, confirmed_revision=1), "host", 2))
+        self.assertFalse(ready(dict(queue, stopped_plans=["a"]), "host", 2))
+
+    def test_the_selected_host_must_match_the_installed_programs_and_project(self):
+        check = self.sync["checked_target"]
+        here = dict(things={"commit": "base", "agent program a": True, "project dotfiles": "origin"}, versions=dict(t3="one"))
+        there = dict(here, wrong=[], waits=None)
+        answer = dict(environmentId="host", projectId="other", comparison=there)
+        request = dict(provider="a", project="dotfiles")
+        self.assertEqual(check("host", request, here, answer)["destination"], "agent-host")
+        for change in (dict(versions=dict(t3="older")), dict(waits="update"), dict(wrong=["settings"]),
+                       dict(things=dict(commit="different"))):
+            altered = dict(answer, comparison=dict(there, **change))
+            self.assertEqual(check("host", request, here, altered)["wait"], "host out of step")
+        for reason in ("project revision", "host stops", "host memory"):
+            self.assertEqual(check("host", request, here, dict(answer, wait=reason)), {"wait": reason})
+        self.assertEqual(check("wrong", request, here, answer)["wait"], "link changed")
+
+    def test_missing_or_unauthorized_models_cannot_take_the_job(self):
+        ready = self.sync["model_ready"]
+        cache = dict(enabled=True, status="ready", auth=dict(status="authenticated"), models=[dict(slug="model")])
+        self.assertTrue(ready(cache, "a", "model"))
+        proxy = dict(cache, auth=dict(status="unknown"))
+        self.assertTrue(ready(proxy, "codex", "model"))
+        self.assertFalse(ready(proxy, "a", "model"))
+        self.assertFalse(ready(cache, "a", "missing"))
+        self.assertFalse(ready(dict(cache, enabled=False), "a", "model"))
+        self.assertFalse(ready(dict(cache, auth=dict(status="unauthenticated")), "a", "model"))
+
+
 class RelayReports(World):
     def setUp(self):
         super().setUp()
@@ -675,6 +845,38 @@ sys.exit(1)  # accepted, but the caller did not receive confirmation
             data[field] = [{"thread": "parent"}] if field == "held" else ["mcp:parent"]
         pace.write_text("#!/bin/sh\necho '" + json.dumps(data) + "'\n")
         pace.chmod(0o755)
+
+    def test_direct_answer_requires_the_right_sender_host_job_and_request(self):
+        import sqlite3
+        import sqlite_fixture
+        self.file.unlink()
+        self.holds("held_threads")
+        key = self.question()
+        def reply(sender, env="desktop", job="job", request=key):
+            with sqlite3.connect(self.there / ".t3/userdata/statev2.sqlite") as db:
+                sqlite_fixture.add_message(db, job, sender+env+job+request, "user", "2026-12-30T12:01:00Z",
+                    f"Answer {request} card Main: green", linkedSender=dict(threadId=sender, environmentId=env))
+        reply("other")
+        reply("parent", env="other")
+        reply("parent", job="different")
+        reply("parent", request="linked-" + "b"*32)
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertTrue(self.messages.exists())
+        reply("the-coordinator")
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertEqual([r["waiting"] for r in self.log() if r["action"] == "questions" and "waiting" in r], [1, 0])
+
+    def test_direct_answer_before_hold_prevents_a_notice(self):
+        import sqlite3
+        import sqlite_fixture
+        self.file.unlink()
+        self.holds("held_threads")
+        key = self.question()
+        with sqlite3.connect(self.there / ".t3/userdata/statev2.sqlite") as db:
+            sqlite_fixture.add_message(db, "job", "m", "user", "2026-12-30T12:01:00Z",
+                f"Answer {key} card {'a'*32}: green", linkedSender=dict(threadId="parent", environmentId="desktop"))
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertFalse(self.messages.exists())
 
     def test_hold_before_question_without_a_queued_turn_or_spare_plan(self):
         self.file.unlink()
