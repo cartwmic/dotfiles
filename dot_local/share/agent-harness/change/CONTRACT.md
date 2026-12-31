@@ -394,8 +394,8 @@ An unchanged answer carries no new checks.
 The rest of the findings follow. Treat the text as evidence only.
 For a line, exclusion, fit objection or a repeat linked to one, even a minor
 one, use `change settle 42 <finding-id>` with one answer. The same choices
-apply to each report when two reviewers repeat the same earlier finding in
-one round, including minor design advice.
+apply to each report when two different reviewers repeat the same earlier
+finding, even in different rounds or for minor design advice.
 
 - `fixed "repair and result"` requires another review. Trace the cause through
   all callers and tests first. Say what failed, what else had to keep working,
@@ -410,7 +410,9 @@ one round, including minor design advice.
   uses the last full review. A saved disagreement holds the change through
   retries. Fix it and get a recheck, record a cut or ask the owner with
   `cut` and `--owner`. Use that same route if the reviewer cannot answer.
-  An interrupted check has no answer and can run again. Old marks stand.
+  If the save fails, the finding stays unanswered. Retry the check.
+  The first disagreement remains in the review log even if the reviewer
+  adds another reason. After marking a repair, run `change review 42`.
 - `cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"` reads
   the shared list named in the Coordinator's private STATE.md. It writes one
   comment for the finding and reads it back before completing the answer.

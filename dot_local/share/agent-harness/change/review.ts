@@ -211,11 +211,11 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
     }))],
   };
   const repeated = added.filter(item => record.findings.some(old => old.id === item.key && old.round < number)
-    && record.findings.some(old => old.round === number && old.key === item.key && old.reviewer !== result.name));
+    && record.findings.some(old => old.key === item.key && old.reviewer !== result.name));
   if (repeated.length) {
     next.marks = { ...record.marks };
     next.findings = next.findings.map(f => {
-      if (f.round !== number || f.repeated || !repeated.some(item => item.key === f.key)) return f;
+      if (f.repeated || !repeated.some(item => item.key === f.key)) return f;
       const early = next.marks[f.id];
       if (early && early.mark !== "fixed" && !early.cut && !early.card) delete next.marks[f.id];
       return { ...f, repeated: true };

@@ -1931,6 +1931,8 @@ await reject('',/does not fit/,[7],'',{change:null});
 assert.match(wrong('no proof'),/disagreed/);
 addEntry(repo,7,()=>({type:'answer',round:1,reviewer:answerOf(first,{fits:false,fitsReason:'Another gap.'}),findings:[]}));
 assert.throws(()=>wrong('price.py:1'),/disagreed/);
+const retry=log().findLast(row=>row.action==='change-settle');
+same([retry.outcome,retry.repo,retry.pr,retry.finding,retry.reviewer],['refused',repo,7,fit,first.name]);
 assert.match(cli('settle','7'),/reviewer disagreed.*Check the reference/i);
 await reject('',/disagreed/,[7],'',{change:null});
 cli('settle','7',fit,'fixed','Repaired both gaps');
@@ -2003,6 +2005,7 @@ reviewed(7,withFinding());
 addEntry(repo,7,()=>({type:'round',head,fork:base,intent:record.sha256,run:'minor'}));
 for(const seat of [first,second]) addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(seat),findings:[note({key:id})]}));
 assert.throws(()=>wrong(two,'Unavailable','offline'),/cut.*--owner/);
+assert.match(cli('settle','7'),/--owner/);
 cut(two,'small','Keep minor change','--owner');
 assert.equal(questionAsked().key,R.markQuestion(readRecord(repo,7),two,readRecord(repo,7).marks[two]).key);
 assert(readRecord(repo,7).marks[two].card);
@@ -4640,30 +4643,16 @@ const report=(reason,skipped=[])=>({type:'answer',round:1,reviewer:done(a,{fits:
 const entry=answer=>({type:'mark',id,mark:answer});
 const refusal=entry({...mark('declined'),confirmation:{reviewer:a.name,model:a.model,agreed:false,reason:'Evidence missing'}});
 const listed=(comment,card)=>entry({...mark('follow-up','deferred',card),cut:{impact:'proof',list:'TASK-8',loss:'Proof',recommendation:'Wait',comment}});
-const attemptOne=[
- ['fit','model','offline','evidence','model','legacy','offline','evidence'],
- ['fit','offline','evidence','offline'],
- ['replace','card','evidence','replace'],
- ['replace','card','card','evidence','scope'],
- ['card','list','card','scope'],['card','card','scope','scope'],['card','card','card'],
- ['card','repeat','model','lock','card','card','proof','repeat'],
- ['replace','repeat','lock','card','card','proof','repeat','replace','lock','card','proof'],
- ['list','refusal','instructions','evidence']
-];
-const attemptTwo=[['repeat','lock','evidence','repeat'],['expand','proof']];
-const cases=[...attemptOne,...attemptTwo].flat();
-assert.equal(cases.length,61);
 const replay=rows=>R.replay(empty.repo,7,rows);
-for(const [i,kind] of cases.entries()){
- const reason=kind+' '+i;
- const saved=[round,report(reason,['line-2']),refusal];
- const changed=report(reason+' and another gap');
- const next={
-  lock:[{type:'lock',run:'review'}], replace:[entry(mark('fixed'))],
-  card:[listed('pending','asking')], offline:[listed('pending','asking')],
-  list:[listed('pending','card')], refusal:[listed('7','card')],
-  expand:[changed], repeat:[{type:'answer',round:1,reviewer:done(b,{fits:false,fitsReason:reason}),findings:[]}]
- }[kind]??[report(reason)];
+const reason='Missing proof';
+const saved=[round,report(reason,['line-2']),refusal];
+const changed=report(reason+' and another gap');
+const sequences=[
+ [report(reason)], [{type:'lock',run:'review'}], [entry(mark('fixed'))],
+ [listed('pending','asking')], [listed('pending','card')], [listed('7','card')],
+ [{type:'answer',round:1,reviewer:done(b,{fits:false,fitsReason:reason}),findings:[]}],
+];
+for(const next of sequences){
  for(const rows of [[...saved,...next],[...saved,...next,changed]]){
   const record=replay(rows);
   assert.equal(record.refusals?.[id]?.confirmation.reason,'Evidence missing',reason);
@@ -4672,12 +4661,34 @@ for(const [i,kind] of cases.entries()){
   if(!record.marks[id]) assert(open(record).some(message=>message.includes('disagreed')));
  }
 }
-const held=[round,report('First'),refusal,report('Second')];
+const reportsByRound=[[8,4,4,5,4,4,3,8,11,4],[4,2]];
+const expansions=reportsByRound.flatMap((rounds,attempt)=>rounds.flatMap((count,round)=>
+ Array.from({length:count},(_,i)=>report('Additional reason '+[attempt,round,i].join('-')))));
+const held=[...saved,...expansions];
+assert.throws(()=>R.addMark(replay(held),id,mark('declined')),/disagreed/);
 const repaired=[...held,entry(mark('fixed'))];
 assert(open(replay(repaired)).some(s=>s.includes('fixed but not rechecked')));
 const cleared=replay([...repaired,{type:'round',...at('b')},...[a,b].map(seat=>({type:'answer',round:2,reviewer:done(seat),findings:[]}))]);
 same(open(cleared,'b'),[]);
 assert(cleared.refusals[id]);
+""")
+
+    def test_distinct_reviewers_repeat_in_different_rounds(self):
+        self.check(r"""
+for(const key of ['line-1','principle-1']){
+ const original=R.addReview(R.newRound(empty,at('a')),1,done(a),[{...found,key}]);
+ const repeat={...found,key:'1-astra-1'};
+ const first=R.addReview(R.newRound(original,at('b')),2,done(b),[repeat]);
+ const early=R.addMark(first,'2-nova-1',mark('declined'));
+ const later=R.newRound(early,at('c'));
+ const single=R.addReview(later,3,done(b),[repeat]);
+ assert(!single.findings.some(R.needsConfirmation));
+ const both=R.addReview(later,3,done(a),[repeat]);
+ same(both.findings.filter(R.needsConfirmation).map(f=>f.id),['2-nova-1','3-astra-1']);
+ for(const id of ['2-nova-1','3-astra-1']) assert(open(both,'c').includes(id+' is not marked'));
+ const fixed=R.addMark(first,'2-nova-1',mark('fixed'));
+ assert.equal(R.addReview(R.newRound(fixed,at('c')),3,done(a),[repeat]).marks['2-nova-1'].mark,'fixed');
+}
 """)
 
     def test_second_repeat_reopens_a_premature_dismissal(self):
