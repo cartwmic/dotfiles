@@ -973,6 +973,22 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual((self.read(".a"), self.checkout()), ("one\n", self.base))
         self.assertEqual(self.log()[-1]["outcome"], "dry-run")
 
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "Linux activity reader")
+    def test_live_install_reports_the_job_only_while_running(self):
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.set_green(change)
+        self.install("chezmoi", CHEZMOI_SHIM.replace('exec "$CHEZMOI_REAL"', """
+if [ "$sub" = apply ]; then
+    cat "$XDG_STATE_HOME"/dotfiles-apply/active/*.json > "$HOME/observed"
+fi
+exec "$CHEZMOI_REAL" """))
+        result = self.apply("--contains", change, ".a", PLANE_JOB="WORK-1", T3CODE_THREAD_ID="lead")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        active = json.loads(self.read("observed"))
+        self.assertEqual((active["ticket"], active["thread"]), ("WORK-1", "lead"))
+        self.assertFalse(list((self.state / "active").glob("*.json")))
+
     def test_every_run_leaves_one_line_naming_the_caller(self):
         self.write("dot_a", "two\n")
         change = self.commit("change")

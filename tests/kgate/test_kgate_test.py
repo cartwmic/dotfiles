@@ -475,14 +475,19 @@ class Command(unittest.TestCase):
         self.assertEqual([(r["outcome"], r["exit"]) for r in self.here()], [("refused", 64)])
 
     def test_stopped_while_it_runs_here_it_leaves_nothing_and_says_so(self):
-        proc = self.kgate_popen("test", "tests/slow/test_s.py", "C.test_slow", env={"KGATE_OUT": ""})
+        proc = self.kgate_popen("test", "tests/slow/test_s.py", "C.test_slow", env={"KGATE_OUT": "", "PLANE_JOB": "WORK-1"})
         self.addCleanup(proc.stdout.close)
         while not (self.pids.exists() and self.pids.read_text().endswith("\n")):   # the test runs, and so does the process it left
             self.assertIsNone(proc.poll(), "it ended before the test ran")
             time.sleep(0.05)
+        directory = self.state / "kgate/local-tests"
+        active = [json.loads(path.read_text()) for path in directory.glob("*.json")]
         proc.send_signal(signal.SIGTERM)
         rest = proc.communicate(timeout=30)[0]
         self.assertEqual(proc.returncode, 143, rest)
+        if Path("/proc/self/stat").exists():
+            self.assertEqual([(e["ticket"], e["pid"]) for e in active], [("WORK-1", proc.pid)])
+            self.assertFalse(list(directory.glob("*.json")))
         self.assertEqual(rest.splitlines()[-1], "NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
         self.assertNothingLeft()
 

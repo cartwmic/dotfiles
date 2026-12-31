@@ -16,6 +16,7 @@ priv struct LogRow {
     pub outcome: str
     pub newest: str = ""
     pub chats: u64 = 0
+    pub activity_scan: str = "skipped"
     pub activity: Vec<Activity> = []
     pub moved: Vec<str> = []
     pub told: u64 = 0
@@ -106,9 +107,14 @@ priv fn command(program: str, args: [str], limit_ns: u64) -> str needs { std.sys
     out.stdout.clone()
 }
 
-priv fn read_jobs(p: Paths, checked: str, full: bool, run: str) -> Vec<Job> needs { std.sys.Process } fails { Bad } {
+priv fn read_jobs(p: Paths, checked: str, full: bool, run: str, holds: Holds) -> Vec<Job> needs { std.sys.Process } fails { Bad } {
     let since = try { check_from(checked)? } catch { std.Malformed { .. } => fail Bad { detail: "Plane named no readable time" } }
     let args: Vec<str> = ["list", BOARD, "--activity", "--json", "--reader-run", run.clone()]
+    for ids in [holds.manual.clone(), holds.stopped.clone(), holds.queued.clone()] {
+        for id in ids {
+            if !args.contains(id) { args.push("--held-thread"); args.push(id.clone()) }
+        }
+    }
     if full { args.push("--priorities-since"); args.push(since) }
     let text = command(p.plane_item, args, FULL_NS)?
     let jobs = try { std.json.decode<Vec<Job>>(text)? } catch { std.json.Bad { .. } => fail Bad { detail: "the board list is not readable" } }
@@ -118,20 +124,26 @@ priv fn read_jobs(p: Paths, checked: str, full: bool, run: str) -> Vec<Job> need
 }
 
 /// Under the lock of `pace-check`, so that a place it saves for a starting job is not lost.
-priv fn write_order(p: Paths, jobs: [Job], had_job: Vec<str>, utc: str, pace: PaceList) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
+priv fn write_order(p: Paths, jobs: [Job], had_job: Vec<str>, mut row: LogRow, pace: PaceList) needs { std.sys.Clock, std.sys.Fs } fails { Bad } {
     let leads: Vec<str> = []
     for lead in pace.unranked { leads.push(lead.thread.clone()) }
     let _ = try { std.sys.Fs.make_dir_all(std.path.parent(p.lock)?)?; true } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
     let lock = try { std.sys.Fs.lock_path_within(p.lock, std.time.Duration { ns: LOCK_NS }, std.sys.Fs.Lock.Kind.Exclusive)? } catch {
         std.sys.IoError { .. } => fail Bad { detail: "the order is in use" }
     }
-    let now = try { std.json.decode<RankStore>(read_or(p.ranks, "{}"))? } catch { std.json.Bad { .. } => RankStore {} }
-    let next = order(jobs, leads, had_job, now.entries, utc)
-    let count = next.len()
-    let wrote = try { write_private(p.ranks, "${std.json.encode(RankStore { entries: next })}\n")?; true } catch { Bad { .. } => false }
+    let previous = read_or(p.ranks, "{}")
+    let now = try { std.json.decode<RankStore>(previous)? } catch { std.json.Bad { .. } => RankStore {} }
+    let next = order(jobs, leads, had_job, now.entries, row.utc)
+    row.chats = next.len()
+    let contents = "${std.json.encode(RankStore { entries: next })}\n"
+    if contents == previous {
+        std.sys.Fs.Lock.release(move lock)
+        return
+    }
+    let wrote = try { write_private(p.ranks, contents)?; true } catch { Bad { .. } => false }
     std.sys.Fs.Lock.release(move lock)
     if !wrote { fail Bad { detail: "cannot write the order" } }
-    count
+    row.outcome = "written"
 }
 
 priv fn send(program: str, args: [str], text: str) -> bool needs { std.sys.Process } {
@@ -200,35 +212,45 @@ priv fn save(p: Paths, state: State) needs { std.sys.Fs } fails { Bad } {
 }
 
 priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
-    let newest = command(p.plane_item, ["list", BOARD, "--newest"], QUICK_NS)?.trim().clone()
+    let newest = command(p.plane_item, ["list", BOARD, "--newest", "--reader-run", row.action_id.clone()], QUICK_NS)?.trim().clone()
     if newest.is_empty() { fail Bad { detail: "Plane named no newest change" } }
     row.newest = newest.clone()
     let full = needs_full_read(state, newest, now_ms)
-    let jobs = read_jobs(p, state.checked, full, row.action_id)?
+    row.activity_scan = "attempted"
+    let raw = command(p.pace_check, ["list", "--json"], QUICK_NS)?
+    let pace = try { std.json.decode<PaceList>(raw)? } catch { std.json.Bad { .. } => fail Bad { detail: "the pace list is not readable" } }
+    let holds = Holds { manual: pace.held_threads.clone(), stopped: pace.stopped_threads.clone() }
+    for h in pace.held { holds.queued.push(h.thread.clone()) }
+    let jobs = read_jobs(p, state.checked, full, row.action_id, holds)?
     for job in jobs {
         if job.history_failed {
             row.failed.push("history ${job.key}")
             fail Bad { detail: "priority history for ${job.key} cannot be read" }
         }
     }
-    let raw = command(p.pace_check, ["list", "--json"], QUICK_NS)?
-    let pace = try { std.json.decode<PaceList>(raw)? } catch { std.json.Bad { .. } => fail Bad { detail: "the pace list is not readable" } }
-    let paused = pace.held_threads.clone()
-    for id in pace.stopped_threads { paused.push(id.clone()) }
-    for h in pace.held { paused.push(h.thread.clone()) }
-    row.activity = activity(jobs, paused)
-    if full {
-        end_waits(mut jobs, row.utc)
+    end_waits(mut jobs, row.utc)
+    let workers = linked_workers(mut jobs, state.workers, holds)
+    row.activity = activity(jobs, holds)
+    row.activity_scan = "completed"
+    if !full {
+        for i in 0..jobs.len() {
+            jobs[i].priority = state.priorities.lookup(jobs[i].key) ?? "none"
+        }
+        write_order(p, jobs, state.leads, mut row, pace)?
+        state.workers = workers
+        state.leads = leads(jobs)
+    } else {
         // The read takes seconds, so a change is as old as it is now, not as it was at the start.
         let again = keep_owner_priorities(p, mut jobs, state.priorities, std.sys.Clock.wall().ns / 1_000_000, mut state.unsent, mut row)
         // The notes about a put-back are saved first: when the order cannot be written, the next read no longer sees what was put back.
         save(p, state)?
-        row.chats = write_order(p, jobs, state.leads, row.utc, pace)?
+        write_order(p, jobs, state.leads, mut row, pace)?
         let after = priorities(jobs)
         for key in after.keys_view() {
             if state.priorities.lookup(key) is .Some(was) && after.lookup(key) is .Some(is_now) && was != is_now { row.moved.push("$key $was>$is_now") }
         }
         state.unsent = notices(jobs, state.priorities, state.unsent)
+        state.workers = workers
         state.leads = leads(jobs)
         state.newest = if again { "" } else { newest.clone() }
         if !again { state.checked = newest }
@@ -313,7 +335,13 @@ pub fn main() -> u8 {
             "show" => show(p)
             "off" => {
                 let ok = try { write_private(p.off, "off\n")?; true } catch { Bad { .. } => false }
-                if ok && common.write_help("Switched off. The last order stays in force.\n") { 0 } else { 1 }
+                if !ok { return 1 }
+                let cleared = try { command(p.plane_item, ["clear-priority-retry"], QUICK_NS)?; true } catch { Bad { .. } => false }
+                if !cleared {
+                    std.sys.Stdio.eprintln("Switched off. Could not confirm removal of saved priority histories. Retry plane-order off.")
+                    return 1
+                }
+                if common.write_help("Switched off. The last order stays in force.\n") { 0 } else { 1 }
             }
             "on" => {
                 let ok = !exists(p.off) || try { std.sys.Fs.remove(p.off)?; true } catch { std.sys.IoError { .. } => false }

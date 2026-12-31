@@ -39,6 +39,7 @@ import time
 import urllib.parse
 
 import fleet_sources as fs
+from plane_comments import pause_note
 
 DEFAULT_PLANE_BASE = "https://plane.internal.cartwmic.com"
 DEFAULT_PLANE_WORKSPACE = "personal"
@@ -1798,6 +1799,15 @@ def save_active_decisions_to_cache(
     return "; ".join(errs) or None
 
 
+def request_comments(data, item_id):
+    rows = data.get("results", []) if isinstance(data, dict) else data
+    return [
+        {field: str(c.get(field) or "") for field in ("id", "created_at", "comment_html")}
+        for c in rows if isinstance(c, dict) and not pause_note(c, item_id)
+        and "said:" in str(c.get("comment_html") or "").lower()
+    ]
+
+
 def sync_plane_items(
     needed_keys: set[str],
     cache_path: Path,
@@ -1928,11 +1938,7 @@ def sync_plane_items(
                                     if global_errors_out is not None:
                                         global_errors_out.append(m429)
                                 elif cst == 200:
-                                    crows = cdata.get("results", cdata) if isinstance(cdata, dict) else (cdata if isinstance(cdata, list) else [])
-                                    comments = [
-                                        {"id": str(c.get("id") or ""), "created_at": str(c.get("created_at") or ""), "comment_html": str(c.get("comment_html") or "")}
-                                        for c in crows if isinstance(c, dict) and "said:" in str(c.get("comment_html") or "").lower()
-                                    ]
+                                    comments = request_comments(cdata, it["id"])
                                     comments_checked_for = upd
                         raw_st = it.get("state")
                         if isinstance(raw_st, dict):
@@ -1982,11 +1988,7 @@ def sync_plane_items(
                             fetch_errors.append(f"Plane HTTP 429 rate-limited{ra}")
                             break
                         if cst == 200:
-                            crows = cdata.get("results", cdata) if isinstance(cdata, dict) else (cdata if isinstance(cdata, list) else [])
-                            cached["comments"] = [
-                                {"id": str(c.get("id") or ""), "created_at": str(c.get("created_at") or ""), "comment_html": str(c.get("comment_html") or "")}
-                                for c in crows if isinstance(c, dict) and "said:" in str(c.get("comment_html") or "").lower()
-                            ]
+                            cached["comments"] = request_comments(cdata, cached["id"])
                             cached["comments_for_updated_at"] = str(cached.get("updated_at") or "")
                         elif cst != 404:
                             fetch_errors.append(f"{k} comments: HTTP {cst}")

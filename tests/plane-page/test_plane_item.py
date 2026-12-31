@@ -46,6 +46,12 @@ def items(count, state="s-todo"):
     return [{"id": "item-%d" % n, "sequence_id": n, "name": "secret item title %d" % n, "state": state} for n in range(1, count + 1)]
 
 
+def overridden_priority(minute):
+    return [dict(field="priority", actor=actor, old_value=old, new_value=new,
+                 created_at=f"2026-12-30T18:{minute:02d}:{second:02d}Z")
+            for second, actor, old, new in [(1, "u-owner", "low", "urgent"), (2, "u-agents", "urgent", "low")]]
+
+
 class FakePlane(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -71,11 +77,13 @@ class FakePlane(BaseHTTPRequestHandler):
                     pass
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
-        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/WORK-") and not state.get("legacy"):
+        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/" + state.get("identifier", "WORK") + "-") and not state.get("legacy"):
             seq = int(parsed.path.rstrip("/").split("-")[-1])
             for item in state["items"]:
                 if item["sequence_id"] == seq:
                     return self.reply(200, dict(item, project=PROJECT))
+            if state.get("deleted"):
+                return self.reply(404, {"error": "The requested resource does not exist."})
             return self.reply(403, {})
         if parsed.path == "/api/v1/workspaces/personal/work-items/OTH-12/":
             return self.reply(200, dict(id="other-12", project="other", sequence_id=12, state=state["other_state"]))
@@ -109,18 +117,26 @@ class FakePlane(BaseHTTPRequestHandler):
             state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": "s-todo", **body})
             return self.reply(201, state["items"][-1])
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/activities/"):
-            return self.reply(200, {"results": state.get("activities", [])})
+            if parsed.path.endswith("/" + state.get("fail_history", "") + "/activities/"):
+                return self.reply(503, {})
+            item_id = parsed.path.split("/")[-3]
+            return self.reply(200, {"results": state.get("histories", {}).get(item_id, state.get("activities", []))})
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/comments/"):
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].split("/")[0]
             mine = state["comments"].setdefault(item_id, [])
             if method == "POST":
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
-                mine.append({"id": "c-%d" % (len(mine) + 1), "comment_html": body["comment_html"], "created_at": "2026-12-06T10:%02d:00Z" % len(mine)})
+                mine.append({"id": "c-%d" % (len(mine) + 1), **body, "created_at": "2026-12-06T10:%02d:00Z" % len(mine)})
                 return self.reply(201, mine[-1])
             query = urllib.parse.parse_qs(parsed.query)
             start, size = int((query.get("cursor") or ["0"])[0]), state["page_size"]
             newest_first = list(reversed(mine))  # Plane gives no order: the script sorts
             return self.reply(200, {"results": newest_first[start:start + size], "next_cursor": str(start + size), "next_page_results": start + size < len(newest_first)})
+        if method == "PATCH" and "/comments/" in parsed.path:
+            item_id, cid = parsed.path.strip("/").split("/")[-3::2]
+            note = next(c for c in state["comments"][item_id] if c["id"] == cid)
+            note.update(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            return self.reply(200, note)
         if method == "DELETE" and "/comments/" in parsed.path:
             item_id, gone = parsed.path[len(BASE + PROJECT + "/issues/"):].strip("/").split("/comments/")
             state["comments"][item_id] = [c for c in state["comments"][item_id] if c["id"] != gone]
@@ -227,7 +243,7 @@ class PlaneItemTests(unittest.TestCase):
         store = root / ".t3"
         t3_store.add(store, "orchestration_v2_projection_runs", run_id="r", thread_id="lead", status="running", completed_at=None, payload_json='{"startedAt":"2026-12-31T01:00:00Z"}')
         t3_store.add(store, "orchestration_v2_projection_run_attempts", run_id="r", attempt_id="a")
-        t3_store.add(store, "orchestration_v2_projection_provider_turns", run_attempt_id="a", provider_turn_id="turn")
+        t3_store.add(store, "orchestration_v2_projection_provider_turns", run_attempt_id="a", provider_turn_id="turn", completed_at=None)
         t3_store.add(store, "workflow_runs", workflow="review", status="running", ended_at=None, input_json='{"repo":"x/y","pr":5}', run_id="w")
         (root / "coordinator").mkdir()
         (root / "coordinator/actions.jsonl").touch()
@@ -240,6 +256,12 @@ class PlaneItemTests(unittest.TestCase):
         first = read()
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertTrue(json.loads(first.stdout)[0]["working"])
+        t3_store.add(store, "orchestration_v2_projection_runs", run_id="r2", thread_id="helper", status="running", completed_at=None, payload_json='{"startedAt":"2026-12-31T01:00:00Z"}')
+        t3_store.add(store, "orchestration_v2_projection_run_attempts", run_id="r2", attempt_id="b")
+        t3_store.add(store, "orchestration_v2_projection_provider_turns", run_attempt_id="b", provider_turn_id="other", completed_at=None)
+        tool.write_text("#!/bin/sh\ntest \"$1\" = --board-turns || exit 1\nprintf 'turn\tAGENT-1\twritten\nother\tAGENT-1\tfrom parent\n'\n")
+        self.assertEqual(json.loads(read().stdout)[0]["workers"], ["helper"])
+        t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "r2", status="completed")
         tool.write_text("#!/bin/sh\nprintf 'turn\\tseveral jobs\\twritten\\n'\n")
         notice = root / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
         notice.parent.mkdir(parents=True)
@@ -252,7 +274,13 @@ class PlaneItemTests(unittest.TestCase):
         t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "r", status="completed")
         quiet = json.loads(read().stdout)[0]
         self.assertFalse(quiet["working"])
-        self.assertTrue(quiet["waiting"])
+        tool.write_text("#!/bin/sh\ncase \"$*\" in *'--held-thread helper'*) printf 'held:helper\tAGENT-1\tfrom parent\n';; *) exit 1;; esac\n")
+        paused = inproc.run(SCRIPT, "list", "AGENT", "--activity", "--json", "--held-thread", "helper", env=env)
+        self.assertEqual(paused.returncode, 0, paused.stderr)
+        helper_job = json.loads(paused.stdout)[0]
+        self.assertEqual(helper_job["workers"], ["helper"])
+        self.assertFalse(helper_job["working"])
+        self.assertEqual(quiet["handoff"], "Waits for: delivery: report, until 2026-01-01")
         digest = "a"*64
         (root/"coordinator/intents").mkdir(parents=True)
         (root/"coordinator/intents"/(digest+".json")).write_text('{"plane":"Plane: AGENT-1"}')
@@ -267,6 +295,16 @@ class PlaneItemTests(unittest.TestCase):
             start = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
             record.write_text(json.dumps(dict(thread="mcp:lead", pid=os.getpid(), start=start)))
             self.assertTrue(json.loads(read().stdout)[0]["working"])
+            record.write_text(json.dumps(dict(ticket="AGENT-1", pid=os.getpid(), start=start)))
+            self.assertTrue(json.loads(read().stdout)[0]["working"])
+            local = root / "kgate/local-tests"
+            local.mkdir()
+            record = record.rename(local / "test.json")
+            self.assertTrue(json.loads(read().stdout)[0]["working"])
+            installs = root / "dotfiles-apply/active"
+            installs.mkdir(parents=True)
+            record = record.rename(installs / "apply.json")
+            self.assertTrue(json.loads(read().stdout)[0]["working"])
             record.unlink()
             self.assertFalse(json.loads(read().stdout)[0]["working"])
             wake = root / "run-and-wake"
@@ -276,11 +314,14 @@ class PlaneItemTests(unittest.TestCase):
             log = wake / "log.jsonl"
             log.write_text(json.dumps(entry) + "\n")
             self.assertTrue(json.loads(read().stdout)[0]["working"])
+            for option in ("--dry-run", "--wake-when-installed=123", "--deliver-wakes"):
+                log.write_text(json.dumps(dict(entry, cmd=["dotfiles-apply", option])) + "\n")
+                self.assertFalse(json.loads(read().stdout)[0]["working"])
             log.write_text(json.dumps(dict(entry, pid_start="0")) + "\n")
             self.assertFalse(json.loads(read().stdout)[0]["working"])
         self.state.update(writer=self.log.with_name("plane-item.lock"), unprotected=[])
         def write(label):
-            return inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([dict(key="AGENT-1", label=label)]), env=env)
+            return inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([dict(key="AGENT-1", label=label, reason="room" if label == "Paused" else "")]), env=env)
         for label in names[:4]:
             self.assertEqual(write(label).returncode, 0)
             self.assertEqual(item["labels"], [str(names.index(label)), "4"])
@@ -294,7 +335,228 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(write("Waiting").returncode, 0)
         self.assertEqual(item["labels"], ["4"])
 
+    def test_pause_reason_changes_without_new_handoffs_and_disappears_on_release(self):
+        self.state.update(identifier="AGENT", items=items(1))
+        names = ["Working now", "Paused", "Waiting", "Not started"]
+        self.state["labels"] = [dict(name=n, id=str(i)) for i, n in enumerate(names)]
+        item = self.state["items"][0]
+        item.update(labels=[], state="s-prog")
+        original = dict(id="lead", comment_html="<p>Given to: lead</p>", created_at="01")
+        self.state["comments"]["item-1"] = [original]
+        def sync(reason):
+            result = inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([
+                dict(key="AGENT-1", label="Paused" if reason else "", reason=reason)]), env=self.env())
+            self.assertEqual(result.returncode, 0, result.stderr)
+        sync("room")
+        notes = self.state["comments"]["item-1"]
+        self.assertEqual(len(notes), 2)
+        self.assertIn("automatically", notes[-1]["comment_html"])
+        self.state["requests"].clear()
+        sync("room")
+        self.assertTrue(all(m == "GET" for m, _ in self.state["requests"]))
+        sync("manual")
+        self.assertEqual(len(notes), 2)
+        self.assertIn("person", notes[-1]["comment_html"])
+        self.assertEqual([c["id"] for c in json.loads(self.run_script("show", "AGENT-1").stdout)["comments"]], ["lead"])
+        sync("")
+        self.assertEqual(self.state["comments"]["item-1"], [original])
+        self.assertEqual(item["labels"], [])
+        sync("plan")
+        item["state"] = "s-done"
+        sync("plan")
+        self.assertEqual(self.state["comments"]["item-1"], [original])
+        self.assertEqual(item["labels"], [])
+
+    def test_priority_retry_reads_late_events_without_another_edit(self):
+        self.state.update(items=items(2))
+        for item in self.state["items"]:
+            item.update(updated_at="2026-12-30T20:05:00Z", priority="high")
+        self.state["activities"] = [dict(field="priority", old_value="low", new_value="medium",
+                                         created_at="2026-12-30T20:00:00Z", actor="u-owner")]
+        def read():
+            result = self.run_script("list", "WORK", "--leads", "--json", "--reader-run", "late",
+                                     "--priorities-since", "2026-12-30", XDG_STATE_HOME=self.tmp.name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)[0]["priority_history"]["events"][-1]["to"]
+        self.state["fail_history"] = "item-2"
+        self.assertEqual(read(), "medium")
+        del self.state["fail_history"]
+        self.state["activities"].append(dict(field="priority", old_value="medium", new_value="high",
+                                             created_at="2026-12-30T20:05:00Z", actor="u-owner"))
+        self.assertEqual(read(), "high")
+
+    def test_history_reuses_current_handoffs_only_without_priority_notes(self):
+        self.state.update(items=items(3))
+        for item in self.state["items"]:
+            item.update(updated_at="2026-12-30T18:00:00Z", priority="low")
+        self.state["comments"]["item-2"] = [dict(id="second", created_at="2026-12-30T18:00:00Z",
+            comment_html="<p>Later: owner's choice, 30 December 2026, on the board page. Priority for the owner: low.</p>")]
+        handoffs = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        path = Path(self.tmp.name) / "agent-ops/watchdog-alerted.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"handoffs": {r["key"]: r for r in json.loads(handoffs.stdout)}}))
+        self.state["items"][2]["updated_at"] = "2026-12-30T18:01:00Z"
+        self.state["comments"]["item-3"] = [dict(id="third", created_at="2026-12-30T18:01:00Z",
+            comment_html="<p>Given to: new</p>")]
+        self.state["requests"].clear()
+        result = self.run_script("list", "WORK", "--leads", "--json", "--reader-run", "with-board",
+                                 "--priorities-since", "2026-12-30", XDG_STATE_HOME=self.tmp.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)
+        self.assertEqual(rows[1]["priority_history"]["events"][-1]["by"], "owner")
+        self.assertEqual(rows[2]["lead"], "new")
+        self.assertCountEqual([url.split("/")[-3] for _, url in self.state["requests"] if url.endswith("/comments/")],
+                              ["item-2", "item-3"])
+        self.assertEqual(sum(url.endswith("/activities/") for _, url in self.state["requests"]), 3)
+
+    def test_failed_activity_preserves_the_completed_priority_reads(self):
+        self.state.update(items=items(1))
+        self.state["items"][0].update(updated_at="2026-12-30T20:05:00Z", priority="low")
+        result = self.run_script("list", "WORK", "--activity", "--json", "--reader-run", "no-store",
+                                 "--priorities-since", "2026-12-30")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(list(self.log.with_name("plane-priority-history").glob("*")))
+        result = self.run_script("list", "WORK", "--leads", "--json", "--reader-run", "retry",
+                                 "--priorities-since", "2026-12-30")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.rows()[-1]["reused"], 1)
+        self.assertFalse(list(self.log.with_name("plane-priority-history").glob("*")))
+
+    def test_recent_history_is_reread_during_retry(self):
+        self.state.update(items=items(2), fail_history="item-2")
+        now = datetime.now(timezone.utc).isoformat()
+        for item in self.state["items"]:
+            item.update(updated_at=now, priority="low")
+        for _ in range(2):
+            self.state["requests"].clear()
+            result = self.run_script("list", "WORK", "--leads", "--json", "--reader-run", "recent",
+                                     "--priorities-since", "2026-01-01", XDG_STATE_HOME=self.tmp.name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.rows()[-1]["reused"], 0)
+            self.assertTrue(any(path.endswith("/item-1/activities/") for _, path in self.state["requests"]))
+
+    def test_finishing_a_read_after_switch_off_cannot_restore_retry_data(self):
+        self.state.update(items=items(2), fail_history="item-2")
+        for item in self.state["items"]:
+            item.update(updated_at="2026-12-30T20:05:00Z", priority="low")
+        root = Path(self.tmp.name)
+        stop = root / "agent-harness/plane-order.off"
+        stop.parent.mkdir(exist_ok=True)
+        stop.touch()
+        result = self.run_script("list", "WORK", "--leads", "--json", "--reader-run", "late",
+                                 "--priorities-since", "2026-12-30", XDG_CONFIG_HOME=self.tmp.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)[1]["history_failed"])
+        self.assertFalse(list((root / "plane-priority-history").glob("*")))
+
+    def test_priority_read_survives_an_unwritable_cache(self):
+        self.state.update(items=items(1))
+        self.state["items"][0].update(updated_at="2026-01-01T10:05:00Z", priority="high")
+        (Path(self.tmp.name) / "plane-priority-history").touch()
+        result = self.run_script("list", "WORK", "--leads", "--json", "--reader-run", "save",
+                                 "--priorities-since", "2026-01-01", XDG_STATE_HOME=self.tmp.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)[0]["priority_history"]["priority"], "high")
+        report = self.run_script("list", "WORK", "--comments-since", "2026-01-01")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertEqual(len(json.loads(report.stdout)), 1)
+
+    def test_large_history_retry_reuses_only_finished_unchanged_tickets(self):
+        self.state.update(items=items(201), page_size=100, fail_history="item-150")
+        for item in self.state["items"]:
+            item.update(updated_at="2026-12-30T18:00:00Z", priority="low")
+        def read():
+            self.state["requests"].clear()
+            result = self.run_script("list", "WORK", "--leads", "--json", "--reader-run", "batch",
+                                     "--priorities-since", "2026-12-30T17:00:00Z", XDG_STATE_HOME=self.tmp.name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        self.state["comments"]["item-3"] = [dict(id="b", comment_html="Given to: mcp:private-chat", created_at="2026-12-30T18:00:00Z")]
+        self.state["histories"] = {"item-2": overridden_priority(1)}
+        self.state["items"][1]["updated_at"] = "2026-12-30T18:02:00Z"
+        first = read()
+        self.assertEqual([r["key"] for r in first if r.get("history_failed")], ["WORK-150"])
+        self.assertEqual(self.rows()[-1]["histories"], 201)
+        self.assertEqual(self.rows()[-1]["reused"], 0)
+        files = list((Path(self.tmp.name) / "plane-priority-history").iterdir())
+        self.assertEqual(len(files), 200)
+        for path in files:
+            self.assertEqual(set(json.loads(path.read_text())), {"version", "events"})
+            self.assertNotIn("private-chat", path.read_text())
+        self.assertFalse((Path(self.tmp.name) / "plane-item-comments.json").exists())
+        del self.state["fail_history"]
+        self.state["items"][0].update(priority="urgent", updated_at="2026-12-30T18:05:00Z")
+        self.state["comments"]["item-1"] = [dict(id="a", comment_html="Given to: mcp:next", created_at="2026-12-30T18:05:00Z")]
+        self.state["histories"]["item-3"] = overridden_priority(3)
+        self.state["items"][2]["updated_at"] = "2026-12-30T18:04:00Z"
+        second = read()
+        self.assertEqual(len(second), 201)
+        self.assertFalse(any(r.get("history_failed") for r in second))
+        self.assertEqual(self.rows()[-1]["reused"], 198)
+        self.assertEqual(second[0]["lead"], "mcp:next")
+        self.assertEqual(second[0]["priority_history"]["priority"], "urgent")
+        for row in second[1:3]:
+            self.assertEqual([(e["by"], e["to"]) for e in row["priority_history"]["events"]],
+                             [("owner", "urgent"), ("agents", "low")])
+        def fetched(kind):
+            return [path.split("/")[-3] for method, path in self.state["requests"] if path.endswith("/" + kind + "/")]
+        self.assertCountEqual(fetched("activities"), ["item-1", "item-3", "item-150"])
+        self.assertCountEqual(fetched("comments"), [item["id"] for item in self.state["items"]])
+        self.assertEqual(list((Path(self.tmp.name) / "plane-priority-history").iterdir()), [])
+        self.state["requests"].clear()
+        full = self.run_script("list", "WORK", "--comments-since", "2020-01-01")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(json.loads(full.stdout)[0]["comments"][0]["text"], "Given to: mcp:next")
+        self.assertEqual(len(fetched("comments")), 201)
+        self.state["requests"].clear()
+        self.assertEqual(self.run_script("list", "WORK", "--comments-since", "2020-01-01").stdout, full.stdout)
+        self.assertEqual(fetched("comments"), [])
+
+    def test_only_an_owner_instruction_for_this_ticket_and_value_changes_priority(self):
+        self.store(("user", "Set WORK-2 to high"), ("user", "Set WORK-1 to low"),
+                   ("user", "Do not set WORK-1 to high"), ("agent", "Set WORK-1 to high?"),
+                   ("user", "Yes."), ("user", "Set WORK-1 to high?"), day="2027-01-01")
+        for ref in ("t3:t/m0", "t3:t/m1", "t3:t/m2", "t3:t/m3", "t3:t/m5", "off-t3: chat", "t3:t/gone"):
+            result = self.run_script("priority", "WORK-1", "--set", "high", "--said", ref)
+            self.assertNotEqual(result.returncode, 0, ref)
+        self.assertEqual(self.state["patches"], [])
+        self.state["comments"]["item-1"] = [dict(id="1", created_at="2027-01-02T00:00:00Z",
+            comment_html="<p>Priority for the owner: high. t3:t/m0</p>")]
+        self.assertFalse(json.loads(self.run_script("priority", "WORK-1").stdout)["events"])
+        result = self.run_script("priority", "WORK-1", "--set", "high", "--said", "t3:t/m4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state["patches"], [("item-1", {"priority": "high"})])
+
+    def test_a_late_relay_cannot_displace_a_newer_owner_clear(self):
+        self.store(("user", "Set WORK-1 to high"), day="2027-01-01")
+        self.state["items"][0].update(priority="none")
+        self.state["activities"] = [dict(field="priority", old_value="low", new_value="none", actor="u-owner",
+                                          created_at="2027-01-02T00:00:00Z")]
+        done = self.run_script("priority", "WORK-1", "--set", "high", "--said", "t3:t/m0")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(self.state["patches"])
+        self.assertFalse(self.state["comments"].get("item-1"))
+        self.state["comments"]["item-1"] = [dict(id="1", created_at="2027-01-03T00:00:00Z",
+            comment_html="<p>Priority for the owner: high. t3:t/m0</p>")]
+        events = json.loads(self.run_script("priority", "WORK-1").stdout)["events"]
+        self.assertEqual([e["to"] for e in events if e["by"] == "owner"], ["high", "none"])
+
+    def test_a_correction_needs_a_recorded_owner_choice(self):
+        self.state["items"][0].update(priority="low", created_by="u-agents", created_at="2027-01-01T00:00:00Z")
+        done = self.run_script("priority", "WORK-1", "--put-back", "high", "--from", "low")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(self.state["patches"])
+        self.assertFalse(self.state["comments"].get("item-1"))
+
+    def test_owner_clear_differs_from_a_blank_default(self):
+        self.state["items"][0].update(priority="none", created_by="u-owner", created_at="2027-01-01T00:00:00Z")
+        self.assertFalse(json.loads(self.run_script("priority", "WORK-1").stdout)["events"])
+        self.state["activities"] = [dict(field="priority", old_value="high", new_value="none", actor="u-owner",
+                                          created_at="2027-01-02T00:00:00Z")]
+        self.assertEqual(json.loads(self.run_script("priority", "WORK-1").stdout)["events"][-1]["to"], "none")
+
     def test_the_history_says_whose_priority_it_is(self):
+        self.store(("user", "Set WORK-1 to medium"), day="2027-01-05")
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
         def change(at, old, new, who):
             return {"field": "priority", "created_at": at, "old_value": old, "new_value": new, "actor": who}
@@ -303,11 +565,11 @@ class PlaneItemTests(unittest.TestCase):
         read = lambda: json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
         # What was set before the agents had an account of their own proves nothing, so the creation is left out.
         self.assertEqual([(e["to"], e["by"]) for e in read()["events"]], [("high", "owner"), ("low", "agents")])
-        done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "medium", "--said", "t3:chat/message", env=self.env())
+        done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "medium", "--said", "t3:t/m0", env=self.env())
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(("item-1", {"priority": "medium"}), self.state["patches"])
         self.state["comments"]["item-1"][0]["created_at"] = "2027-01-05T10:00:00Z"
-        self.assertEqual(read()["events"][-1], {"at": "2027-01-05T10:00:00Z", "to": "medium", "by": "owner"})
+        self.assertEqual(read()["events"][-1], {"at": "2027-01-05T01:00:00Z", "to": "medium", "by": "owner"})
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", env=self.env()).returncode, 2)
 
     def test_the_list_brings_the_history_of_each_open_item_changed_since_a_time(self):
@@ -339,7 +601,9 @@ class PlaneItemTests(unittest.TestCase):
         call("yesterday", {"action": "update", "workitem_id": "item-1", "priority": "low"}, minutes=1500)
         call("same time next day", {"action": "update", "workitem_id": "item-1", "priority": "low"}, minutes=-1440)
         self.state["items"][0].update(created_at="2026-12-01T10:00:00Z", created_by="u-owner")
-        self.state["activities"] = [{"field": "priority", "created_at": (now - timedelta(minutes=1)).isoformat(), "old_value": "high", "new_value": "low", "actor": "u-agents"}]
+        self.state["activities"] = [{"field": "priority", "created_at": (now - timedelta(minutes=2)).isoformat(),
+                                     "old_value": "none", "new_value": "high", "actor": "u-owner"},
+                                    {"field": "priority", "created_at": (now - timedelta(minutes=1)).isoformat(), "old_value": "high", "new_value": "low", "actor": "u-agents"}]
         back = ("priority", "WORK-1", "--put-back", "high", "--from", "low")
         done = inproc.run(SCRIPT, *back, env=self.env(T3_STATE_DB=str(home / "userdata/statev2.sqlite")))
         self.assertEqual((done.returncode, json.loads(done.stdout)), (0, ["changer"]), done.stderr)
@@ -349,14 +613,17 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(len(self.state["patches"]), 1)
 
     def test_a_put_back_that_plane_refuses_leaves_no_note(self):
+        self.state["activities"] = [dict(field="priority", created_at="2027-01-01T00:00:00Z", old_value="none", new_value="high", actor="u-owner")]
         self.state["items"][0]["priority"] = "low"
         self.state["fail_patch"] = True
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "high", "--from", "low", env=self.env()).returncode, 1)
         self.assertEqual(self.state["comments"].get("item-1", []), [])
 
     def test_a_lost_answer_never_costs_a_saved_change_its_note(self):
+        self.store(("user", "Set WORK-1 to urgent"), day="2027-01-02")
+        self.state["activities"] = [dict(field="priority", created_at="2027-01-01T00:00:00Z", old_value="none", new_value="high", actor="u-owner")]
         put_back = ("priority", "WORK-1", "--put-back", "high", "--from", "low")
-        for wanted, command in (("high", put_back), ("urgent", ("priority", "WORK-1", "--set", "urgent", "--said", "t3:a/b"))):
+        for wanted, command in (("high", put_back), ("urgent", ("priority", "WORK-1", "--set", "urgent", "--said", "t3:t/m0"))):
             self.state["items"][0]["priority"] = "low"
             self.state["comments"].clear()
             self.state["answer lost"] = True
@@ -379,11 +646,12 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((done.returncode, self.state["patches"], len(self.state["comments"]["item-1"])), (1, [], 1), done.stdout)
 
     def test_a_choice_that_was_never_saved_is_carried_out_and_blames_nobody(self):
+        self.store(("user", "Set WORK-1 to high"), day="2027-01-03")
         home = Path(self.tmp.name) / ".t3"
         t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id="earlier writer", type="dynamic_tool", status="completed", updated_at="2027-01-02T10:00:00Z", payload_json=json.dumps({"input": {"action": "update", "workitem_id": "item-1", "priority": "low"}}))
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
         self.state["activities"] = [{"field": "priority", "created_at": "2027-01-02T10:00:00Z", "old_value": "none", "new_value": "low", "actor": "u-agents"}]
-        self.state["comments"]["item-1"] = [{"id": "c-0", "created_at": "2027-01-03T10:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:a/b</p>"}]
+        self.state["comments"]["item-1"] = [{"id": "c-0", "created_at": "2027-01-03T10:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:t/m0</p>"}]
         done = inproc.run(SCRIPT, "priority", "WORK-1", "--put-back", "high", "--from", "low", env=self.env(T3_STATE_DB=str(home / "userdata/statev2.sqlite")))
         self.assertEqual((done.returncode, json.loads(done.stdout), self.state["items"][0]["priority"]), (0, [], "high"), done.stderr)
         self.assertNotIn("An agent changed", self.state["comments"]["item-1"][-1]["comment_html"])
@@ -414,11 +682,12 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([(e["to"], e["by"]) for e in read["events"]], [("low", "owner")])
 
     def test_a_note_in_a_block_quote_is_not_the_owners_word(self):
+        self.store(("user", "Set WORK-1 to low"), ("user", "Set WORK-1 to urgent"), day="2027-01-01")
         self.state["items"][0].update(priority="urgent", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
-        old = "<p>Priority for the owner: low. t3:a/b</p>"
+        old = "<p>Priority for the owner: low. t3:t/m0</p>"
         self.state["comments"]["item-1"] = [
             {"id": "1", "created_at": "2027-01-02T10:00:00Z", "comment_html": old},
-            {"id": "2", "created_at": "2027-01-03T10:00:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:a/c</p>"},
+            {"id": "2", "created_at": "2027-01-03T10:00:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:t/m1</p>"},
             {"id": "3", "created_at": "2027-01-04T10:00:00Z", "comment_html": "<blockquote>%s</blockquote>" % old}]
         read = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
         self.assertEqual([e["to"] for e in read["events"]], ["low", "urgent"])
@@ -480,6 +749,15 @@ class PlaneItemTests(unittest.TestCase):
             self.assertIn("waiting for full-ci", item["description_html"])
             self.assertEqual(item["priority"], "low")
             self.assertIn("b" * 40, self.state["comments"][f"item-{index}"][0]["comment_html"])
+
+    def test_deleted_ticket_does_not_scan_the_project(self):
+        self.state["deleted"] = True
+        for command in ("exists", "priority", "show"):
+            self.state["requests"].clear()
+            result = self.run_script(command, "WORK-99")
+            self.assertEqual(result.returncode, 3 if command == "show" else 1)
+            self.assertIn("no item with sequence number 99", result.stderr)
+            self.assertEqual(self.state["requests"], [("GET", "/api/v1/workspaces/personal/work-items/WORK-99/")])
 
     def test_one_direct_read_and_legacy_fallback(self):
         self.assertEqual(self.run_script("exists", "work-5").returncode, 0)
@@ -824,11 +1102,11 @@ class PlaneItemTests(unittest.TestCase):
     def new(self, *more, finish="Options compared", stdin=None, **env):
         return inproc.run(SCRIPT, "add", "WORK", "--title", "Compare", "--finished-when", finish, "--who", "lead", *more, input=stdin, env=self.env(**env))
 
-    def store(self, *rows):
+    def store(self, *rows, day="2026-12-25"):
         """A made-up chat `t`: (author, text) in order, m0, m1, ... An agent's turn is a reply."""
         for n, (by, text) in enumerate(rows):
             t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="m%d" % n, thread_id="t", role="assistant" if by == "agent" else "user",
-                         created_at="2026-12-25T01:%02d:00.000Z" % n, payload_json=json.dumps({"createdBy": by, "text": text}))
+                         created_at=day + "T01:%02d:00.000Z" % n, payload_json=json.dumps({"createdBy": by, "text": text}))
 
     def test_a_part_without_a_place_keeps_the_task_from_being_saved_and_goes_to_the_writer_only(self):
         r = self.new("--said", "off-t3: meeting", "--words", "Compare both and explain the risks", **self.reader("explain the risks"))

@@ -71,7 +71,7 @@ import argparse
 import fcntl
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import html
 import http.client
 import json
@@ -89,6 +89,11 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+CLIENTS = str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients")
+if CLIENTS not in sys.path:
+    sys.path.insert(0, CLIENTS)
+from plane_comments import pause_note
+
 DEFAULT_BASE = "https://plane.internal.cartwmic.com"
 DEFAULT_OP_HELPER = "~/.local/user_scripts/op_read_cached.sh"
 OP_KEY_REF = "op://developer/Plane API token/credential"
@@ -96,7 +101,7 @@ PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 NO_REQUEST = "Request: none"
-HANDOFF_READER = 4
+HANDOFF_READER = 5
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -186,6 +191,14 @@ def api_key():
     return done.stdout.strip()
 
 
+PAUSE_REASONS = {
+    "room": "Returns automatically when there is room within the pace.",
+    "manual": "Returns when the person who paused this job releases it.",
+    "plan": "Returns when the person who stopped the plan releases it.",
+    "both": "Returns when the people who paused this job and stopped its plan release both holds.",
+}
+
+
 class Plane:
     def __init__(self, base, workspace, key):
         self.base = base.rstrip("/")
@@ -207,6 +220,10 @@ class Plane:
                 detail = exc.read(300).decode("utf-8", "replace").strip()
             finally:
                 exc.close()
+            if exc.code == 404 and "/work-items/" in path:
+                with suppress(ValueError):
+                    if json.loads(detail) == {"error": "The requested resource does not exist."}:
+                        raise NotFound("Plane could not find the requested resource") from exc
             raise Failure("%s %s answered %d: %s" % (method, path, exc.code, detail), "%s %s answered %d" % (method, path, exc.code)) from exc
         except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
             raise Failure("%s %s could not be reached: %s" % (method, path, getattr(exc, "reason", exc)))
@@ -235,6 +252,8 @@ class Plane:
         prefix, number = key.rsplit("-", 1)
         try:
             item = self.call("GET", "/api/v1/workspaces/%s/work-items/%s/" % (quote(self.workspace), key))
+        except NotFound as exc:
+            raise NotFound("no item with sequence number %s in this project" % number) from exc
         except Failure as exc:
             # Some versions return 403 even for a missing project. Resolve it explicitly.
             if getattr(exc.__cause__, "code", None) not in (403, 404):
@@ -289,9 +308,42 @@ class Plane:
                 return entry
         raise NotFound("no item with sequence number %d in this project" % sequence)
 
-    def comments(self, project_id, item_id):
-        """Every comment of the item, oldest first."""
-        return sorted(self.pages(project_id, "issues/%s/comments" % quote(item_id)), key=lambda c: (str(c.get("created_at") or ""), str(c.get("id") or "")))
+    def comments(self, project_id, item_id, *, include_pause=False):
+        notes = self.pages(project_id, "issues/%s/comments" % quote(item_id))
+        return sorted((c for c in notes if include_pause or not pause_note(c, item_id)),
+                      key=lambda c: (str(c.get("created_at") or ""), str(c.get("id") or "")))
+
+    def sync_pause(self, project_id, item_id, reason):
+        notes = [c for c in self.comments(project_id, item_id, include_pause=True) if pause_note(c, item_id)]
+        path = "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % tuple(quote(x) for x in (self.workspace, project_id, item_id))
+        if reason:
+            text = PAUSE_REASONS[reason]
+            body = {"comment_html": comment_to_html(text)}
+            if not notes:
+                self.call("POST", path, dict(body, external_source="plane-order", external_id=item_id))
+                return True
+            current = notes.pop()
+            if plain_text(current["comment_html"]) != text:
+                self.call("PATCH", path + quote(current["id"]) + "/", body)
+                changed = True
+            else:
+                changed = False
+        else:
+            changed = False
+        for old in notes:
+            self.delete_comment(project_id, item_id, old["id"])
+        return changed or bool(notes)
+
+    def assignment(self, project_id, entry):
+        notes = self.comments(project_id, entry["id"], include_pause=True)
+        comments = [c for c in notes if not pause_note(c, entry["id"])]
+        fields = handoff_fields(entry.get("description_html"), comments)
+        fields["pause_note"] = len(comments) != len(notes)
+        fields["priority_notes"] = any(priority_note(c) for c in comments)
+        fields["assignments"] = [[c.get("created_at"), line.split()[2]] for c in comments
+                                 for line in comment_fields(c.get("comment_html")).splitlines()
+                                 if line.strip().startswith("Given to: ") and len(line.split()) >= 3]
+        return fields, comments
 
     def add_item(self, project_id, fields):
         fields = {**fields, "priority": fields.get("priority") or "low"}  # an item without one would stand behind all others unseen
@@ -668,9 +720,9 @@ def canonical(item_ref):
 
 
 @contextmanager
-def one_writer():
+def one_writer(name="plane-item.lock"):
     """Adding the owner's words, finishing and cancelling happen one at a time on this computer, so that none of them writes over what another has just changed."""
-    lock = log_path().with_name("plane-item.lock")
+    lock = log_path().with_name(name)
     lock.parent.mkdir(parents=True, exist_ok=True)
     with lock.open("w") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
@@ -731,9 +783,6 @@ OPEN_PART = "No place yet: "
 
 
 def words_check():
-    folder = str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients")
-    if folder not in sys.path:
-        sys.path.insert(0, folder)
     import words_check as module
     return module
 
@@ -1164,25 +1213,25 @@ def release_answers(rows):
     return apply_delivered(rows, delivered)
 
 
+def current_handoff(cached, row):
+    return (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
+            and cached.get("reader") == HANDOFF_READER and cached.get("key") == row["key"]
+            and isinstance(cached.get("request"), bool) and isinstance(cached.get("handoff"), str)
+            and cached.get("words") and "lead" in cached and "wake_id" in cached)
+
+
 def read_handoffs(plane, project_id, rows, prior, entries=None, activity=False):
     def read(row):
         cached = prior.get(row["key"], {})
-        if (not (activity and cached.get("released")) and row["updated_at"] and cached.get("updated_at") == row["updated_at"]
-                and cached.get("reader") == HANDOFF_READER and cached.get("key") == row["key"]
-                and isinstance(cached.get("request"), bool) and isinstance(cached.get("handoff"), str)
-                and cached.get("words") and "lead" in cached and "wake_id" in cached):
+        if not (activity and cached.get("released")) and current_handoff(cached, row):
             return cached.copy()
         entry = entries[row["key"]] if entries is not None else plane.lookup(row["key"])[1]
-        comments = plane.comments(project_id, entry["id"])
-        fields = handoff_fields(entry.get("description_html"), comments)
+        fields, _ = plane.assignment(project_id, entry)
         return {**fields, "reader": HANDOFF_READER, "key": row["key"],
                 "updated_at": row["updated_at"], "created_at": row["created_at"]}
 
     with ThreadPoolExecutor(5) as pool:
         out = list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
-    if activity:
-        for entry in out:
-            entry["waiting"] = entry["handoff"].startswith("Waits for:")
     return release_answers(out)
 
 
@@ -1229,7 +1278,7 @@ def with_comments(plane, project_id, rows, entries, since):
     return [row for _, _, row in done]
 
 
-def running_work():
+def running_work(rows, held):
     store = Path.home() / ".t3/userdata/statev2.sqlite"
     with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
         turns = db.execute("""
@@ -1237,27 +1286,37 @@ def running_work():
             FROM orchestration_v2_projection_runs r
             JOIN orchestration_v2_projection_run_attempts a USING(run_id)
             JOIN orchestration_v2_projection_provider_turns t ON t.run_attempt_id=a.attempt_id
-            WHERE r.status IN ('queued','preparing','starting','running','waiting')
-              AND r.status='running' AND r.completed_at IS NULL""").fetchall()
+            WHERE r.status='running' AND r.completed_at IS NULL AND t.completed_at IS NULL""").fetchall()
         workflows = db.execute("""SELECT input_json FROM workflow_runs WHERE ended_at IS NULL
             AND workflow IN ('review','land') AND status IN ('running','waiting')""").fetchall()
     jobs = {}
-    if turns:
+    board = [dict(key=r["key"], comments=[dict(created_at=at, text="Given to: " + thread) for at, thread in r.pop("assignments")])
+             for r in rows if "assignments" in r]
+    assigned = {alias for row in rows for alias in thread_aliases(row.get("lead", "").rstrip(",.;)"))}
+    held = sorted(set(held) - assigned)
+    if turns or held:
         today = datetime.now(timezone.utc).date().isoformat()
         since = min([today] + [day for _, _, day in turns if day])
-        result = subprocess.run(["task-cost", "--turns", "--since", since, "--until", today],
+        query = ["task-cost", "--board-turns", "--since", since, "--until", today]
+        for thread in held:
+            query.extend(["--held-thread", thread])
+        result = subprocess.run(query, input=json.dumps(board),
                                 capture_output=True, text=True, timeout=60, check=True)
         jobs = dict(line.split("\t")[:2] for line in result.stdout.splitlines())
-    return turns, jobs, workflows
+    return turns, jobs, workflows, held
 
 
 def linked_processes(root):
-    for path in (root / "kgate/active").glob("*.json"):
-        try:
-            entry = json.loads(path.read_text())
-        except FileNotFoundError:
-            continue
-        yield entry["pid"], entry["start"], entry.get("thread")
+    registered = set()
+    for name in ("kgate/active", "kgate/local-tests", "dotfiles-apply/active"):
+        for path in (root / name).glob("*.json"):
+            try:
+                entry = json.loads(path.read_text())
+            except FileNotFoundError:
+                continue
+            if entry.get("job"):
+                registered.add(entry["job"])
+            yield entry["pid"], entry["start"], entry.get("thread"), entry.get("ticket")
     log = root / "run-and-wake/log.jsonl"
     if log.exists():
         with log.open("rb") as stream:
@@ -1266,14 +1325,19 @@ def linked_processes(root):
                     continue
                 entry = json.loads(line)
                 cmd = entry.get("cmd")
-                if (entry.get("event") == "start" and entry.get("pid") and cmd
-                        and Path(cmd[0]).name in ("dotfiles-apply", "kgate")):
-                    yield entry["pid"], entry.get("pid_start"), entry.get("thread")
+                if entry.get("event") != "start" or not entry.get("pid") or not cmd or entry.get("job") in registered:
+                    continue
+                command = Path(cmd[0]).name
+                if command == "dotfiles-apply" and any(arg.split("=", 1)[0] in
+                        ("--dry-run", "--deliver-wakes", "--wake-when-installed", "--help", "-h") for arg in cmd[1:]):
+                    continue
+                if command in ("dotfiles-apply", "kgate"):
+                    yield entry["pid"], entry.get("pid_start"), entry.get("thread"), None
 
 
 def active_jobs(rows, work, extra, notify):
     root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    turns, jobs, workflows = work
+    turns, jobs, workflows, held = work
     leads = {}
     keys = set()
     for row in rows:
@@ -1282,32 +1346,44 @@ def active_jobs(rows, work, extra, notify):
             if row.get("lead"):
                 for alias in thread_aliases(row["lead"].rstrip(",.;)")):
                     leads.setdefault(alias, set()).add(row["key"])
-    active, unknown = set(), set()
+    active, unknown, workers = set(), set(), {}
     for thread, turn, _ in turns:
         key = jobs.get(turn)
         if key in keys:
             active.add(key)
+            workers.setdefault(key, set()).add(thread)
+            for alias in thread_aliases(thread):
+                leads.setdefault(alias, set()).add(key)
         elif key in ("all tasks", "checks"):
             continue
         elif key in (None, "no record") and len(leads.get(thread, ())) == 1:
             active.update(leads[thread])
         else:
             unknown.add(thread)
-    for pid, start, thread in linked_processes(root):
+    for thread in held:
+        key = jobs.get("held:" + thread)
+        if key in keys and not any(alias in leads for alias in thread_aliases(thread)):
+            workers.setdefault(key, set()).add(thread)
+            for alias in thread_aliases(thread):
+                leads.setdefault(alias, set()).add(key)
+    for pid, start, thread, ticket in linked_processes(root):
         try:
             proc = Path("/proc") / str(int(pid)) / "stat"
             fields = proc.read_text().rsplit(")", 1)[1].split()
         except (FileNotFoundError, ProcessLookupError):
             continue
         if fields[0] != "Z" and fields[19] == str(start):
-            if len(leads.get(thread, ())) == 1:
+            if ticket in keys:
+                active.add(ticket)
+            elif not ticket and len(leads.get(thread, ())) == 1:
                 active.update(leads[thread])
-            elif thread:
-                unknown.add(thread)
+            else:
+                unknown.add(thread or f"process {pid}")
     changes = set()
     for raw, in workflows:
         data = json.loads(raw)
         changes.update((data["repo"], n) for n in data.get("prs", [data.get("pr")]))
+    linked = set()
     if changes:
         with (root / "coordinator/actions.jsonl").open("rb") as stream:
             for line in stream:
@@ -1318,15 +1394,24 @@ def active_jobs(rows, work, extra, notify):
                 if (event.get("action") == "review" and event.get("stage") == "evidence"
                         and (event["repo"], event["pr"]) in changes and re.fullmatch("[0-9a-f]{64}", digest)):
                     intent = root / "coordinator/intents" / (digest + ".json")
-                    active.add(json.loads(intent.read_text())["plane"].removeprefix("Plane: ").strip())
+                    key = json.loads(intent.read_text())["plane"].removeprefix("Plane: ").strip()
+                    if key in keys:
+                        active.add(key)
+                        linked.add((event["repo"], event["pr"]))
+        unknown.update(f"{repo}#{number}" for repo, number in changes - linked)
     for row in rows:
         row["working"] = row["key"] in active
+        others = workers.get(row["key"], set()) - thread_aliases(row.get("lead", "").rstrip(",.;)"))
+        if others:
+            row["workers"] = sorted(others)
     extra["unlinked"] = sorted(unknown)
     if unknown and notify:
         notice = Path.home() / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
         extra["notice_exit"] = subprocess.run([sys.executable, "-IB", str(notice), "coordinator", "routine", "--replace", "unlinked-active-chats"],
-                       input="No single board job for these active chats: " + ", ".join(sorted(unknown)),
+                       input="No single board job for this work. Link each to its ticket: " + ", ".join(sorted(unknown)),
                        text=True, capture_output=True, timeout=20).returncode
+        if extra["notice_exit"]:
+            raise Failure("Cannot report work without a ticket to the Coordinator")
 
 
 def write_activity(plane, project, changes, extra):
@@ -1336,7 +1421,8 @@ def write_activity(plane, project, changes, extra):
     closed = {s["id"] for s in plane.states(project_id) if s["group"] in ("completed", "cancelled")}
     extra["requested"], extra["changed"] = changes, []
     if set(labels) != names or any(not ITEM.fullmatch(c["key"]) or not c["key"].startswith(project + "-")
-                                  or c["label"] not in names | {""} for c in changes):
+                                  or c["label"] not in names | {""}
+                                  or (c["label"] == "Paused" and c.get("reason") not in PAUSE_REASONS) for c in changes):
         raise Failure("unrecognised ticket or activity label")
     def write(change):
         key, label = change["key"], change["label"]
@@ -1347,8 +1433,15 @@ def write_activity(plane, project, changes, extra):
         new = old.difference(labels.values())
         if label and not item.get("completed_at") and item["state"] not in closed:
             new.add(labels[label])
+        paused = labels["Paused"] in new
+        edited = False
+        if not paused and (labels["Paused"] in old or change.get("clear_note")):
+            edited = plane.sync_pause(project_id, item["id"], "")
         if new != old:
             plane.change(project_id, item["id"], {"labels": sorted(new)})
+        if paused:
+            edited = plane.sync_pause(project_id, item["id"], change["reason"])
+        if edited or new != old:
             extra["changed"].append(key)
     with one_writer(), ThreadPoolExecutor(3) as pool:
         list(pool.map(write, changes))
@@ -1377,26 +1470,123 @@ def agents_ids(plane, project_id):
     return agents
 
 
-def priority_events(plane, project_id, item, agents):
+def confirms_priority(message, item_ref, priority, authors):
+    if message["who"] != authors.OWNER:
+        return False
+    key = canonical(item_ref).lower()
+    command = f"set {key} to {priority}"
+    choices = {command, f"set {key} priority to {priority}", f"set the priority of {key} to {priority}"}
+    if priority == "none":
+        choices.add(f"clear the priority of {key}")
+    text = " ".join(message["text"].lower().split()).rstrip(".!")
+    if text.removeprefix("please ") in choices:
+        return True
+    context = message.get("context") or {}
+    if text not in ("yes", "yes please", "yes, please") or context.get("role") != "assistant":
+        return False
+    question = " ".join(context["text"].lower().split())
+    return question.endswith("?") and question[:-1].removeprefix("should i ") in choices
+
+
+def priority_instruction_time(said, item_ref, priority):
+    pointers = parse_message_pointers(said)
+    if len(pointers) != 1 or said != "t3:%s/%s" % pointers[0]:
+        return None
+    check = words_check()
+    try:
+        messages, _ = check.read_t3_messages(pointers)
+    except (check.CheckError, OSError, ValueError) as exc:
+        if isinstance(exc, check.CheckError) and exc.code in ("message-wrong-thread", "message-wrong-role", "agent-authored-message", "system-authored-message"):
+            return None
+        raise Failure("Cannot verify this priority in chat. Keep the current priority and ask Main through the Coordinator.") from exc
+    return messages[0]["at"] if confirms_priority(messages[0], item_ref, priority, check.authors) else None
+
+
+def priority_note(comment):
+    return OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", comment.get("comment_html") or "")))
+
+
+def priority_events(plane, project_id, item, agents, item_ref, comments=None):
     """The item's priority and who set each earlier one, oldest first. `by` is "agents" only for the agents' own account; what that account sets on the owner's word counts as the owner's."""
     changes = sorted((e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"), key=lambda e: str(e.get("created_at")))
     now = item.get("priority") or "none"
     first = (changes[0].get("old_value") or "none") if changes else now
-    events = [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
+    events = [] if first == "none" else [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
     events += [{"at": str(e.get("created_at")), "to": e.get("new_value") or "none", "by": "agents" if e.get("actor") in agents else "owner"} for e in changes]
-    for note in plane.comments(project_id, item["id"]):
-        word = OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", note.get("comment_html") or "")))
-        if word:
-            events.append({"at": str(note.get("created_at") or ""), "to": word[1] or word[2], "by": "owner"})
-    return {"priority": now, "events": sorted((e for e in events if e["at"] >= AGENTS_SINCE), key=lambda e: e["at"])}
+    for note in comments if comments is not None else plane.comments(project_id, item["id"]):
+        word = priority_note(note)
+        if not word:
+            continue
+        at = str(note.get("created_at") or "")
+        if word[1]:
+            requested = priority_instruction_time(word[0].split(". ", 1)[1], item_ref, word[1])
+            if requested is None:
+                continue
+            at = requested.isoformat().replace("+00:00", "Z")
+        events.append({"at": at, "to": word[1] or word[2], "by": "owner"})
+    since = datetime.fromisoformat(AGENTS_SINCE)
+    recent = [e for e in events if e["at"] and datetime.fromisoformat(e["at"]) >= since]
+    return {"priority": now, "events": sorted(recent, key=lambda e: datetime.fromisoformat(e["at"]))}
 
 
 def priority_history(plane, item_ref):
     project_id, item = plane.lookup(item_ref)
-    return {"key": canonical(item_ref), **priority_events(plane, project_id, item, agents_ids(plane, project_id))}
+    return {"key": canonical(item_ref), **priority_events(plane, project_id, item, agents_ids(plane, project_id), item_ref)}
 
 
-def add_priority_histories(plane, project_id, rows, by_key, since):
+def history_folder():
+    return log_path().parent / "plane-priority-history"
+
+
+def clear_history_retry():
+    folder = history_folder()
+    if not folder.exists():
+        return
+    with one_writer("plane-priority-history.lock"):
+        for path in folder.iterdir():
+            if re.fullmatch(r"[a-f0-9]{64}(?:\.[a-f0-9]{32})?", path.name):
+                path.unlink(missing_ok=True)
+
+
+def ticket_history(plane, project_id, item, agents, row, handoffs):
+    folder = history_folder()
+    path = folder / hashlib.sha256(item["id"].encode()).hexdigest()
+    identity = ["instruction-time", plane.base, plane.workspace, project_id, item["id"], row["updated_at"], row["priority"], sorted(agents), AGENTS_SINCE]
+    version = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    stable = row["updated_at"] and row["updated_at"] < (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    if stable:
+        try:
+            saved = json.loads(path.read_text())
+            if saved["version"] == version:
+                return {"priority": row["priority"], "events": saved["events"]}, True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    cached = handoffs.get(row["key"], {})
+    if current_handoff(cached, row) and cached.get("priority_notes") is False and not cached.get("released"):
+        comments = []
+    else:
+        fields, comments = plane.assignment(project_id, item)
+        handoffs[row["key"]] = dict(fields, key=row["key"], reader=HANDOFF_READER,
+                                    created_at=row["created_at"], updated_at=row["updated_at"])
+    history = priority_events(plane, project_id, item, agents, row["key"], comments)
+    events = history["events"]
+    if stable and (not events or events[-1]["to"] == history["priority"]):
+        temp = path.with_suffix("." + uuid.uuid4().hex)
+        try:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with one_writer("plane-priority-history.lock"):
+                config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+                if not (config / "agent-harness/plane-order.off").exists():
+                    temp.touch(mode=0o600, exist_ok=False)
+                    temp.write_text(json.dumps(dict(version=version, events=events)))
+                    os.replace(temp, path)
+        except OSError:
+            with suppress(OSError):
+                temp.unlink(missing_ok=True)
+    return history, False
+
+
+def add_priority_histories(plane, project_id, rows, by_key, since, handoffs=None, progress=None):
     """Gives each open row changed at or after `since` its `priority_history`, or `history_failed` when it cannot be read."""
     changed = [row for row in rows if row["group"] not in ("completed", "cancelled") and row["updated_at"] >= since]
     try:
@@ -1404,14 +1594,28 @@ def add_priority_histories(plane, project_id, rows, by_key, since):
     except Failure:
         agents = set()
 
+    if progress is not None:
+        progress.update(histories=len(changed), reused=0)
+
     def read(row):
+        if not agents:
+            row["history_failed"] = True
+            return False
+        key = row["key"]
         try:
-            row.update({"priority_history": priority_events(plane, project_id, by_key[row["key"]], agents)} if agents else {"history_failed": True})
+            if progress is None:
+                row["priority_history"] = priority_events(plane, project_id, by_key[key], agents, key)
+            else:
+                row["priority_history"], reused = ticket_history(plane, project_id, by_key[key], agents, row, handoffs)
+                return reused
         except Failure:
             row["history_failed"] = True
+        return False
 
     with ThreadPoolExecutor(5) as pool:
-        list(pool.map(read, changed))
+        reused = sum(pool.map(read, changed))
+    if progress is not None:
+        progress["reused"] = reused
 
 
 def sets_priority(given, item_ref, item_id, priority):
@@ -1460,9 +1664,16 @@ def change_priority(plane, item_ref, project_id, item_id, priority, note):
 def set_for_owner(plane, item_ref, priority, said):
     """The note goes first, because `plane-order` reads it before it judges the change."""
     text = "Priority for the owner: %s. %s" % (priority, said)
-    if not OWNER_PRIORITY.match(text):
-        raise Usage("--said takes only the pointer here, t3:<thread_id>/<message_id>, or 'off-t3: <where>' in at most 80 characters without a full stop")
+    requested = priority_instruction_time(said, item_ref, priority)
+    if requested is None or requested < datetime.fromisoformat(AGENTS_SINCE):
+        raise Usage("Keep the current priority. Use --said t3:THREAD/MESSAGE for the owner's exact instruction or ask Main through the Coordinator.")
     project_id, item = plane.lookup(item_ref)
+    events = priority_events(plane, project_id, item, agents_ids(plane, project_id), item_ref)["events"]
+    latest = next((e for e in reversed(events) if e["by"] == "owner"), None)
+    if latest and datetime.fromisoformat(latest["at"]) >= requested:
+        if latest["to"] == priority and (item.get("priority") or "none") == priority:
+            return
+        raise Failure("This request does not supersede the owner's last choice. Keep the current priority and check the latest request.")
     note = plane.add_comment(project_id, item["id"], comment_to_html(text))
     change_priority(plane, item_ref, project_id, item["id"], priority, note)
 
@@ -1472,9 +1683,11 @@ def put_back(plane, item_ref, priority, wrong):
     project_id, item = plane.lookup(item_ref)
     if (item.get("priority") or "none") != wrong:
         raise Failure("%s has another priority by now, so nothing was put back" % item_ref)
-    events = priority_events(plane, project_id, item, agents_ids(plane, project_id))["events"]
+    events = priority_events(plane, project_id, item, agents_ids(plane, project_id), item_ref)["events"]
     chosen = [e["to"] for e in events if e["by"] == "owner"]
-    if chosen and chosen[-1] != priority:
+    if not chosen:
+        raise Failure("No owner choice is recorded for this ticket. Keep the current priority and check Plane history.")
+    if chosen[-1] != priority:
         raise Failure("the owner has chosen %s for %s by now, so nothing was put back" % (chosen[-1], item_ref))
     last = (events or [{}])[-1]
     at = last["at"] if (last.get("to"), last.get("by")) == (wrong, "agents") else None  # else no agent changed it after the owner's word: that word was noted but never carried out
@@ -1484,7 +1697,7 @@ def put_back(plane, item_ref, priority, wrong):
     return who_set_priority(item_ref, item["id"], wrong, at) if at else []
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, activity=False):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, activity=False, progress=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -1537,11 +1750,16 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
         except (OSError, ValueError):
             cached = {}
         active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
+        if priorities_since and progress is not None:
+            add_priority_histories(plane, project_id, rows, by_key, priorities_since, cached, progress)
+            priorities_since = None
         external = {}
         for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key, activity), strict=True):
-            if activity:
-                row["waiting"] = info["waiting"]
             row["handoff"] = info["handoff"]
+            if activity:
+                row["assignments"] = info.get("assignments", [])
+            if info.get("pause_note"):
+                row["pause_note"] = True
             row["lead"] = info.get("lead", "")
             if info.get("owner_released"):
                 row["waits_for_owner"] = False
@@ -1727,6 +1945,7 @@ def log(args, started, outcome, error, extra=None):
 def parser():
     top = argparse.ArgumentParser(prog="plane-item", description=__doc__.split("\n\n")[0])
     sub = top.add_subparsers(dest="command", required=True)
+    sub.add_parser("clear-priority-retry", help="discard saved priority histories offline").set_defaults(item=None)
     p = sub.add_parser("add", help="put a request of the owner on the board")
     p.add_argument("item", metavar="project", help="the project's identifier, for example WORK, or the item these words are about, for example WORK-12")
     p.add_argument("--title", help="one line that says what the owner will have (a new item needs it)")
@@ -1766,6 +1985,7 @@ def parser():
     p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
     p.add_argument("--priorities-since", metavar="TIME", help="for plane-order: with --json, add who set the priority to each open item changed since this UTC time")
     p.add_argument("--reader-run")
+    p.add_argument("--held-thread", action="append", default=[], help="include a paused chat in the activity lookup")
     p.add_argument("--activity", action="store_true", help="include current work facts for the board timer")
     p = sub.add_parser("activity", help="set only activity labels from the board timer on stdin")
     p.add_argument("item", metavar="project")
@@ -1773,7 +1993,7 @@ def parser():
     p = sub.add_parser("priority", help="print who set the item's priority, or change it on the owner's word")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--set", choices=PRIORITIES, help="set it because the owner said so; needs --said")
-    p.add_argument("--said", action="append", help="the owner's message, t3:<thread_id>/<message_id>, or 'off-t3: <where>'")
+    p.add_argument("--said", action="append", help="the owner's instruction, t3:<thread_id>/<message_id>")
     p.add_argument("--put-back", choices=PRIORITIES, help="for plane-order: set the owner's priority again and print the chats that had changed it")
     p.add_argument("--from", dest="wrong", choices=PRIORITIES, help="for plane-order: the priority that is put back; with another one now, nothing is written")
     p = sub.add_parser("comment", help="add one comment to the item")
@@ -1788,6 +2008,13 @@ def main(argv=None):
     args = parser().parse_args(argv)
     started, error, logged, extra = time.monotonic(), None, None, None
     try:
+        if args.command == "clear-priority-retry":
+            try:
+                clear_history_retry()
+            except OSError as exc:
+                raise Failure("could not clear saved priority histories") from exc
+            log(args, started, "cleared", None)
+            return 0
         if args.command == "add":
             old = ITEM.fullmatch(args.item)
             if not old and not re.fullmatch(PROJECT, args.item):
@@ -1847,13 +2074,18 @@ def main(argv=None):
                 return 0
             if args.snapshot or args.comments_since:
                 args.json = True
-            with ThreadPoolExecutor(1) as pool:
-                work = pool.submit(running_work) if args.activity else None
-                rows = list_items(plane, args.item, args.state, prior, leads=args.leads or args.activity, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, activity=args.activity)
+            progress = {} if args.reader_run and (args.leads or args.activity) else None
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads or args.activity, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, activity=args.activity, progress=progress)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
-            if args.activity and not any(row.get("history_failed") for row in rows):
-                active_jobs(rows, work.result(), extra, args.reader_run)
+            if progress:
+                extra.update(progress)
+            if not any(row.get("history_failed") for row in rows):
+                if args.activity:
+                    active_jobs(rows, running_work(rows, args.held_thread), extra, args.reader_run)
+                if progress:
+                    with suppress(OSError):
+                        clear_history_retry()
             extra["released"] = [row["key"] for row in rows if row.get("released")]
             if args.json:
                 print(json.dumps(rows))
@@ -1864,11 +2096,13 @@ def main(argv=None):
             if (args.set and args.put_back) or bool(args.set) != bool(args.said) or bool(args.put_back) != bool(args.wrong):
                 raise Usage("--set goes with --said, and --put-back with --from")
             if args.set:
-                set_for_owner(plane, args.item, args.set, normalize_said(args.said))
+                with one_writer():
+                    set_for_owner(plane, args.item, args.set, normalize_said(args.said))
                 outcome = "set"
                 print("%s set: %s" % (args.item, args.set))
             elif args.put_back:
-                print(json.dumps(put_back(plane, args.item, args.put_back, args.wrong)))
+                with one_writer():
+                    print(json.dumps(put_back(plane, args.item, args.put_back, args.wrong)))
                 outcome = "put back"
             else:
                 outcome = "read"

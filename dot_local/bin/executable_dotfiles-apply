@@ -76,6 +76,7 @@ commit" is `grep '"outcome": "applied"'`; applies and refusals per day are count
 Tests: tests/dotfiles-apply. Environment: DOTFILES_APPLY_CHEZMOI_ARGS adds global chezmoi flags (the tests use it for a scratch source and destination).
 """
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
@@ -519,6 +520,32 @@ def apply_whole(entries, leave=(), guard=None, may_write=check_stop_file, take=(
     return todo
 
 
+@contextlib.contextmanager
+def live_install(dry_run):
+    if dry_run or not sys.platform.startswith("linux"):
+        yield
+        return
+    folder = os.path.join(state_dir(), "active")
+    pid = os.getpid()
+    path = os.path.join(folder, f"{pid}.json")
+    try:
+        with open("/proc/self/stat") as stat_file:
+            start = stat_file.read().rsplit(")", 1)[1].split()[19]
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        with open(path + ".tmp", "w") as handle:
+            json.dump(dict(pid=pid, start=start, thread=os.environ.get("T3CODE_THREAD_ID"),
+                           ticket=os.environ.get("PLANE_JOB"), job=os.environ.get("RUN_AND_WAKE_JOB")), handle)
+        os.replace(path + ".tmp", path)
+    except OSError as error:
+        print(f"dotfiles-apply: could not report active installation: {error}", file=sys.stderr)
+    try:
+        yield
+    finally:
+        for name in (path, path + ".tmp"):
+            with contextlib.suppress(OSError):
+                os.unlink(name)
+
+
 def apply(args, record, home, source, argv):
     def may_write():
         check_stop_file()
@@ -886,7 +913,8 @@ def main(argv):
                 raise Usage("--allow-open-run takes a run id, not an empty value")
             args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
             home, source = check_profile()
-            code = apply(args, record, home, source, argv)
+            with live_install(args.dry_run):
+                code = apply(args, record, home, source, argv)
     except Usage as usage:
         (wake_record if wake_mode else record).update(outcome="usage", reason=str(usage)[:300])
         print("dotfiles-apply: wrong usage: %s (see --help)" % usage, file=sys.stderr)

@@ -3030,6 +3030,9 @@ class Job:
         write_json_atomic(self.entry, {"id": self.id, "job": self.rec["job"] or None, "pid": os.getpid(), "start": ident[0],
                                        "proc_cmd": ident[1], "pidns": pid_namespace(), "locked": True, "cwd": self.rec["cwd"], "argv": sys.argv[:3], "cmd": self.rec["cmd"],
                                        "node": self.rec["node"], "cluster": self.cluster.name, "pod": self.pod,
+{{- if eq .profile "personal" }}
+                                       "ticket": os.environ.get("PLANE_JOB") or None,
+{{- end }}
                                        "thread": os.environ.get("T3CODE_THREAD_ID") or None})
 
     def unregister(self):
@@ -4610,9 +4613,20 @@ def run_here(cmd, deadline, show, say):
         if lock is None:
             return False, None, stops[0] if stops else None
         try:
+{{- if eq .profile "personal" }}
+            path = os.path.join(state_dir(), "local-tests", f"{os.getpid()}.json")
+            if sys.platform.startswith("linux") and (identity := proc_identity(os.getpid())):
+                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+                write_json_atomic(path, {"pid": os.getpid(), "start": identity[0], "job": os.environ.get("RUN_AND_WAKE_JOB"),
+                                         "thread": os.environ.get("T3CODE_THREAD_ID"), "ticket": os.environ.get("PLANE_JOB")})
+{{- end }}
             code = run_child(cmd, over, show)
         finally:
             os.close(lock)
+{{- if eq .profile "personal" }}
+            if sys.platform.startswith("linux"):
+                forget(path)
+{{- end }}
         return True, code, stops[0] if stops and code is None else None
     finally:
         for number, handler in old.items():

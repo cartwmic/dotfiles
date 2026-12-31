@@ -14,8 +14,9 @@ pub struct Job {
     pub priority: str = "none"
     pub labels: Vec<str> = []
     pub lead: str = ""
+    pub workers: Vec<str> = []
     pub working: bool = false
-    pub waiting: bool = false
+    pub pause_note: bool = false
     pub handoff: str = ""
     pub waits_for_owner: bool = false
     /// The item this job waits for is finished.
@@ -52,6 +53,7 @@ pub struct State {
     pub unsent: Vec<Notice> = []
     /// The chats that led a job at the last full read. When such a chat has no job any more, its place and its pass end at once.
     pub leads: Vec<str> = []
+    pub workers: Map<str, Vec<str>> = Map.new()
     pub priorities: Map<str, str> = Map.new()
 }
 
@@ -143,22 +145,30 @@ pub const START_PLACE_MS: i64 = 86_400_000
 /// The pass of a start covers only the start itself: after this only the label on a job counts.
 pub const START_PASS_MS: i64 = 600_000
 
+priv fn chats(job: Job) -> Vec<str> {
+    let ids = job.workers.clone()
+    if !job.lead.is_empty() && !ids.contains(job.lead) { ids.push(job.lead.clone()) }
+    ids
+}
+
 /// One entry per chat. A chat takes the highest priority among its jobs that are not paused. When all are paused, and when an open lead has no job, it goes last.
 /// `old` gives each unchanged entry its date and keeps the places saved for a start that is under way ("item:KEY").
 pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], utc: str) -> Vec<RankEntry> {
     let best: Map<str, RankEntry> = Map.new()
     for job in jobs {
-        if !is_open(job) || job.lead.is_empty() { continue }
+        if !is_open(job) { continue }
         let rank = if is_paused(job) { priority_rank("none") } else { priority_rank(job.priority) }
         let top = has_pass(job)
-        let known = best.lookup(job.lead)
-        let entry = match known {
-            // The pass counts only while nothing but marked jobs stands first in the chat: an ordinary one in front or beside would go past the pace too.
-            .Some(e) if rank < e.rank => RankEntry { thread: job.lead.clone(), rank, top }
-            .Some(e) => RankEntry { thread: job.lead.clone(), rank: e.rank, top: e.top && (top || rank > e.rank) }
-            .None => RankEntry { thread: job.lead.clone(), rank, top }
+        for thread in chats(job) {
+            let known = best.lookup(thread)
+            let entry = match known {
+                // The pass counts only while nothing but marked jobs stands first in the chat: an ordinary one in front or beside would go past the pace too.
+                .Some(e) if rank < e.rank => RankEntry { thread: thread.clone(), rank, top }
+                .Some(e) => RankEntry { thread: thread.clone(), rank: e.rank, top: e.top && (top || rank > e.rank) }
+                .None => RankEntry { thread: thread.clone(), rank, top }
+            }
+            best.insert(thread.clone(), entry)
         }
-        best.insert(job.lead.clone(), entry)
     }
     for thread in unranked {
         if !best.contains(thread) {
@@ -196,7 +206,12 @@ pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], 
 /// The chats that lead an open job.
 pub fn leads(jobs: [Job]) -> Vec<str> {
     let out: Vec<str> = []
-    for job in jobs { if is_open(job) && !job.lead.is_empty() && !out.contains(job.lead) { out.push(job.lead.clone()) } }
+    for job in jobs {
+        if !is_open(job) { continue }
+        for thread in chats(job) {
+            if !out.contains(thread) { out.push(thread.clone()) }
+        }
+    }
     out
 }
 
@@ -309,7 +324,7 @@ pub fn judge(history: History, changed_at: str, now_ms: i64) -> Verdict {
     }
     if history.events.len() > 0 && history.events[history.events.len() - 1].to != history.priority && now_ms - ms(changed_at) < FULL_READ_MS { return .Unknown }
     let .Some(theirs) = owner else { return .Keep }
-    if theirs == "none" || theirs == history.priority { return .Keep }
+    if theirs == history.priority { return .Keep }
     if now_ms - last_ms < SETTLE_MS { .Wait(theirs) } else { .PutBack(theirs) }
 }
 
@@ -317,27 +332,75 @@ pub fn judge(history: History, changed_at: str, now_ms: i64) -> Verdict {
 pub struct Activity {
     pub key: str
     pub label: str
+    pub reason: str
+    pub clear_note: bool
 }
 
-pub fn activity(jobs: [Job], paused: Vec<str>) -> Vec<Activity> {
-    let changes: Vec<Activity> = []
-    let held: Vec<str> = []
-    for id in paused {
-        held.push(id.clone())
-        if id.starts_with("mcp:") { held.push(id[4..id.len()].clone()) }
-        else { held.push("mcp:$id") }
+pub struct Holds {
+    pub manual: Vec<str> = []
+    pub stopped: Vec<str> = []
+    pub queued: Vec<str> = []
+}
+
+priv fn held(ids: [str], lead: str) -> bool {
+    if lead.is_empty() { return false }
+    let alias = if lead.starts_with("mcp:") { lead[4..lead.len()].clone() } else { "mcp:$lead" }
+    for id in ids {
+        if id == lead || id == alias { return true }
     }
+    false
+}
+
+pub fn linked_workers(mut jobs: Vec<Job>, prior: Map<str, Vec<str>>, holds: Holds) -> Map<str, Vec<str>> {
+    let current = leads(jobs)
+    let next: Map<str, Vec<str>> = Map.new()
+    for i in 0..jobs.len() {
+        if !is_open(jobs[i]) { continue }
+        if prior.lookup(jobs[i].key) is .Some(workers) {
+            for worker in workers {
+                if held(current, worker) { continue }
+                if held(holds.manual, worker) || held(holds.stopped, worker) || held(holds.queued, worker) {
+                    jobs[i].workers.push(worker.clone())
+                }
+            }
+        }
+        if !jobs[i].workers.is_empty() { next.insert(jobs[i].key.clone(), jobs[i].workers.clone()) }
+    }
+    next
+}
+
+pub fn activity(jobs: [Job], holds: Holds) -> Vec<Activity> {
+    let changes: Vec<Activity> = []
+    let other: Vec<Activity> = []
     for j in jobs {
+        let manual = false
+        let stopped = false
+        let queued = false
+        for thread in chats(j) {
+            manual = manual || held(holds.manual, thread)
+            stopped = stopped || held(holds.stopped, thread)
+            queued = queued || held(holds.queued, thread)
+        }
+        let reason = if !is_open(j) || j.working { "" }
+            else if manual && stopped { "both" }
+            else if manual { "manual" }
+            else if stopped { "plan" }
+            else if queued { "room" }
+            else { "" }
         let label = if !is_open(j) { "" }
             else if j.working { "Working now" }
-            else if !j.lead.is_empty() && held.contains(j.lead) { "Paused" }
-            else if j.waiting { "Waiting" }
+            else if !reason.is_empty() { "Paused" }
+            else if j.waits_for_owner || std.text.ascii_lower_str(j.handoff).starts_with("waits for:") { "Waiting" }
             else if j.lead.is_empty() && (j.group == "backlog" || j.group == "unstarted") { "Not started" }
             else { "" }
         let before = j.labels.filter { s => s == "Working now" || s == "Paused" || s == "Waiting" || s == "Not started" }
-        if (before.is_empty() && !label.is_empty()) || (!before.is_empty() && (before.len() > 1 || before[0] != label)) {
-            changes.push(Activity { key: j.key.clone(), label: label.clone() })
+        let clear_note = j.pause_note && reason.is_empty()
+        if clear_note || !reason.is_empty() || (before.is_empty() && !label.is_empty()) || (!before.is_empty() && (before.len() > 1 || before[0] != label)) {
+            let change = Activity { key: j.key.clone(), label: label.clone(), reason: reason.clone(), clear_note }
+            if label == "Working now" || before.contains("Working now") { changes.push(change) }
+            else { other.push(change) }
         }
     }
+    for change in other { changes.push(change.clone()) }
     changes
 }

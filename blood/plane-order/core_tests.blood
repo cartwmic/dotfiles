@@ -132,7 +132,7 @@ test "only a priority the owner set is put back, and only after an agent changed
     assert verdict("low", [agent.clone()]) == "keep"
     assert verdict("low", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "low", "owner")]) == "keep"
     assert verdict("urgent", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "urgent", "agents")]) == "keep"
-    assert verdict("low", [event("2026-12-30T10:00:00Z", "none", "owner"), agent.clone()]) == "keep"
+    assert verdict("low", [event("2026-12-30T10:00:00Z", "none", "owner"), agent.clone()]) == "back none"
     assert verdict("low", [theirs, event("2026-12-30T11:59:55Z", "low", "agents")]) == "wait urgent"
 }
 
@@ -157,6 +157,7 @@ test "a job whose wait is over counts again with its priority and its pass" {
         let jobs: Vec<Job> = [j]
         end_waits(mut jobs, utc)
         assert is_paused(jobs[0])
+        assert activity(jobs, Holds {})[0].label == "Waiting"
     }
     let over = ["Waits for: count: two weeks, until 2026-12-30", "Waits for: x, until 2026-12-30T20:00Z", "Waits for: A-2, until A-2"]
     for words in over {
@@ -167,6 +168,7 @@ test "a job whose wait is over counts again with its priority and its pass" {
         done.group = "completed"
         let jobs: Vec<Job> = [j, done]
         end_waits(mut jobs, utc)
+        assert activity(jobs, Holds {}).is_empty()
         let out = order(jobs, [], [], [], utc)
         assert out[0].rank == 10 && out[0].top
     }
@@ -195,22 +197,62 @@ test "the pass counts only while nothing but marked jobs stands first in the cha
 test "one activity per job, from current facts only" {
     let j = job("A-1", "medium", "lead")
     j.group = "unstarted"
-    assert activity([j.clone()], []).is_empty()
+    assert activity([j.clone()], Holds {}).is_empty()
     j.lead = ""
-    assert activity([j.clone()], [])[0].label == "Not started"
+    assert activity([j.clone()], Holds {})[0].label == "Not started"
     j.group = "backlog"
-    assert activity([j.clone()], [])[0].label == "Not started"
-    j.waiting = true
-    assert activity([j.clone()], [])[0].label == "Waiting"
+    assert activity([j.clone()], Holds {})[0].label == "Not started"
+    j.handoff = "Waits for: delivery"
+    assert activity([j.clone()], Holds {})[0].label == "Waiting"
     j.lead = "lead"
-    assert activity([j.clone()], ["lead"])[0].label == "Paused"
-    assert activity([j.clone()], ["mcp:lead"])[0].label == "Paused"
+    assert activity([j.clone()], Holds { queued: ["lead"] })[0].label == "Paused"
+    assert activity([j.clone()], Holds { queued: ["mcp:lead"] })[0].label == "Paused"
     j.working = true
-    assert activity([j.clone()], ["lead"])[0].label == "Working now"
+    assert activity([j.clone()], Holds { queued: ["lead"] })[0].label == "Working now"
     j.labels = [PASS_LABEL, "Working now"]
-    assert activity([j.clone()], []).is_empty()
+    assert activity([j.clone()], Holds {}).is_empty()
     j.labels.push("Paused")
-    assert activity([j.clone()], [])[0].label == "Working now"
+    assert activity([j.clone()], Holds {})[0].label == "Working now"
     j.group = "cancelled"
-    assert activity([j], ["lead"])[0].label == ""
+    assert activity([j], Holds { queued: ["lead"] })[0].label == ""
+}
+
+test "a changed hold updates the return condition even while the label stays paused" {
+    let j = job("A-1", "high", "mcp:lead")
+    j.labels = ["Paused"]
+    assert activity([j.clone()], Holds { queued: ["lead"] })[0].reason == "room"
+    assert activity([j.clone()], Holds { manual: ["lead"], queued: ["lead"] })[0].reason == "manual"
+    assert activity([j.clone()], Holds { stopped: ["lead"], queued: ["lead"] })[0].reason == "plan"
+    assert activity([j.clone()], Holds { stopped: ["lead"], manual: ["mcp:lead"] })[0].reason == "both"
+    j.labels = []
+    j.pause_note = true
+    assert activity([j], Holds {})[0].clear_note
+}
+
+test "work starting and ending comes ahead of other label changes" {
+    let waiting = job("A-1", "low", "one")
+    waiting.handoff = "Waits for: decision"
+    let finished = job("A-2", "low", "two")
+    finished.group = "completed"
+    finished.labels = ["Working now"]
+    let started = job("A-3", "low", "three")
+    started.working = true
+    let updates = activity([waiting, finished, started], Holds {})
+    assert updates[0].key == "A-2" && updates[1].key == "A-3" && updates[2].key == "A-1"
+}
+
+test "a current assignment overrides a held helper's old link" {
+    let first = job("A-1", "high", "one")
+    first.workers = ["helper"]
+    let jobs: Vec<Job> = [first]
+    let before = linked_workers(mut jobs, Map.new(), Holds {})
+    jobs[0].workers = []
+    let holds = Holds { stopped: ["mcp:helper"] }
+    let paused = linked_workers(mut jobs, before, holds)
+    assert activity(jobs, holds)[0].reason == "plan"
+    jobs[0].workers = []
+    jobs.push(job("A-2", "medium", "mcp:helper"))
+    let _ = linked_workers(mut jobs, paused, holds)
+    assert jobs[0].workers.is_empty()
+    assert activity(jobs, holds)[0].key == "A-2"
 }

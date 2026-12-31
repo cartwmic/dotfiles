@@ -1,7 +1,7 @@
 namespace taskcost
 
 priv const USAGE: str = """
-task-cost --since DAY [--until DAY] [--rows | --turns]: what each board task cost and which models worked on it.
+task-cost --since DAY [--until DAY] [--rows | --turns | --board-turns]: what each board task cost and which models worked on it.
 
 Every dollar is T3's own figure from `t3 usage cost` (API-equivalent, UTC days). Each row of it (day, provider,
 model) goes to the turns whose calls used that model that day (from local usage caches when present, else finished turns), each for its part of the tokens T3 counted.
@@ -19,6 +19,8 @@ A turn's job is read from what was written down, never guessed. The first of the
 
 --rows prints tab-separated lines: day, task, link (the words above), provider/model, micro-dollars, chat.
 --turns prints for each turn, separated by tabs: turn ID, job, link.
+--board-turns gives the same columns with the board assignments read from standard input as a JSON list of tickets with key and comments.
+With --board-turns, repeat --held-thread ID to include the assignment at the end of the requested day under held:ID, even without a running turn.
 It reads T3's database read-only and prints no message text.
 Exit 0: done. 1: T3 or the board could not be read as expected. 2: bad arguments or the sum is off.
 """
@@ -68,7 +70,7 @@ priv fn quoted(ids: [str]) -> str {
 }
 
 /// The chats of these turns, with every chat they point to, and all their records over their whole life: the first day asked for must not change a placement.
-priv fn read_book(db: str, spans: Map<str, Span>) -> Map<str, Chat> needs { std.sys.Env, std.sys.Process, sqlite.SqlShim } fails { Stop } {
+priv fn read_book(db: str, spans: Map<str, Span>, supplied: bool) -> Map<str, Chat> needs { std.sys.Env, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
     let book: Map<str, Chat> = Map.new()
     let first: Set<str> = Set.new()
     spans.for_each { _id, span => let _ = first.insert(span.thread.clone()) }
@@ -80,16 +82,24 @@ priv fn read_book(db: str, spans: Map<str, Span>) -> Map<str, Chat> needs { std.
         take_messages(mut book, q(db, RECORDS, list, "", 1, 5)?)
         ids = unread(book)
     }
-    let projects = std.sys.Env.var("TASK_COST_PROJECTS") ?? "AGENT"
-    let plane_item = std.sys.Env.var("TASK_COST_PLANE_ITEM") ?? "plane-item"
-    for project in projects.split(",") {
-        take_given(mut book, q(db, GIVEN_ROWS, run(plane_item, ["list", project.trim(), "--comments-since", "2020-01-01"])?, "", 1, 3)?)
+    if supplied {
+        let data = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch {
+            std.sys.IoError { .. } => fail Stop { detail: "cannot read assignments", code: 1u8 }
+            std.Malformed { .. } => fail Stop { detail: "cannot decode assignments", code: 1u8 }
+        }
+        take_given(mut book, q(db, GIVEN_ROWS, data, "", 1, 3)?)
+    } else {
+        let projects = std.sys.Env.var("TASK_COST_PROJECTS") ?? "AGENT"
+        let plane_item = std.sys.Env.var("TASK_COST_PLANE_ITEM") ?? "plane-item"
+        for project in projects.split(",") {
+            take_given(mut book, q(db, GIVEN_ROWS, run(plane_item, ["list", project.trim(), "--comments-since", "2020-01-01"])?, "", 1, 3)?)
+        }
     }
     in_order(mut book)
     book
 }
 
-priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
+priv fn report(since: str, until: str, rows: bool, assignments: bool, supplied: bool, held: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
     let home = std.sys.Env.var("HOME") ?? ""
     let t3home = std.sys.Env.var("T3CODE_HOME") ?? std.path.join(home, ".t3")
     let userdata = std.path.join(t3home, "userdata")
@@ -250,7 +260,10 @@ priv fn report(since: str, until: str, rows: bool, assignments: bool) -> u8 need
     for tid in empty_turns.items_view() {
         if !recovered_turns.contains(tid) { no_count = no_count + 1u64 }
     }
-    let book = read_book(db, spans)?
+    for thread in held {
+        spans.insert("held:$thread", Span { thread: thread.clone(), run: "", start: "${until}T23:59:59.999Z" })
+    }
+    let book = read_book(db, spans, supplied)?
     if assignments {
         out(turn_lines(spans, book))
         return 0u8
@@ -274,13 +287,20 @@ priv fn cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     let until = ""
     let rows = false
     let assignments = false
+    let supplied = false
+    let held: Vec<str> = []
     let i = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" { out(USAGE); return 0u8 }
         else if a == "--rows" && !assignments { rows = true }
-        else if a == "--turns" && !rows { assignments = true }
-        else if (a == "--since" || a == "--until") && i + 1u64 < args.len() {
+        else if (a == "--turns" || a == "--board-turns") && !rows {
+            assignments = true
+            supplied = a == "--board-turns"
+        } else if a == "--held-thread" && supplied && i + 1u64 < args.len() {
+            i = i + 1u64
+            held.push(args[i].clone())
+        } else if (a == "--since" || a == "--until") && i + 1u64 < args.len() {
             if a == "--since" { since = args[i + 1u64].clone() } else { until = args[i + 1u64].clone() }
             i = i + 1u64
         } else {
@@ -294,7 +314,7 @@ priv fn cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         std.sys.Stdio.eprintln("task-cost: give --since YYYY-MM-DD (and --until YYYY-MM-DD, not before it)")
         return 2u8
     }
-    try { report(since, until, rows, assignments)? } catch {
+    try { report(since, until, rows, assignments, supplied, held)? } catch {
         e => {
             std.sys.Stdio.eprintln("task-cost: ${e.detail}")
             e.code

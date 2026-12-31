@@ -185,7 +185,7 @@ class TaskCostCli(unittest.TestCase):
         )
 
     def run_it(self, *args: str, home: Path | None = None,
-               command: Path = LAUNCHER) -> subprocess.CompletedProcess:
+               command: Path = LAUNCHER, stdin=None) -> subprocess.CompletedProcess:
         bin_dir = self.dir / "bin"
         bin_dir.mkdir(exist_ok=True)
         (self.dir / "costs.json").write_text(json.dumps(self.costs), encoding="utf-8")
@@ -217,7 +217,7 @@ class TaskCostCli(unittest.TestCase):
         }
         if command != LAUNCHER:
             (bin_dir / "task-cost").symlink_to(LAUNCHER)
-        return subprocess.run([str(command), *args], env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.run([str(command), *args], input=stdin, env=env, capture_output=True, text=True, timeout=60)
 
     def rows(self, *args: str) -> list[list[str]]:
         done = self.run_it(*args, "--rows")
@@ -339,6 +339,21 @@ class TaskCostCli(unittest.TestCase):
         self.assertEqual([(r["day"], r["job"], r["tokens"]) for r in report["rows"]],
                          [("2026-01-01", "AGENT-1", 2), ("2026-01-02", "AGENT-485", 3)])
         self.assertEqual({day: list(how) for day, how in report["placedUSD"].items()}, {"2026-01-01": ["written"], "2026-01-02": ["inherited"]})
+
+    def test_board_turns_link_helpers_without_fetching_the_board_again(self):
+        result = self.run_it("--since", "2026-01-01", "--until", "2026-01-02", "--board-turns",
+                             stdin=json.dumps([{"key": "AGENT-485", "comments": self.comments}]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.plane_args_file.exists())
+        self.assertIn("helper-2026-01-01T15-50\tAGENT-1\tfrom parent", result.stdout)
+        self.assertEqual(result.stdout, self.run_it("--since", "2026-01-01", "--until", "2026-01-02", "--turns").stdout)
+
+    def test_a_held_helper_without_a_turn_today_inherits_its_original_job(self):
+        result = self.run_it("--since", "2026-01-02", "--board-turns", "--held-thread", "helper",
+                             stdin=json.dumps([{"key": "AGENT-485", "comments": self.comments}]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.plane_args_file.exists())
+        self.assertIn("held:helper\tAGENT-1\tfrom parent", result.stdout.splitlines())
 
     def test_turn_export_has_one_line_per_turn_and_asks_no_prices(self) -> None:
         t3_store.update(self.t3_home, "orchestration_v2_projection_provider_turns", "provider_turn_id",
