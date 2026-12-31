@@ -366,10 +366,15 @@ def return_question(call, parent, thread, payload, separate, send_with_missing):
         "environmentId": desktop, "threadId": target,
         "clientRequestId": "question-" + uuid.uuid5(uuid.NAMESPACE_URL, thread + "/" + payload["key"]).hex,
         "message": "Your linked job is waiting. Run decision-open" + flags
-                   + " here once using the JSON below as stdin. Keep the reply address unchanged. Return the exit code and exact output to the job. Only exit 0 confirms the question was asked, either on a card or directly in Main with the inbox off. On error leave the job waiting. Never open a second copy.\n"
+                   + " here once using the JSON below as stdin. Keep the reply address unchanged. "
+                   "Return the exit code and output with t3_thread_send to the original sender using the linked "
+                   "environment and thread in the sender header. Never send locally. Only exit 0 confirms a card "
+                   "opened or Main received the question. On failure report it to that job, not Main. Resolve "
+                   "the cause with the job before retrying. Check the original run first and never duplicate it.\n"
                    + json.dumps(payload, ensure_ascii=False),
     }
     print("Waiting for the original chat. No question opened here. Call t3_thread_send once with the following JSON. "
+          "If uncertain, check the original parent chat first. Retry the same request id only if missing. "
           "Wait for the desktop command result. Exit 0 means a card opened or Main received the question. Otherwise report the error and keep waiting. Never open a local copy.", file=sys.stderr)
     print(json.dumps(request, ensure_ascii=False))
     return call.finish(EXIT_LINKED, "request-prepared")
@@ -496,7 +501,9 @@ Exit codes:
   3  refused-duplicate (open owner gate; pass --separate for a different question)
   4  linked job waiting. Call t3_thread_send once with the JSON on stdout unchanged. Wait for the original
      parent to return the desktop command result. Only exit 0 confirms a card opened or Main received the
-     question with the inbox off. On failure report the error and stay waiting. Never open a local copy.
+     question with the inbox off. End the turn while waiting. If delivery is uncertain, check the original
+     parent chat first. Retry the same request id only if missing. Never open a local copy. For a linked
+     request the parent reports failures to the sending job instead of Main. Resolve them together before retrying.
   64 usage-error; or the card has no recommendation, its first sentence is over 120 characters, or the fresh reader found missing owner content (repair or pass --send-with-missing)
 """
 
