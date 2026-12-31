@@ -255,6 +255,10 @@ function intentSummary(intent: Intent): string {
   ].join("\n");
 }
 
+export function questionUrgency(intent: Intent, override?: boolean): boolean {
+  return override ?? (intent.urgent === true);
+}
+
 export function question(intent: Intent) {
   const body = intentBody(intent);
   const key = "land-intent-" + createHash("sha256").update(body).digest("hex");

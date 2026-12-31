@@ -3,7 +3,7 @@
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import * as timers from "node:timers/promises";
-import { answered, extractStory, formatStory, legacyReservedDecision, legacyShortReservedDecision, releaseTerms, reservedQuestion, storyProblem } from "../change/intent.ts";
+import { answered, extractStory, formatStory, legacyReservedDecision, legacyShortReservedDecision, questionUrgency, releaseTerms, reservedQuestion, storyProblem } from "../change/intent.ts";
 import type { CardStory } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
 import { fitsKey, fitsQuestion, legacyMarkDecision, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
@@ -13,7 +13,10 @@ import type { Loaded, Pin } from "./land-io.ts";
 
 export type Protection = { names: string[]; strict: boolean } | null;
 export type Combined = { base: string; head: string; tree: string };
-export type Question = { key: string; decision: string; background?: string; story?: CardStory; digest?: { question: string; context: string } };
+export type Question = {
+  key: string; decision: string; recommendation: string; choices: { value: string; description: string }[];
+  background?: string; story?: CardStory; digest?: { question: string; context: string };
+};
 export type Override = ReturnType<typeof overrideTarget> | null;
 /** A PR that `land` leaves out, and why. */
 export type Left = { pr: number; reason: string };
@@ -23,7 +26,7 @@ export function about<T>(pr: number, task: Promise<T>): Promise<T> {
   return task.catch(error => { throw Object.assign(error, { pr }); });
 }
 
-export function landReady(p: { repo: string; projectPath: string; quotes?: Record<string, string> }, openCard?: (request: Question) => Promise<string>) {
+export function landReady(p: { repo: string; projectPath: string; quotes?: Record<string, string>; objectionUrgent?: boolean }, openCard?: (request: Question & { urgent: boolean }) => Promise<string>) {
   const io = landIo(p);
   const { home, run, git, api, evidence, current } = io;
   // The card with this question. Without a way to open one, only a card that has its answer counts.
@@ -56,13 +59,14 @@ export function landReady(p: { repo: string; projectPath: string; quotes?: Recor
       throw Error("Cannot open owner card for #" + pr + ": " + problem + " Add story fields (what, happened, his_words, today) on the intent first.");
     }
     const background = formatStory(story);
+    const urgent = questionUrgency(item.intent, kind === "objection" ? p.objectionUrgent : undefined);
     if (kind === "release") {
       const { question, context, ...terms } = releaseTerms(item.intent, pr, p.quotes);
-      return await openCard({ ...request, ...terms, story, background, digest: { question, context: story.what + " " + context } });
+      return await openCard({ ...request, ...terms, story, background, urgent, digest: { question, context: story.what + " " + context } });
     }
     const [question, ...detail] = request.decision.split(/(?<=\?)\s+/);
-    const context = [...new Set([story.what, item.intent.small?.repaired, item.intent.digest?.context, "The release is paused until you settle the objection.", ...detail].filter(Boolean))].join(" ");
-    return await openCard({ ...request, story, background, digest: { question, context } });
+    const context = [...new Set([story.what, item.intent.small?.repaired, item.intent.digest?.context && "About the build: " + item.intent.digest.context, "The release is paused until you settle the objection.", ...detail].filter(Boolean))].join(" ");
+    return await openCard({ ...request, story, background, urgent, digest: { question, context } });
   };
   // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.
   const approved = async (id: string, request: Question, read?: string[], altDecisions?: Array<string | undefined>) => {

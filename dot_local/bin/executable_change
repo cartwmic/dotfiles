@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, checkAsk, hashIntent, LONGEST, planeLine, question, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkAsk, hashIntent, LONGEST, planeLine, question, questionUrgency, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 const thread = (process.env.T3CODE_THREAD_ID || "").trim();
@@ -188,11 +188,12 @@ function renderQuestion(ask, preview = false) {
     input: JSON.stringify({ ...ask, preview }), encoding: "utf8", stdio: ["pipe", "pipe", "inherit"],
   }).trim();
 }
-function askCard(ask, digest, review) {
+function askCard(ask, digest, origin, { priority, review }) {
   if (!review) {
     const existing = evidence("decision-key", ask.key);
     if (existing) return existing.runId;
   }
+  ask.urgent = questionUrgency(origin, priority);
   ask.readerText = renderQuestion({ ...ask, digest, ...review });
   return workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
 }
@@ -210,7 +211,7 @@ function askOwner(record, sendWithMissing, file) {
   const { missing, ...review } = checkWords(record, ask, sendWithMissing, file);
   delete record.retryRef;
   const advice = record.recommendation.trim();
-  return askCard({ ...ask, urgent: record.urgent === true, recommendation: advice, ...(missing ? { missing } : {}) }, record.digest, review);
+  return askCard({ ...ask, recommendation: advice, ...(missing ? { missing } : {}) }, record.digest, record, { review });
 }
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
@@ -219,14 +220,24 @@ function start(name, repo, request) {
   console.log("Started. Read t3 workflow show " + id + " and change replay " + change_id);
   return { run: id, repo };
 }
+function priorityFlag(previous, flag) {
+  if (previous !== undefined) throw Error("Choose only one priority for this question");
+  return flag.endsWith("-urgent");
+}
 async function launch() {
   const override = arg === "--override" ? rest[0] : "", plain = arg === undefined || arg === "--look";
   if (!(override || plain || /^[1-9]\d*$/.test(arg)) || (plain && rest.length)) {
     throw Error("Use land to merge every change that is ready, land --look to see which those are, land <pr> for one change as an exception, or land --override <card-id>");
   }
   const quotes = {};
-  for (let i = override ? 1 : 0; i < rest.length; i += 2) {
-    const flag = rest[i], quote = rest[i + 1]?.trim();
+  let objectionUrgent;
+  for (let i = override ? 1 : 0; i < rest.length; i++) {
+    const flag = rest[i];
+    if (flag === "--objection-urgent" || flag === "--objection-routine") {
+      objectionUrgent = priorityFlag(objectionUrgent, flag);
+      continue;
+    }
+    const quote = rest[++i]?.trim();
     if (!["--spend", "--one-way-door"].includes(flag) || !quote || quotes[flag.slice(2)])
       throw Error('Use land to merge every change that is ready, or land <pr> [--spend "approved purchase"] [--one-way-door "approved irreversible action"]. Quote each action exactly once.');
     quotes[flag.slice(2)] = quote;
@@ -236,7 +247,7 @@ async function launch() {
   const { look, pin } = require(root + "/workflow_clients/land-ready.ts").landReady({ repo, projectPath: process.cwd() });
   if (!plain) {
     const { head, pr } = await pin(override ? overrideTarget(evidence("card", override), override).pr : Number(arg));
-    return { ...start("land", repo, { prs: [pr], heads: [head], override, quotes }), prs: [String(pr)] };
+    return { ...start("land", repo, { prs: [pr], heads: [head], override, quotes, objectionUrgent }), prs: [String(pr)] };
   }
   const { pins, left } = await look();
   for (const { pr, title } of pins) console.log("Ready: #" + pr + " " + title);
@@ -366,11 +377,15 @@ async function settle() {
   const io = landIo({ repo, projectPath: process.cwd() });
   const required = await requiredReviewers(record, reviewers, io.evidence);
   const { extractStory, formatStory, storyProblem } = require(root + "/change/intent.ts");
-  let owner = false;
+  let owner = false, settlementUrgent;
   const storyFlags = {};
   const positional = [];
   for (let i = 0; i < rest.length; i++) {
     const w = rest[i];
+    if (w === "--urgent" || w === "--routine") {
+      settlementUrgent = priorityFlag(settlementUrgent, w);
+      continue;
+    }
     if (w === "--owner") { owner = true; continue; }
     if (w === "--story-file" && i + 1 < rest.length) {
       Object.assign(storyFlags, JSON.parse(fs.readFileSync(rest[++i], "utf8")));
@@ -464,13 +479,14 @@ async function settle() {
         if (given.card === "asking") {
           const background = formatStory(settleStory);
           const context = [
-            settleStory.what, storyFlags.context || settleStory.today,
+            settleStory.what, intentDoc.digest?.context && "About the build: " + intentDoc.digest.context,
+            storyFlags.context || settleStory.today,
             "Reviewer finding: " + finding.breaks,
             given.cut && "What you lose: " + given.cut.loss,
             "Why: " + given.reason,
           ].filter(Boolean).join(" ");
           given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background },
-            { question: given.question, context });
+            { question: given.question, context }, intentDoc, { priority: settlementUrgent });
           console.log("Asked the owner: card " + given.card);
           if (given.cut) record = await io.addUnlessHeld(record.pr, checked);
         }
@@ -592,14 +608,14 @@ function circlesGrade() {
 const USAGE = `change intent [file]                               write a request (intent.json when no file is named) or check it
 change intent <file> --ask [--send-with-missing]   check a request against the board item's messages and open the owner's card
 change brief <file>                                print what building it needs
-change verify-intent <file>                        check that an approved request is unchanged
+change verify-intent <file>                        check the approved terms and save the current priority
 change closeout <file>                             account for every line of a request
 change review <pr>                                 start the review of a pull request
-change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation" [--question "..." --context "..." --approve "..." --reject "..." --happened "YYYY-MM-DD ..." --today "..."]]
+change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation" [--urgent | --routine] [--question "..." --context "..." --approve "..." --reject "..." --happened "YYYY-MM-DD ..." --today "..."]]
 change circles-grade <pr> <round> right|wrong "<reason>" [--repo owner/repo]
 change circles-counts [--json]                     count review-circle alerts, right and wrong, per source
 change replay <id>                                 print what the log holds about one change
-land [--look | <pr> | --override <card-id>] [--spend "exact approved purchase"] [--one-way-door "exact approved irreversible action"]`;
+land [--look | <pr> | --override <card-id>] [--spend "exact approved purchase"] [--one-way-door "exact approved irreversible action"] [--objection-urgent | --objection-routine]`;
 function main() {
   // Before anything reads the word as a file name: intent writes a new file under a name it does not find.
   if ([command, arg].some(word => word === "--help" || word === "-h")) { console.log(USAGE); return { help: true }; }

@@ -75,6 +75,22 @@ the approval key unchanged. Asking again returns the same card with its
 original priority. If an open question becomes urgent, tell the Coordinator,
 who tells Main. Do not open a second question.
 
+| Where a new decision opens | Priority |
+| --- | --- |
+| `decision-open` with ordinary or custom choices | The writer sets `urgent`. A correction is always urgent. |
+| `change intent FILE --ask` | The request's `urgent` value. |
+| `land PR` for spending, an irreversible action or both | The approved request's priority. Quote the actions exactly with `--spend` and `--one-way-door` as applicable. |
+| `land PR` for an objection to a change or a small repair | The request's priority. Use `--objection-urgent` or `--objection-routine` to change it for this objection alone. |
+| `change settle PR FINDING` for a cut, declined finding or follow-up | The request's priority. Use `--urgent` or `--routine` to change it for this question alone. Put a new deadline in `--context`. |
+| `land PR` after the merge differs from what was tested | Always urgent. |
+
+These routes all enter the decision workflow. A priority change applies only
+when opening a question. If timing changes before a separate release question,
+update only `urgent` in the request and run `change verify-intent FILE` to
+save it. This does not change an open card. The original build background
+stays visible. Tell the Coordinator if a deadline has moved so Main can give
+the current time with the question.
+
 Before opening a new card, `change intent <file> --ask` runs a fresh reader
 (`workflow_clients/words_check.py`) that reads the board item's `Said:` T3
 message pointers (`plane-item show`), loads those exact owner messages and

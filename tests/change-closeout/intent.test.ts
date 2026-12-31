@@ -1,7 +1,7 @@
 // The pure checks in change/intent.ts: the examples an intent carries, the closeout form, and what a closeout refuses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, planeLine, question, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, planeLine, question, questionUrgency, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
 import { overrideTarget } from "../../dot_local/share/agent-harness/change/override.ts";
 import { addReview, fitsQuestion, markQuestion, newRound, ownerQuestionProblem } from "../../dot_local/share/agent-harness/change/review.ts";
 import type { Card, Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
@@ -13,6 +13,16 @@ const INTENT: Intent = {
 };
 const RECORD: RecordFile = { ...INTENT, sha256: hashIntent(INTENT), card: "" };
 const version = "1".repeat(40);
+
+test("related questions inherit priority unless the writer explicitly changes it", () => {
+  assert.equal(questionUrgency(INTENT), false);
+  for (const urgent of [true, false]) {
+    const request = { ...INTENT, urgent };
+    assert.equal(questionUrgency(request), urgent);
+    assert.equal(questionUrgency(request, !urgent), !urgent);
+    assert.equal(hashIntent(request), hashIntent(INTENT));
+  }
+});
 
 function filled(): Closeout {
   const out = closeoutTemplate(RECORD);

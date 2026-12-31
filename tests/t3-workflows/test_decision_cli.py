@@ -762,6 +762,104 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(record["card"], "routine")
         self.assertEqual(self.starts(), [])
 
+    def test_every_question_reaches_the_catch_up_with_its_priority(self):
+        import test_decision
+        import test_land_workflow
+
+        openings = ("ordinary", "custom", "correction", "build", "purchase", "irreversible", "both",
+                    "objection", "small objection", "cut", "declined", "follow-up", "repair")
+        deadline = "Decide by noon Pacific on 2027-01-02."
+        entry = runpy.run_path(str(REPO / "dot_local/bin/executable_open-items"))["entry"]
+        fleet = runpy.run_path(str(REPO / "dot_local/bin/executable_fleet-view"))
+        capture = self.tmp / "questions.json"
+        for urgent in (True, False):
+            cards = {}
+            for name in openings[:4]:
+                self.calls.unlink(missing_ok=True)
+                if name == "build":
+                    result, _, _ = self.request(urgent=urgent, digest=dict(question="Add the switch?", context=deadline))
+                else:
+                    fields = dict(key=name, urgent=urgent, links=[], decision="Install the search index?", digest=dict(context=deadline))
+                    if name == "custom":
+                        fields["choices"] = [dict(value="later", description="Wait a day."), dict(value="now", description="Install it now.")]
+                    if name == "correction":
+                        fields.update(correction=True, original="Index both files?")
+                    result = self.open(self.PLAN, real=True, **fields)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                cards[name] = self.sent()
+            config = json.dumps(dict(urgent=urgent, deadline=deadline, capture=str(capture)))
+            test_land_workflow.Land().cut_journey("const settings=" + config + ";\n" + r"""
+const results={};
+const save=name=>{results[name]=questionAsked();fs.unlinkSync(file('decision'));};
+const use=(name,exceptions=[],small)=>{
+ const intent={...record,urgent:settings.urgent,source:name,exceptions,small,card:small?'':name,
+   story:{...record.story,what:'Replace the failing disk.'},
+   lines:['1. Buy a disk.','2. Erase the old disk.'],digest:{question:'Replace the disk?',context:settings.deadline},approve:'Proceed with the quoted work.'};
+ intent.sha256=hashIntent(intent);
+ if(!small) decision(name,question(intent),'approve','approve');
+ fs.writeFileSync(path.join(dir,'intents',intent.sha256+'.json'),JSON.stringify(intent));
+ data[7]={...pin(head),body:pin(head).body.replace(record.sha256,intent.sha256)};
+ flush();
+};
+const quotes={spend:'Buy a disk.','one-way-door':'Erase the old disk.'};
+for(const [name,exceptions] of [['purchase',['spend']],['irreversible',['one-way-door']],['both',Object.keys(quotes)]]){
+ use(name,exceptions);
+ await reject('',/Await owner decision/,[7],'',{quotes});
+ save(name);
+}
+for(const name of ['objection','small objection','changed objection']){
+ const small=name==='small objection';
+ use(name,[],small?{reason:'It repairs one test.',repaired:'Repaired a disk test.'}:undefined);
+ reviewed(7,small?doubted([first,'declined']):doubted([first,'declined'],[second,'declined']));
+ const opts={change:null};
+ if(name==='changed objection'){
+  command(path.join(bin,'land'),'7',settings.urgent?'--objection-routine':'--objection-urgent');
+  opts.objectionUrgent=JSON.parse(fs.readFileSync(file('launch'))).objectionUrgent;
+ }
+ await reject('',/Await owner decision/,[7],'',opts);
+ save(name);
+}
+use('cut'); reviewed(7,withFinding({key:'line-1'})); cut(id,'proof','No saved receipt.'); save('cut');
+for(const name of ['declined','follow-up','changed settlement']){
+ use(name); reviewed(7,withFinding({serious:true}));
+ const change=name==='changed settlement';
+ cli('settle','7',id,change?'follow-up':name,'Fix it next week.','--owner','--question','Keep this behavior as it is?',
+     '--approve','Merge with this behavior','--reject','Hold and fix','--happened','2026-01-02 Reviewer flagged this.',
+     '--today','Awaits your decision.',...(change?[settings.urgent?'--routine':'--urgent']:[]));
+ save(name);
+}
+use('repair'); await reject('race',/Fix-forward/);save('repair');
+fs.writeFileSync(settings.capture,JSON.stringify(results));
+""")
+            cards.update(json.loads(capture.read_text()))
+            changed = ("changed objection", "changed settlement")
+            self.assertEqual(set(cards), set(openings + changed))
+            test_decision.scenario("priority", "const cards=" + json.dumps(cards) + ";\n" + r"""
+const questions={};
+for(const [name,card] of Object.entries(cards)){
+ fresh();
+ await sim.start(card.key,card);
+ questions[name]=sim.questions('decision')[0].request.data;
+}
+fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify(questions));
+""")
+            def need(key, data, time):
+                return fleet["need_of"](entry(dict(name="decision", kind="decision", runId=key, askedAt=time,
+                                                   request=dict(data=data)), None))
+            for name, data in json.loads(capture.read_text()).items():
+                with self.subTest(name=name, urgent=urgent):
+                    expected = not urgent if name in changed else urgent or name in ("correction", "repair")
+                    older = need("older", dict(data, key="older", urgent=False), "2027-01-01T12:00:00Z")
+                    self.assertIs(cards[name].get("urgent"), urgent if name == "correction" else expected)
+                    current = need(name, data, "2027-01-01T13:00:00Z")
+                    self.assertIs(current["urgent"], expected)
+                    self.assertEqual(fleet["order_needs"]([older, current])[0]["runId"], name if expected else "older")
+                    shown = "\n".join(fleet["need_lines"](dict(current, n=1), fleet["fs"].parse_time("2027-01-01T14:00:00Z")))
+                    self.assertIn(cards[name]["readerText"], shown)
+                    self.assertEqual("urgent" in shown.splitlines()[0], expected)
+                    self.assertIn("Full record", current["readerText"])
+                    self.assertIn("differs from the tested version" if name == "repair" else deadline, current["readerText"])
+
     def test_build_deadline_goes_ahead_of_routine_questions(self):
         path = self.tmp / "build.json"
         guide = subprocess.run(["node", str(CHANGE), "intent", str(path)], env=self.env,

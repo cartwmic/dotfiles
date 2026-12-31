@@ -18,6 +18,7 @@ type Payload = {
   repo: string; project: string; projectPath: string; prs: number[]; heads: string[]; override: string; change_id: string;
   // Plain `land`: these are all the PRs that were ready. It asks the owner nothing, and leaves out a PR that breaks the batch.
   ready?: boolean;
+  objectionUrgent?: boolean;
   quotes?: { spend?: string; "one-way-door"?: string };
   notifyThreadId?: string;
 };
@@ -26,7 +27,7 @@ const noteOf = (repo: string, { pr, head, title, branch, body, repaired }: Pin) 
   left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "", caused: causedBy({ title, branch, body }, repo) });
 
 export function clients(p: Payload) {
-  const openCard = async (request: Question): Promise<string> => {
+  const openCard = async (request: Question & { urgent: boolean }): Promise<string> => {
     // The answer goes to the thread that started land. Without one the Coordinator gets it.
     const existing = await io.evidence("decision-key", request.key);
     if (existing) return existing.runId;
@@ -194,7 +195,7 @@ export function clients(p: Payload) {
           await openCard({ key, decision, background,
             digest: { question: "Repair the unexpected merge in " + project + " now?", context: change + " differs from the tested version. Its behavior is unverified." },
             recommendation: "Inspect the mismatch and repair it now to avoid building on untested changes.",
-            choices: [{ value: "fix-forward", description: "Repair the mismatch now" }, { value: "hold", description: "Wait before repairing it" }], urgent: true } as Question);
+            choices: [{ value: "fix-forward", description: "Repair the mismatch now" }, { value: "hold", description: "Wait before repairing it" }], urgent: true });
           throw Error("Merge readback mismatch (" + detail + "). Fix-forward card " + key);
         }
       }
@@ -323,6 +324,7 @@ workflow("land", {
     repo: Schema.String, project: Schema.String, projectPath: Schema.String,
     prs: Schema.Array(Schema.Number), heads: Schema.Array(Schema.String), override: Schema.String, change_id: Schema.String,
     notifyThreadId: Schema.optionalKey(Schema.String), ready: Schema.optionalKey(Schema.Boolean),
+    objectionUrgent: Schema.optionalKey(Schema.Boolean),
     quotes: Schema.optionalKey(Schema.Struct({
       spend: Schema.optionalKey(Schema.String), "one-way-door": Schema.optionalKey(Schema.String),
     })),

@@ -1236,12 +1236,13 @@ same(got,want);
     def test_executable_change_forwards_notify_thread_id(self):
         self.journey(r"""
 flush();
-execFileSync(path.join(bin, 'land'), ['7','--spend','Buy a disk.','--one-way-door','Erase the old disk.'], {
+execFileSync(path.join(bin, 'land'), ['7','--objection-routine','--spend','Buy a disk.','--one-way-door','Erase the old disk.'], {
   cwd: projectPath,
   env: { ...process.env, T3CODE_THREAD_ID: 'lead-thread-123' },
 });
 const launch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
 assert.equal(launch.notifyThreadId, 'lead-thread-123');
+assert.equal(launch.objectionUrgent,false);
 same(launch.quotes,{spend:'Buy a disk.','one-way-door':'Erase the old disk.'});
 const payload=registered.find(w=>w.name==='land').opts.payload;
 for(const field of Object.keys(launch)) assert(field in payload,field+' is missing from the land workflow input');
