@@ -66,7 +66,7 @@ jq -c 'select(.action == "release-next" and .plan == "codex") | [.utc,.thread,.d
 ## Switches
 
 ```sh
-# switch off turn-start pacing and release at most one eligible chat per plan
+# switch off turn-start pacing and release at most one eligible chat per unstopped plan
 pace-check off
 
 # switch off watchdog allowance checks and pace-check tick
