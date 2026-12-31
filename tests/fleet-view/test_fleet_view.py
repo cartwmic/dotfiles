@@ -118,6 +118,20 @@ def view_of(**over):
 class Text(unittest.TestCase):
     """The rules of the text, on records in memory."""
 
+    def test_saved_question_keeps_urgency_answers_and_chat_text(self):
+        body = "**Release?**\n\nWaiting for permission.\n\n- **Yes:** Release"
+        row = dict(card_entry("new", body), readerText=body, urgent=True,
+                   choices=[dict(value="approve", description="Release"), dict(value="other", requireReason=True)])
+        need = fleet_view.need_of(row)
+        need["n"] = 12
+        old = fleet_view.need_of(card_entry("old", "Older?", asked="2020-01-01T00:00:00Z"))
+        self.assertIs(fleet_view.order_needs([old, need])[0], need)
+        self.assertIn("urgent", fleet_view.need_lines(need, THEN)[0].lower())
+        answer = "\n".join(fleet_view.answer_lines(need, {"utc": row["askedAt"]}))
+        self.assertIn("Yes → approve", answer)
+        self.assertIn("other (needs a reason)", answer)
+        self.assertIn(body, fleet_view.chat_decision_item({"asked": row}))
+
     def test_every_line_break_survives_markdown(self):
         self.assertEqual(fleet_view.markdown(["**A: 1**", "- one", "", "**B: 0**"]), "**A: 1**  \n- one\n\n**B: 0**\n")
 

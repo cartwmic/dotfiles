@@ -1237,15 +1237,22 @@ fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 // The Coordinator's own thread is known here, so a card must not name it as the thread that asked.
 process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
+process.env.SEAT_MODELS_BIN=path.join(bin,'reader-settings');
+process.env.WORDS_CHECK_RUNNER=path.join(bin,'suggestion');
+fs.writeFileSync(process.env.SEAT_MODELS_BIN,`#!/bin/sh\necho '{"model":"reader","instanceId":"claudeAgent"}'\n`,{mode:0o755});
+fs.writeFileSync(process.env.WORDS_CHECK_RUNNER,`#!/bin/sh\ncat >/dev/null\necho '{"hint":"Explain the price."}'\n`,{mode:0o755});
 for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
- await reject('',/Await owner decision/,[7],'',{notifyThreadId});
+ const result=await reject('',/Await owner decision/,[7],'',{notifyThreadId});
+ assert(result.sends.some(s=>s.thread===notifyThreadId && s.body.includes('Explain the price.')), JSON.stringify(result.sends));
  assert.match(asked().decision,/spend/);
  assert.match(asked().readerText,/\*\*Allow spend for this change\?\*\*/);
+ assert.match(asked().readerText,/paused.*separate permission/);
  assert.match(asked().readerText,/\[Full record\]/);
 assert.match(asked().background,/PR #7 .*separate approval/); assert.doesNotMatch(asked().background,/protected-paths/); assert.equal(asked().replyThreadId,notifyThreadId);
 }
 for(const extra of [{},{notifyThreadId:'not a thread'}]){
- await reject('',/Await owner decision/,[7],'',extra);
+ const result=await reject('',/Await owner decision/,[7],'',extra);
+ assert(result.sends.some(s=>s.thread==='coordinator-thread' && s.body.includes('Explain the price.')), JSON.stringify(result.sends));
  assert(!('replyThreadId' in asked()),JSON.stringify(extra));
 }
 reviewed(7,withFinding({serious:true}));

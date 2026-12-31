@@ -380,9 +380,11 @@ def need_of(row, paragraphs=None):
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
+        "urgent": any(c.get("urgent") for c in [row, *(row.get("folded_cards") or [])] if isinstance(c, dict)),
+        "today": flat((row.get("story") or {}).get("today") or "") if isinstance(row.get("story"), dict) else "",
         "item": item_key,
         "background": stories,
-        "readerText": row.get("readerText") or next((s for s in stories if s.startswith("**") and "\n- **Advice:**" in s and "[Full record](" in s), None),
+        "readerText": row.get("readerText") or next((body for s in stories if card_story and (body := card_story.imported_question(s))), None),
         "has_story": has_story,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
@@ -399,7 +401,7 @@ def undelivered_row(decision):
     asked = decision["asked"]
     return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
             "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
-            "readerText": asked.get("readerText"), "background": asked.get("background"), "item": flat(asked.get("item") or ""),
+            "urgent": asked.get("urgent"), "readerText": asked.get("readerText"), "background": asked.get("background"), "item": flat(asked.get("item") or ""),
             "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or "",
             **({"story": asked["story"]} if isinstance(asked.get("story"), dict) else {}),
             **({"card_key": decision["key"]} if decision.get("key") else {}),
@@ -412,7 +414,7 @@ def showable(need):
 
 def order_needs(needs):
     """Those that can be shown first, by kind and then age."""
-    return sorted(needs, key=lambda n: (not showable(n), KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
+    return sorted(needs, key=lambda n: (not n.get("urgent"), not showable(n), KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
 
 
 def pr_field(body, name):
@@ -473,6 +475,9 @@ def answered_item(decision):
 def chat_decision_item(decision):
     """Format an inbox-off decision sent in chat with its full question, recommendation, choices, and reply target (2-astra-3)."""
     asked = decision.get("asked") if isinstance(decision.get("asked"), dict) else {}
+    if asked.get("readerText"):
+        target = flat(asked.get("replyThreadId") or "the Coordinator")
+        return asked["readerText"] + "\n(reply via t3_thread_send to " + target + ")"
     q = flat(asked.get("decision") or decision.get("title") or "")
     rec = flat(asked.get("recommendation") or "")
     raw_choices = asked.get("choices") or []
@@ -601,6 +606,10 @@ def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
     return "not recorded"
 
 
+def saved_question(need):
+    return need.get("readerText") and not need.get("is_gate") and not need.get("folds")
+
+
 def need_lines(need, now, *, expand_cached=False):
     """Always include the full question. Saved wording is only a writing aid."""
     asked = fs.parse_time(need["askedAt"])
@@ -609,8 +618,9 @@ def need_lines(need, now, *, expand_cached=False):
     tag = None if (expand_cached or has_story) else need.get("memo_tag")
     saved = None if (expand_cached or has_story) else need.get("cached_text")
     suffix = " [WRITE NEW — save as === %s ===]" % tag if tag and not saved else ""
-    out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), age, suffix)]
-    if need.get("readerText") and not need.get("is_gate") and not need.get("folds"):
+    urgency = ", urgent" if need.get("urgent") else ""
+    out = ["**%d. %s%s%s**%s" % (need["n"], need["kind"].capitalize(), age, urgency, suffix)]
+    if saved_question(need):
         # No cache hints or author notes belong in the saved question.
         body = need["readerText"]
         if need.get("missing") and need["missing"] not in body:
@@ -675,7 +685,16 @@ def answer_lines(need, shot):
         return ["", "This question could not reach you, so no command takes its answer. Send the answer with t3_thread_send to %s."
                 % (need["reply_to"] or "the Coordinator, who finds out who asked")]
     asked = fs.parse_time(shot["utc"]).astimezone().strftime("%H:%M")
-    return ["", "From the check-in of %s. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:" % asked, "",
+    mapping = []
+    if saved_question(need):
+        mapping = ["", "Answer values for Main (do not paste):"]
+        for choice in need["choices"]:
+            value = choice["value"]
+            label = card_story.CHOICE_LABELS.get(value) if card_story else None
+            reason = " (needs a reason)" if choice.get("requireReason") else ""
+            description = flat(choice.get("description") or "")
+            mapping.append("- " + (label + " → " if label else "") + value + reason + (": " + description if description else ""))
+    return mapping + ["", "From the check-in of %s. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:" % asked, "",
             "For an approval or override on a decision card, append --owner-message '<messageId>' from the owner's reply in Main.",
             "    decision-answer send --run %s --wait %s --id ans-%s-<n> --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), need["runId"])]
 
@@ -715,6 +734,8 @@ def check_in_lines(needs, needs_count, talk, merged, now, unread_lines=None, *, 
            "Chat material from: %s. Judge from the chat what the owner has read or reacted to." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
+        if saved_question(need) and need.get("today"):
+            out += ["", "Timing for Main (do not paste): " + need["today"]]
         out += [""] + need_lines(need, now)
     if unread_lines:
         out += ["", "# Unread results and answers"] + unread_lines
@@ -1548,6 +1569,8 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         for need in needs:
             need["board_keys"] = list(ctx_bundle["need_keys"].get(need["n"], []))
             need["owner"] = resolve_need_owner(need, data.get("handoffs"), thread_titles, plane_items_map)
+            if saved_question(need):
+                continue
             n_ctxs = ctx_bundle["need_contexts"].get(need["n"], [])
             rel_state = ic.related_state_for_keys(ctx_bundle, need["board_keys"])
             memo_id, fp_hash = ic.build_need_memo_key_and_hash(need, n_ctxs, plane_error=plane_global_err, related_state=rel_state)
@@ -1794,7 +1817,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         details = needs
         if ctx_bundle is not None and ic is not None:
             details = [
-                dict(need, context_lines=ic.format_context_block(
+                need if saved_question(need) else dict(need, context_lines=ic.format_context_block(
                     ctx_bundle["need_contexts"].get(need["n"], []), ctx_bundle.get("plane_error")
                 ))
                 for need in needs

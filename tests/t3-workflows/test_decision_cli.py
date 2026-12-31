@@ -330,6 +330,15 @@ class Open(Base):
             self.assertEqual(r.returncode, 64, r.stderr)
         self.assertEqual(self.t3_calls(), [])
 
+    def test_custom_label_travels_with_the_answer_value(self):
+        card = dict(PAYLOAD, digest=dict(DIGEST, labels={"fix-forward": "Repair now"}),
+                    choices=[{"value": "fix-forward", "description": "Keep the release running"}])
+        result = self.open(stdin=json.dumps(card), env=self.replies(json.dumps({"id": "run-1", "status": "waiting"})))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sent = json.loads(self.t3_calls()[0]["argv"][7])
+        self.assertIn("**Repair now:** Keep the release running", sent["readerText"])
+        self.assertEqual(sent["choices"], [{"value": "fix-forward", "description": "Repair now — Keep the release running"}])
+
     def test_missing_quote_does_not_prevent_opening_a_correction(self):
         card = dict(PAYLOAD, correction=True)
         result = self.open(stdin=json.dumps(card), env=self.replies(json.dumps({"id": "run-1", "status": "waiting"})))
@@ -965,7 +974,7 @@ class WordsCheckOnTheCard(Base):
                 sentence = "Keep " + "x" * (length - 6) + "."
                 r, _, _ = self.request(digest={"question":sentence, **DIGEST}, lines=["1. " + sentence + " Keep the off switch.", "2. " + "y" * 300])
                 self.assertEqual((r.returncode, len(self.starts())), (code, started), r.stderr)
-        self.assertIn("The first sentence of line 1 is 121 characters and the limit is 120.", r.stderr)
+        self.assertIn("The first sentence of digest.question is 121 characters and the limit is 120.", r.stderr)
 
     def test_a_card_that_is_already_open_stays_usable_without_rerunning_reader(self):
         draft = {"lines": ["1. Keep it small."], "recommendation": None}
@@ -1029,11 +1038,12 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
 
-    def test_change_intent_ask_skips_reader_for_off_t3_board_item(self):
+    def test_off_t3_still_checks_readability(self):
         r, _, _ = self.request(plane="Plane: SHOP-8", lines=["1. External fix."], examples=["External fix works."])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("missing", self.sent())
         self.assertEqual(self.checks()[-1]["outcome"], "off_t3")
+        self.assertIn("What is the effect?", r.stderr)
 
 
 class Logging(Base):

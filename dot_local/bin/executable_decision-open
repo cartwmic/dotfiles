@@ -2,7 +2,7 @@
 """decision-open: start one decision card for Michael (the `decision` workflow) and say whether it opened.
 
     decision-open <<'DECISION_INPUT_END'
-    {"key":"<short-name>-<yyyymmdd>-<n>","decision":"...","recommendation":"...","choices":["yes","no"], ...}
+    {"key":"<short-name>-<yyyymmdd>-<n>","decision":"...","recommendation":"...","digest":{"context":"..."},"choices":[{"value":"yes","description":"..."},{"value":"no","description":"..."}], ...}
     DECISION_INPUT_END
 
 For a new question put the question alone in decision. Add "digest":{"context":"Why this matters, what exists and evidence for the effect."}.
@@ -329,7 +329,7 @@ def fix_choices(payload):
         if isinstance(choice, dict) and not has_text(choice.get("value")) and has_text(choice.get("label")):
             choice["value"] = choice.pop("label")
         if not has_text(choice.get("value") if isinstance(choice, dict) else choice):
-            return 'choice %d has no value: write a string or {"value":"<short-id>","description":"..."}' % number
+            return 'choice %d has no value: write {"value":"<short-id>","description":"..."}' % number
     return None
 
 
@@ -407,7 +407,10 @@ def do_open(call, separate=False, send_with_missing=False):
     except (ValueError, IndexError, OSError, subprocess.SubprocessError) as exc:
         print("Cannot open without the full record: " + type(exc).__name__, file=sys.stderr)
         return call.finish(EXIT_ERROR, "cli-error")
-    del payload["digest"]
+    labels = payload.pop("digest").get("labels", {})
+    for choice in payload["choices"]:
+        if isinstance(choice, dict) and choice["value"] in labels:
+            choice["description"] = labels[choice["value"]] + " — " + choice["description"]
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code

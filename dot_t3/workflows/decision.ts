@@ -211,7 +211,7 @@ export function newCardText(p: { key: string; runId: string; decision: string; r
   const card = `Card ${p.key}, runId ${p.runId}, name decision.`;
   const missing = String(p.missing ?? "").replace(/\s+/g, " ").trim();
   return [
-    ...(p.readerText ? [p.readerText] : [`New decision: ${p.decision}`,
+    ...(p.readerText ? ["New decision: " + p.readerText] : [`New decision: ${p.decision}`,
     `Recommendation: ${p.recommendation}`,
     ...(p.background ? [p.background] : []),
     ...(missing !== "" ? [`Missing: ${missing}`] : []),

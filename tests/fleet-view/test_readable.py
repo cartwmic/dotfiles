@@ -31,6 +31,17 @@ class Readable(unittest.TestCase):
                        choices=[dict(value="no", description=NO), dict(value="yes", description=YES)])
         self.assertEqual(card_story.reader_text(payload, RECORD), BODY)
 
+    def test_second_named_card_still_needs_all_choices(self):
+        second = BODY.replace(QUESTION, "Keep waiting?")
+        reply = BODY + "\n\n" + second.replace(NO, "Changed")
+        self.assertEqual(guard.find_missing_cards(reply, {209: BODY, 211: second})[1], [211])
+
+    def test_import_with_topic_or_question_as_heading(self):
+        for title, body in [("Topic", BODY), (BODY.splitlines()[0], BODY.split("\n\n", 1)[1])]:
+            mapping, errors = card_story.resolve_story_imports(f"### {title} <!-- abcdef12 -->\n{body}", ["abcdef1234"])
+            self.assertEqual(errors, [])
+            self.assertEqual(mapping["abcdef1234"], BODY)
+
     def test_section_numbers_are_not_card_references(self):
         cards = {1: "Change the battery?", 2: "Subscribe to notices?", 209: BODY}
         reply = "## 1. Decisions\n\n**Safeguards**\n" + BODY + "\n\n## 2. Progress"

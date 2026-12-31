@@ -473,6 +473,10 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         "error": None,
     }
 
+    visible = os.environ.get("WORDS_CHECK_VISIBLE")
+    if visible:
+        rec["question_sha256"] = text_digest(visible)
+
     def finish(rc, outcome, out=None, **extra):
         rec.update(outcome=outcome, duration_ms=int((time.monotonic() - started) * 1000), **extra)
         rec["seconds"] = extra.get("seconds", round(time.monotonic() - started, 3))
@@ -494,6 +498,8 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         rec["pointers"] = len(pointers)
         if not pointers:
             if item.get("off_t3") is True:
+                if visible:
+                    check_readability(visible, rec)
                 return finish(0, "off_t3", {"status": "off_t3", "missing": ""}, loss=False)
             raise CheckError(
                 '%s has no T3 pointers in Said:. Attach first: plane-item add %s --said t3:<thread_id>/<message_id>'
@@ -521,12 +527,11 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         rec["model"] = model
         rec["effort"] = effort
         prompt = build_prompt(format_owner_messages(fetched), candidate, item.get("title") or "")
-        visible = os.environ.get("WORDS_CHECK_VISIBLE")
         if visible:
             prompt = readability(visible) + prompt
         stdout, reader_s = invoke_reader(model, effort, prompt)
         if visible:
-            author_hint(stdout)
+            rec["hint_to_stderr"] = author_hint(stdout)
         loss, words, how, cost = parse_runner_output(stdout)
         if not loss:
             return finish(
@@ -566,6 +571,20 @@ def author_hint(stdout):
     hint = reader_result(stdout)[0].get("hint")
     if isinstance(hint, str) and hint.strip():
         print("Reader suggestion: " + flat(hint), file=sys.stderr)
+        return True
+    return False
+
+
+def check_readability(body, rec):
+    started = time.monotonic()
+    try:
+        model, effort = load_reader_setting()
+        stdout, seconds = invoke_reader(model, effort, readability(body) + 'Reply with {"hint": "..."}')
+        rec.update(hint_to_stderr=author_hint(stdout), seconds=seconds, cost_usd=reader_result(stdout)[1], model=model)
+    except ReaderError as exc:
+        rec.update(outcome="reader-error", error=exc.code)
+        print("Reader unavailable: " + exc.code, file=sys.stderr)
+    rec["duration_ms"] = int((time.monotonic() - started) * 1000)
 
 
 def prepare_card(payload, *, checked=False, preview=False):
@@ -576,16 +595,10 @@ def prepare_card(payload, *, checked=False, preview=False):
     if preview:
         return body
     if not checked:
-        try:
-            model, effort = load_reader_setting()
-            stdout, seconds = invoke_reader(model, effort, readability(body) + 'Reply with {"hint": "..."}')
-            author_hint(stdout)
-            append_log(dict(ts=datetime.datetime.now(datetime.timezone.utc).isoformat(), caller="card",
-                            outcome="hint-check", seconds=seconds, cost_usd=reader_result(stdout)[1], model=model))
-        except ReaderError as exc:
-            append_log(dict(ts=datetime.datetime.now(datetime.timezone.utc).isoformat(), caller="card",
-                            outcome="reader-error", error=exc.code))
-            print("Reader unavailable: " + exc.code, file=sys.stderr)
+        rec = dict(ts=datetime.datetime.now(datetime.timezone.utc).isoformat(), caller="card",
+                   outcome="hint-check", question_sha256=text_digest(body), key=payload.get("key"))
+        check_readability(body, rec)
+        append_log(rec)
     # Publish only the decision record, never routing, thread metadata or environment.
     fields = [body, "## Decision as recorded", payload["decision"], card_story.format_story(card_story.extract_story(payload)),
               payload.get("background") if not payload.get("story") else "", payload["recommendation"]]

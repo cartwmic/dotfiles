@@ -216,6 +216,13 @@ def parse_stories_markdown(md_text: str) -> list[tuple[str, str, str]]:
     return entries
 
 
+def imported_question(text: str) -> str | None:
+    if "\n- **Advice:**" not in text or "[Full record](" not in text:
+        return None
+    body = text if text.startswith("**") else text.partition("\n\n")[2]
+    return body if body.startswith("**") else None
+
+
 def resolve_story_imports(md_text: str, run_ids: list[str]) -> tuple[dict[str, str], list[str]]:
     """Resolve markdown story prefixes against full `run_ids`. Returns `(mapping, errors)`."""
     parsed = parse_stories_markdown(md_text)
@@ -227,7 +234,7 @@ def resolve_story_imports(md_text: str, run_ids: list[str]) -> tuple[dict[str, s
     for prefix, title, body in parsed:
         matches = [r for r in clean_ids if r.lower().startswith(prefix)]
         if len(matches) == 1:
-            mapping[matches[0]] = f"{title}\n\n{body}"
+            mapping[matches[0]] = imported_question(body) or f"{title}\n\n{body}"
         elif len(matches) == 0:
             errors.append(f"no open decision card matches prefix {prefix} ({title})")
         else:
@@ -310,6 +317,9 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+CHOICE_LABELS = {"approve": "Yes", "yes": "Yes", "reject": "No", "no": "No"}
+
+
 def reader_text(payload: dict, record_url: str) -> str:
     """Build the visible decision once. The original decision and choice keys stay intact."""
     digest = payload["digest"]
@@ -323,7 +333,7 @@ def reader_text(payload: dict, record_url: str) -> str:
 
     question = sentence(digest.get("question", payload.get("decision")), "question")
     context = sentence(digest.get("context"), "background with the current situation and evidence")
-    labels = {"approve": "Yes", "yes": "Yes", "reject": "No", "no": "No"}
+    labels = CHOICE_LABELS
     custom = digest.get("labels", {})
     if not isinstance(custom, dict) or custom.keys() & labels.keys():
         raise ValueError("Use custom labels only for choices other than yes and no")

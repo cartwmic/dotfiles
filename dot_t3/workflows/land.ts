@@ -37,8 +37,20 @@ export function clients(p: Payload) {
       if (prepared.code !== 0 || !prepared.stdout.trim()) throw Error("Could not prepare the decision and its full record");
       readerText = prepared.stdout.trim();
       const hint = prepared.stderr.split("\n").find(line => line.startsWith("Reader suggestion: "));
-      if (hint && starter.source === "payload") {
-        await sendToThread(runCommand, starter.threadId, hint).catch(() => {});
+      if (hint) {
+        const message = request.key + " — " + hint;
+        const fallback = readThreadId().threadId;
+        let delivered = false;
+        for (const target of new Set([starter.threadId, fallback])) {
+          if (!target) continue;
+          const sent = await sendToThread(runCommand, target, message);
+          safeWorkflowRow({ workflow: "land", action: "reader-hint", key: request.key, thread_id: target, outcome: sent.ok ? "sent" : "failed" });
+          if (sent.ok) {
+            delivered = true;
+            break;
+          }
+        }
+        if (!delivered) console.error("Reader suggestion could not reach the writer or Coordinator for " + request.key);
       }
     }
     const started = JSON.parse(await io.run("t3", ["workflow", "start", "decision", "--key", request.key,
