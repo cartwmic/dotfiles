@@ -1225,7 +1225,8 @@ for (const spec of STEWARDS) {
       function failedNews() {
         if (spec.precheck?.kind !== "mistakes-report") return precheckNews;
         const remote = readings.flatMap((r) => r.mistakes.map((m) => `${r.name} ${mistakeEvidence(m)}`));
-        return [precheckNews, remote.length ? "Remote findings (unchecked suggestions remain in the run history):" : "", ...remote].filter(Boolean).join("\n");
+        const handoff = remote.length ? `Remote findings. Review the suggestions in the read steps of \`t3 workflow show ${run.id} --json\` against the local decision record and keep the useful fixes the owner has not declined.` : "";
+        return [precheckNews, handoff, ...remote].filter(Boolean).join("\n");
       }
       function* failedRetro(outcome: string, summary: string) {
         const known = failedNews();
