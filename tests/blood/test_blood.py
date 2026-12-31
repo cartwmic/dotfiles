@@ -62,7 +62,7 @@ class NightlyTimerTests(unittest.TestCase):
             git("update-ref", "refs/remotes/origin/main", "HEAD")
             exe(root / "date", """case "$1" in
 "+%F %H:%M") echo "$TODAY $SLOT";;
-"+%H:%M") if test -f "$HOME/finished"; then echo 03:00; else echo "$SLOT"; fi;;
+"+%H:%M") if test -f "$HOME/finished"; then echo 07:30; else echo "$SLOT"; fi;;
 *) exec /usr/bin/date "$@";;
 esac""")
             exe(root / "kgate", '''echo "$TODAY $SLOT" >>"$HOME/calls"
@@ -72,40 +72,44 @@ if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
 exit "$OUTCOME"''')
             exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
             exe(root / "systemctl", 'echo "$@" >>"$HOME/calls"')
-            def run(day, slot="02:35", outcome="busy", expected=0):
+            def run(day, slot="05:30", outcome="busy", expected=0):
                 env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY=day, SLOT=slot, OUTCOME=outcome)
                 result = subprocess.run([binary], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 return result.stderr
-            run("2027-01-03", "00:15")
+            run("2027-01-03", "02:25")
             self.assertFalse((root / "calls").exists())
-            for slot in ("02:25", "02:35", "02:45"):
-                run("2027-01-03", slot, "0")
-            self.assertIn("not run: backup", run("2027-01-04", "02:25"))
-            run("2027-01-04", "02:35", "1", expected=1)
-            run("2027-01-04", "02:45", "0")
+            # Busy first slot does not mark day done; second slot succeeds and stops later slots that day.
+            self.assertIn("not run: backup", run("2027-01-03", "05:15", "busy"))
+            run("2027-01-03", "05:30", "0")
+            run("2027-01-03", "05:45", "0")
+            # Next day retries after busy, reports failure, and stops later slots that day.
+            self.assertIn("not run: backup", run("2027-01-04", "05:15"))
+            run("2027-01-04", "05:30", "1", expected=1)
+            run("2027-01-04", "05:45", "0")
             state = root / ".local/state/nightly-full-check"
             self.assertEqual((state / "until").read_text(), "2027-01-17")
             (state / "confirmed").write_text("early catch: AGENT-N")
             run("2027-01-17")
             self.assertEqual((root / "calls").read_text().splitlines(),
-                             ["2027-01-03 02:25", "2027-01-03 02:35", "2027-01-03 02:45",
-                              "2027-01-04 02:25", "2027-01-04 02:35", "reported", "2027-01-04 02:45", "--user disable --now nightly-full-check.timer"])
+                             ["2027-01-03 05:15", "2027-01-03 05:30",
+                              "2027-01-04 05:15", "2027-01-04 05:30", "reported", "--user disable --now nightly-full-check.timer"])
             (state / "confirmed").write_text("early catch: AGENT-123")
             run("2027-01-17")
-            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 02:35")
-            for code in ("124", "143"):
-                run("2027-01-18", outcome=code, expected=1)
-                self.assertEqual((root / "calls").read_text().splitlines()[-2:], ["2027-01-18 02:35", "reported"])
-            env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-19", SLOT="02:25", OUTCOME="stop")
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 05:30")
+            for idx, code in enumerate(("124", "143")):
+                day = f"2027-01-{18 + idx}"
+                run(day, outcome=code, expected=1)
+                self.assertEqual((root / "calls").read_text().splitlines()[-2:], [f"{day} 05:30", "reported"])
+            env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-20", SLOT="05:15", OUTCOME="stop")
             stopped = subprocess.run(["sh", "-c", 'export SCHEDULER=$$; exec "$1"', "test", binary],
                                      cwd=repo, env=env, capture_output=True, timeout=60)
             self.assertEqual(stopped.returncode, -15, stopped.stderr)
-            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-19 02:25")
-            log = run("2027-01-20", "02:25", "long", expected=1)
-            self.assertIn("not run: 02:35", log)
-            self.assertIn("not run: 02:45", log)
-            self.assertNotIn("not run: 02:25", log)
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-20 05:15")
+            log = run("2027-01-21", "05:15", "long", expected=1)
+            self.assertIn("not run: 05:30", log)
+            self.assertIn("not run: 07:15", log)
+            self.assertNotIn("not run: 05:15", log)
 
 
 class PinAndChangedTests(unittest.TestCase):

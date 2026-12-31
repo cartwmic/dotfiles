@@ -8031,11 +8031,13 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertEqual(set(records), {"Node first failure", "Node still waiting"})
             self.assertEqual(records["Node still waiting"], "running load the profile")
 
-    def room(self, fan="20", backup="inactive", pods=(), pid=None, schedules=b"failover-check "):
+    def room(self, fan="20", backup="inactive", pods=(), pid=None, schedules=b"failover-check failover-check ", rustic_jobs=b""):
         cluster = mock.Mock()
         def read(args, timeout):
             if args[1] == "cronjobs":
                 return subprocess.CompletedProcess(args, 0, schedules)
+            if args[1] == "jobs":
+                return subprocess.CompletedProcess(args, 0, rustic_jobs)
             payload = ({"items": list(pods)} if args[1] == "pods" else
                        {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}})
             return subprocess.CompletedProcess(args, 0, json.dumps(payload))
@@ -8049,8 +8051,9 @@ for case in ('test_failure', 'test_a', 'test_b'):
         for value in (None, "41", "0", "NaN"):
             self.assertTrue(self.room(value))
         self.assertTrue(self.room(backup="activating"))
-        for jobs in (b"", b"failover-check active", b"failover-check \ndb-backup active"):
+        for jobs in (b"", b"failover-check failover-check active", b"failover-check failover-check \ndb db-backup active", b"failover-check failover-check \nrustic rustic-sample-restore active"):
             self.assertTrue(self.room(schedules=jobs))
+        self.assertTrue(self.room(rustic_jobs=b"1\n"))
         pod = {"metadata": {"name": "kgate-123-45"}, "status": {"phase": "Pending"}}
         self.assertIsNone(self.room(pods=[pod], pid=45))
         self.assertTrue(self.room(pods=[pod], pid=46))

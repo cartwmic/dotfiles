@@ -711,15 +711,18 @@ The `kgate` binary lands on both desktop profiles. The homelab host file (`~/.co
 
 ## Overnight Linux checks
 
-On the personal Linux desktop, `nightly-full-check.timer` tries at 02:25,
-02:35 and 02:45 Pacific every night, including Sundays. The service journal
+On the personal Linux desktop, `nightly-full-check.timer` tries every fifteen
+minutes from 05:15 to 07:15 Pacific every morning, including Sundays, until one
+run completes for the day. The service journal
 records a skipped slot as `not run` with the reason. A missed slot stays missed. A run still in progress
-occupies the next slot. Each run makes a clean local copy of the installed
+occupies the next slot. Once a run finishes (pass or reported failure), later
+slots that morning exit without starting another run. Each run makes a clean local copy of the installed
 main branch and checks its commit against the local origin/main history.
 It never downloads a pull request. A previous hosted pass cannot answer
 whether this repeat hangs.
 
-The runner skips a slot during the desktop backup, active cluster backups,
+The runner skips a slot during the desktop backup, active cluster backups
+(including any active job in the `rustic` namespace),
 the weekly failover check or another running or waiting test. It checks again during the run and stops its own worker if a
 regular job arrives. Before disconnecting, the desktop asks the worker to
 stop the tests and send any remaining failures. Interrupted tests do not
@@ -729,7 +732,7 @@ The worker uses Linux idle scheduling and keeps its
 working files in memory. The fan controller must be in manual mode with a
 fresh reading and a target between 1 and 40 percent. This is the controller's
 command, not a measurement of fan speed. The check never changes the fans.
-The worker has a separate deadline before 03:00 in case the desktop goes away.
+The worker has a separate deadline before 07:30 in case the desktop goes away.
 
 Read `journalctl --user -u nightly-full-check.service` for starts and skips.
 Private logs in `~/.local/state/nightly-full-check/` are kept for about two
