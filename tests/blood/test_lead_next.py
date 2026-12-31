@@ -176,7 +176,7 @@ class LeadNextCli(unittest.TestCase):
         if not plat:
             self.skipTest("unsupported download platform")
         fresh = self.dir / "fresh"
-        for name in ("repo-facts", "components", "common", "lead-next"):
+        for name in ("repo-facts", "components", "common", "lead-next", "joborder"):
             shutil.copytree(REPO / "blood" / name, fresh / "blood" / name, ignore=shutil.ignore_patterns(".blood"))
         for name in ("workspace.blood", "package.lock"):
             shutil.copyfile(REPO / "blood" / name, fresh / "blood" / name)
