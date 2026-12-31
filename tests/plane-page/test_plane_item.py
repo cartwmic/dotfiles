@@ -261,6 +261,7 @@ class PlaneItemTests(unittest.TestCase):
         t3_store.add(store, "orchestration_v2_projection_provider_turns", run_attempt_id="b", provider_turn_id="other", completed_at=None)
         tool.write_text("#!/bin/sh\ntest \"$1\" = --board-turns || exit 1\nprintf 'turn\tAGENT-1\twritten\nother\tAGENT-1\tfrom parent\n'\n")
         self.assertEqual(json.loads(read().stdout)[0]["workers"], ["helper"])
+        self.assertIn(["helper", "AGENT-1", "from parent"], self.rows()[-1]["links"])
         t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "r2", status="completed")
         tool.write_text("#!/bin/sh\nprintf 'turn\\tseveral jobs\\twritten\\n'\n")
         notice = root / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
@@ -281,10 +282,17 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(helper_job["workers"], ["helper"])
         self.assertFalse(helper_job["working"])
         self.assertEqual(quiet["handoff"], "Waits for: delivery: report, until 2026-01-01")
+        source = root / ".local/share/agent-traces/emitted/review/y#5/body.src.md"
+        source.parent.mkdir(parents=True)
+        source.write_text("Plane: AGENT-1\n")
+        self.assertTrue(json.loads(read().stdout)[0]["working"])
+        source.write_text("Plane: AGENT-1\nPlane: AGENT-2\n")
+        self.assertFalse(json.loads(read().stdout)[0]["working"])
+        source.unlink()
         digest = "a"*64
         (root/"coordinator/intents").mkdir(parents=True)
         (root/"coordinator/intents"/(digest+".json")).write_text('{"plane":"Plane: AGENT-1"}')
-        (root/"coordinator/actions.jsonl").write_text(json.dumps(dict(action="review", stage="evidence", intent=digest, repo="x/y", pr=5)))
+        (root/"coordinator/actions.jsonl").write_text(json.dumps(dict(action="review", stage="evidence", intent=digest, repo="x/y", pr=5, head="b"*40)))
         self.assertTrue(json.loads(read().stdout)[0]["working"])
         t3_store.finish_workflow(store, "w")
         self.assertFalse(json.loads(read().stdout)[0]["working"])
@@ -293,6 +301,20 @@ class PlaneItemTests(unittest.TestCase):
             active.mkdir(parents=True)
             record = active / "test.json"
             start = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
+            record.write_text(json.dumps(dict(review_head="b"*40, pid=os.getpid(), start=start)))
+            self.assertTrue(json.loads(read().stdout)[0]["working"])
+            self.assertIn([f"process-{os.getpid()}-{start}", "AGENT-1", "review commit"], self.rows()[-1]["links"])
+            record.write_text(json.dumps(dict(review_head="c"*40, pid=os.getpid(), start=start)))
+            self.assertFalse(json.loads(read().stdout)[0]["working"])
+            identifier = f"process-{os.getpid()}-{start}"
+            self.assertIn(identifier, self.rows()[-1]["unlinked"])
+            comments = self.state["comments"]["item-1"]
+            comments.append(dict(id="binding", created_at="03", comment_html=f"<p>Running: {identifier}</p>"))
+            self.assertTrue(json.loads(read().stdout)[0]["working"])
+            self.assertEqual(self.rows()[-1]["unlinked"], [])
+            record.write_text(json.dumps(dict(pid=os.getpid(), start="0")))
+            self.assertFalse(json.loads(read().stdout)[0]["working"])
+            comments.pop()
             record.write_text(json.dumps(dict(thread="mcp:lead", pid=os.getpid(), start=start)))
             self.assertTrue(json.loads(read().stdout)[0]["working"])
             record.write_text(json.dumps(dict(ticket="AGENT-1", pid=os.getpid(), start=start)))
@@ -343,9 +365,9 @@ class PlaneItemTests(unittest.TestCase):
         item.update(labels=[], state="s-prog")
         original = dict(id="lead", comment_html="<p>Given to: lead</p>", created_at="01")
         self.state["comments"]["item-1"] = [original]
-        def sync(reason):
+        def sync(reason, **details):
             result = inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([
-                dict(key="AGENT-1", label="Paused" if reason else "", reason=reason)]), env=self.env())
+                dict(key="AGENT-1", label="Paused" if reason else "", reason=reason, **details)]), env=self.env())
             self.assertEqual(result.returncode, 0, result.stderr)
         sync("room")
         notes = self.state["comments"]["item-1"]
@@ -354,6 +376,14 @@ class PlaneItemTests(unittest.TestCase):
         self.state["requests"].clear()
         sync("room")
         self.assertTrue(all(m == "GET" for m, _ in self.state["requests"]))
+        sync("room", blocked=True, inactive_pass=True)
+        self.assertIn("wait", notes[-1]["comment_html"])
+        self.assertIn("pass", notes[-1]["comment_html"])
+        self.assertNotIn("automatically", notes[-1]["comment_html"])
+        for reason in ("manual", "plan", "both"):
+            sync(reason, blocked=True)
+            self.assertNotIn("Returns when", notes[-1]["comment_html"])
+            self.assertIn("wait", notes[-1]["comment_html"])
         sync("manual")
         self.assertEqual(len(notes), 2)
         self.assertIn("person", notes[-1]["comment_html"])
@@ -552,6 +582,37 @@ class PlaneItemTests(unittest.TestCase):
         result = self.run_script("priority", "WORK-1", "--set", "high", "--said", "t3:t/m4")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.state["patches"], [("item-1", {"priority": "high"})])
+
+    def test_missing_priority_reference_does_not_block_the_board(self):
+        self.store(("user", "Set WORK-1 to high"), day="2027-01-01")
+        self.state["items"][0].update(updated_at="2027-01-02T10:00:00Z", priority="high")
+        self.state["comments"]["item-1"] = [dict(id="old", created_at="2027-01-02T00:00:00Z",
+            comment_html="<p>Priority for the owner: high. t3:t/gone</p>")]
+        result = self.run_script("list", "WORK", "--leads", "--json", "--reader-run", "gone",
+                                 "--priorities-since", "2026-12-30", XDG_STATE_HOME=self.tmp.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(result.stdout)[0]
+        self.assertIn("priority_history", row)
+        self.assertNotIn("history_failed", row)
+        self.assertEqual(self.state["patches"], [])
+
+    def test_verified_choice_survives_chat_removal_at_the_original_time(self):
+        self.store(("user", "Set WORK-1 to high"), day="2027-01-01")
+        result = self.run_script("priority", "WORK-1", "--set", "high", "--said", "t3:t/m0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.state["comments"]["item-1"][0]["created_at"] = "2027-01-03T00:00:00Z"
+        note = self.state["comments"]["item-1"][0]
+        saved = note["external_id"]
+        note["external_id"] = "item-1/high/invalid"
+        history = self.run_script("priority", "WORK-1")
+        self.assertEqual(history.returncode, 0, history.stderr)
+        self.assertEqual(json.loads(history.stdout)["events"][-1]["at"], "2027-01-01T01:00:00Z")
+        note["external_id"] = saved
+        Path(self.tmp.name, ".t3").rename(Path(self.tmp.name, "archived"))
+        result = self.run_script("priority", "WORK-1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["events"][-1],
+                         dict(at="2027-01-01T01:00:00Z", to="high", by="owner"))
 
     def test_a_late_relay_cannot_displace_a_newer_owner_clear(self):
         self.store(("user", "Set WORK-1 to high"), day="2027-01-01")

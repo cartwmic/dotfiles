@@ -158,8 +158,8 @@ pub fn order(jobs: [Job], unranked: [str], had_job: Vec<str>, old: [RankEntry], 
     for job in jobs {
         if !is_open(job) { continue }
         let rank = if is_paused(job) { priority_rank("none") } else { priority_rank(job.priority) }
-        let top = has_pass(job)
         for thread in chats(job) {
+            let top = thread == job.lead && has_pass(job)
             let known = best.lookup(thread)
             let entry = match known {
                 // The pass counts only while nothing but marked jobs stands first in the chat: an ordinary one in front or beside would go past the pace too.
@@ -334,6 +334,8 @@ pub struct Activity {
     pub label: str
     pub reason: str
     pub clear_note: bool
+    pub blocked: bool
+    pub inactive_pass: bool
 }
 
 pub struct Holds {
@@ -396,7 +398,8 @@ pub fn activity(jobs: [Job], holds: Holds) -> Vec<Activity> {
         let before = j.labels.filter { s => s == "Working now" || s == "Paused" || s == "Waiting" || s == "Not started" }
         let clear_note = j.pause_note && reason.is_empty()
         if clear_note || !reason.is_empty() || (before.is_empty() && !label.is_empty()) || (!before.is_empty() && (before.len() > 1 || before[0] != label)) {
-            let change = Activity { key: j.key.clone(), label: label.clone(), reason: reason.clone(), clear_note }
+            let change = Activity { key: j.key.clone(), label: label.clone(), reason: reason.clone(), clear_note,
+                blocked: is_paused(j), inactive_pass: is_paused(j) && j.labels.contains(PASS_LABEL) }
             if label == "Working now" || before.contains("Working now") { changes.push(change) }
             else { other.push(change) }
         }

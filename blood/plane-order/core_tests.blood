@@ -256,3 +256,19 @@ test "a current assignment overrides a held helper's old link" {
     assert jobs[0].workers.is_empty()
     assert activity(jobs, holds)[0].key == "A-2"
 }
+
+test "one pass follows the assigned lead and helpers share only the rank" {
+    let a = job("A-1", "high", "one")
+    a.labels = [PASS_LABEL.clone()]
+    a.workers = ["two", "three"]
+    for lead in ["one", "two"] {
+        a.lead = lead.clone()
+        let entries = order([a.clone()], [], [], [], "t")
+        assert entries.len() == 3
+        for entry in entries {
+            assert entry.rank == 20
+            assert entry.top == (entry.thread == lead)
+        }
+        a.workers = ["one", "three"]
+    }
+}

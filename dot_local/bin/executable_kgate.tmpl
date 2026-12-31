@@ -3032,6 +3032,7 @@ class Job:
                                        "node": self.rec["node"], "cluster": self.cluster.name, "pod": self.pod,
 {{- if eq .profile "personal" }}
                                        "ticket": os.environ.get("PLANE_JOB") or None,
+                                       "review_head": self.rec.get("review_head"),
 {{- end }}
                                        "thread": os.environ.get("T3CODE_THREAD_ID") or None})
 
@@ -3902,6 +3903,9 @@ class Job:
             self.note("parallel folder: " + shlex.join(command))
         pool_labels = ()
 {{- if eq .profile "personal" }}
+        head = self.rec["head"]
+        if head and tree == git(wt, "rev-parse", head + "^{tree}").decode().strip():
+            self.rec["review_head"] = head
         if (self.rec["repo"] == "dotfiles" and not self.unknown and not self.kcfg
                 and (not o.node or self.idle_until) and not o.profile and o.cpu is None and not prof["services"]
                 and not prof["files_on_disk"] and not prof["docker"]):

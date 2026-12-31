@@ -2861,6 +2861,16 @@ class Black(unittest.TestCase):
         self.assertIn("kgate cancel --list", done.stdout)
         self.assertEqual(self.kgate("--", "true").returncode, 0)
 
+    def test_clean_snapshot_names_the_commit_under_review(self):
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "ready")
+        proc = self.start_job("echo up; sleep infinity")
+        entry = json.loads(next(self.active().glob("*.json")).read_text())
+        self.assertEqual(entry["review_head"], gitout(self.repo, "rev-parse", "HEAD"))
+        proc.terminate()
+        proc.stdout.read()
+        self.assertEqual(proc.wait(timeout=30), 143)
+
     def test_the_active_entry_exists_while_the_job_runs_and_is_gone_after(self):
         proc = self.start_job("echo up; sleep infinity")
         entries = list(self.active().glob("*.json"))
@@ -2868,6 +2878,7 @@ class Black(unittest.TestCase):
         e = json.loads(entries[0].read_text())
         self.assertEqual((e["pid"], e["job"], e["node"], e["id"]), (proc.pid, "20261104T000000Z-abcdef", "fake-node", entries[0].stem))
         self.assertEqual(e["ticket"], "WORK-1")
+        self.assertIsNone(e["review_head"])
         self.assertEqual(e["thread"], "thread:test-1")   # stop_running_jobs.py matches a running job to its thread by this
         proc.terminate()
         proc.stdout.read()

@@ -121,15 +121,74 @@ class PlaneOrder(unittest.TestCase):
         self.assertCountEqual([path.split("/")[-3] for _, path in server.state["requests"]
                                if path.endswith("/activities/")], ["item-1", "item-3", "item-150", "item-2", "item-3"])
 
-    def test_helper_gets_the_ticket_priority_and_pass_only_while_linked(self):
+    def test_helper_shares_priority_while_linked_but_only_the_lead_has_the_pass(self):
         self.jobs[2]["labels"] = ["May pass the pace"]
-        for workers, expected in (([], None), (["helper"], (20, True)), ([], (50, False))):
+        for workers, expected in (([], None), (["helper"], (20, False)), ([], (50, False))):
             self.jobs[2]["workers"] = workers
             result = self.run_it()
             self.assertEqual(result.returncode, 0, result.stderr)
             ranks = {e["thread"]: (e["rank"], e.get("top", False)) for e in json.loads(self.ranks.read_text())["entries"]}
             self.assertEqual(ranks.get("helper"), expected)
             self.assertEqual(ranks["mcp:b"], (20, True))
+
+    def check_next_turns(self, chats, allowed):
+        from test_pace_check import PaceCheckCli
+        if not hasattr(self, "pace_fixture"):
+            PaceCheckCli.setUpClass()
+            self.addCleanup(PaceCheckCli.tearDownClass)
+            self.pace_fixture = PaceCheckCli
+        pace = self.pace_fixture()
+        try:
+            pace.setUp()
+            pace.state_dir.mkdir(exist_ok=True)
+            (pace.state_dir / "ranks.json").write_bytes(self.ranks.read_bytes())
+            pace._write_history([
+                dict(at="2026-12-28T02:00:00Z", account="acc-codex", usedPercent=40, resetsAt="2026-12-30T06:00:00Z"),
+                dict(at="2026-12-28T06:00:00Z", account="acc-codex", usedPercent=52, resetsAt="2026-12-30T06:00:00Z"),
+            ])
+            for thread in chats:
+                pace._add_thread(thread, "codex", "gpt-6.3-astra", thread)
+                pace._add_run("run-" + thread, thread, "codex", "gpt-6.3-astra", "2026-12-28T02:00:00Z", "2026-12-28T06:00:00Z")
+            for thread in [allowed, *(t for t in chats if t != allowed)]:
+                result = pace.run_cli("hook", "codex", stdin='{"prompt":"work"}', extra_env={"T3CODE_THREAD_ID": thread})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if thread == allowed:
+                    self.assertEqual(result.stdout.strip(), "", thread)
+                else:
+                    self.assertEqual(json.loads(result.stdout)["decision"], "block", thread)
+        finally:
+            pace.doCleanups()
+
+    def test_next_turn_after_priority_changes_and_lead_reassignment(self):
+        for minute, priority, allowed in (("01", "low", "mcp:b"), ("02", "urgent", "mcp:a"), ("03", "low", "mcp:b")):
+            self.newest = f"2026-12-30T10:{minute}:00Z"
+            self.jobs[0]["priority"] = priority
+            self.history(priority, (self.newest, priority, "owner"))
+            result = self.run_it()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.check_next_turns(["mcp:a", "mcp:b"], allowed)
+        job = self.jobs[2]
+        job.update(labels=["May pass the pace"])
+        chats = ["mcp:b", "helper", "other"]
+        for lead in chats[:2]:
+            job.update(lead=lead, workers=[t for t in chats if t != lead])
+            result = self.run_it()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entries = json.loads(self.ranks.read_text())["entries"]
+            self.assertCountEqual([e["thread"] for e in entries if e["rank"] == 20], chats)
+            self.assertEqual([e["thread"] for e in entries if e["top"]], [lead])
+            self.check_next_turns(chats, lead)
+
+    def test_a_queued_job_reports_the_separate_wait_and_suspended_pass(self):
+        job = self.jobs[2]
+        job.update(labels=["May pass the pace"], handoff="Waits for: decision, until card pending")
+        pace = {"held": [{"thread": "mcp:b"}]}
+        self.script("pace-check", f"echo '{json.dumps(pace)}'")
+        self.assertEqual(self.run_it().returncode, 0)
+        row = json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
+        change = next(c for c in row["activity"] if c["key"] == job["key"])
+        self.assertTrue(change["blocked"])
+        self.assertTrue(change["inactive_pass"])
 
     def test_a_held_helper_stays_with_its_job_until_release(self):
         job = self.jobs[2]

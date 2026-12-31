@@ -193,9 +193,9 @@ def api_key():
 
 PAUSE_REASONS = {
     "room": "Returns automatically when there is room within the pace.",
-    "manual": "Returns when the person who paused this job releases it.",
-    "plan": "Returns when the person who stopped the plan releases it.",
-    "both": "Returns when the people who paused this job and stopped its plan release both holds.",
+    "manual": "The person who paused this job must release it.",
+    "plan": "The person who stopped the plan must release it.",
+    "both": "The people who paused this job and stopped its plan must release both holds.",
 }
 
 
@@ -313,11 +313,17 @@ class Plane:
         return sorted((c for c in notes if include_pause or not pause_note(c, item_id)),
                       key=lambda c: (str(c.get("created_at") or ""), str(c.get("id") or "")))
 
-    def sync_pause(self, project_id, item_id, reason):
+    def sync_pause(self, project_id, item_id, reason, *, blocked=False, inactive_pass=False):
         notes = [c for c in self.comments(project_id, item_id, include_pause=True) if pause_note(c, item_id)]
         path = "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % tuple(quote(x) for x in (self.workspace, project_id, item_id))
         if reason:
             text = PAUSE_REASONS[reason]
+            if blocked:
+                if reason == "room":
+                    text = "Needs room within the pace."
+                text += " The separate wait on this ticket must also end before work can resume."
+            if inactive_pass:
+                text += " The pace pass is inactive during this wait."
             body = {"comment_html": comment_to_html(text)}
             if not notes:
                 self.call("POST", path, dict(body, external_source="plane-order", external_id=item_id))
@@ -343,14 +349,17 @@ class Plane:
         fields["assignments"] = [[c.get("created_at"), line.split()[2]] for c in comments
                                  for line in comment_fields(c.get("comment_html")).splitlines()
                                  if line.strip().startswith("Given to: ") and len(line.split()) >= 3]
+        fields["running"] = [line.split(": ", 1)[1].strip() for c in comments
+                             for line in comment_fields(c.get("comment_html")).splitlines()
+                             if line.startswith("Running: ")]
         return fields, comments
 
     def add_item(self, project_id, fields):
         fields = {**fields, "priority": fields.get("priority") or "low"}  # an item without one would stand behind all others unseen
         return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/" % (quote(self.workspace), quote(project_id)), fields)
 
-    def add_comment(self, project_id, item_id, comment_html):
-        return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html})
+    def add_comment(self, project_id, item_id, comment_html, **metadata):
+        return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html, **metadata})
 
     def delete_comment(self, project_id, item_id, comment_id):
         self.call("DELETE", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/%s/" % tuple(quote(part) for part in (self.workspace, project_id, item_id, comment_id)))
@@ -1305,7 +1314,7 @@ def running_work(rows, held):
             query.extend(["--held-thread", thread])
         result = subprocess.run(query, input=json.dumps(board),
                                 capture_output=True, text=True, timeout=60, check=True)
-        jobs = dict(line.split("\t")[:2] for line in result.stdout.splitlines())
+        jobs = {turn: (key, how) for turn, key, how in (line.split("\t", 2) for line in result.stdout.splitlines())}
     return turns, jobs, workflows, held
 
 
@@ -1319,7 +1328,7 @@ def linked_processes(root):
                 continue
             if entry.get("job"):
                 registered.add(entry["job"])
-            yield entry["pid"], entry["start"], entry.get("thread"), entry.get("ticket")
+            yield entry["pid"], entry["start"], entry.get("thread"), entry.get("ticket"), entry.get("review_head")
     log = root / "run-and-wake/log.jsonl"
     if log.exists():
         with log.open("rb") as stream:
@@ -1335,7 +1344,50 @@ def linked_processes(root):
                         ("--dry-run", "--deliver-wakes", "--wake-when-installed", "--help", "-h") for arg in cmd[1:]):
                     continue
                 if command in ("dotfiles-apply", "kgate"):
-                    yield entry["pid"], entry.get("pid_start"), entry.get("thread"), None
+                    yield entry["pid"], entry.get("pid_start"), entry.get("thread"), None, None
+
+
+def review_links(root, changes, heads, keys):
+    matches = {}
+    if not changes and not heads:
+        return matches
+    actions = root / "coordinator/actions.jsonl"
+    if actions.exists():
+        with actions.open("rb") as stream:
+            for line in stream:
+                if b'"evidence"' not in line:
+                    continue
+                event = json.loads(line)
+                if event.get("action") != "review" or event.get("stage") != "evidence":
+                    continue
+                ref = event["repo"], event["pr"]
+                head = event.get("head")
+                digest = event.get("intent") or ""
+                if (ref not in changes and head not in heads) or not re.fullmatch("[0-9a-f]{64}", digest):
+                    continue
+                intent = root / "coordinator/intents" / (digest + ".json")
+                try:
+                    key = json.loads(intent.read_text())["plane"].removeprefix("Plane: ").strip()
+                except FileNotFoundError:
+                    continue
+                if key in keys:
+                    if ref in changes:
+                        matches.setdefault(ref, set()).add(key)
+                    if head in heads:
+                        matches.setdefault(head, set()).add(key)
+    traces = Path(os.environ.get("AGENT_TRACES_DIR") or Path.home() / ".local/share/agent-traces")
+    for repo, number in changes - matches.keys():
+        name = repo.rsplit("/", 1)[-1]
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or not str(number).isdigit():
+            continue
+        source = traces / "emitted/review" / f"{name}#{number}" / "body.src.md"
+        try:
+            lines = [line[7:].strip() for line in source.read_text().splitlines() if line.startswith("Plane: ")]
+        except FileNotFoundError:
+            continue
+        if len(lines) == 1 and lines[0] in keys:
+            matches[repo, number] = {lines[0]}
+    return {ref: next(iter(found)) for ref, found in matches.items() if len(found) == 1}
 
 
 def active_jobs(rows, work, extra, notify):
@@ -1343,16 +1395,22 @@ def active_jobs(rows, work, extra, notify):
     turns, jobs, workflows, held = work
     leads = {}
     keys = set()
+    bindings = {}
     for row in rows:
         if row["group"] not in ("completed", "cancelled"):
             keys.add(row["key"])
+            for reference in row.pop("running", []):
+                bindings.setdefault(reference, set()).add(row["key"])
             if row.get("lead"):
                 for alias in thread_aliases(row["lead"].rstrip(",.;)")):
                     leads.setdefault(alias, set()).add(row["key"])
+    bound = {ref: next(iter(found)) for ref, found in bindings.items() if len(found) == 1}
     active, unknown, workers = set(), set(), {}
+    links = extra["links"] = []
     for thread, turn, _ in turns:
-        key = jobs.get(turn)
+        key, how = jobs.get(turn, (None, None))
         if key in keys:
+            links.append((thread, key, how))
             active.add(key)
             workers.setdefault(key, set()).add(thread)
             for alias in thread_aliases(thread):
@@ -1361,47 +1419,51 @@ def active_jobs(rows, work, extra, notify):
             continue
         elif key in (None, "no record") and len(leads.get(thread, ())) == 1:
             active.update(leads[thread])
+            links.append((thread, next(iter(leads[thread])), "assignment"))
         else:
             unknown.add(thread)
     for thread in held:
-        key = jobs.get("held:" + thread)
+        key, how = jobs.get("held:" + thread, (None, None))
         if key in keys and not any(alias in leads for alias in thread_aliases(thread)):
+            links.append((thread, key, how))
             workers.setdefault(key, set()).add(thread)
             for alias in thread_aliases(thread):
                 leads.setdefault(alias, set()).add(key)
-    for pid, start, thread, ticket in linked_processes(root):
+    pending = []
+    for pid, start, thread, ticket, head in linked_processes(root):
         try:
             proc = Path("/proc") / str(int(pid)) / "stat"
             fields = proc.read_text().rsplit(")", 1)[1].split()
         except (FileNotFoundError, ProcessLookupError):
             continue
         if fields[0] != "Z" and fields[19] == str(start):
-            if ticket in keys:
-                active.add(ticket)
-            elif not ticket and len(leads.get(thread, ())) == 1:
-                active.update(leads[thread])
-            else:
-                unknown.add(thread or f"process {pid}")
+            pending.append((f"process-{pid}-{start}", thread, ticket, head))
     changes = set()
     for raw, in workflows:
         data = json.loads(raw)
         changes.update((data["repo"], n) for n in data.get("prs", [data.get("pr")]))
-    linked = set()
-    if changes:
-        with (root / "coordinator/actions.jsonl").open("rb") as stream:
-            for line in stream:
-                if b'"evidence"' not in line:
-                    continue
-                event = json.loads(line)
-                digest = event.get("intent") or ""
-                if (event.get("action") == "review" and event.get("stage") == "evidence"
-                        and (event["repo"], event["pr"]) in changes and re.fullmatch("[0-9a-f]{64}", digest)):
-                    intent = root / "coordinator/intents" / (digest + ".json")
-                    key = json.loads(intent.read_text())["plane"].removeprefix("Plane: ").strip()
-                    if key in keys:
-                        active.add(key)
-                        linked.add((event["repo"], event["pr"]))
-        unknown.update(f"{repo}#{number}" for repo, number in changes - linked)
+    matches = review_links(root, changes, {head for _, _, ticket, head in pending if head and not ticket}, keys)
+    for repo, number in changes:
+        key = matches.get((repo, number)) or bound.get(f"{repo}#{number}")
+        if key:
+            active.add(key)
+            links.append((f"{repo}#{number}", key, "review"))
+        else:
+            unknown.add(f"{repo}#{number}")
+    for reference, thread, ticket, head in pending:
+        if ticket in keys:
+            key, how = ticket, "explicit"
+        elif reference in bound:
+            key, how = bound[reference], "ticket comment"
+        elif not ticket and head in matches:
+            key, how = matches[head], "review commit"
+        elif not ticket and len(leads.get(thread, ())) == 1:
+            key, how = next(iter(leads[thread])), "assignment"
+        else:
+            unknown.add(reference)
+            continue
+        active.add(key)
+        links.append((reference, key, how))
     for row in rows:
         row["working"] = row["key"] in active
         others = workers.get(row["key"], set()) - thread_aliases(row.get("lead", "").rstrip(",.;)"))
@@ -1411,7 +1473,8 @@ def active_jobs(rows, work, extra, notify):
     if unknown and notify:
         notice = Path.home() / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
         extra["notice_exit"] = subprocess.run([sys.executable, "-IB", str(notice), "coordinator", "routine", "--replace", "unlinked-active-chats"],
-                       input="No single board job for this work. Link each to its ticket: " + ", ".join(sorted(unknown)),
+                       input="No single board job for this work. For a process or review, comment Running: REFERENCE on its ticket. "
+                             "For a chat, check the assignment. Unmatched work: " + ", ".join(sorted(unknown)),
                        text=True, capture_output=True, timeout=20).returncode
         if extra["notice_exit"]:
             raise Failure("Cannot report work without a ticket to the Coordinator")
@@ -1443,7 +1506,8 @@ def write_activity(plane, project, changes, extra):
         if new != old:
             plane.change(project_id, item["id"], {"labels": sorted(new)})
         if paused:
-            edited = plane.sync_pause(project_id, item["id"], change["reason"])
+            edited = plane.sync_pause(project_id, item["id"], change["reason"],
+                                      blocked=change.get("blocked"), inactive_pass=change.get("inactive_pass"))
         if edited or new != old:
             extra["changed"].append(key)
     with one_writer(), ThreadPoolExecutor(3) as pool:
@@ -1462,7 +1526,7 @@ def newest_change(plane, project):
 PRIORITIES = ("urgent", "high", "medium", "low", "none")
 AGENTS_ACCOUNT = "plane-agents@cartwmic.internal"
 AGENTS_SINCE = os.environ.get("PLANE_AGENTS_SINCE", "2026-12-30T17:48:00Z")  # before this the agents wrote as the owner, so an earlier change proves nothing
-OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. (?:t3:\S+/\S+(?:, t3:\S+/\S+)*|off-t3: [^\n.;]{1,80})\Z|\A(?:Now|Later): owner's choice, .* Priority for the owner: (urgent|high|medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
+OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. t3:\S+/\S+\Z|\A(?:Now|Later): owner's choice, .* Priority for the owner: (urgent|high|medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
 
 
 def agents_ids(plane, project_id):
@@ -1499,7 +1563,7 @@ def priority_instruction_time(said, item_ref, priority):
     try:
         messages, _ = check.read_t3_messages(pointers)
     except (check.CheckError, OSError, ValueError) as exc:
-        if isinstance(exc, check.CheckError) and exc.code in ("message-wrong-thread", "message-wrong-role", "agent-authored-message", "system-authored-message"):
+        if isinstance(exc, check.CheckError) and exc.code in ("message-not-found", "message-unreadable", "message-wrong-thread", "message-wrong-role", "agent-authored-message", "system-authored-message"):
             return None
         raise Failure("Cannot verify this priority in chat. Keep the current priority and ask Main through the Coordinator.") from exc
     return messages[0]["at"] if confirms_priority(messages[0], item_ref, priority, check.authors) else None
@@ -1507,6 +1571,17 @@ def priority_instruction_time(said, item_ref, priority):
 
 def priority_note(comment):
     return OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", comment.get("comment_html") or "")))
+
+
+def verified_priority_time(note, item_id, item_ref, word):
+    prefix = item_id + "/" + word[1] + "/"
+    receipt = note.get("external_id") or ""
+    if note.get("external_source") == "plane-priority" and receipt.startswith(prefix):
+        with suppress(ValueError):
+            original = datetime.fromisoformat(receipt[len(prefix):])
+            if original.tzinfo and original <= datetime.fromisoformat(note["created_at"]):
+                return original
+    return priority_instruction_time(word[0].split(". ", 1)[1], item_ref, word[1])
 
 
 def priority_events(plane, project_id, item, agents, item_ref, comments=None):
@@ -1522,7 +1597,7 @@ def priority_events(plane, project_id, item, agents, item_ref, comments=None):
             continue
         at = str(note.get("created_at") or "")
         if word[1]:
-            requested = priority_instruction_time(word[0].split(". ", 1)[1], item_ref, word[1])
+            requested = verified_priority_time(note, item["id"], item_ref, word)
             if requested is None:
                 continue
             at = requested.isoformat().replace("+00:00", "Z")
@@ -1554,7 +1629,7 @@ def clear_history_retry():
 def ticket_history(plane, project_id, item, agents, row, handoffs):
     folder = history_folder()
     path = folder / hashlib.sha256(item["id"].encode()).hexdigest()
-    identity = ["instruction-time", plane.base, plane.workspace, project_id, item["id"], row["updated_at"], row["priority"], sorted(agents), AGENTS_SINCE]
+    identity = ["priority-receipt", plane.base, plane.workspace, project_id, item["id"], row["updated_at"], row["priority"], sorted(agents), AGENTS_SINCE]
     version = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     stable = row["updated_at"] and row["updated_at"] < (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
     if stable:
@@ -1677,7 +1752,9 @@ def set_for_owner(plane, item_ref, priority, said):
         if latest["to"] == priority and (item.get("priority") or "none") == priority:
             return
         raise Failure("This request does not supersede the owner's last choice. Keep the current priority and check the latest request.")
-    note = plane.add_comment(project_id, item["id"], comment_to_html(text))
+    at = requested.isoformat().replace("+00:00", "Z")
+    note = plane.add_comment(project_id, item["id"], comment_to_html(text),
+                             external_source="plane-priority", external_id=item["id"] + "/" + priority + "/" + at)
     change_priority(plane, item_ref, project_id, item["id"], priority, note)
 
 
@@ -1765,6 +1842,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
             row["handoff"] = info["handoff"]
             if activity:
                 row["assignments"] = info.get("assignments", [])
+                row["running"] = info.get("running", [])
             if info.get("pause_note"):
                 row["pause_note"] = True
             row["lead"] = info.get("lead", "")
