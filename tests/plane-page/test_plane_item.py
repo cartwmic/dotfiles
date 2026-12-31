@@ -18,6 +18,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -63,7 +64,7 @@ class FakePlane(BaseHTTPRequestHandler):
         state["requests"].append((method, parsed.path))
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
-        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/WORK-") and not state.get("legacy"):
+        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/" + state.get("identifier", "WORK") + "-") and not state.get("legacy"):
             seq = int(parsed.path.rstrip("/").split("-")[-1])
             for item in state["items"]:
                 if item["sequence_id"] == seq:
@@ -206,6 +207,164 @@ class PlaneItemTests(unittest.TestCase):
         self.log = Path(self.tmp.name) / "log.jsonl"
         self.state = self.server.state
         self.reviewers = reviewer_stub.Reviewers(self.tmp.name)
+
+    def test_progress_uses_the_exact_reviewed_change_and_live_work(self):
+        env = self.records(scope=("WORK-1", "approve", "ok"))
+        root = Path(env["XDG_STATE_HOME"])
+        (root / "coordinator/intents/scope.json").write_text(json.dumps(
+            {"repo": "cartwmic/dotfiles", "plane": "Plane: WORK-1", "lines": ["one", "two"]}))
+        (root / "coordinator/reviews/owner-app-0").rename(root / "coordinator/reviews/cartwmic-dotfiles-0")
+        add_work = runpy.run_path(str(SCRIPT))["add_work"]
+        running = [("review", "mcp:one", "cartwmic/dotfiles", 0, None)]
+
+        def read(missed=""):
+            rows = [dict(key="WORK-1", lead="mcp:one", group="started", missed=missed),
+                    dict(key="WORK-2", lead="mcp:two", group="started")]
+            add_work(rows, root, ({}, running, ["mcp:two"], {}))
+            return [r["work"] for r in rows]
+
+        review = dict(action="review", repo="cartwmic/dotfiles", pr=0, head="c0", covers=[1])
+        land = dict(action="land", repo="cartwmic/dotfiles", prs=[0], run="one")
+        log = root / "coordinator/actions.jsonl"
+        log.write_text("")  # Start before the first merge attempt in the shared fixture.
+        def append(*rows):
+            with log.open("a") as stream:
+                for row in rows:
+                    print(json.dumps(row), file=stream)
+        append(review)
+        first, second = read()
+        self.assertTrue(first["reviewing"])
+        self.assertEqual(first["remaining"], 2)
+        self.assertEqual(second, {"held": True})
+        running.clear()
+        append(dict(land, outcome="tested", ts="2026-01-01T01:00:00.000Z", stage="compose", pins=[dict(pr=0, head="c0")]))
+        self.assertEqual(read()[0]["remaining"], 1)
+        append(dict(land, outcome="sending", ts="2026-01-01T03:00:00.000Z", pins=[dict(pr=0, head="c0")]),
+               dict(land, stage="result", outcome="merged", merge_sha="merged"))
+        with self.subTest("miss before merge"):
+            self.assertTrue(read("2026-01-01T02:00:00Z")[0].get("rework"))
+        (root / "dotfiles-apply").mkdir()
+        receipts = root / "dotfiles-apply/log.jsonl"
+        with self.subTest("scoped update of a different job"):
+            receipts.write_text(json.dumps(dict(asked="older", commit="merged", prs=[0], whole=False, action="apply", exit=0, outcome="applied")))
+            self.assertNotIn("live", read()[0])
+        with self.subTest("pending after installation"):
+            receipts.write_text(json.dumps(dict(asked="merged", commit="later", action="apply", exit=1, outcome="still-pending", ts="2026-01-01T04:00:00Z")))
+            self.assertTrue(read()[0].get("rework"))
+        (root / "dotfiles-apply/log.jsonl").write_text(json.dumps(dict(commit="later", asked="merged", action="apply", exit=0, outcome="applied")))
+        first, _ = read()
+        self.assertTrue(first["live"])
+        self.assertEqual(first["remaining"], 1)
+        self.assertNotIn("reviewing", first)
+        (root / "dotfiles-apply/log.jsonl").write_text(json.dumps(dict(commit="merged", action="apply", exit=1, outcome="failed", ts="2026-01-01T04:00:00Z")))
+        self.assertTrue(read()[0]["rework"])
+        repair = root / "coordinator/reviews/cartwmic-dotfiles-1"
+        repair.mkdir()
+        (repair / "1.json").write_text(json.dumps(dict(type="round", head="c1", intent="scope")))
+        abandoned = root / "coordinator/reviews/cartwmic-dotfiles-2"
+        abandoned.mkdir()
+        (abandoned / "1.json").write_text(json.dumps(dict(type="round", head="c2", intent="scope")))
+        append(dict(review, pr=2, head="c2", covers=[1], ts="2026-01-01T04:30:00Z"),
+               dict(review, pr=1, head="c1", covers=[1]),
+               dict(land, run="fix", prs=[1], outcome="tested", ts="2026-01-01T05:00:00Z", pins=[dict(pr=1, head="c1")]))
+        self.assertNotIn("rework", read()[0])
+        append(dict(review, pr=1, head="other", covers=[1, 2], ts="2026-01-01T06:00:00Z"))
+        self.assertTrue(read()[0]["rework"])
+
+    def test_progress_uses_the_project_installation_on_a_covered_line(self):
+        root = Path(self.records(scope=("WORK-1", "approve", "ok"))["XDG_STATE_HOME"])
+        base = root / "coordinator"
+        (base / "intents/scope.json").write_text(json.dumps(
+            {"repo": "owner/app", "plane": "Plane: WORK-1", "lines": ["one", "two"]}))
+        (base / "closeouts").mkdir()
+        (base / "closeouts/scope.json").write_text(json.dumps(dict(intent="scope",
+            lines=[dict(evidence=["install"]), dict(evidence=[])],
+            observations={"install": dict(kind="installation", version="merged", result="Running")})))
+        land = dict(action="land", repo="owner/app", run="one", prs=[0])
+        events = [dict(action="review", repo="owner/app", pr=0, head="c0", covers=[1]),
+                  dict(land, outcome="sending", pins=[dict(pr=0, head="c0")]),
+                  dict(land, stage="result", outcome="merged", merge_sha="merged")]
+        (base / "actions.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
+        facts, _ = runpy.run_path(str(SCRIPT))["change_facts"](root, {"WORK-1"})
+        self.assertTrue(facts["WORK-1"]["live"])
+        self.assertEqual(facts["WORK-1"]["remaining"], 1)
+
+    def test_progress_without_an_approval_card(self):
+        digest = "a" * 64
+        root = Path(self.records(**{digest: ("WORK-1", None)})["XDG_STATE_HOME"])
+        (root / f"coordinator/intents/{digest}.json").write_text(json.dumps(
+            {"repo": "owner/app", "plane": "Plane: WORK-1", "lines": ["one"]}))
+        (root / "coordinator/actions.jsonl").write_text(json.dumps(
+            dict(action="change-brief", outcome="ok", sha256=digest)))
+        facts, _ = runpy.run_path(str(SCRIPT))["change_facts"](root, {"WORK-1"})
+        self.assertEqual(facts["WORK-1"], dict(building=True, remaining=1, total=1))
+
+    def test_progress_changes_only_its_own_labels_once(self):
+        self.state["identifier"] = "AGENT"
+        self.state["labels"].extend([{"id": "pass", "name": "May pass the pace"},
+                                     {"id": "old", "name": "Waiting"}, {"id": "now", "name": "Working now"},
+                                     {"id": "step", "name": "Step 2: building"}, {"id": "custom", "name": "Step 2: drafting"}])
+        self.state["items"][0].update(labels=["custom", "old", "lb-ops", "pass"])
+        def write(labels):
+            return inproc.run(SCRIPT, "progress", "AGENT", input=json.dumps([{"key": "AGENT-1", "labels": labels}]), env=self.env())
+        for _ in range(2):
+            done = write(["Working now", "Step 2: building"])
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotEqual(write(["May pass the pace"]).returncode, 0)
+        self.assertEqual(self.state["patches"], [("item-1", {"labels": ["custom", "lb-ops", "now", "pass", "step"]})])
+        self.assertEqual(self.rows()[0]["changed"], ["AGENT-1"])
+
+        self.state["items"][0].update(state="s-done", labels=["custom", "now", "pass", "lb-ops", "step"])
+        self.assertEqual(write([]).returncode, 0)
+        self.assertEqual(self.state["patches"][-1], ("item-1", {"labels": ["custom", "lb-ops", "pass"]}))
+
+    def test_progress_attributes_background_work_at_dispatch(self):
+        root = Path(self.tmp.name)
+        (root / "pace-check").mkdir()
+        (root / "pace-check/queue.json").write_text('{"held_threads":[],"held":[]}')
+        (root / "run-and-wake").mkdir()
+        (root / "run-and-wake/log.jsonl").write_text(json.dumps(
+            dict(event="start", ts="02", job="install", thread="shared", cmd=["dotfiles-apply"])))
+        adapter = runpy.run_path(str(SCRIPT))
+        runs = "orchestration_v2_projection_runs"
+        for thread, start, end, mid, message in (("shared", "01", "03", "a", "Job: AGENT-1"),
+                                                  ("second", "04", None, "b", "Board item: AGENT-2")):
+            t3_store.add(root, runs, thread_id=thread, ordinal=1, requested_at=start, completed_at=end,
+                         status="completed" if end else "running", payload_json=json.dumps({"userMessageId": mid}))
+            t3_store.add(root, "orchestration_v2_projection_messages", thread_id=thread, message_id=mid, search_text=message)
+        t3_store.add(root, "orchestration_v2_projection_subagents", thread_id="old", child_thread_id="second", status="completed")
+        t3_store.add(root, "workflow_runs", run_id="done", workflow="review", input_json="{}", ended_at="01", status="completed")
+        with closing(sqlite3.connect((root / "userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            inputs = adapter["progress_inputs"](root, db)
+            stamp = adapter["progress_stamp"](root, inputs)
+            rows = [dict(key=k, group="started", lead="shared") for k in ("AGENT-1", "AGENT-2")]
+            adapter["add_work"](rows, root, inputs)
+            self.assertEqual(rows[0]["work"], {"installing": True})
+            self.assertEqual(rows[1]["work"], {"turn": True})
+            self.assertEqual(rows[1]["chats"], ["second"])
+            t3_store.update(root, runs, "thread_id", "second", status="completed", completed_at="05")
+            self.assertNotEqual(stamp, adapter["progress_stamp"](root, adapter["progress_inputs"](root, db)))
+            t3_store.add(root, runs, thread_id="shared", ordinal=2, requested_at="06", completed_at=None,
+                         status="running", payload_json=json.dumps({"userMessageId": "follow"}))
+            t3_store.add(root, "orchestration_v2_projection_messages", thread_id="shared", message_id="follow", search_text="continue")
+            self.assertEqual(adapter["progress_inputs"](root, db)[0]["shared"], "AGENT-1")
+            for name in ("land", "review"):
+                t3_store.add(root, "workflow_runs", run_id=name, workflow=name, ended_at=None, status="waiting",
+                             input_json=json.dumps(dict(repo="owner/app", notifyThreadId="shared", pr=7)))
+            self.assertEqual([r[0] for r in adapter["progress_inputs"](root, db)[1]], ["land", "review"])
+
+    def test_progress_remembers_a_background_chat_and_the_first_review(self):
+        root = Path(self.records(scope=("WORK-1", "approve"))["XDG_STATE_HOME"])
+        (root / "coordinator/intents/scope.json").write_text(json.dumps(
+            {"repo": "owner/app", "plane": "Plane: WORK-1", "lines": ["one"]}))
+        (root / "coordinator/actions.jsonl").write_text(json.dumps(
+            dict(action="review", stage="evidence", intent="scope", repo="owner/app", pr=7)))
+        rows = [dict(key=k, group="started", lead="shared") for k in ("WORK-1", "WORK-2")]
+        running = [("review", "shared", "owner/app", 7, None)]
+        inputs = ({}, running, [], {"build": ("helper", "kgate", "WORK-2")})
+        runpy.run_path(str(SCRIPT))["add_work"](rows, root, inputs)
+        self.assertTrue(rows[0]["work"]["reviewing"])
+        self.assertEqual(rows[1]["chats"], ["helper"])
 
     def test_the_history_says_whose_priority_it_is(self):
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
@@ -1333,7 +1492,7 @@ class PlaneItemTests(unittest.TestCase):
         item["description_html"] += "<p>Fix both</p><p>Said: off-t3: meeting</p>"
         self.assertNotEqual(read()["words"], prior["words"])
 
-    def test_lead_queue_includes_board_position_and_started_handoffs(self):
+    def test_lead_queue_includes_started_handoffs(self):
         self.state["items"][0].update(state="s-prog", sort_order=2.5)
         self.state["items"][1].update(state="s-todo", sort_order=1)
         self.state["items"][2].update(state="s-done")
@@ -1343,7 +1502,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = json.loads(result.stdout)
         self.assertEqual(rows[0]["handoff"], "Given to: lead")
-        self.assertEqual([r["sort_order"] for r in rows[:2]], [2.5, 1])
+        self.assertNotIn("sort_order", rows[0])
         self.assertEqual(rows[1]["handoff"], "Waits for: delivery: drive, until Monday")
         self.assertEqual(rows[2]["group"], "completed")
         text = self.run_script("list", "WORK", "--state", "Todo", "--leads")

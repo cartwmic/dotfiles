@@ -5,6 +5,7 @@ Package {
     src: "."
     entry: "planeorder.main"
     deps: [
+        Dep { name: "joborder", source: .Path { path: "../joborder" } }
         Dep { name: "common", source: .Path { path: "../common" }, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
     ]
 }

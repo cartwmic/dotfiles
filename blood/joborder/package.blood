@@ -1,0 +1,5 @@
+Package {
+    name: "joborder"
+    version: "0.1.0"
+    src: "."
+}

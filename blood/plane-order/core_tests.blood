@@ -188,6 +188,69 @@ test "the pass counts only while nothing but marked jobs stands first in the cha
     let second = job("A-3", "low", "one")
     second.labels = [PASS_LABEL.clone()]
     assert order([marked.clone(), second], [], [], [], "t")[0].top
+    marked.labels.push(joborder.STEPS[4].clone())
+    assert !order([marked.clone(), job("A-2", "low", "one")], [], [], [], "t")[0].top
+    assert !order([job("A-2", "low", "one"), marked.clone()], [], [], [], "t")[0].top
     marked.priority = "urgent"
     assert order([job("A-2", "low", "one"), marked], [], [], [], "t")[0].top
+}
+
+test "a later step goes first among equal priorities in both the chat and the pool" {
+    let a = job("A-1", "high", "one")
+    let b = job("A-2", "high", "two")
+    a.labels = [joborder.STEPS[1].clone()]
+    b.labels = [joborder.STEPS[2].clone()]
+    let ranked = order([a.clone(), b.clone()], [], [], [], "t")
+    assert ranked[0].thread == "two"
+    b.lead = "one"
+    let before: Map<str, str> = Map.new()
+    before.insert("A-1", "low")
+    let notes = notices([a,b], before, [])
+    assert notes.len() == 1
+    assert notes[0].text.contains("safe stop:\n- A-2 ")
+}
+
+test "quiet leads count only while another part of the work runs" {
+    let j = job("A-1", "medium", "one")
+    assert card(j, Work {})[0] == WAITING
+    assert card(j, Work { held: true })[0] == PAUSED
+    for w in [Work { turn: true }, Work { reviewing: true }, Work { testing: true }, Work { installing: true }] {
+        assert card(j, w)[0] == ACTIVE
+    }
+    assert card(job("A-2", "high", ""), Work {})[0] == UNSTARTED
+}
+
+test "review alone never protects a place and a reopened change loses protection" {
+    let j = job("A-1", "medium", "one")
+    j.labels = [PASS_LABEL.clone(), "other"]
+    j.work = .Some(Work { reviewing: true })
+    let jobs: Vec<Job> = [j]
+    assert refresh(mut jobs).len() == 1
+    assert !jobs[0].labels.contains(NEAR)
+    jobs[0].work = .Some(Work { total: 1, installing: true })
+    assert refresh(mut jobs).len() == 1
+    assert jobs[0].labels.contains(NEAR)
+    assert refresh(mut jobs).is_empty()
+    assert !nearly_finished(jobs[0], Work { total: 2, remaining: 1 })
+    assert !nearly_finished(jobs[0], Work { total: 2, reviewing: true })
+    assert !nearly_finished(jobs[0], Work { total: 2, rework: true })
+    jobs[0].work = .Some(Work { live: true, reviewing: true })
+    assert refresh(mut jobs).len() == 1
+    assert !jobs[0].labels.contains(NEAR)
+    assert jobs[0].labels.contains(PASS_LABEL) && jobs[0].labels.contains("other")
+    assert joborder.step(jobs[0].labels) == 4
+}
+
+test "secondary chats take the same rank without a pass and closed jobs shed only progress labels" {
+    let j = job("A-1", "none", "one")
+    j.chats = ["two"]
+    j.labels = [PASS_LABEL.clone(), ACTIVE.clone(), NEAR.clone(), joborder.STEPS[4].clone()]
+    let ranked = order([j.clone(), job("A-2", "none", "three")], [], [], [], "t")
+    assert ranked[place(ranked, "two")].rank == 45 && !ranked[place(ranked, "two")].top
+    assert ranked[2].thread == "three"
+    j.group = "cancelled"
+    let jobs: Vec<Job> = [j]
+    let changes = refresh(mut jobs)
+    assert changes.len() == 1 && changes[0].labels.is_empty()
+    assert jobs[0].labels.len() == 1 && jobs[0].labels.contains(PASS_LABEL)
 }

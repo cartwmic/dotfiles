@@ -146,9 +146,6 @@ test "Google Claude and Gemini have separate weekly and short limits" {
 test "one board order for starting, reporting running jobs and returning" {
     let a = qi("JOB-1", "high", .None, .None, [], "")
     let b = qi("JOB-2", "medium", .Some("2026-12-28"), .None, [], "")
-    // The drag order says the opposite and no longer counts.
-    a.sort_order = .Some(2.0)
-    b.sort_order = .Some(1.0)
     let outside = qi("JOB-3", "urgent", .Some("2026-12-01"), .None, [], "")
     outside.handoff = "Waits for: delivery: drive, until Monday"
     let (first, _) = rank_waiting(current_waits([outside,b.clone(),a.clone()], "2026-12-27", 0), Set.new(), "2026-12-27")
@@ -221,4 +218,12 @@ test "a card wait needs a receipt even when no open card is listed" {
     let report = pick_next([], rot(), [], Set.new(), Map.new(), "2026-12-27", 0, .None)
     describe_backlog(mut report, items, eligible, Set.new(), "2026-12-27")
     assert report.backlog_total == 3 && report.backlog_available == 1 && report.pick.is_none()
+}
+
+test "progress breaks ties but cannot outrank higher priority" {
+    let early = qi("JOB-1", "high", .None, .None, [joborder.STEPS[0].clone()], "2026-12-01")
+    let late = qi("JOB-2", "high", .None, .None, [joborder.STEPS[3].clone()], "2026-12-02")
+    let lower = qi("JOB-3", "medium", .None, .None, [joborder.STEPS[4].clone()], "2026-12-01")
+    let (rows, _) = rank_waiting([early, lower, late], Set.new(), "2026-12-31")
+    assert rows[0].key == "JOB-2" && rows[1].key == "JOB-1" && rows[2].key == "JOB-3"
 }

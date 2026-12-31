@@ -360,7 +360,7 @@ workflow("land", {
       });
       await check("full-ci", "compose", async () => {
         await io.ci(target, required, pins);
-        log("compose", "tested", start, { ...combined, pr: target.pr });
+        log("compose", "tested", start, { ...combined, pr: target.pr, pins: pins.map(({ pr, head }) => ({ pr, head })) });
       });
       return await then(target, combined);
     } finally {
