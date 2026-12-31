@@ -18,11 +18,15 @@ import re
 import subprocess
 import sys
 import unittest
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ask_ban  # noqa: E402
 from harness_lib import REPO, run_harness, workflow_source  # noqa: E402
+
+sys.path.insert(0, str(REPO / "tests/support"))
+import t3_store  # noqa: E402
 
 OLD_VERSION = REPO / "tests/t3-workflows/fixtures/decision-5a32f248d.ts.txt"
 
@@ -685,25 +689,30 @@ same(saved.message, 'Job: job\nSeat: as remote\n' + answer, 'line ends, quotes a
 """)
 
     def test_linked_reply_stays_with_original_job(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        t3_store.add(home, "orchestration_v2_projection_threads", thread_id="mcp:launch:parent",
+                     payload_json=json.dumps({"createdBy": "agent"}), archived_at=None, deleted_at=None)
+        address = {"label": "agent-host", "environmentId": "other-home", "threadId": "mcp:launch:remote"}
+        for task in ("one", "two"):
+            t3_store.add(home, "orchestration_v2_projection_subagents", subagent_id=task, thread_id="mcp:launch:parent",
+                         origin="app_owned", child_thread_id=None, payload_json=json.dumps({"remoteChild": address}))
         scenario("decision-linked-reply", r"""
 fresh();
 const child = 'mcp:launch:remote', parent = 'mcp:launch:parent';
-const payload = {remoteChild: {label:'agent-host', environmentId:'other-home', threadId:child}};
-makeT3Db(recordDb, {
-  threads: [{id:parent,payload:{createdBy:'agent'}}],
-  subagents: ['one','two'].map(id => ({thread:parent,id,status:'completed',payload})),
-});
+process.env.ASK_OWNER_T3_DB = linkedDb;
 const started = await sim.start('k1', base({replyThreadId:child, urgent:true}));
 const [q] = sim.questions('decision');
 same([q.request.data.replyThreadId,q.request.data.urgent,q.request.choices.map(c=>c.value)], [child,true,['pick','merge','dismissed','other']], 'one unchanged question');
-makeT3Db(recordDb, {});
+process.env.ASK_OWNER_T3_DB = recordDb;
 await sim.signal(started.runId,q.name,'one',JSON.stringify({choice:'pick'}));
 await sim.signal(started.runId,q.name,'one',JSON.stringify({choice:'pick'}));
 same([toThread(parent).length,toThread(child).length,besides('coord-thread').length,toThread(MAIN).length],[1,0,0,0],'only original parent receives a forwarding request');
 const args = JSON.parse(toThread(parent)[0].stdin.split('\n').at(-1));
 same([args.environmentId,args.threadId,args.clientRequestId],['other-home',child,'decision-'+started.runId],'stable linked address and request');
 if(!args.message.endsWith("Decision k1: pick."+BY)) fail(args.message);
-""")
+""", prefix="const linkedDb = " + json.dumps(str(home / "userdata/statev2.sqlite")) + ";\n")
 
     def test_forward_gate_routes_sends_or_fails_a_folded_card_answer_by_code(self):
         scenario("decision-forward-gate", FORWARD)
