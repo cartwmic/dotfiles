@@ -242,16 +242,18 @@ class RefusalAndPastMistakeTest(Base):
         os.mkfifo(self.run_dir / "ready")
         wrapper = self.bin / "bwrap"
         wrapper.write_text("""#!/bin/sh
+mkdir "$5/le-journey-stop"
 python3 -c '
 import os, signal, sys
 def stop(*_):
-    open("received", "w").close()
+    with open(os.path.join(sys.argv[1], "stop.log"), "w") as out:
+        out.write("received")
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
 signal.alarm(4)
 open("ready", "w").write("ready" + chr(10))
 signal.pause()
-' &
+' "$5/le-journey-stop" &
 wait
 """)
         wrapper.chmod(0o755)
@@ -262,7 +264,7 @@ wait
         done = subprocess.run(["sh", str(runner), str(self.run_dir), "verify.json"], env=self.env,
                               capture_output=True, text=True, timeout=20)
         self.assertEqual(done.returncode, 143, done.stderr)
-        self.assertTrue((self.run_dir / "received").exists())
+        self.assertEqual((self.run_dir / "logs/kept-le-journey-stop/stop.log").read_text(), "received")
         self.assertEqual(list((self.run_dir / "vtmp").iterdir()), [])
 
 
