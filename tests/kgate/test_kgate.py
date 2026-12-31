@@ -8075,8 +8075,6 @@ for case in ('test_failure', 'test_a', 'test_b'):
         def read(args, timeout):
             if args[1] == "resourcequotas":
                 return subprocess.CompletedProcess(args, 0, json.dumps({"items": list(quotas)}))
-            if args[1] == "nodes":
-                return subprocess.CompletedProcess(args, 0, b'{"items":[{"status":{"allocatable":{"cpu":"8"}}}]}')
             if args[1] == "cronjobs":
                 return subprocess.CompletedProcess(args, 0, schedules)
             if args[1] == "jobs":
@@ -8097,41 +8095,78 @@ for case in ('test_failure', 'test_a', 'test_b'):
         for jobs in (b"", b"failover-check failover-check active", b"failover-check failover-check \ndb db-backup active"):
             self.assertTrue(self.room(schedules=jobs))
 
+    @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
+    def test_waiting_command_takes_the_slot_released_by_the_night_worker(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+            root = Path(tmp)
+            env = dict(os.environ, KGATE_OUT=tmp, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 35))
+            slot = "import fcntl; f=open('slot','w'); "
+            take = "fcntl.flock(f,fcntl.LOCK_EX); "
+            idle = slot + take + "print('running',flush=True); import signal; signal.pause()"
+            ordinary = slot + """
+try:
+    fcntl.flock(f,fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print('waiting',flush=True)
+    fcntl.flock(f,fcntl.LOCK_EX)
+print('started')
+"""
+            with tempfile.TemporaryFile() as ready:
+                worker = pool.submit(K.nightly_command, [sys.executable, "-c", idle], tmp, env,
+                                     {"stdout": ready}, self.fail)
+                while not os.fstat(ready.fileno()).st_size and not worker.done():
+                    time.sleep(0.01)
+                self.assertFalse(worker.done())
+                with subprocess.Popen([sys.executable, "-c", ordinary], cwd=tmp,
+                                      stdout=subprocess.PIPE, text=True) as job:
+                    self.assertEqual(job.stdout.readline().strip(), "waiting")
+                    pod = {"metadata": {"name": "ordinary"}, "status": {"phase": "Pending", "conditions": [
+                        {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "Insufficient cpu"}]}}
+                    reason = K.idle_capacity([], [pod], "here", starting=False)
+                    self.assertEqual(reason, "pod waiting for room: ordinary")
+                    (root / "nightly-stop").touch()
+                    self.assertEqual(worker.result(timeout=10), 75)
+                    self.assertEqual(job.communicate(timeout=5)[0].strip(), "started")
+                    self.assertEqual(job.returncode, 0)
+
     def test_shared_quota_leaves_room_for_another_clients_job(self):
-        used = {"requests.cpu": "8", "requests.example/kgate-slot": "2"}
-        quota = {"metadata": {"name": "kgate-cpu"}, "status": {"used": used,
-                 "hard": {"requests.cpu": "16", "requests.example/kgate-slot": "3"}}}
-        self.assertIsNone(self.room(quotas=[quota]))
-        for key, value in (("requests.cpu", "9"), ("requests.example/kgate-slot", "3")):
+        for key in ("requests.cpu", "requests.example/kgate-slot"):
             with self.subTest(key=key):
-                old = used[key]
-                used[key] = value
-                self.assertEqual(self.room(quotas=[quota]), "waiting for quota")
-                used[key] = old
+                usage = {"hard": {key: "16"}, "used": {key: "9"}}
+                quotas = [{"metadata": {"name": "kgate-cpu"}, "status": usage}]
+                self.assertIsNone(K.idle_capacity(quotas, [], "here", starting=True))
+                for used in (14, 15):
+                    usage["used"][key] = str(used)
+                    before = K.idle_capacity(quotas, [], "here", starting=True)
+                    self.assertEqual(before, None if used == 14 else "no spare quota for " + key)
+                    usage["used"][key] = str(used + 1)
+                    self.assertEqual(K.idle_capacity(quotas, [], "here", starting=False), before)
 
     def test_waiting_sibling_needs_a_different_host(self):
         labels = {"kgate-workflow": "one"}
         running = {"metadata": {"labels": labels}, "status": {"phase": "Running"}, "spec": {"nodeName": "here"}}
         condition = {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "Insufficient cpu"}
-        waiting = {"metadata": {"labels": labels}, "status": {"phase": "Pending", "conditions": [condition]}}
-        self.assertIsNone(self.room(pods=[waiting, running]))
+        waiting = {"metadata": {"labels": labels, "name": "ordinary"}, "status": {"phase": "Pending", "conditions": [condition]}}
+        self.assertIsNone(K.idle_capacity([], [waiting, running], "here", starting=False))
         running["spec"]["nodeName"] = "elsewhere"
-        self.assertEqual(self.room(pods=[waiting, running]), "pod waiting for room")
+        self.assertEqual(K.idle_capacity([], [waiting, running], "here", starting=False), "pod waiting for room: ordinary")
         condition["message"] = "node affinity mismatch"
-        self.assertIsNone(self.room(pods=[waiting]))
+        self.assertIsNone(K.idle_capacity([], [waiting], "here", starting=False))
 
     def test_only_a_wait_for_space_on_this_machine_displaces_the_check(self):
         pod = {"metadata": {"name": "ordinary"}, "status": {"phase": "Pending"}}
         self.assertIsNone(self.room(pods=[pod]))
         pod["status"]["conditions"] = [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
                                         "message": "Insufficient memory"}]
-        self.assertEqual(self.room(pods=[pod]), "pod waiting for room")
+        self.assertEqual(self.room(pods=[pod]), "pod waiting for room: ordinary")
         pin = {"key": "kubernetes.io/hostname", "operator": "In", "values": ["elsewhere"]}
         pod["spec"] = {"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
             "nodeSelectorTerms": [{"matchExpressions": [pin]}]}}}}
         self.assertIsNone(self.room(pods=[pod]))
         pin["values"] = ["here"]
-        self.assertEqual(self.room(pods=[pod]), "pod waiting for room")
+        self.assertEqual(self.room(pods=[pod]), "pod waiting for room: ordinary")
         pod["spec"]["nodeName"] = "here"
         self.assertIsNone(self.room(pods=[pod]))
 
