@@ -261,10 +261,18 @@ class PlaneItemTests(unittest.TestCase):
         t3_store.finish_workflow(store, "w")
         self.assertFalse(json.loads(read().stdout)[0]["working"])
         if Path("/proc/self/stat").exists():
+            active = root / "kgate/active"
+            active.mkdir(parents=True)
+            record = active / "test.json"
+            start = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
+            record.write_text(json.dumps(dict(thread="mcp:lead", pid=os.getpid(), start=start)))
+            self.assertTrue(json.loads(read().stdout)[0]["working"])
+            record.unlink()
+            self.assertFalse(json.loads(read().stdout)[0]["working"])
             wake = root / "run-and-wake"
             wake.mkdir()
             entry = dict(event="start", job="install", thread="mcp:lead", cmd=["dotfiles-apply", "--contains", "a"*40],
-                         pid=os.getpid(), pid_start=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+                         pid=os.getpid(), pid_start=start)
             log = wake / "log.jsonl"
             log.write_text(json.dumps(entry) + "\n")
             self.assertTrue(json.loads(read().stdout)[0]["working"])

@@ -141,6 +141,24 @@ class PlaneOrder(unittest.TestCase):
         self.run_it()
         self.assertEqual(self.sent().count("JOB-1 changed in Plane from low to urgent"), 1)
 
+    def test_one_unreadable_history_holds_the_whole_snapshot_until_recovery(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        before = self.ranks.read_bytes()
+        self.jobs[2].update(priority="low", history_failed=True)
+        self.jobs[0].update(priority="urgent", working=True)
+        self.newest = "2026-12-30T10:06:00Z"
+        self.history("urgent", ("2026-12-30T10:03:00Z", "urgent", "owner"))
+        failed = self.run_it()
+        self.assertEqual(self.ranks.read_bytes(), before)
+        self.assertFalse(self.sent())
+        self.assertNotIn("activity AGENT", (self.dir / "calls").read_text())
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("JOB-3", failed.stderr)
+        self.jobs[2]["history_failed"] = False
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertEqual(self.order()[0], "mcp:a")
+        self.assertIn("activity AGENT", (self.dir / "calls").read_text())
+
     def test_a_change_whose_history_cannot_be_read_waits(self):
         self.jobs[0]["priority"] = "urgent"
         self.run_it()
@@ -236,6 +254,8 @@ class PlaneOrder(unittest.TestCase):
         self.jobs[0].update(priority="urgent", history_failed=True)
         self.newest = "2026-12-30T10:06:00Z"
         self.half_an_hour()
+        self.assertIn("JOB-1", (self.dir / "warned").read_text())
+        self.assertEqual(self.ranks.read_text(), order)
         self.jobs[0].update(history_failed=False, working=True)
         self.newest = "2026-12-30T11:00:00Z"
         self.run_it()

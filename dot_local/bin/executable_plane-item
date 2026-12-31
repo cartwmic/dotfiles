@@ -1852,7 +1852,7 @@ def main(argv=None):
                 rows = list_items(plane, args.item, args.state, prior, leads=args.leads or args.activity, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, activity=args.activity)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
-            if args.activity:
+            if args.activity and not any(row.get("history_failed") for row in rows):
                 active_jobs(rows, work.result(), extra, args.reader_run)
             extra["released"] = [row["key"] for row in rows if row.get("released")]
             if args.json:

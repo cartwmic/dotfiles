@@ -164,13 +164,6 @@ priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str
     for i in 0..jobs.len() {
         let key = jobs[i].key.clone()
         let was = before.lookup(key) ?? jobs[i].priority.clone()
-        if jobs[i].history_failed {
-            // Not known whose change it is: the earlier priority stays in force until the next read tells.
-            jobs[i].priority = was.clone()
-            row.failed.push("history $key")
-            again = true
-            continue
-        }
         let .Some(history) = jobs[i].priority_history.clone() else { continue }
         match judge(history, jobs[i].updated_at, now_ms) {
             .Keep => {}
@@ -212,6 +205,12 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     row.newest = newest.clone()
     let full = needs_full_read(state, newest, now_ms)
     let jobs = read_jobs(p, state.checked, full, row.action_id)?
+    for job in jobs {
+        if job.history_failed {
+            row.failed.push("history ${job.key}")
+            fail Bad { detail: "priority history for ${job.key} cannot be read" }
+        }
+    }
     let raw = command(p.pace_check, ["list", "--json"], QUICK_NS)?
     let pace = try { std.json.decode<PaceList>(raw)? } catch { std.json.Bad { .. } => fail Bad { detail: "the pace list is not readable" } }
     let paused = pace.held_threads.clone()
@@ -254,18 +253,11 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     }
     state.unsent = waiting
     state.read_at_ms = now_ms
-    if blind(row) is .None {
+    if !row.failed.contains("activity labels") {
         state.failing_since_ms = 0
         state.told_stale = false
     }
     save(p, state)?
-}
-
-/// Whose change it is cannot be told while a history is unreadable, so that priority stays in force like all of them do when Plane is away.
-priv fn blind(row: LogRow) -> Option<str> {
-    if row.failed.contains("activity labels") { return .Some("activity labels could not be written") }
-    for what in row.failed { if what.starts_with("history ") { return .Some("the $what cannot be read") } }
-    .None
 }
 
 priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -278,7 +270,7 @@ priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, 
     let failed: Option<str> = try { read_board(p, mut state, mut row, now_ms)?; .None } catch { Bad { detail } => .Some(detail.clone()) }
     let trouble: Option<str> = match failed {
         .Some(why) => .Some(why.clone())
-        .None => blind(row)
+        .None => if row.failed.contains("activity labels") { .Some("activity labels could not be written") } else { .None }
     }
     if trouble is .Some(why) {
         if failed.is_some() { row.outcome = "kept" }
