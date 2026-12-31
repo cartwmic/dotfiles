@@ -53,7 +53,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     }
     const background = formatStory(story);
     const [question, ...detail] = request.decision.split(/(?<=\?)\s+/);
-    const context = [item.intent.digest?.context || story.what, hold, ...detail].join(" ");
+    const context = [...new Set([story.what, item.intent.small?.repaired, item.intent.digest?.context, hold, ...detail].filter(Boolean))].join(" ");
     return await openCard({ ...request, story, background, digest: { question, context } });
   };
   // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.

@@ -456,8 +456,14 @@ async function settle() {
       if (owner) {
         if (given.card === "asking") {
           const background = formatStory(settleStory);
+          const context = [
+            settleStory.what, storyFlags.context || settleStory.today,
+            "Reviewer finding: " + finding.breaks,
+            given.cut && "What you lose: " + given.cut.loss,
+            "Why: " + given.reason,
+          ].filter(Boolean).join(" ");
           given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background },
-            { question: given.question, context: storyFlags.context || [settleStory.what, settleStory.today].join(" ") });
+            { question: given.question, context });
           console.log("Asked the owner: card " + given.card);
           if (given.cut) record = await io.addUnlessHeld(record.pr, checked);
         }
@@ -582,7 +588,7 @@ change brief <file>                                print what building it needs
 change verify-intent <file>                        check that an approved request is unchanged
 change closeout <file>                             account for every line of a request
 change review <pr>                                 start the review of a pull request
-change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation" [--question "..." --approve "..." --reject "..." --happened "YYYY-MM-DD ..." --today "..."]]
+change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | cut small|noticeable|safety|proof|cost "loss" "why" "recommendation" [--question "..." --context "..." --approve "..." --reject "..." --happened "YYYY-MM-DD ..." --today "..."]]
 change circles-grade <pr> <round> right|wrong "<reason>" [--repo owner/repo]
 change circles-counts [--json]                     count review-circle alerts, right and wrong, per source
 change replay <id>                                 print what the log holds about one change

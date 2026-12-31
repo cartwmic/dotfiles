@@ -96,7 +96,14 @@ exec < "$r" || exit 1
 const writeClient = to => { fs.mkdirSync(path.dirname(to), {recursive:true}); fs.writeFileSync(to, backendClient); fs.chmodSync(to, 0o755); };
 writeClient(path.join(ghDirForLand,'gh'));
 fs.mkdirSync(bin,{recursive:true});
-fs.writeFileSync(path.join(bin,'shartifact-publish'),'#!/bin/sh\ncat >/dev/null\necho https://shartifacts.example.org/view/record\n',{mode:0o755});
+fs.writeFileSync(path.join(bin,'shartifact-publish'),'#!/bin/sh\ncat >"'+scratchHome+'/decision-record"\necho https://shartifacts.example.org/view/record\n',{mode:0o755});
+const checkQuestion=(...visible)=>{
+ const card=JSON.parse(fs.readFileSync(file('decision')));
+ const published=fs.readFileSync(path.join(scratchHome,'decision-record'),'utf8');
+ for(const text of visible) assert(card.readerText.includes(text),text+' missing from '+card.readerText);
+ for(const text of [card.decision,card.background,card.recommendation,...card.choices.map(c=>c.description),...visible])
+   assert(published.includes(text),text+' missing from '+published);
+};
 process.env.SEAT_MODELS_BIN='/bin/false';
 for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
@@ -904,6 +911,7 @@ await reject('red',/^Main is red: /,[7,8]);
 await reject('race',/Fix-forward/);
 const fixCard=JSON.parse(fs.readFileSync(file('decision')));
 assert.match(fixCard.readerText,/\*\*Repair the unexpected merge in dotfiles now\?\*\*[\s\S]*Price[\s\S]*differs from the tested version[\s\S]*Full record/);
+checkQuestion('Price','differs from the tested version');
 const snap7=JSON.parse(fs.readFileSync(file('snapshot')))[7];
 assert.equal(fixCard.key,'land-fix-'+snap7.merge_commit_sha);
 assert.match(fixCard.background,/^\d{4}-\d\d-\d\d .*merge check.*not verified/);
@@ -1252,6 +1260,7 @@ fs.writeFileSync(process.env.WORDS_CHECK_RUNNER,`#!/bin/sh\ncat >/dev/null\necho
 for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
  const result=await reject('',/Await owner decision/,[7],'',{notifyThreadId});
  assert(result.sends.some(s=>s.thread===notifyThreadId && s.body.includes('Explain the price.')), JSON.stringify(result.sends));
+ checkQuestion(record.story.what, record.digest.context, 'spend');
  assert.match(asked().decision,/spend/);
  assert.match(asked().readerText,/\*\*Allow spend for this change\?\*\*/);
  assert.match(asked().readerText,/paused.*separate permission/);
@@ -1269,6 +1278,7 @@ assert(!retry.sends.some(s=>s.body.includes('Explain the price.')));
 reviewed(7,withFinding({serious:true}));
 const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--question','Keep this behavior as it is?','--context','The reviewer found a change in the search order.','--approve','Merge now with this behavior','--reject','Hold the merge and change it','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior.','--today','Waiting for your decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
+checkQuestion(record.story.what,'It loses a space.','It is meant to.','change in the search order');
 assert.match(asked().readerText,/\*\*Keep this behavior as it is\?\*\*[\s\S]*change in the search order[\s\S]*Full record/);
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
 assert.match(asked().background,/Order search keeps spaces.*2026-01-02 Reviewer flagged keeping line 2 behavior/);
@@ -1780,8 +1790,13 @@ assert.equal(prot.outcome,'merged',JSON.stringify(prot));
 approve('both',['work-machine','protected-paths','spend']);
 await reject('',/Await owner decision reserved/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Allow spend for /);
+checkQuestion(record.story.what, 'spend');
+approve('both-actions',['spend','one-way-door']);
+await reject('',/Await owner decision reserved/);
+checkQuestion(record.story.what, 'spend', 'one-way-door');
 approve('door',['one-way-door']);
 await reject('',/Await owner decision reserved/);
+checkQuestion(record.story.what,'one-way-door');
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Allow one-way-door for /);
 """)
 
@@ -1801,6 +1816,7 @@ assert.match(cli('settle','7'),new RegExp(doubt(first)+' \\| NOT MARKED \\| seri
 settle('declined',doubt(first)); cli('settle','7',doubt(second),'wrong','The page was asked for.','price.py:1');
 await reject('',/reviewers said it does not fit what the owner approved\. Await owner decision fits,/,[7],'',{change:null});
 const ask=asked();
+checkQuestion(record.story.what,'It drops line 2.', 'It adds a page.');
 assert.equal(ask.recommendation,'The lead would merge it. The reason: Line 2 is in. The page was asked for.');
 assert.match(ask.decision,new RegExp('Reviewer '+first.name+' says: It drops line 2\\. Reviewer '+second.name+' says: It adds a page\\.'));
 // The card may have another wording, but the owner has to have read each open doubt on it.
@@ -2039,7 +2055,8 @@ const questionAsked=()=>JSON.parse(fs.readFileSync(file('decision')));
         self.cut_journey(r"""
 reviewed(7,doubted([first]));
 await reject('',/fit|marked/,[7],'',{change:null});
-cut(doubt(first),'proof');
+cut(doubt(first),'proof','No saved receipt.');
+checkQuestion(record.story.what,'No saved receipt.','Waiting');
 decision('risk',questionAsked(),'reject','no');
 addEntry(repo,7,()=>({type:'answer',round:1,reviewer:answerOf(first,{fits:false,fitsReason:'Another gap.'}),findings:[]}));
 assert.throws(()=>cli('settle','7',doubt(first),'wrong','Detail present','price.py:1'),/owner was asked/);
@@ -2210,6 +2227,7 @@ assert.match(cli('settle','7',id,'declined','It is meant to.','--owner','--quest
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left as it is/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
 assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner','--question','Leave this risk left for a follow-up?','--approve','Merge now and fix next week','--reject','Hold until fixed','--happened','2026-01-02 Reviewer flagged follow-up.','--today','Awaits your decision.'),/Asked the owner: card risk/);
+checkQuestion(record.story.what,'Fix it next week.');
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left for a follow-up/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
 assert.throws(publishCheck,/Await owner decision risk/);
@@ -2769,6 +2787,7 @@ data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256);
 reviewed(7,doubted([first,'declined']));
 await reject('',/Await owner decision fits,/,[7],'',{change:null});
 const ask=JSON.parse(fs.readFileSync(file('decision')));
+checkQuestion(request.small.repaired,record.story.what,'You were not asked before');
 assert.match(ask.decision,/^Merge this repair although a reviewer objects\? You were not asked before, because the lead called it a small repair\./);
 decision('fits',ask,'reject','no');
 await reject('',/answered owner card/,[7],'',{change:null});

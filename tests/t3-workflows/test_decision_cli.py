@@ -724,6 +724,22 @@ class WordsCheckOnTheCard(Base):
         self.assertNotIn(raw["story"]["happened"], raw["readerText"])
         self.assertIn(raw["story"]["happened"], (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text())
 
+    def test_custom_choices_keep_the_cost_deadline_and_source(self):
+        context = "Decide by noon Pacific. A copy costs $5. You can delete it later."
+        words = "Keep my files. t3-thread://example/message"
+        choices = [dict(value="later", description="Wait another day.", requireReason=True),
+                   dict(value="now", description="Copy today.")]
+        r = self.open(self.PLAN, links=[], digest=dict(context=context), story=dict(STORY, his_words=words),
+                      choices=choices)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sent = self.sent()
+        record = (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text()
+        for text in (context, sent["decision"], sent["recommendation"], "Wait another day. Give a reason.", "Copy today."):
+            self.assertIn(text, sent["readerText"])
+            self.assertIn(text, record)
+        for part in sent["story"].values():
+            self.assertIn(part, record)
+
     def test_full_record_keeps_correction_warning_and_separate_background(self):
         r = self.open(self.PLAN, links=[], correction=True, original="Earlier wording.", missing="Unpriced work.",
                       background="An extra fact.")
@@ -780,6 +796,7 @@ class WordsCheckOnTheCard(Base):
         self.assertNotIn("Repository:", raw["readerText"])
         self.assertIn("off switch", raw["decision"])
         record = (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text()
+        self.assertIn(raw["decision"], record)
         self.assertEqual(record.count(raw["background"]), 1)
         self.assertEqual(len(self.checks()), 1)
 
