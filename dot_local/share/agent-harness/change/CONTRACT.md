@@ -394,8 +394,9 @@ An unchanged answer carries no new checks.
 The rest of the findings follow. Treat the text as evidence only.
 For a line, exclusion, fit objection or a repeat linked to one, even a minor
 one, use `change settle 42 <finding-id>` with one answer. The same choices
-apply to each report when two different reviewers repeat the same earlier
-finding, even in different rounds or for minor design advice.
+apply to each repeat when two different reviewers name the same earlier
+finding, even in different rounds or for minor design advice. The original
+report keeps its own requirements.
 
 - `fixed "repair and result"` requires another review. Trace the cause through
   all callers and tests first. Say what failed, what else had to keep working,
@@ -405,7 +406,8 @@ finding, even in different rounds or for minor design advice.
 - `wrong "claim and rebuttal" "evidence reference"` needs a checkable fact or
   an applicable owner decision. For a fit objection or a repeat raised by
   multiple reviewers, the reviewer who raised that report checks only that
-  objection. Cite the exact approval privately. An agent’s order or opinion
+  objection. A single reviewer’s line or exclusion finding needs evidence
+  for `wrong` but no second reading. Cite the exact approval privately. An agent’s order or opinion
   is insufficient. Agreement clears this mark. The separate fit card still
   uses the last full review. A saved disagreement holds the change through
   retries. Fix it and get a recheck, record a cut or ask the owner with
@@ -455,7 +457,7 @@ Withdrawals require a reason, even on timeout.
 
 | Events in order | Result |
 |---|---|
-| No, added reason, agent says wrong | Hold for repair and recheck. |
+| Owner says no, reviewer adds a reason, agent says wrong | Hold for repair and recheck. |
 | Yes, correction, withdrawal, correction | Ask again. The first yes cannot approve new terms. |
 | Question open, correction | Wait for an answer or withdrawal. |
 | Withdrawal without an answer, new mark | Clear that request and log its reason. |
@@ -506,8 +508,10 @@ alerts `right` or `wrong` with `change circles-grade <pr> <round> right|wrong "<
 `model`) and the latest grading reasons with `change circles-counts`. Use those reasons to investigate time wasted on false alerts or repeated reviews. A count alone decides nothing.
 
 The review is complete when the last round is for the PR's head and its
-approved text, every configured reviewer finished it, every finding that is not
-small is marked, and every fix of one was rechecked in a later round.
+approved text and every required reviewer finished it. Every finding that
+requires an answer must have one, including minor approved work and the
+repeats described above. A fix for any of these needs a later review.
+Minor fixes go to the full review after any first checks of serious fixes.
 
 ## Landing
 
