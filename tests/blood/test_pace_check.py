@@ -27,6 +27,7 @@ from blood_toolchain import require_compiler
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/pace-check"
 sys.path.insert(0, str(REPO / "tests/support"))
+import google_alerts  # noqa: E402
 import t3_store  # noqa: E402
 
 
@@ -1498,6 +1499,36 @@ print(json.dumps({'structuredContent': out}))
             res = self.run_cli("hook", "codex", stdin=json.dumps({"session_id": "sess-wal-42", "prompt": "Start turn"}), extra_env={"T3CODE_THREAD_ID": ""})
             self.assertEqual(res.returncode, 0)
             self.assertEqual(json.loads(res.stdout)["decision"], "block")
+
+    def test_a_held_google_chat_is_known_in_t3s_shared_process(self) -> None:
+        self._add_thread("shared-a", "antigravity", "gemini-4-neon", "Shared A")
+        with t3_store.wal_writer(
+            self.t3_home, "orchestration_v2_projection_provider_threads", thread_id="shared-a", driver="antigravity", provider_instance_id="antigravity",
+            updated_at="2026-12-28T05:59:00Z", payload_json=json.dumps({"nativeThreadRef": {"nativeId": "chat-a"}}),
+        ):
+            self.assertEqual(self.run_cli("hold", "shared-a").returncode, 0)
+            t3 = "/x/userdata/providers/antigravity/a"
+            for root, profile, outcomes, says in (("chat-a", t3, ["hold-stopped"], "This chat is held"), ("nobody", t3, ["pass-unknown-chat"], "{}"), ("nobody", "", [], "{}"),
+                                                  ("nobody", t3, ["stopped-unknown-chat", "hold-stopped"], "This message was not saved: send it again after `pace-check release-next antigravity`")):
+                if "stopped-unknown-chat" in outcomes:
+                    queue = json.loads((self.state_dir / "queue.json").read_text())
+                    (self.state_dir / "queue.json").write_text(json.dumps({**queue, "stopped_plans": [{"plan": "antigravity", "stopped_at": "2026-12-28T05:00:00Z", "reason": "test"}]}))
+                self.workflows_log.write_text("")
+                log = self.state_dir / "log.jsonl"
+                log.write_text("")
+                res = self.run_cli("hook", "antigravity", stdin=json.dumps({"conversationId": "a-helper", "rootConversationId": root, "invocationNum": 0, "lastUserInput": "go"}),
+                                   extra_env={"T3CODE_THREAD_ID": "", "GEMINI_HOME": profile})
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(json.loads(res.stdout).get("terminationBehavior") == "terminate", "hold-stopped" in outcomes, res.stdout)
+                self.assertIn(says, res.stdout)
+                rows = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual([(r["outcome"], r.get("thread")) for r in rows], [(outcome, "shared-a" if root == "chat-a" else None) for outcome in outcomes])
+                self.assertEqual([{k: v for k, v in r.items() if k != "utc"} for r in map(json.loads, self.workflows_log.read_text().splitlines())],
+                                 [google_alerts.STOPPED if outcome.startswith("stopped") else google_alerts.UNKNOWN for outcome in outcomes if "unknown" in outcome])
+            res = self.run_cli("hook", "antigravity", stdin=json.dumps({"rootConversationId": "nobody", "invocationNum": 0, "lastUserInput": "[pace-check-release: x] go"}), extra_env={"T3CODE_THREAD_ID": "", "GEMINI_HOME": t3})
+            self.assertEqual(json.loads(res.stdout).get("terminationBehavior"), "terminate", "a release queued before the full stop")
+            self.assertEqual(self.run_cli("release-next", "antigravity").returncode, 0)
+            self.assertEqual(json.loads((self.state_dir / "queue.json").read_text())["stopped_plans"], [])
 
     def test_manual_reset_overrides_beacon(self) -> None:
         self._write_history([

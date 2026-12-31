@@ -23,6 +23,7 @@ from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 
+import t3_store  # noqa: E402
 ADAPTER = HARNESS / "hooks/executable_antigravity_agent_check.py"
 HOOKS_TMPL = ROOT / "dot_gemini/config/modify_hooks.json.tmpl"
 IGNORE = (ROOT / ".chezmoiignore").read_text()
@@ -145,6 +146,24 @@ class AntigravityStop(unittest.TestCase):
         out = self.run_hook(self.payload(self.transcript(self.REPLY)), env={"AGENT_CHECK_BIN": str(other)})
         self.assertEqual(out["decision"], "continue")
         self.assertIn("from other", out["reason"])
+
+    def test_the_check_knows_its_chat_in_t3s_shared_process(self):
+        """The real rule for Main's replies: an open question named without its text is sent back. A chat T3 cannot name ends its turn with its answer."""
+        shutil.copy(HARNESS / "hooks/caller_limits.py", self.home / ".local/share/agent-harness/hooks")
+        t3_store.add(self.home / ".t3", "orchestration_v2_projection_provider_threads", thread_id="mcp:main", driver="antigravity", updated_at="1", payload_json=json.dumps({"nativeThreadRef": {"nativeId": "root"}}))
+        (self.home / "main-thread-id").write_text("mcp:main\n")
+        cards, check = self.home / "cards", self.home / "real-rule"
+        cards.write_text("#!/bin/sh\necho '%s'\n" % json.dumps({"cards": {"1476": "Shall the old backup go?"}}))
+        check.write_text("#!%s\nimport json, sys\nsys.path.insert(0, %r)\nimport main_reply_guard\nwhy = main_reply_guard.check_main_reply(json.load(sys.stdin)['last_assistant_message'])\n"
+                         "if why:\n    sys.exit(print(why, file=sys.stderr) or 2)\n" % (sys.executable, str(HARNESS / "workflow_clients")))
+        cards.chmod(0o755)
+        check.chmod(0o755)
+        reply = self.transcript([step(0, "USER_EXPLICIT", "USER_INPUT", "go"), step(1, "MODEL", "PLANNER_RESPONSE", "Question 1476 is still open.")])
+        for root, sent_back in (("root", True), ("nobody", False)):
+            out = self.run_hook(self.payload(reply, rootConversationId=root),
+                                env={"AGENT_CHECK_BIN": str(check), "GEMINI_HOME": "/x/userdata/providers/antigravity/a", "T3CODE_THREAD_ID": "", "T3CODE_HOME": str(self.home / ".t3"),
+                                     "FLEET_VIEW_STATE": str(self.home), "XDG_STATE_HOME": str(self.home / "state"), "MAIN_REPLY_GUARD_FLEET_VIEW_BIN": str(cards)})
+            self.assertEqual((out.get("decision"), "Shall the old backup go?" in out.get("reason", "")) if sent_back else out, ("continue", True) if sent_back else {})
 
     def test_the_adapter_and_its_hook_never_reach_the_work_or_termux_profiles(self):
         block = IGNORE.split('{{- if or (ne .profile "personal") (not (dig "antigravity" "enabled" true .)) }}', 1)[1].split("{{- end }}", 1)[0]

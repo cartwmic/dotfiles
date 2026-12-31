@@ -34,6 +34,7 @@ import inproc  # noqa: E402
 import old_suite  # noqa: E402
 import public_text_table  # noqa: E402
 import source_slice  # noqa: E402
+import t3_store  # noqa: E402
 
 _GENUINE_POPEN = subprocess.Popen
 _REAL_HOOK_RAN = set()  # harnesses whose rendered shell command has already run in a real subprocess in this process
@@ -494,6 +495,44 @@ class Starts(Gate):
         batch = self.updated("claude", "mcp__t3-code__create_threads", {"threads": [{"title": "One (AGENT-7)", "prompt": "Seat: Lead\nGo"}, {"title": "None", "prompt": "Seat: Lead\nGo"}]})
         self.assertEqual([row["prompt"] for row in batch["threads"]], ["Seat: Lead\nJob: AGENT-7\nGo", "Seat: Lead\nGo"])
         self.assertIsNone(self.updated("claude", "mcp__t3-code__delegate_task", {"title": "Read (AGENT-7)", "task": "read"}), "T3 keeps a helper's parent")
+
+    def test_a_start_from_google_knows_its_caller_in_t3s_shared_process(self):
+        t3_store.add(self.home / "t3", "orchestration_v2_projection_provider_threads", thread_id="mcp:coordinator", driver="antigravity", updated_at="1", payload_json=json.dumps({"nativeThreadRef": {"nativeId": "root"}}))
+        t3_store.add(self.home / "t3", "orchestration_v2_projection_runs", thread_id="mcp:coordinator", ordinal=1,
+                     payload_json=json.dumps({"modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon", "options": [{"id": "thought_level", "value": "high"}]}}))
+        state = self.home / ".local/state/agent-ops"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "coordinator-thread-id").write_text("mcp:coordinator\n")
+        tool, args = shell_names("antigravity", "t3_thread_launch", {"title": "One (AGENT-7)", "message": "Do it", "modelSelection": {}})[0]
+        shutil.copytree(Path(__file__).resolve().parent / "catalogs", self.home / "t3", dirs_exist_ok=True)
+        for root, first in (("root", "Seat: Lead\\nJob: AGENT-7"), ("nobody", "Job: AGENT-7\\nDo it")):
+            env = dict(os.environ, HOME=str(self.home), T3CODE_HOME=str(self.home / "t3"), XDG_STATE_HOME=str(self.home / ".local/state"), GEMINI_HOME="/x/userdata/providers/antigravity/a")
+            env.pop("T3CODE_THREAD_ID", None)
+            run = self._run_hook_real("antigravity", json.dumps({**payload_of("antigravity", tool, args, str(self.work)), "rootConversationId": root}), env)
+            self.assertIn(first, run.stdout.replace("\\\\n", "\\n"), run.stderr)
+            self.assertEqual(bool(re.search(r'thought_level\W+medium', run.stdout)), root == "root", "the level of the chat that starts it, at our own setting")
+
+    def test_a_google_post_and_message_are_checked_without_the_file_that_finds_the_chat(self):
+        clients = self.hooks.parent / "workflow_clients"
+        clients.mkdir(exist_ok=True)
+        shutil.copy(ROOT / "dot_local/share/agent-harness/workflow_clients/notice_delivery.py", clients)
+        state = self.home / ".local/state/agent-ops"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "notice-minutes").write_text("20")
+        (state / "coordinator-thread-id").write_text("mcp:coord\n")
+        env = {**os.environ, "HOME": str(self.home), "T3CODE_HOME": str(self.home / "t3"), "XDG_STATE_HOME": str(self.home / ".local/state"), "GEMINI_HOME": "/x/userdata/providers/antigravity/a"}
+        for name in ("T3CODE_THREAD_ID", "AGENT_COORDINATOR_THREAD_ID"):
+            env.pop(name, None)
+        def answer(tool, args):
+            return json.loads(self._run_hook_real("antigravity", json.dumps({**payload_of("antigravity", *shell_names("antigravity", tool, args)[0], str(self.work)), "rootConversationId": "root"}), env).stdout)
+        lookup = self.hooks / "caller_limits.py"
+        for number, break_it in enumerate((lambda: None, lookup.unlink, lambda: lookup.write_text("raise ValueError")), 1):
+            break_it()
+            self.assertEqual(answer("create_issue", {"title": "A title", "body": "Plain text."}), {})
+            self.assertIn("Saved and delivered together every 20 minutes", answer("t3_thread_send", {"threadId": "mcp:coord", "message": "Routine %d" % number})["reason"])
+            self.assertEqual([row["text"] for row in json.loads((state / "waiting-coordinator.json").read_text())], ["Routine %d" % n for n in range(1, number + 1)])
+            self.assertEqual(answer("t3_thread_send", {"threadId": "mcp:coord", "message": "URGENT: help"}), {})
+            self.assertEqual(answer("t3_thread_send", {"threadId": "mcp:peer", "message": "Hello"}), {})
 
     def test_batch_and_remote_choices(self):
         t3 = self.home / "bin/t3"

@@ -81,7 +81,14 @@ def decide(raw):
 
 def main():
     try:
-        answer = decide(sys.stdin.read())
+        raw = sys.stdin.read()
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
+            import caller_limits
+            caller_limits.adopt_antigravity_thread(raw)  # for agent-check, which looks up the chat's seat and jobs
+        except Exception:
+            pass
+        answer = decide(raw)
     except Exception:
         answer = {}
     print(json.dumps(answer))
