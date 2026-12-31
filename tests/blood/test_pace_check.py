@@ -1998,7 +1998,7 @@ print(json.dumps({'structuredContent': out}))
             self.assertEqual(self.run_cli("hold", "shared-a").returncode, 0)
             t3 = "/x/userdata/providers/antigravity/a"
             for root, profile, outcomes, says in (("chat-a", t3, ["hold-stopped"], "This chat is held"), ("nobody", t3, ["pass-unknown-chat"], "{}"), ("nobody", "", [], "{}"),
-                                                  ("nobody", t3, ["stopped-unknown-chat", "hold-stopped"], "This message was not saved: to clear the stop, run pace-check release-next antigravity, then check")):
+                                                  ("nobody", t3, ["stopped-unknown-chat", "hold-stopped"], "This message was not saved: to clear the stop, run pace-check release-next antigravity, then check pace-check list --json because each plan resumes its highest-ranked eligible chat. Then send it again.")):
                 if "stopped-unknown-chat" in outcomes:
                     queue = json.loads((self.state_dir / "queue.json").read_text())
                     (self.state_dir / "queue.json").write_text(json.dumps({**queue, "stopped_plans": [{"plan": "antigravity", "stopped_at": "2026-12-28T05:00:00Z", "reason": "test"}]}))
