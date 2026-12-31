@@ -194,7 +194,7 @@ function decision(id, request, choice, message, reason='', evidence={}) {
 const readCard=id=>JSON.parse(command('python3','-IB',path.join(clients,'land-evidence.py'),'card',id));
 const personal = repo==='cartwmic/scratch';
 if (personal) delete record.card;
-else decision('card',question(record),'approve','  approve\n');
+const initialAnswer=()=>decision('card',question(record),'approve','  approve\n');
 const kit=path.join(scratchHome,'.local/share/agent-kit/bin/change');
 copy(path.join(repoRoot,'dot_local/share/agent-kit/bin/executable_change'),kit);
 const cli = (...args)=>command(kit,...args);
@@ -207,6 +207,7 @@ if (proveIntent) {
   fs.writeFileSync(file('intent.json'),JSON.stringify(record));
   if (personal) assert(!cli('intent','intent.json').includes('Card:'));
   else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
+  if (!personal) initialAnswer();
   assert.match(cli('verify-intent','intent.json'),new RegExp(record.sha256));
   assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Check your diff[^]*The lead checks the whole change[^]*Then run the change once on a real case[^]*Only then run change review[^]*Show a reported fault failing before you repair it/);
   assert.deepEqual(JSON.parse(fs.readFileSync(saved)),record);
@@ -214,7 +215,7 @@ if (proveIntent) {
   assert.deepEqual(JSON.parse(fs.readFileSync(file('intent.json'))),record);
 } else {
   fs.mkdirSync(path.dirname(saved),{recursive:true,mode:0o700});
-  if (!personal) fs.writeFileSync(file('decision-ids'),JSON.stringify(initialCards));
+  if (!personal) { initialAnswer(); fs.writeFileSync(file('decision-ids'),JSON.stringify(initialCards)); }
   for (const target of [file('intent.json'),saved]) fs.writeFileSync(target,JSON.stringify(record,null,2)+'\n',{mode:0o600});
 }
 const log=()=>fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
