@@ -283,7 +283,10 @@ async function review(pr=7,env={}){
  const id='review-'+(++seq);
  landStep('running review '+id);
  const out=await going('review',payload,id);
- return {...out.result,agents:out.calls.map(c=>({name:c.name,...c.opts})),sends:threadSends(),trace:log().filter(r=>r.change_id===payload.change_id),record:readRecord(repo,pr)};
+ const record=readRecord(repo,pr);
+ // Every notice says that the full review has finished exactly when it has.
+ same(/The full review has finished\./.test(out.result.summary),out.result.outcome==='reviewed'&&!record.rounds.at(-1).look);
+ return {...out.result,agents:out.calls.map(c=>({name:c.name,...c.opts})),sends:threadSends(),trace:log().filter(r=>r.change_id===payload.change_id),record};
 }
 let seq=0;
 // Run a workflow. T3 lists it as running meanwhile, unless the test says otherwise.
