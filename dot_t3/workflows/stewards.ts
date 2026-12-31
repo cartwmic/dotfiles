@@ -499,11 +499,18 @@ const BARE_ALL_CLEAR = /^\W*(healthy|none|nothing to report)\W*$/i;
 // How a finding is told, by the model (FINDING_RULE, in every brief whose reply is the report) and by this file (ownFinding, with OWN_FINDING_NEEDS as its second line).
 const FINDING_RULE =
   "When you report something, line 1 of your reply says in one plain sentence what you found, and line 2 what it needs from the Coordinator. Everything else goes below those two lines. The Coordinator gets your whole reply as one message.";
+function dailyAnswers(): string {
+  const file = path.join(os.homedir(), ".local/share/coordinator-workspace/owner-calls.md");
+  try {
+    const answer = readLines(file).find(line => line.trimStart().startsWith("Already answered, do not propose again:"));
+    if (answer) return answer.trim();
+  } catch {}
+  return "Earlier answers unavailable. Report evidence only.";
+}
+
 const RETRO_FINDING_RULE =
   "Report to the Coordinator only. Never address the owner, ask for a decision or ask anyone to act on the owner’s behalf. " +
-  "Draft the report from the evidence first. Use final observations over preliminary guesses. Then read ~/.local/share/coordinator-workspace/owner-calls.md locally each run. " +
-  "Edit the draft only to remove proposals the latest applicable answer rules out, including in the summary. Preserve all findings, evidence and other fixes. Never mention omitted proposals or quote or forward the record. If unreadable, say so and report evidence only. " +
-  "Line 1 summarizes the findings in one plain sentence. Line 2 gives a compatible fix if there is one, otherwise the evidence. " +
+  "When you report something, line 1 of your reply says in one plain sentence what you found, and line 2 a suggested fix. " +
   "Before reporting a problem as open, check the current state on that computer with a read-only test or a later run. Give the evidence, which check you used, when it ran and its result. If you cannot check, say what is unknown. " +
   "If the behavior could be intentional, say ‘may be on purpose’ and name where the setting or text is recorded.";
 const OWN_FINDING_NEEDS = "It needs you to find out why, and to get the missing part checked or accept the gap.";
@@ -731,7 +738,7 @@ const STEWARDS: StewardSpec[] = [
       "Daily look-back of repeated failures and agent work friction: read the page of repeated failures named below, plus ~/.local/state/agent-ops/*.jsonl, all local session records since the last completed review (including work after yesterday's morning run and any gap after a failed run), and ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. " +
       "Also read the closing notes of finished work: the rows with stage `closeout` in ~/.local/state/agent-harness/agent-reports.jsonl whose message does not end in `: none`. Report such a note only when another note or a failure in the logs says the same, and name both. " +
       "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
-      "The workflow adds page news and computer coverage. Do not repeat them. With no patterns, the status is `healthy`.",
+      "This workflow adds to your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; with none, the status is `healthy`.",
     mondayTask:
       "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's, including patterns on the page of repeated failures.",
   },
@@ -1225,8 +1232,7 @@ for (const spec of STEWARDS) {
       function failedNews() {
         if (spec.precheck?.kind !== "mistakes-report") return precheckNews;
         const remote = readings.flatMap((r) => r.mistakes.map((m) => `${r.name} ${mistakeEvidence(m)}`));
-        const handoff = remote.length ? `Remote findings. Review the suggestions in the read steps of \`t3 workflow show ${run.id} --json\` against the local decision record and keep the useful fixes the owner has not declined.` : "";
-        return [precheckNews, handoff, ...remote].filter(Boolean).join("\n");
+        return [precheckNews, remote.length ? "Remote findings (unchecked suggestions remain in the run history):" : "", ...remote].filter(Boolean).join("\n");
       }
       function* failedRetro(outcome: string, summary: string) {
         const known = failedNews();
@@ -1245,7 +1251,7 @@ for (const spec of STEWARDS) {
       const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${seat} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
-      const findingRule = spec.name === "steward-retro-mistakes-report" ? RETRO_FINDING_RULE : FINDING_RULE;
+      const findingRule = spec.name === "steward-retro-mistakes-report" ? `${RETRO_FINDING_RULE}\n${dailyAnswers()}` : FINDING_RULE;
       const brief = `Seat: ${seatTitle} — ${loaded.label}\nJob: checks\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${spec.ack ? "" : ` ${findingRule}`}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${RESULT_RULE}\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: tryOut ? `${spec.name} (try-out)` : spec.name, brief, returns: StewardResult, quiet, timeout: turnTimeout };
 

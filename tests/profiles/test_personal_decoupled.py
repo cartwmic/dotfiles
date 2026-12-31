@@ -96,7 +96,7 @@ class Allowlist(unittest.TestCase):
                     try:
                         source = path.read_text(encoding="utf-8")
                         if path == REPO / "dot_t3/workflows/stewards.ts":
-                            source = source.replace("~/.local/share/coordinator-workspace/owner-calls.md", "", 1)
+                            source = source.replace('".local/share/coordinator-workspace/owner-calls.md"', "", 1)
                         if COORDINATOR_PATHS.search(source):
                             found.add(str(path.relative_to(REPO)))
                     except (UnicodeDecodeError, OSError):
