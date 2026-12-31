@@ -550,6 +550,20 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(self.read(".a"), "one\n")
         self.assertEqual(self.rev("HEAD"), self.base)
 
+    def test_undo_restores_link_and_removes_new_file(self):
+        self.installer()
+        link = self.home / "link"
+        link.symlink_to(".a")
+        new = self.home / "new"
+        subprocess.run(["bash", str(ROOT / "scripts/undo-point.sh"), "snapshot", self.src, link, new],
+                       env=self.env, check=True, capture_output=True)
+        link.unlink()
+        link.symlink_to(".b")
+        new.write_text("added")
+        subprocess.run(["bash", self.tmp / "undo/snapshot/restore.sh"], env=self.env, check=True, capture_output=True)
+        self.assertEqual(os.readlink(link), ".a")
+        self.assertFalse(new.exists())
+
     def test_waiting_installer_rechecks_holds(self):
         cmd = self.installer()
         subprocess.run(cmd, env=self.env, check=True, capture_output=True)
