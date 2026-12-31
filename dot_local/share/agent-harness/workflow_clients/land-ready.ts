@@ -27,6 +27,20 @@ export function about<T>(pr: number, task: Promise<T>): Promise<T> {
   return task.catch(error => { throw Object.assign(error, { pr }); });
 }
 
+const miniFailure = "Mini tests failed on this merge. Retrying cannot clear it. Push a new commit or wait for a new merge after main moves.";
+
+// Like the release check, a failure sticks to the tested commit across all attempts.
+async function miniStatuses(api: ReturnType<typeof landIo>["api"], merge: string, owner: number) {
+  if (!Number.isSafeInteger(owner) || owner <= 0) throw Error("Cannot verify the repository owner");
+  const pages = await api("commits/" + sha(merge) + "/statuses?per_page=100", "--paginate", "--slurp");
+  const rows = pages.flat();
+  if (rows.some((s: any) => s.context.toLowerCase().startsWith("mini/mise-tests/") &&
+      s.state === "failure" && s.creator.id === owner)) {
+    throw Object.assign(Error(miniFailure), { red: true });
+  }
+  return rows;
+}
+
 export function landReady(p: { repo: string; projectPath: string }, openCard?: (request: Question) => Promise<string>) {
   const io = landIo(p);
   const { home, run, git, api, evidence, current } = io;
@@ -295,6 +309,11 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
         else if (check.conclusion !== "success") throw failed("Require successful GitHub Actions " + name + " on " + target.head);
       }
       if (!pending.length) {
+        if (f.forge === "github" && p.repo === "cartwmic/dotfiles" && !release) {
+          const info = await api("pulls/" + target.pr);
+          if (info.head.sha !== target.head) throw Error("Pull request changed during checks");
+          if (!info.merged) await miniStatuses(api, info.merge_commit_sha, info.base.repo.owner.id);
+        }
         if (f.forge === "gitea" && required) {
           await run(path.join(home, ".local/bin/ci-main-status"), ["--merge-gate", f.repoArg, "--pr", String(target.pr)])
             .catch(err => { throw Object.assign(Error("Gitea merge gate failed for #" + target.pr + " on " + target.head + ": " + String(err?.message || err)), { red: false }); });
@@ -482,8 +501,8 @@ async function miniTest(pr: number, projectPath = process.cwd(), expected?: { he
   const description = "reviewed " + merge + " job " + first.id;
   Object.assign(details, { context, merge, job: first.id, queuedAt: first.created_at, cancelledAt: first.completed_at });
   const verdicts = async () => {
-    const statuses = await api("commits/" + merge + "/statuses?per_page=100", "--paginate", "--slurp");
-    return statuses.flat().filter((s: any) => s.context.toLowerCase() === context);
+    const statuses = await miniStatuses(api, merge, owner);
+    return statuses.filter((s: any) => s.context.toLowerCase() === context);
   };
   const post = async (state: string) => {
     const sent = await api("statuses/" + merge, "-f", "context=" + context, "-f", "description=" + description, "-f", "state=" + state);
@@ -532,7 +551,7 @@ async function miniTest(pr: number, projectPath = process.cwd(), expected?: { he
   }
   await post(state);
   log("submitted");
-  if (state === "failure") throw Error("Mini tests failed. Repair before landing");
+  if (state === "failure") throw Error(miniFailure);
   console.log("Mini pass submitted. Require successful ci-ok for this attempt before landing.");
 }
 

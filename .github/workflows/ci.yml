@@ -435,7 +435,12 @@ jobs:
               context = f"mini/mise-tests/{run_id}/{attempt}"
               def verdicts():
                   pages = api(f"commits/{merge}/statuses?per_page=100", "--paginate", "--slurp")
-                  return [row for page in pages for row in page if row["context"].casefold() == context]
+                  # As in blood_release.require_no_failure, check the entire history before selecting a pass.
+                  rows = [row for page in pages for row in page]
+                  if any(row["context"].casefold().startswith("mini/mise-tests/") and row["state"] == "failure"
+                         and owned(row["creator"]) for row in rows):
+                      raise SystemExit("Mini tests failed on this merge. Retrying cannot clear it. Push a new commit or wait for a new merge after main moves.")
+                  return [row for row in rows if row["context"].casefold() == context]
 
               rows = verdicts()
               if not rows and hosted == "success":

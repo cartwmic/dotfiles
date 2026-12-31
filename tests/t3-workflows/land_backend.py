@@ -209,7 +209,8 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                         emit({"total_count": len(jobs), "jobs": jobs})
                     if route == "commits/" + target["merge_commit_sha"] + "/statuses?per_page=100":
                         pending = cwd / "pending"
-                        emit([[json.loads(pending.read_text())] if pending.exists() else mini.get("statuses", [])])
+                        history = mini.get("history", {}).get(target["merge_commit_sha"], [])
+                        emit([[json.loads(pending.read_text())] if pending.exists() else [], mini.get("statuses", []) + history])
                     if route == "check-runs/44/annotations":
                         emit([] if mini.get("external") else [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}])
                     if route == "statuses/" + target["merge_commit_sha"]:
@@ -275,6 +276,9 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                             emit(dict(target, merged=False))
                         if reads == 1:
                             emit(dict(target, merge_commit_sha=None))
+                    if not target.get("merged") and "merge_commit_sha" not in target:
+                        target = dict(target, merge_commit_sha="b" * 40,
+                                      base={"repo": {"owner": {"id": 8123}}, **target["base"]})
                     emit(target)
                 if route.startswith("statuses/"):
                     assert "context=land/reviewed" in args and "state=success" in args

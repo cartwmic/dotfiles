@@ -378,6 +378,13 @@ class Workflow(unittest.TestCase):
             with self.subTest(change=change):
                 verdict(1, statuses=[dict(passed, **change)])
         failed = dict(passed, state="failure")
+        for previous in ("mini/mise-tests/77/1", "MINI/mise-tests/66/3"):
+            old = dict(failed, context=previous, description=f"reviewed {merge} job 11")
+            for hosted, current in (("success", []), ("cancelled", [passed])):
+                with self.subTest(hosted=hosted, previous=previous):
+                    verdict(1, hosted=hosted, statuses=current + [old])
+                    verdict(0, hosted=hosted, statuses=current + [dict(old, state="error")])
+                    verdict(0, hosted=hosted, statuses=current + [dict(old, creator={"id": 1})])
         verdict(1, notice=False)
         verdict(1, statuses=[], rows=[dict(mac, runner_id=4)])
         verdict(0, statuses=[passed, dict(passed, state="pending")])

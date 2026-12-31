@@ -43,9 +43,9 @@ Review the printed checksums alongside both Linux downloads in the normal pins c
 
 The private caller checks the repository, review, revision, run, attempt and job. Only the repository owner's account can attest to the result. A holder of that account's write token could impersonate it. The Mini receives a Git bundle over SSH without agent forwarding. It receives no publishing token. The worker checks coverage, the pooled commands, the sorted verbose skip lines from the hosted suite and the saved outputs. Review a changed skip list against a successful hosted run before updating its digest. Release preparation checks the personal archive set and records the selected files' manifest digest. Publication verifies individual pins again.
 
-Only one job runs at once. Pacific quiet hours are 19:30–21:00 and 00:10–00:25. A job stops after 30 seconds of critical memory pressure, more than 3 GB additional swap, or less than 20 GB free disk. A stop or lost connection gives no pass. Read the private worker output in `~/.local/state/mini-worker/RUN-ATTEMPT-JOB.log`. Check the landing action log for `mini-test`, the publisher's `~/.local/state/blood/mini-release.jsonl` for releases, and the matching commit statuses. A failure blocks the change until repaired.
+Only one job runs at once. Pacific quiet hours are 19:30–21:00 and 00:10–00:25. A job stops after 30 seconds of critical memory pressure, more than 3 GB additional swap, or less than 20 GB free disk. A stop or lost connection gives no pass. Read the private worker output in `~/.local/state/mini-worker/RUN-ATTEMPT-JOB.log`. Check the landing action log for `mini-test`, the publisher's `~/.local/state/blood/mini-release.jsonl` for releases, and the matching commit statuses. A failed Mac test blocks that merge across all retries, even after a hosted or private pass. Push a repaired commit or test a new merge after main moves. A stop without a result allows a later attempt.
 
-To disable starts on the publisher, run `mv ~/.local/bin/mini-worker ~/.local/bin/mini-worker.disabled`. Leave outstanding attempts blocked and rerun on GitHub alone after resolving any failures.
+To disable starts on the publisher, run `mv ~/.local/bin/mini-worker ~/.local/bin/mini-worker.disabled`. Use GitHub alone for future attempts. A retry cannot clear a recorded failure on the same merge.
 
 ## Mac job coverage
 
