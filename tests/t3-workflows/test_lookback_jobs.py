@@ -394,7 +394,8 @@ day(1);
 process.env.STEWARD_AGENT_CHECK_BIN = fakeBin("sampler-failure", "echo sampling-failed >&2; exit 2");
 answer({ 'read-agent-host': (o) => computerRead(o, {}, [{what: "remote failure", count: 3, where: "build", fix: "restore build"}]) });
 const failedRun = await report(true);
-if (!sends().at(-1).stdin.includes("remote failure") || !sends().at(-1).stdin.includes("restore build")) fail("timed-out summary lost remote repair");
+if (!failedRun.model.opts.brief.includes("restore build") || !failedRun.model.opts.brief.includes("owner-calls.md")) fail("the local reader needs both the proposed fix and the decision source");
+if (!sends().at(-1).stdin.includes("remote failure (3 times; build)") || sends().at(-1).stdin.includes("restore build")) fail("a timeout must keep the evidence without endorsing an unchecked fix");
 answer({});
 if (!sends().at(-1).stdin.includes("sampling-failed")) fail("failed model lost weekly check failure");
 process.env.STEWARD_AGENT_CHECK_BIN = savedSampler;
@@ -412,7 +413,7 @@ script.reply = () => ({ status: 'could-not-finish', text: 'local logs locked' })
 fs.writeFileSync(said, `todo: repair W-4\nstate: ${JSON.stringify(incompleteNews)}\n`);
 answer({ "read-agent-host": (o) => computerRead(o, {}, [{what: "remote failure", count: 3, where: "build", fix: "restore build"}]) });
 const partialRun = await report(true);
-if (!sends().at(-1).stdin.includes("restore build")) fail("incomplete summary lost remote repair");
+if (!sends().at(-1).stdin.includes("remote failure (3 times; build)") || sends().at(-1).stdin.includes("restore build")) fail("an incomplete report must keep the evidence without endorsing an unchecked fix");
 answer({});
 same([partialRun.outcome, partialRun.messages, partialRun.summary.includes('repair W-4'), partialRun.summary.includes('local logs locked')], ['flagged', 1, true, true], 'could-not-finish preserves its explanation alongside pending news');
 script.reply = () => allClear();

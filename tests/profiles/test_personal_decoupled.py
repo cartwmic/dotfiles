@@ -54,7 +54,6 @@ ALLOWLIST = {
     "dot_local/share/agent-harness/rules/canonical/skills/main-inbox/SKILL.md": "personal Main inbox skill reads the local Standing Rules list in owner-calls.md read-only",
     "dot_local/share/agent-harness/canonical/skills/main-inbox/SKILL.md": "rendered personal Main inbox skill reads the local Standing Rules list in owner-calls.md read-only",
     "dot_t3/workflows/review.ts": "review prompt names the local answer record when available and forbids exporting it",
-    "dot_t3/workflows/stewards.ts": "the daily look-back reads prior decisions locally and forbids quoting or forwarding the record",
     "dot_local/share/agent-harness/rules/seats/coordinator.md": "source of the personal playbook that names its own hand-over note",
     "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
     "dot_t3/workflows/coordinator-clear.ts": "the personal Coordinator's scheduled context clear (S5); it runs on omarchy only and is kept off the work profile",
@@ -95,7 +94,10 @@ class Allowlist(unittest.TestCase):
             for path in (REPO / top).rglob("*"):
                 if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
                     try:
-                        if COORDINATOR_PATHS.search(path.read_text(encoding="utf-8")):
+                        source = path.read_text(encoding="utf-8")
+                        if path == REPO / "dot_t3/workflows/stewards.ts":
+                            source = source.replace("~/.local/share/coordinator-workspace/owner-calls.md", "", 1)
+                        if COORDINATOR_PATHS.search(source):
                             found.add(str(path.relative_to(REPO)))
                     except (UnicodeDecodeError, OSError):
                         continue

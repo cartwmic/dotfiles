@@ -159,8 +159,12 @@ export function readWithGitHub(here: string, github: boolean): string {
   return `Read: ${here} (this computer)${github ? " and" : ". Not read:"} GitHub, which has the pull requests from every computer. No other computer is read for this check.`;
 }
 
-export function mistakeLine(m: Mistake) {
-  return `- ${[`${m.what} (${m.recent ? "recent, " : ""}${m.count} times; ${m.where})`, m.fix].map((s) => s.replace(/\s+/g, " ").slice(0, 400)).join(" Fix: ")}`;
+export function mistakeEvidence(m: Mistake) {
+  return "- " + `${m.what} (${m.recent ? "recent, " : ""}${m.count} times; ${m.where})`.replace(/\s+/g, " ").slice(0, 400);
+}
+
+function mistakeLine(m: Mistake) {
+  return `${mistakeEvidence(m)} Fix: ${m.fix.replace(/\s+/g, " ").slice(0, 400)}`;
 }
 
 // The part of the job's own brief about the other computers.
