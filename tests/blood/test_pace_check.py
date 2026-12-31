@@ -976,6 +976,35 @@ class PaceCheckCli(unittest.TestCase):
         self._add_thread("main-thread-1", "codex", "gpt", "Renamed main", seat="Main")
         self._add_thread("coord-thread-1", "codex", "gpt", "Renamed coordinator", seat="Coordinator")
 
+    def test_reply_context_is_private_to_the_two_chats_and_first_invocation(self):
+        route = self.dir / "routing.json"
+        expected = 'Check this turn’s result before saying approved, installed, live or running. A send shows delivery only.\nGive the period, scope and exclusions for totals. Confirm the disk or account measured.\nCall a cause or saving proven only after a test or comparison.\nCheck the board for an owner and trigger before promising what happens next.'
+
+        def start(thread, harness="codex", step=0):
+            result = self.run_cli("hook", harness, stdin=json.dumps({
+                "invocationNum": step, "lastUserInput": "hello", "prompt": "hello",
+            }), extra_env={"T3CODE_THREAD_ID": thread, "AGENT_CHECK_ROUTING_FILE": str(route)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout or "{}")
+
+        self.assertEqual(start("main-thread-1"), {})
+        route.write_text("{")
+        self.assertEqual(start("coord-thread-1"), {})
+        route.write_text(json.dumps({"reply_chats": {"main": "count", "coordinator": "once"}}))
+        self.assertEqual(start("main-thread-1", "antigravity", 1), {})
+        self.assertEqual(start("ordinary-thread"), {})
+        for thread in ("main-thread-1", "coord-thread-1"):
+            for harness in ("claude", "codex"):
+                self.assertEqual(start(thread, harness), {"hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit", "additionalContext": expected,
+                }})
+            self.assertEqual(start(thread, "antigravity"), {"terminationBehavior": "", "injectSteps": [
+                {"systemMessage": {"systemMessage": expected}},
+            ]})
+        route.write_text("{}")
+        self.assertEqual(start("main-thread-1"), {})
+        self.assertEqual(start("coord-thread-1", "antigravity"), {})
+
     def test_stop_validates_protected_chats_before_writing(self):
         self.protected_chats()
         self._add_thread("settled", "codex", "gpt", "Coordinator", settled_at="2026-12-28T03:00:00Z")

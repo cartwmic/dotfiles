@@ -636,6 +636,7 @@ def run_stop_check(
     route: Optional[RoleRoute] = None,
     invocation_id: Optional[str] = None,
     seat_skip: Optional[str] = None,
+    claims_mode: Optional[CheckMode] = None,
 ) -> List[CheckOutcome]:
     validate_model(model)
     active_route = (route or default_routing_config().role("stop")).require_active()
@@ -651,6 +652,8 @@ def run_stop_check(
     for idx, name in enumerate(target_names):
         spec = STOP_RULES[name]
         mode = state.get_mode(spec.name, spec.default_mode)
+        if name == "unverified-assertion" and claims_mode and mode not in (CheckMode.OFF, CheckMode.COUNT):
+            mode = claims_mode
         skip = "skipped-off" if mode == CheckMode.OFF else (seat_skip or stop_skip(name, claims))
         slot_info.append((spec, mode, skip))
         if skip is None:

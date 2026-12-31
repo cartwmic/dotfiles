@@ -1357,6 +1357,17 @@ priv fn check_linked_questions(paths: Paths, now: std.time.Timestamp, timer: std
     }
 }
 
+priv fn reminders_enabled(seat: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let config = env_or("XDG_CONFIG_HOME", std.path.join(env_or("HOME", ""), ".config"))
+    let path = env_or("AGENT_CHECK_ROUTING_FILE", std.path.join(config, "agent-harness/system1-routing.json"))
+    let .Some(raw) = read_opt(path) else { return false }
+    let routing = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return false }
+    let .Some(chats) = routing.get_view("reply_chats") else { return false }
+    let .Some(mode) = chats.get_view(seat) else { return false }
+    let value = mode.as_str() ?? ""
+    value == "count" || value == "once"
+}
+
 priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
     let utc = std.time.format_rfc3339(now)
     let now_ms = ts_ms(now)
@@ -1392,7 +1403,16 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
 
     let ag_step_id = ""
     if !thread_id.is_empty() && (thread_id == main_id || thread_id == coord_id) {
-        let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+        let first = harness != "antigravity" || (payload.invocation_num ?? -1) == 0
+        let seat = if thread_id == main_id { "main" } else { "coordinator" }
+        let context = if first && !codex_non_codex_parent && reminders_enabled(seat) { reply_reminders() } else { "" }
+        let sent = try { std.sys.Stdio.write_out(format_hook_pass_with_context(harness, context))?; true } catch { std.sys.IoError { .. } => false }
+        if !context.is_empty() {
+            let row = simple_log(utc, "reply-reminders", if sent { "sent" } else { "write-failed" }, timer.elapsed_ms())
+            row.harness = .Some(harness.clone())
+            row.detail = .Some(seat)
+            append_log(paths, row)
+        }
         return 0
     }
     let .Some(lk_stop) = acquire_lock(paths) else {

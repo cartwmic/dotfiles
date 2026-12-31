@@ -261,6 +261,19 @@ sys.exit(1)
             check=False,
         )
 
+    def test_main_silent_claims_still_requires_full_decision_text(self):
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            env, _ = self._make_env(td)
+            config = json.loads((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text())
+            config["reply_chats"] = {"main": "count", "coordinator": "once"}
+            route = td / "routing.json"
+            route.write_text(json.dumps(config))
+            env["AGENT_CHECK_ROUTING_FILE"] = str(route)
+            result = self._run_agent_check_stop(env, {"session_id": "s1", "last_assistant_message": "Question 201 is open."})
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("## 201.", result.stderr)
+
     def test_agent_check_stop_refuses_incomplete_passes_corrected_retry_and_matches_cursor_regex(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "cursor_agent_check",

@@ -2,6 +2,10 @@
 
 Standalone personal-only CLI (`~/.local/bin/agent-check`) and layered Python stdlib package (`~/.local/share/agent-harness/agent_check/`) for System One OpenRouter decision-model checks.
 
+`agent-check replies split` writes `reply_chats` in the existing routing file. The turn-start hook gives Main and the Coordinator private reminders on Claude, Codex and Antigravity. It emits no reminder when the setting is absent. The Stop check counts unsupported claims silently in Main and asks the Coordinator to recheck once. Global off and count still take precedence. Reviewer skips and the separate decision text check are unchanged.
+
+Run `standing.py capture --daily` in the obligations audit to compare Main messages by UTC day. A linked correction counts once per message regardless of how many replies it refers to. Uncertain and unread messages stay separate. Compare complete days on either side of the switch recorded in `agent-check.jsonl`. The start hook records delivery in the pace log. Run `agent-check replies undo` to remove both reminders and the two chat settings.
+
 ## Architecture (§2, §3, §7)
 - `domain/models.py` — pure value types, approved model allowlist, and built-in rule specs. Zero I/O imports.
 - `usecases/engine.py` — pure orchestration over `ClassifierPort`, `StatePort`, and `LogPort`. Zero I/O imports.

@@ -26,7 +26,7 @@ from agent_check.adapters.storage import (
     JsonlLogAdapter,
     load_routing_config,
     prepare_serial_rollback,
-    stop_seat_skip,
+    stop_thread,
     utility_evidence,
 )
 from agent_check.domain.models import (
@@ -155,6 +155,9 @@ def build_parser() -> argparse.ArgumentParser:
     utility.add_argument("--model", help="Approved fast judge (defaults to the Stop route).")
     utility.add_argument("--timeout", type=float, help="Seconds per judge call.")
 
+    replies = sub.add_parser("replies", help="Enable the two chat reminders and count claims in Main, or undo both.")
+    replies.add_argument("setting", choices=("split", "undo"))
+
     p_mode = sub.add_parser("mode", help="Inspect or change per-rule enforcement mode.")
     p_mode.add_argument("target", help="Rule name, 'all', or 'status'.")
     p_mode.add_argument(
@@ -239,6 +242,17 @@ def main(
     session = _session_id()
 
     try:
+        if args.cmd == "replies":
+            try:
+                state.set_reply_split(args.setting == "split")
+            except OSError as exc:
+                raise ValueError(f"Could not update reply settings: {exc}") from exc
+            log.record_action(action_id=_new_id(), utc=_utc_now(), action="replies", rule="unverified-assertion",
+                              playbook_id="", model="", mode=args.setting, outcome="saved", confidence=None,
+                              duration_ms=int((clock() - started) * 1000), session=session)
+            print(f"Reply settings saved: {args.setting}")
+            return 0
+
         if args.cmd == "mode":
             if args.target == "status":
                 for name, m in state.all_modes().items():
@@ -491,11 +505,16 @@ def main(
                 _maybe_kick_main_turn_sync()
                 return 0
 
-            guard_reason = _run_main_reply_guard(text, is_retry=False)
-            seat_skip = None if args.message_file else stop_seat_skip(
-                os.environ.get("T3CODE_THREAD_ID"),
-                session_id=stdin_session or session,
+            tid, seat_skip = ("", None) if args.message_file else stop_thread(
+                os.environ.get("T3CODE_THREAD_ID"), stdin_session or session,
             )
+            guard_reason = _run_main_reply_guard(text, is_retry=False)
+            claims_mode = None
+            if tid and routing_cfg.reply_chats and not seat_skip:
+                from workflow_clients.main_reply_guard import is_main_thread
+                seat = "main" if is_main_thread(tid) else "coordinator" if state.is_coordinator(tid) else None
+                if seat and (setting := dict(routing_cfg.reply_chats).get(seat)):
+                    claims_mode = CheckMode(setting)
             outcomes = run_stop_check(
                 message_text=text,
                 model=args.model,
@@ -511,6 +530,7 @@ def main(
                 route=route,
                 invocation_id=invocation_id,
                 seat_skip=seat_skip,
+                claims_mode=claims_mode,
             )
             refused = [o for o in outcomes if o.exit_code != 0]
             if guard_reason:
