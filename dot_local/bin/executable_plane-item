@@ -78,7 +78,6 @@ import json
 import os
 import re
 import runpy
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -102,6 +101,7 @@ SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
 PAGE_SIZE = 100
+CALLER_PID = os.getppid()
 
 
 def parse_message_pointers(text):
@@ -1245,6 +1245,8 @@ def with_comments(plane, project_id, rows, entries, since):
         kept = {}
 
     def read(row):
+        if os.getppid() != CALLER_PID:
+            raise Failure("the caller stopped before the comment read finished")
         entry = by_number[row["key"].rpartition("-")[2]]
         known = kept.get(entry["id"])
         if row["updated_at"] and isinstance(known, dict) and known.get("updated_at") == row["updated_at"]:
@@ -1272,17 +1274,10 @@ def running_work():
     if turns:
         today = datetime.now(timezone.utc).date().isoformat()
         since = min([today] + [day for _, _, day in turns if day])
-        cmd = ["task-cost", "--turns", "--since", since, "--until", today]
-        env = dict(os.environ, TASK_COST_PLANE_ITEM=str(Path(__file__).resolve()))
-        with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as task:
-            try:
-                output, _ = task.communicate(timeout=60)
-            except subprocess.TimeoutExpired:
-                os.killpg(task.pid, signal.SIGKILL)
-                raise
-            if task.returncode:
-                raise subprocess.CalledProcessError(task.returncode, cmd)
-        jobs = dict(line.split("\t")[:2] for line in output.splitlines())
+        result = subprocess.run(["task-cost", "--turns", "--since", since, "--until", today],
+                                env=dict(os.environ, TASK_COST_PLANE_ITEM=str(Path(__file__).resolve())),
+                                capture_output=True, text=True, timeout=60, check=True)
+        jobs = dict(line.split("\t")[:2] for line in result.stdout.splitlines())
     return turns, jobs, workflows
 
 
