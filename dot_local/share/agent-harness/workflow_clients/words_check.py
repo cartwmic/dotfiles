@@ -159,7 +159,7 @@ def reader_result(stdout):
         raise ReaderError("fresh reader output is not a JSON object", code="invalid-verdict")
     raw_cost = outer.get("total_cost_usd")
     cost = round(float(raw_cost), 6) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
-    if "loss" in outer:
+    if "loss" in outer or "hint" in outer:
         verdict = outer
     elif isinstance(outer.get("result"), str):
         match = re.search(r"\{.*\}", outer["result"], re.S)
@@ -176,8 +176,10 @@ def reader_result(stdout):
     return verdict, cost
 
 
-def parse_runner_output(stdout):
+def parse_runner_output(stdout, hint_log=None):
     verdict, cost = reader_result(stdout)
+    if hint_log is not None:
+        hint_log["hint_to_stderr"] = author_hint(verdict)
     loss, words, how = verdict.get("loss"), verdict.get("words", ""), verdict.get("how", "")
     if not isinstance(loss, bool) or not isinstance(words, str) or not isinstance(how, str) or (loss and not flat(how)):
         raise ReaderError("fresh reader verdict fields invalid", code="invalid-verdict")
@@ -473,6 +475,12 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         "error": None,
     }
 
+    visible = os.environ.get("WORDS_CHECK_VISIBLE")
+    if request := os.environ.get("WORDS_CHECK_REQUEST"):
+        rec["request_sha256"] = text_digest(request)
+    if visible:
+        rec["question_sha256"] = text_digest(visible)
+
     def finish(rc, outcome, out=None, **extra):
         rec.update(outcome=outcome, duration_ms=int((time.monotonic() - started) * 1000), **extra)
         rec["seconds"] = extra.get("seconds", round(time.monotonic() - started, 3))
@@ -494,7 +502,9 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         rec["pointers"] = len(pointers)
         if not pointers:
             if item.get("off_t3") is True:
-                return finish(0, "off_t3", {"status": "off_t3", "missing": ""}, loss=False)
+                if visible:
+                    check_readability(visible, rec)
+                return finish(0, "reader-error" if rec.get("error") else "off_t3", {"status": "off_t3", "missing": ""}, loss=False)
             raise CheckError(
                 '%s has no T3 pointers in Said:. Attach first: plane-item add %s --said t3:<thread_id>/<message_id>'
                 % (item_key, item_key),
@@ -507,8 +517,6 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         p_digest = pointers_digest(pointers)
         rec["text_sha256"] = digest
         rec["pointers_sha256"] = p_digest
-        if request := os.environ.get("WORDS_CHECK_REQUEST"):
-            rec["request_sha256"] = text_digest(request)
         if send_with_missing and not has_prior_refusal(read_log_rows(), item_key, digest, p_digest, rec.get("request_sha256")):
             print(
                 "words-check: --send-with-missing requires seeing the reader's finding on this exact text and message set first. "
@@ -521,8 +529,10 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         rec["model"] = model
         rec["effort"] = effort
         prompt = build_prompt(format_owner_messages(fetched), candidate, item.get("title") or "")
+        if visible:
+            prompt = readability(visible) + prompt
         stdout, reader_s = invoke_reader(model, effort, prompt)
-        loss, words, how, cost = parse_runner_output(stdout)
+        loss, words, how, cost = parse_runner_output(stdout, rec if visible else None)
         if not loss:
             return finish(
                 0, "clean",
@@ -550,7 +560,78 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         return finish(2, "error", error=exc.code)
 
 
+def readability(text):
+    return ("Read the following question as someone who remembers nothing. Independently of loss, "
+            "include one short suggestion in the JSON field hint about the choice, alternatives, effect, "
+            "evidence or unfamiliar words, or an empty string if clear. Never count a readability "
+            "concern alone as loss.\n<question>\n" + text + "\n</question>\n")
+
+
+def author_hint(verdict):
+    hint = verdict.get("hint")
+    if isinstance(hint, str) and hint.strip():
+        print("Reader suggestion: " + flat(hint), file=sys.stderr)
+        return True
+    return False
+
+
+def check_readability(body, rec):
+    started = time.monotonic()
+    try:
+        model, effort = load_reader_setting()
+        stdout, seconds = invoke_reader(model, effort, readability(body) + 'Reply with {"hint": "..."}')
+        verdict, cost = reader_result(stdout)
+        rec.update(hint_to_stderr=author_hint(verdict), seconds=seconds, cost_usd=cost, model=model)
+    except ReaderError as exc:
+        rec.update(outcome="reader-error", error=exc.code)
+        print("Reader unavailable: " + exc.code, file=sys.stderr)
+    rec["duration_ms"] = int((time.monotonic() - started) * 1000)
+
+
+def prepare_card(payload, *, checked=False, preview=False, body=None):
+    """Use the same form from ordinary decisions, changes and landing questions."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import card_story
+    body = body or card_story.reader_text(payload)
+    if preview:
+        return body
+    receipt = {"QUESTION_SHA256": text_digest(body), "REQUEST_SHA256": text_digest(payload.get("reviewRequest") or payload["key"])}
+    if not checked:
+        rec = dict(ts=datetime.datetime.now(datetime.timezone.utc).isoformat(), caller="card",
+                   outcome="hint-check", question_sha256=receipt["QUESTION_SHA256"], request_sha256=receipt["REQUEST_SHA256"], key=payload["key"])
+        check_readability(body, rec)
+        append_log(rec)
+    story = card_story.format_story(card_story.extract_story(payload))
+    background = payload.get("background") or ""
+    fields = [body, "## Decision as recorded", payload["decision"], story,
+              background if flat(background) != flat(story) else "", payload["recommendation"]]
+    if payload.get("correction"):
+        original = (payload.get("original") or "").strip()
+        fields.append("Correction. Original: " + original if original else "Correction (original not given).")
+    if payload.get("missing"):
+        fields.append("Missing: " + flat(payload["missing"]))
+    fields.extend(str(c.get("value")) + " — " + str(c.get("description", "")) for c in payload["choices"] if isinstance(c, dict))
+    fields.extend(str(link["label"]) + " — " + str(link["url"]) for link in payload.get("links", [])
+                  if isinstance(link, dict) and link.get("label") and link.get("url"))
+    record = "\n\n".join(filter(None, fields))
+    result = subprocess.run(["shartifact-publish", "--title", "Decision record", "--draft", "-"],
+                            env=dict(os.environ, **receipt),
+                            input=record, capture_output=True, text=True, timeout=40, check=True)
+    url = result.stdout.strip().splitlines()[-1]
+    if not extract_shartifact_id(url, os.environ.get("SHARTIFACT_API_URL")):
+        raise ValueError("No decision record link")
+    return card_story.with_record(body, url)
+
+
 def main(argv=None):
+    if sys.argv[1:] == ["--prepare-card"]:
+        try:
+            data = json.load(sys.stdin)
+            print(prepare_card(data, checked=bool(data.get("reviewRequest")), preview=data.get("preview"), body=data.get("reviewedBody")))
+        except (ValueError, TypeError, KeyError, IndexError, OSError, subprocess.SubprocessError) as exc:
+            print("Could not prepare the question: " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__), file=sys.stderr)
+            return 2
+        return 0
     parser = argparse.ArgumentParser(prog="words_check", description="Compare a request or shartifacts page(s) against the board item's T3 owner messages.")
     parser.add_argument("--item", required=True)
     parser.add_argument("--caller", default="shell")

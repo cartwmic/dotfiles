@@ -118,6 +118,47 @@ def view_of(**over):
 class Text(unittest.TestCase):
     """The rules of the text, on records in memory."""
 
+    def test_saved_correction_and_grouped_deadline(self):
+        body = "**Release?**\n\nHold.\n- **Advice:** Wait\n[Full record](https://example.org)"
+        card = dict(card_entry("c", "Old?"), readerText=body, urgent=True, story={"today":"Due Friday"})
+        gate = gate_entry("g", "approve-plan", "Plan?", folded=[card, card_entry("old", "Earlier?")])
+        gate["choices"] = [dict(value="approve"), dict(value="revise", requireReason=True), dict(value="stop")]
+        grouped = fleet_view.need_of(gate, {"c": body})
+        grouped["n"] = 9
+        shown = "\n".join(fleet_view.need_lines(grouped, THEN))
+        for text in ["Plan?", "Earlier?", "- approve", "- revise (needs a reason)", "- stop"]:
+            self.assertIn(text, shown)
+        answer = "\n".join(fleet_view.answer_lines(grouped, {"utc": gate["askedAt"]}))
+        self.assertIn("--run 'g' --wait 'approve-plan'", answer)
+        self.assertNotIn("Yes →", answer)
+        self.assertEqual(grouped["today"], "Due Friday")
+        self.assertTrue(grouped["urgent"])
+        updated = body.replace("Hold.", "Waiting.")
+        self.assertEqual(fleet_view.need_of(card, {"c": updated})["readerText"], updated)
+
+    def test_chat_and_undelivered_preserve_correction_and_missing(self):
+        item = dict(runId="q", key="k", title="Card", endedAt=None,
+                    asked=dict(readerText="**Release?**", correction=True, original="Wait", missing="Cost"))
+        need = fleet_view.need_of(fleet_view.undelivered_row(item))
+        self.assertTrue(need["urgent"])
+        for visible in [fleet_view.chat_decision_item(item), need["readerText"]]:
+            self.assertIn("Correction. Original: Wait", visible)
+            self.assertIn("Missing: Cost", visible)
+
+    def test_saved_question_keeps_urgency_answers_and_chat_text(self):
+        body = "**Release?**\n\nWaiting for permission.\n\n- **Yes:** Release"
+        row = dict(card_entry("new", body), readerText=body, urgent=True,
+                   choices=[dict(value="approve", description="Release"), dict(value="other", requireReason=True)])
+        need = fleet_view.need_of(row)
+        need["n"] = 12
+        old = fleet_view.need_of(card_entry("old", "Older?", asked="2020-01-01T00:00:00Z"))
+        self.assertIs(fleet_view.order_needs([old, need])[0], need)
+        self.assertIn("urgent", fleet_view.need_lines(need, THEN)[0].lower())
+        answer = "\n".join(fleet_view.answer_lines(need, {"utc": row["askedAt"]}))
+        self.assertIn("Yes → approve", answer)
+        self.assertIn("other (needs a reason)", answer)
+        self.assertIn(body, fleet_view.chat_decision_item({"asked": row}))
+
     def test_every_line_break_survives_markdown(self):
         self.assertEqual(fleet_view.markdown(["**A: 1**", "- one", "", "**B: 0**"]), "**A: 1**  \n- one\n\n**B: 0**\n")
 
@@ -2026,7 +2067,16 @@ class InFlightCLI(FleetCase):
         (corrupt_st / "card-numbers.json").write_text("", encoding="utf-8")
         with self.assertRaises(ValueError):
             cs.assign_card_numbers(corrupt_st, ["run-x"])
-        # Structured story on a card and gate keep live question visible, mark [VERBATIM], and suppress WRITE NEW
+        visible = "**Enable backups?**\n\nOne copy exists.\n\n- **Yes:** Copy\n- **No:** Wait\n- **Advice:** Copy\n\n[Full record](https://example.org/view/x)"
+        for supplied, stored in [(visible, {}), (None, {"run-b": visible})]:
+            card = dict(kind="card", runId="run-b", name="decision", askedAt="2026-12-25T10:00:00Z",
+                        question="old question", background="private story", recommendation="old advice",
+                        readerText=supplied, choices=[], links=[])
+            entry = fleet_view.need_of(card, paragraphs=stored)
+            entry["n"] = 209
+            lines = fleet_view.need_lines(entry, datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc))
+            self.assertEqual("\n".join(lines[1:]), visible)
+        # Structured story on a card and gate keep live question visible, omit the old copy instruction, and suppress WRITE NEW
         story_text = "Nightly backup\n\nNightly backup copies app data to S3. 2026-12-30 Collided with tests. he has not said anything on this. Still finishes late."
         cs.save_card_story(tmp_st, "run-b", story_text)
         gate_row = {
@@ -2039,7 +2089,7 @@ class InFlightCLI(FleetCase):
         need["n"] = 2
         need["memo_tag"] = "key@hash"
         lines = "\n".join(fleet_view.need_lines(need, datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)))
-        self.assertIn("[VERBATIM — copy word for word]", lines)
+        self.assertNotIn("[VERBATIM — copy word for word]", lines)
         self.assertNotIn("[WRITE NEW", lines)
         self.assertIn("Approve live gate rollout?", lines)
         self.assertIn("Nightly backup copies app data to S3.", lines)
@@ -2077,7 +2127,7 @@ class InFlightCLI(FleetCase):
         r_ok = self.run_view("--card", "202", **extra_env)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertIn("**202. Question", r_ok.stdout)
-        self.assertIn("[VERBATIM — copy word for word]", r_ok.stdout)
+        self.assertNotIn("[VERBATIM — copy word for word]", r_ok.stdout)
         self.assertIn("After your answer: Pump repair lead (AGENT-801)", r_ok.stdout)
         self.assertIn("Missing: Need cost note", r_ok.stdout)
         self.assertIn("Also: Also check logs", r_ok.stdout)

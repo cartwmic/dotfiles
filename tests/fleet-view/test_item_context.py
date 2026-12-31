@@ -776,8 +776,14 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
 
                 # Background `--no-save-shown` MUST NOT overwrite check-ins/main-1.json
                 shot_raw = (state_dir / "check-ins/main-1.json").read_text(encoding="utf-8")
+                cards = json.loads(cards_file.read_text())
+                cards[0]["readerText"] = "**Switch on the second reader?**"
+                cards_file.write_text(json.dumps(cards))
                 r_bg = subprocess.run([sys.executable, str(FLEET_VIEW), "--no-save-shown", "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env, check=False)
                 self.assertEqual(r_bg.returncode, 0, r_bg.stderr)
+                first_result = section(r_bg.stdout, "Unread results and answers")
+                self.assertIn("stop made-up claims from reaching me", first_result)
+                self.assertNotIn("Owner context (AGENT-725): same subject as above", first_result)
                 self.assertEqual((state_dir / "check-ins/main-1.json").read_text(encoding="utf-8"), shot_raw)
 
                 # After Run 1 saved shot1 (with board_keys), active_decisions already reflects Run 1 immediately (1-astra-11)
