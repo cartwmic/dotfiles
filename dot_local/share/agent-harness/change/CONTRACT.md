@@ -26,6 +26,7 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
+| `urgent` | Set this top-level field to `true` for a time-sensitive decision so it appears first with other urgent questions. Leave it `false` for routine questions. Put any deadline in `digest.context` in Pacific time. |
 | `digest` | For an owner question, put `question` and `context` inside `digest`. Put `approve`, `reject` and `recommendation` alongside it. Older requests without a digest keep their original hash. |
 | `small` | Only for a small repair of our own tests or agent set-up, or an update of an outside library that closes known security flaws, that the owner would not notice and that one step undoes: `{"reason": "why the owner would not notice it", "repaired": "what was repaired, in one plain sentence"}`. Leave it out otherwise |
 

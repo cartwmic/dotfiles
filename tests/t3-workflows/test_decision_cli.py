@@ -10,6 +10,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -730,6 +731,29 @@ class WordsCheckOnTheCard(Base):
         record = (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text()
         for part in ("Correction. Original: Earlier wording.", "Missing: Unpriced work.", "An extra fact.", self.sent()["story"]["happened"]):
             self.assertIn(part, record)
+
+    def test_build_deadline_goes_ahead_of_routine_questions(self):
+        path = self.tmp / "build.json"
+        guide = subprocess.run(["node", str(CHANGE), "intent", str(path)], env=self.env,
+                               capture_output=True, text=True, check=True)
+        form = json.loads(path.read_text())
+        self.assertIs(form["urgent"], False)
+        self.assertIn("Pacific", guide.stdout)
+        deadline = "Decide by 4 pm Pacific today to stop the loop."
+        form["urgent"] = True
+        form["digest"].update(question="Install a switch?", context=deadline)
+        result, _, _ = self.request(urgent=form["urgent"], digest=form["digest"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entry = runpy.run_path(str(REPO / "dot_local/bin/executable_open-items"))["entry"]
+        fleet = runpy.run_path(str(REPO / "dot_local/bin/executable_fleet-view"))
+        def need(key, data, time):
+            row = entry(dict(name="decision", kind="decision", runId=key, askedAt=time, request=dict(data=data)), None)
+            return fleet["need_of"](row)
+        routine = need("routine", PAYLOAD, "2026-01-01T12:00:00Z")
+        due = need("due", self.sent(), "2026-01-01T13:00:00Z")
+        self.assertTrue(due["urgent"])
+        self.assertIn(deadline, due["readerText"])
+        self.assertEqual(fleet["order_needs"]([routine, due]), [due, routine])
 
     def test_intent_shows_digest_and_preserves_the_approved_terms(self):
         r, path, _ = self.request(urgent=True, digest={"question": "Install a switch?", "context": "Your loop needs a stop."},
