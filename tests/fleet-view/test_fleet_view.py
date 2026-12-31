@@ -1647,7 +1647,7 @@ class InFlightCLI(FleetCase):
                            status="completed", completedAt=NOW) | fields
             row = dict(thread_id=sender, origin="app_owned", status=payload["status"], payload_json=json.dumps(payload))
             self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps(row),))
-        for suffix in "abcd":
+        for suffix in "abcde":
             result(result=f"Linked question {key[:-1]+suffix} from host job for parent. private text")
         answer = f"Answer {key} card Main: private answer"
         result("other", prompt=answer)
@@ -1657,8 +1657,15 @@ class InFlightCLI(FleetCase):
         report = self.view()
         self.assertIn(f"Question from job job on host, passed to parent, since {NOW}. No answer sent yet.", report)
         self.assertNotIn("private text", report)
-        self.assertEqual(self.rows()[-1]["linked_questions"], 4)
-        result(prompt=answer)
+        self.assertEqual(self.rows()[-1]["linked_questions"], 5)
+        old = "mcp:former-coordinator"
+        marker = fs.question_coordinator(self.state, ("host", "job"), key, "parent", old)
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        result(sender=old, prompt=answer)
+        result(sender=old, prompt=f"Answer {key[:-1]}b card Main: unrelated")
+        self.assertEqual(self.view().count("No answer sent yet."), 4)
+        result(prompt=f"Answer {key[:-1]}e card Main: yes")
         result(sender=COORDINATOR, prompt=f"Answer {key[:-1]}b card Main: yes")
         result(prompt=f"Answer {key[:-1]}c card {'1'*32}: withdrawn")
         self.assertEqual(self.view().count("No answer sent yet."), 1)

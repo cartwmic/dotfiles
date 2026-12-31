@@ -732,6 +732,52 @@ sys.exit(1)  # accepted, but the caller did not receive confirmation
         self.assertIn("Seat: as new-coordinator", text)
         self.assertIn("job job on pod", text)
 
+    def test_answer_survives_receipt_cleanup_and_coordinator_replacement(self):
+        self.file.unlink()
+        self.holds("held_threads")
+        self.question(answer=True, parent="unrelated")
+        key = self.question()
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertEqual(self.messages.read_text().count(key), 1)
+        self.question(answer=True, parent="the-coordinator")
+        self.assertEqual(self.tick().returncode, 0)
+        state = self.here / ".local/state/agent-ops"
+        self.assertFalse(list((state / "held-questions").glob("*.json")))
+        (state / "coordinator-thread-id").write_text("replacement")
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertEqual(self.messages.read_text().count(key), 1)
+        self.assertEqual([r["waiting"] for r in self.log() if r["action"] == "questions"], [1, 0, 0])
+
+    def test_only_the_original_host_job_can_confirm_a_separate_coordinators_answer(self):
+        import sqlite3
+        self.file.unlink()
+        self.holds("held_threads")
+        key = self.question()
+        self.assertEqual(self.tick().returncode, 0)
+        state = self.here / ".local/state/agent-ops"
+        seat = state / "coordinator-thread-id"
+        seat.write_text("replacement")
+
+        def receive(job="job", desktop="desktop", sender="the-coordinator", request=key):
+            payload = dict(linkedSender=dict(environmentId=desktop, threadId=sender),
+                           text=f"Answer {request} card {'b'*32}: private reply")
+            row = dict(thread_id=job, message_id=sender, role="user", payload_json=json.dumps(payload))
+            with sqlite3.connect(self.there / ".t3/userdata/statev2.sqlite") as db:
+                db.execute("INSERT INTO fixture_rows VALUES ('message', ?)", (json.dumps(row),))
+
+        receive(job="other")
+        receive(desktop="other")
+        receive(sender="unrelated")
+        receive(request="linked-" + "b"*32)
+        self.assertEqual(self.tick().returncode, 0)
+        receive()
+        self.assertEqual(self.tick().returncode, 0)
+        seat.write_text("third")
+        self.assertEqual(self.tick().returncode, 0)
+        self.assertEqual([r["waiting"] for r in self.log() if r["outcome"] == "checked" and r["action"] == "questions"], [1, 1, 0, 0])
+        self.assertEqual(self.messages.read_text().count(key), 1)
+        self.assertNotIn("private reply", json.dumps(self.log()))
+
     def test_failed_question_delivery_rechecks_and_recovers_once(self):
         self.file.unlink()
         self.holds("held")

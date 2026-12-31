@@ -515,8 +515,18 @@ def _thread_dict(thread_id, title, updated_at, payload, workspace_root, status, 
 LAND_INTENT = re.compile(r"land-intent-([0-9a-f]{64})")
 
 
-def open_linked_questions(con, coordinator_id):
-    waiting, sent, cancelled = {}, set(), {}
+def question_coordinator(state, job, key, parent, coordinator):
+    identity = question_answered(state, job, key, parent).name
+    return Path(state, "held-questions", "coordinators", identity, hashlib.sha256(coordinator.encode()).hexdigest())
+
+
+def question_answered(state, job, key, parent):
+    route = json.dumps([*job, key, parent])
+    return Path(state, "held-questions", "answered", hashlib.sha256(route.encode()).hexdigest())
+
+
+def open_linked_questions(con, coordinator_id, state=None):
+    waiting, sent, cancelled = {}, {}, {}
     for parent, raw in con.execute("""
         SELECT thread_id, payload_json FROM orchestration_v2_projection_subagents
         WHERE origin='app_owned' AND child_thread_id IS NULL AND json_valid(payload_json)
@@ -529,22 +539,27 @@ def open_linked_questions(con, coordinator_id):
             cancelled[job] = max(cancelled.get(job, ""), when)
         answer = re.search(r"^Answer (linked-[0-9a-f]{32}) card (?:[0-9a-f]{32}|Main): .", str(row.get("prompt") or ""), re.M)
         if answer and child.get("runId"):
-            sent.add((job, answer[1], parent))
+            sent.setdefault((job, answer[1]), set()).add(parent)
         question = re.search(r"^Linked question (linked-[0-9a-f]{32}) from ", str(row.get("result") or ""), re.M)
         if question and row.get("status") == "completed":
             waiting.setdefault((job, question[1], parent), when)
     for (job, key, parent), when in waiting.items():
-        if (job, key, parent) in sent or (job, key, coordinator_id) in sent or (when and cancelled.get(job, "") > when):
+        senders = sent.get((job, key), ())
+        if parent in senders or coordinator_id in senders or (when and cancelled.get(job, "") > when):
+            continue
+        if state and question_answered(state, job, key, parent).is_file():
+            continue
+        if state and any(question_coordinator(state, job, key, parent, sender).is_file() for sender in senders):
             continue
         yield job, key, parent, when
 
 
-def linked_questions(con, coordinator_id):
+def linked_questions(con, coordinator_id, state=None):
     return [f"Question from job {job[1]} on {job[0]}, passed to {parent}, since {when}. No answer sent yet. {key}"
-            for job, key, parent, when in open_linked_questions(con, coordinator_id)]
+            for job, key, parent, when in open_linked_questions(con, coordinator_id, state)]
 
 
-def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
+def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator_id=None, question_state=None, steward_ids=frozenset(), until=None, connect=connect_ro):
     """Read leads, runs and answered decisions from statev2.sqlite in read-only mode.
 
     Ended decisions start at cutoff, closed leads at closed_since or cutoff. Both exclude until.
@@ -829,7 +844,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "active_runs": active_runs,
             "running_threads": running_threads,
             "running_subagents": running_subagents,
-            "linked_questions": linked_questions(con, coordinator_id),
+            "linked_questions": linked_questions(con, coordinator_id, question_state),
             "unsettled_thread_meta": unsettled_thread_meta,
             "failures": failures,
             "uncertain": uncertain,
