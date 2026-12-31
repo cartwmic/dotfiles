@@ -1642,20 +1642,28 @@ class InFlightCLI(FleetCase):
 
     def test_linked_question_waits_for_the_original_job_to_receive_the_answer(self):
         key = "linked-" + "a" * 32
-        def result(host="host", **fields):
-            payload = dict(remoteChild=dict(environmentId=host, threadId="job", runId="run"),
-                           status="completed", completedAt=NOW, **fields)
-            row = dict(thread_id="parent", origin="app_owned", status="completed", payload_json=json.dumps(payload))
+        def result(host="host", sender="parent", run="run", **fields):
+            payload = dict(remoteChild=dict(environmentId=host, threadId="job", runId=run, stoppedThere=True),
+                           status="completed", completedAt=NOW) | fields
+            row = dict(thread_id=sender, origin="app_owned", status=payload["status"], payload_json=json.dumps(payload))
             self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps(row),))
-            self.con.commit()
-        result(result=f"Linked question {key} from host job for parent. private text")
+        for suffix in "abcd":
+            result(result=f"Linked question {key[:-1]+suffix} from host job for parent. private text")
         answer = f"Answer {key} card Main: private answer"
         result("other", prompt=answer)
+        result(sender="unrelated", prompt=answer)
+        result(run=None, prompt=answer)
+        result(status="cancelled", completedAt="2026-01-01T00:00:00Z")
         report = self.view()
-        self.assertIn(f"Question waiting since {NOW} from job job on host, starting chat parent (deleted)", report)
+        self.assertIn(f"Question from job job on host, passed to parent, since {NOW}. No answer sent yet.", report)
         self.assertNotIn("private text", report)
+        self.assertEqual(self.rows()[-1]["linked_questions"], 4)
         result(prompt=answer)
-        self.assertNotIn("Question waiting since", self.view())
+        result(sender=COORDINATOR, prompt=f"Answer {key[:-1]}b card Main: yes")
+        result(prompt=f"Answer {key[:-1]}c card {'1'*32}: withdrawn")
+        self.assertEqual(self.view().count("No answer sent yet."), 1)
+        result(status="cancelled", completedAt="2027-01-01T00:00:00Z")
+        self.assertNotIn("No answer sent yet.", self.view())
 
     def test_cli_renders_in_flight_and_never_marks_idle_open_chat_working(self):
         con = make_db(self.db)

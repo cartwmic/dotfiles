@@ -651,21 +651,6 @@ same((await look(60)).map(([dest,text]) => [dest,text.match(/AGENT-\d+/g)]),
      [['coord-thread',['AGENT-651']]], 'a hold does not claim the task mentioned in the title');
 """)
 
-    def test_held_parent_question_reaches_coordinator_until_answered(self):
-        scenario("held-question", r"""
-standIn('fleet-view', `exec python3 "${repoRoot}/dot_local/bin/executable_fleet-view" "$@"`);
-await begin();
-chats = {parent:lead()};
-fs.writeFileSync(paceBin, `#!/bin/sh\necho '{"held_threads":["parent"],"held":[]}'\n`, {mode:0o755});
-const key = "linked-" + "a".repeat(32);
-const job = {thread:"parent", status:"completed", completedAt:at(0), remoteChild:{environmentId:"host",threadId:"job",runId:"r"}};
-more.subagents = [{...job, id:"question", result:`Linked question ${key} from host job for parent.`}];
-const sent = await look(5);
-same(sent.map(([target, text]) => [target,text.includes(`Question waiting since ${at(0)} from job job on host, starting chat parent (held)`)]), [['coord-thread',true]], 'held question');
-more.subagents.push({...job, id:"reply", prompt:`Answer ${key} card Main: yes`});
-same(await look(65), [], 'answered');
-""")
-
     def test_hold_cancels_pending_idle_and_stalled_reports_until_release(self):
         scenario("held-retry", r"""
 await begin();

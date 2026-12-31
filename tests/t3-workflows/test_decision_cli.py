@@ -328,6 +328,7 @@ class Open(Base):
         instruction, raw = first.stdout.splitlines()
         data = json.loads(raw)
         self.assertEqual(data, dict(PAYLOAD, replyThreadId="parent", key=data["key"]))
+        self.assertEqual(self.last()["key"], data["key"])
         self.assertIn("decision-open --separate", instruction)
         self.assertIn("environmentId host, threadId job, clientRequestId " + data["key"], instruction)
         self.assertEqual(first.stdout, ask("job").stdout)

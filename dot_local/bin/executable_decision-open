@@ -355,6 +355,7 @@ def linked_question(call, payload, separate, send_with_missing):
         print("Cannot verify the starting chat. Stop and return the problem to it. Nothing opened.", file=sys.stderr)
         return call.finish(EXIT_ERROR, "parent-unverified")
     key = "linked-" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([host, job, source["environmentId"], parent, payload["key"]])).hex
+    call.rec.update(key=key, parent=parent, job=job)
     payload.update(key=key, replyThreadId=parent)
     for field in ("notifyThreadId", "mainThreadId"):
         payload.pop(field, None)
@@ -362,7 +363,7 @@ def linked_question(call, payload, separate, send_with_missing):
     print("No local card. End your turn with stdout unchanged as your result. Wait for the answer before acting.", file=sys.stderr)
     print(f"Linked question {key} from {host} {job} for {parent}. Run decision-open{flags} here once with the JSON below as stdin, "
           f"then send Michael’s answer via t3_thread_send to environmentId {host}, threadId {job}, clientRequestId {key}, "
-          f"message 'Answer {key} card <run id or Main>: <exact answer>'. Keep this open until received. "
+          f"message 'Answer {key} card <run id or Main>: <exact answer or withdrawn>'. Keep this open until received. "
           "If uncertain check that job first, wait while disconnected and retry only if missing with the same destination and request id.")
     print(json.dumps(payload, ensure_ascii=False))
     return call.finish(EXIT_ERROR, "question-returned")
@@ -477,6 +478,8 @@ Notes:
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
 For a linked job on the agent host, exit 1 with a Linked question means end your turn with stdout unchanged as the result. The parent asks and sends the answer. Do not open a local copy.
+The parent or Coordinator sends the answer with the supplied request id, including a withdrawal as 'withdrawn'.
+To clear an outstanding question in the fleet view, send that answer or cancel the linked job.
 
 Exit codes:
   0  ok (card open) or off (inbox off; question sent to Main)

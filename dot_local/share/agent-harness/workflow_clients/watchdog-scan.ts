@@ -1091,12 +1091,6 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     const active = (await sqliteRows(bin, dbPath, ACTIVE_THREADS_SQL))[0] ?? {};
     const stalledNow = new Map<string, string>(stalled.map((r) => [`${r.thread_id}|${r.run_id}`, `stalled thread ${String(r.thread_id)} "${String(r.title ?? "")}": run ${r.run_status} with no update for ${r.age_min} min, no ask and no live child`]));
     const orphansNow = new Map<string, string>(orphans.map((r) => [String(r.subagent_id), `orphaned subagent ${String(r.subagent_id)} (${r.origin}) still running ${r.age_min} min after its last update; parent thread ${String(r.parent_thread_id)} has no open run`]));
-    const fleet = path.join(os.homedir(), ".local/bin/fleet-view");
-    if (fs.existsSync(fleet)) {
-      const result = await runCommandResult(fleet, ["--linked-questions"], { input: JSON.stringify([...held]), timeout: 10000, env: { ...process.env, FLEET_VIEW_T3_DB: dbPath } });
-      const lines = result.code === 0 ? result.stdout.trim().split("\n") : ["Cannot check linked questions. Check fleet-view on this computer."];
-      for (const line of lines) if (line) stalledNow.set(line, line);
-    }
     const stalledFresh = raiseFaults(alerted.threads, stalledNow); // `unavailable` is not in `stalledNow`, so a good read re-arms it
     const orphanFresh = raiseFaults(alerted.orphans, orphansNow);
     alerted.threadFailStreak = 0; found.threadCheckStreak = 0; // every query above succeeded: a good read ends the streak
@@ -1337,9 +1331,9 @@ async function readPaceHeld(): Promise<Set<string>> {
   const r = await runCommandResult(bin, ["list", "--json"], { timeout: 10_000, env: { ...process.env, PATH: checkPath(), XDG_STATE_HOME: stateHome } });
   if (r.code !== 0) return new Set();
   try {
-    const parsed = JSON.parse(r.stdout) as { off?: unknown; held_threads?: string[]; held?: Array<{ thread?: unknown }> };
+    const parsed = JSON.parse(r.stdout) as { off?: unknown; held?: Array<{ thread?: unknown }> };
     if (parsed.off === true) return new Set();
-    return new Set([...(parsed.held_threads ?? []), ...(parsed.held ?? []).map((h) => h.thread)].filter((t): t is string => typeof t === "string" && t.length > 0));
+    return new Set((parsed.held ?? []).map((h) => h.thread).filter((t): t is string => typeof t === "string" && t.length > 0));
   } catch {
     return new Set();
   }
