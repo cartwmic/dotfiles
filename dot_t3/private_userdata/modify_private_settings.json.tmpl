@@ -26,7 +26,7 @@
 #               Off removes the source if its kind, label and url are ours (the key is not compared: T3 may have replaced it).
 #               Shape: pingdotgg/t3code packages/contracts/src/settings.ts (UsageLimitSourceConfig) and
 #               docs/user/usage.md "Connect a CLIProxyAPI hub".
-#   on the agent host, while agentHostSync.follow is on, the codex instance is the `codex` on PATH ("existing"), which /etc/codex/config.toml sends through the hub (docs/container-mode.md).
+#   on opted-in stewards and the following agent host, the codex instance is the `codex` on PATH ("existing"), which /etc/codex/config.toml sends through the hub (docs/container-mode.md).
 # linkedEnvironmentsEnabled (container mode only): true. T3's Settings -> Labs "Linked environments" switch; a peer's `t3 environment link` to the pod's T3 fails while it is off
 #   (the coordinator on omarchy reaches the pod this way). Set on every apply, so a fresh pod has it before anyone opens T3. The work profile has no agent host, and its work mode (below) writes no instance.
 # workflowsEnabled: true (personal profile on every host that applies this file: the desktops and the agent host pod in container mode). T3's Settings -> Labs "Workflows" switch: the native
@@ -392,6 +392,8 @@ fi
 
 # The management key, read only while the hub is on. op_read_cached.sh uses the service-account token under an empty HOME.
 MGMT_KEY=''
+{{- $codexSteward := eq (includeTemplate "codex_steward" .) "true" }}
+{{- if not $codexSteward }}
 # Settled: our entry is enabled and T3 has already moved the key into its secret store (the file holds T3's placeholder,
 # not a cpa_ literal). Then skip the read and write nothing, so chezmoi diff and verbose previews never show the key.
 # To rotate the key, delete usageLimitSources.cliproxy-hub in T3 (or set it in T3's UI) and apply.
@@ -407,6 +409,7 @@ if [ "$HUB_MODE" = on ] && [ "$settled" != yes ]; then
     printf '[modify_settings] WARN: could not read the hub management key; usageLimitSources.%s left as it is\n' "$USAGE_ID" >&2
   fi
 fi
+{{- end }}
 
 out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjson owned "$OWNED" --arg mode "$HUB_MODE" \
   --arg bin "$DEFAULT_BINARY" --argjson original "$ORIGINAL" --arg prefix "$PREFIX" \
@@ -416,7 +419,7 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
 {{- if (includeTemplate "container" . | fromJson).enabled }}
   .providerInstances.claudeAgent //= {driver: "claudeAgent", enabled: true} |
 {{- end }}
-{{- if and (eq (includeTemplate "on_agent_host" .) "true") (eq (printf "%v" .agentHostSync.follow) "true") }}
+{{- if or $codexSteward (and (eq (includeTemplate "on_agent_host" .) "true") (eq (printf "%v" .agentHostSync.follow) "true")) }}
   .providerInstances.codex = ({driver: "codex", enabled: true, config: {setupMode: "existing"}} + keep(.providerInstances.codex)) |
 {{- end }}
   (.providerInstances // {}) as $before
