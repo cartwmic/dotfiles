@@ -212,8 +212,15 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   // Recompute from the review entries, including the first report once a second reviewer repeats it.
   const repeated = added.filter(item => record.findings.some(old => old.id === item.key && old.round < number)
     && record.findings.some(old => old.round === number && old.key === item.key && old.reviewer !== result.name));
-  if (repeated.length) next.findings = next.findings.map(f =>
-    f.round === number && repeated.some(item => item.key === f.key) ? { ...f, repeated: true } : f);
+  if (repeated.length) {
+    next.marks = { ...record.marks };
+    next.findings = next.findings.map(f => {
+      if (f.round !== number || f.repeated || !repeated.some(item => item.key === f.key)) return f;
+      const early = next.marks[f.id];
+      if (early && early.mark !== "fixed" && !early.cut && !early.card) delete next.marks[f.id];
+      return { ...f, repeated: true };
+    });
+  }
   // On personal work review.ts gives this finding itself, and it is not a doubt. Only the tool leaves out `happens`.
   if (result.fits || result.kind === "unchanged" || found.some(item => item.key === "fits" && item.happens === undefined)) return next;
   return putDoubt(next, { id: [number, result.name, "fits"].join("-"), round: number, reviewer: result.name, key: "fits", where: "", breaks: entry.fitsReason, serious: true });
