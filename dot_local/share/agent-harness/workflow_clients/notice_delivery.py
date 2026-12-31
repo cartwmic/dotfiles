@@ -19,7 +19,7 @@ STATE = state_dir()
 INTERVAL = STATE/'notice-minutes'
 CHATS = ('main', 'coordinator')
 IMMEDIATE_RE = re.compile(
-    r'^(urgent|blocked|for michael|stop|correction|answer)\b|\[alert-steward\]|\[automatic,',
+    r'^(urgent|blocked|for michael|stop|correction|answer)\b|^ready for review:|\[alert-steward\]|\[automatic,',
     re.IGNORECASE,
 )
 
@@ -98,7 +98,7 @@ def route(args):
             return (
                 f"Saved and delivered together every {minutes} minutes (do not resend, unless it is urgent: "
                 "then send it again starting with URGENT:, BLOCKED:, CORRECTION:, FOR MICHAEL:, STOP:, or ANSWER:, "
-                "or pipe it to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator now)."
+                "or send it with mode steer). Programs without that tool can pipe the message to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator now."
             )
         if args["threadId"] != target:
             continue
@@ -119,12 +119,28 @@ def log(action, outcome, **fields):
                               action=action, outcome=outcome, **fields), separators=(',', ':')), file=stream)
 
 
+def log_receipt(*args, **fields):
+    try:
+        log(*args, **fields)
+    except OSError as exc:
+        print(f'Notice log unavailable ({type(exc).__name__}). Do not retry for a log failure.', file=sys.stderr)
+
+
 def body(entries):
     def render(entry):
         when = datetime.fromtimestamp(entry['at'], timezone.utc).isoformat(timespec='seconds')
         label = f"Earlier update ({when}). Later corrections take precedence. " if entry.get('routine') else ''
         return label + 'Agent update from ' + entry['sender'] + ':\n' + entry['text']
     return '\n\n'.join(map(render, entries))
+
+
+def job_lines(target, entries):
+    """What each update is about: the item its sender named, else what the sending chat worked on then. Updates about several jobs name each."""
+    def job(entry):
+        sender = target if ' ' in entry['sender'] else entry['sender']
+        when = datetime.fromtimestamp(entry['at'], timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        return entry.get('job') or 'as %s at %s' % (sender, when)
+    return '\nJob: %s\nSeat: as %s' % (', '.join(dict.fromkeys(map(job, entries))), target)
 
 
 def unconfirmed(chat, pending):
@@ -139,8 +155,8 @@ def unconfirmed(chat, pending):
             for end in reversed(attempts):
                 subset = [pending[i] for i in unsent_idx[:end]]
                 found = conn.execute("""SELECT 1 FROM orchestration_v2_projection_messages
-                    WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
-                    AND rtrim(json_extract(payload_json,'$.text'),char(10))=? LIMIT 1""",
+                    WHERE thread_id IN (?1,?2) AND role='user' AND created_at>=?3
+                    AND (rtrim(json_extract(payload_json,'$.text'),char(10))=?4 OR instr(json_extract(payload_json,'$.text'),?4||char(10)||'Job: ')=1) LIMIT 1""",
                     (target, 'mcp:'+target, subset[-1]['attempted'], body(subset))).fetchone()
                 if found:
                     log('notice', 'confirmed', chat=chat, ids=[item['id'] for item in subset])
@@ -155,23 +171,71 @@ def unconfirmed(chat, pending):
     return pending
 
 
+def send_steer(target, text):
+    node = os.environ.get('T3_ACP_MCP_NODE', '').strip()
+    if not node:
+        return '', 'no bridge'
+    entry = os.environ.get('T3_ACP_MCP_ENTRYPOINT', '').strip()
+    cmd = [node] + ([entry] if entry else []) + ['acp-mcp-call', 't3_thread_send', '-']
+    payload = json.dumps({'threadId': target, 'message': text, 'mode': 'steer'})
+    try:
+        result = subprocess.run(cmd, input=payload, env=dict(os.environ, ELECTRON_RUN_AS_NODE='1'),
+                                text=True, capture_output=True, timeout=15)
+    except OSError as exc:
+        return '', type(exc).__name__
+    except (ValueError, subprocess.TimeoutExpired) as exc:
+        return 'unknown', type(exc).__name__
+    try:
+        reply = json.loads(result.stdout)
+    except ValueError:
+        return 'unknown', 'unreadable response'
+    if isinstance(reply, dict):
+        if reply.get('isError') is True:
+            return '', 'steer rejected'
+        content = reply.get('structuredContent')
+        if isinstance(content, dict) and content.get('delivery') in ('steered', 'started', 'queued'):
+            return content['delivery'], ''
+    return 'unknown', 'unconfirmed response'
+
+
 def send(chat, purpose, entries):
     started = time.time()
     text = body(entries)
+    urgent = purpose in ('now', 'correction')
+    mode = reason = error = ''
     try:
-        result = subprocess.run(['t3','thread','send',destination(chat),'-'], input=text+'\n',
-                                text=True, capture_output=True, timeout=15)
-        error = '' if result.returncode == 0 else f't3 exit {result.returncode}'
+        target = destination(chat)
+        if not target:
+            raise ValueError('missing destination')
+        text += job_lines(target, entries)
+        if urgent:
+            mode, reason = send_steer(target, text)
+        if not mode:
+            mode = 'cli-queue'
+            result = subprocess.run(['t3','thread','send',target,'-'], input=text+'\n',
+                                    text=True, capture_output=True, timeout=15)
+            if result.returncode:
+                error = f't3 exit {result.returncode}'
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         error = type(exc).__name__
-    ok = not error
-    if error:
-        print(error, file=sys.stderr)
-    outcome = 'retry' if purpose == 'bundle' else 'failed'
-    log('notice', 'sent' if ok else outcome, error=error, chat=chat, purpose=purpose, count=len(entries),
-        ids=[entry['id'] for entry in entries], oldest_seconds=round(started-entries[0]['at'], 3),
-        duration_ms=round(1000*(time.time()-started)))
-    return ok
+        if urgent and isinstance(exc, subprocess.TimeoutExpired):
+            mode = 'unknown'
+    outcome = 'sent'
+    if mode == 'unknown':
+        outcome = 'unconfirmed'
+        print('Delivery unconfirmed. Check the destination and do not resend. If missing, report the failed delivery.', file=sys.stderr)
+        if chat == 'main' and purpose == 'correction':
+            print('If receipt is confirmed, pipe the same input to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py main save-correction.', file=sys.stderr)
+    elif error:
+        outcome = 'retry' if purpose == 'bundle' else 'failed'
+        print(f'{error}. Check the destination and do not send again. If missing, report the failed delivery.', file=sys.stderr)
+    elif urgent and mode in ('queued', 'cli-queue'):
+        outcome = 'queued'
+        print('queued, not read yet', file=sys.stderr)
+    log_receipt('notice', outcome, error=error, chat=chat, purpose=purpose, delivery_mode=mode,
+        steer_error=reason, count=len(entries), ids=[entry['id'] for entry in entries],
+        oldest_seconds=round(started-entries[0]['at'], 3), duration_ms=round(1000*(time.time()-started)))
+    return outcome in ('sent', 'queued')
 
 
 def save(path, text):
@@ -185,28 +249,57 @@ def due(previous, now, minutes):
     return not previous or round((now - previous) / 600) >= minutes // 10
 
 
+def format_correction(text):
+    revised, _, original = text.partition('\nOriginal:')
+    original = original.strip()
+    missing = 'Correction (original not given)'
+    if not original and revised.rstrip('.').endswith(missing):
+        return text
+    quote = 'Correction. Original: ' + original if original else missing + '.'
+    return revised.rstrip() + '\n' + quote
+
+
 def deliver(args):
     command = args[0]
-    replace_key = ''
+    replace_key = purpose = ''
+    entry = None
+    job = args.pop() if len(args) > 3 and args[-2] == '--job' else ''
+    if job:
+        args.pop()
     if command in CHATS:
         if len(args) == 4 and args[2] == '--replace' and args[3].strip():
             purpose, replace_key = args[1], args[3].strip()
         else:
             purpose, = args[1:]
+        save_only = args == ['main', 'save-correction']
+        if save_only:
+            purpose = 'correction'
+        if purpose not in ('routine', 'now', 'correction'):
+            raise ValueError('Use routine, now or correction')
         text = sys.stdin.read().strip()
         if not text:
             raise ValueError('Empty message')
         if purpose == 'correction':
-            revised, _, original = text.partition('\nOriginal:')
-            quote = 'Correction. Original: ' + original.strip() if original.strip() else 'Correction (original not given).'
-            text = revised.rstrip() + '\n' + quote
+            text = format_correction(text)
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
-        if purpose != 'routine':
+        if job:
+            entry['job'] = job
+        if not save_only and purpose != 'routine':
             sent = send(command, purpose, [entry])
             if not sent or command != 'main' or purpose != 'correction':
                 return sent
     elif args not in (['10'], ['20'], ['catch-up'], ['direct'], ['flush'], ['tick']):
-        raise ValueError('Use main|coordinator routine|correction|now with text on stdin, or catch-up|20|10|direct|flush|tick')
+        raise ValueError('Use main|coordinator routine|correction|now with text on stdin, main save-correction, or catch-up|20|10|direct|flush|tick')
+    try:
+        return collect(command, purpose, entry, replace_key)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        if purpose != 'correction':
+            raise
+        print(f'Correction save failed ({type(exc).__name__}). Retry only main save-correction with the same input; do not resend.', file=sys.stderr)
+        return False
+
+
+def collect(command, purpose, entry, replace_key):
     with (STATE/'notice.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if command in ('10','20','catch-up'):
@@ -241,7 +334,7 @@ def deliver(args):
                                if i <= last_att or item.get('chat_delivered') or item.get('replace_key') != replace_key]
                 pending.append(entry)
                 save(queue, json.dumps(pending))
-                log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
+                log_receipt('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
                 return True
             pending = unconfirmed(chat, pending)
             if pending is None:
@@ -310,14 +403,18 @@ def measure():
 def main(args):
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
-    if args == ['tick'] and not INTERVAL.exists():
-        return 0
-    ok = deliver(args)
-    if args == ['tick'] and INTERVAL.exists():
+    if args != ['tick']:
+        return 0 if deliver(args) else 1
+    ok = True
+    if INTERVAL.exists():
+        ok = deliver(args)
         measure()
-    if not ok:
-        print('Delivery failed. Queued notices remain for the next check. Retry direct messages now.', file=sys.stderr)
-    return 0 if ok else 1
+    reports_ok = True
+    sync = Path.home()/'.local/bin/agent-host-sync'
+    if sync.is_file():
+        ok = subprocess.run([sync, 'questions']).returncode == 0 and ok
+        reports_ok = subprocess.run([sync, 'reports']).returncode == 0
+    return 0 if ok and reports_ok else 1
 
 
 if __name__ == '__main__':

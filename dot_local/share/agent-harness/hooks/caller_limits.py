@@ -81,13 +81,15 @@ def append(path, row):
         pass  # the answer stands without its log line
 
 
-def log(action, **more):
+def log(action, conversation=None, **more):
     import datetime
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     append(os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(STATE, "agent-harness/guard.jsonl"), {"ts": now, "action": action, "rule": "caller-limits", **more})
     if action == "record-unreadable":
-        append(os.path.join(STATE, "agent-ops/workflows.jsonl"), {"utc": now, "workflow": "caller-limits", "action": "read-t3-record", "outcome": "record-read-failed",
-                                                                  "detail": "T3's record did not say which thread made a tool call; guard.jsonl has the reason"})
+        row = {"utc": now, "workflow": "caller-limits", "action": "read-t3-record", "outcome": "record-read-failed", "detail": "T3's record did not say which thread made a tool call; guard.jsonl has the reason"}
+        if conversation is not None:
+            row.update(detail="T3's record does not name a Google chat", conversation=conversation)
+        append(os.path.join(STATE, "agent-ops/workflows.jsonl"), row)
 
 
 def open_record():
@@ -187,7 +189,7 @@ def is_relay(thread_id):
     return len(lines) == 2 and all(lines) and lines[0] == thread_id
 
 
-def caller(thread_id):
+def caller(thread_id, conversation=None):
     if is_relay(thread_id):
         return NORMAL
     saved, current = saved_answer(thread_id)
@@ -202,7 +204,7 @@ def caller(thread_id):
             save_answer(thread_id, kind)
         except Exception as err:
             kind = saved or without_record(thread_id)
-            log("saved-answer-kept" if saved else "record-unreadable", thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
+            log("saved-answer-kept" if saved else "record-unreadable", conversation, thread=thread_id, caller=kind, reason=("%s: %s" % (type(err).__name__, err))[:200])
     return kind
 
 
@@ -297,6 +299,34 @@ def codex_thread_id(raw):
         db.close()
 
 
+def in_t3_antigravity(harness):
+    """T3 started this Antigravity: it runs in one of T3's own profile folders. One started by hand has no T3 thread to find."""
+    return harness == "antigravity" and "/userdata/providers/antigravity/" in os.environ.get("GEMINI_HOME", "")
+
+
+def adopt_antigravity_thread(raw):
+    """Puts the T3 thread of an Antigravity hook in T3CODE_THREAD_ID, for this hook and all it starts. Since 30 December 2026 T3 runs all Antigravity chats in one process, which cannot carry
+    one chat's id. The hook's stdin names the program's main conversation, also in a helper, and T3's record says which thread that is. When it does not, nothing is guessed: the id stays empty. Returns that conversation."""
+    import json
+    if os.environ.get("T3CODE_THREAD_ID") or not in_t3_antigravity("antigravity"):
+        return ""
+    root = ""
+    try:
+        root = json.loads(raw).get("rootConversationId")
+        db = open_record()
+        try:
+            row = isinstance(root, str) and root and db.execute(
+                "SELECT thread_id FROM orchestration_v2_projection_provider_threads WHERE driver = 'antigravity' "
+                "AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ? ORDER BY updated_at DESC LIMIT 1", (root,)).fetchone()
+        finally:
+            db.close()
+        if row and row[0]:
+            os.environ["T3CODE_THREAD_ID"] = row[0]
+    except Exception:
+        pass  # main() raises the alert
+    return root if isinstance(root, str) else ""
+
+
 def restart_messages(db, thread_id):
     """The first message after each time the thread started again with an empty history (T3's `freshContext`), the newest first."""
     import json
@@ -368,10 +398,16 @@ def main(argv):
         return 0
     harness = argv[1]
     load("guard_deadline").arm("caller check", DEADLINE_S)
+    raw = sys.stdin.read()
+    if harness == "antigravity":
+        conversation = adopt_antigravity_thread(raw)
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "")
+    unknown = conversation if in_t3_antigravity(harness) and not thread_id else None
     kind = NORMAL
     if thread_id or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
-        kind = caller(thread_id)
-    raw = sys.stdin.read()
+        kind = caller(thread_id, unknown)
+    elif unknown is not None:
+        log("record-unreadable", unknown, caller=kind, reason="T3's record does not name this Google chat")
     why = judge(kind, harness, raw) if kind != NORMAL or (thread_id and harness == "antigravity") else None
     signal.setitimer(signal.ITIMER_REAL, 0)
     out = answer(harness, kind, why, raw)

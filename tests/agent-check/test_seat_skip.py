@@ -140,6 +140,10 @@ class StopSeatSkipTests(unittest.TestCase):
                 self.assertEqual(row["input_tokens"], 0)
         self.assertEqual(_StubHandler.requests_seen, [])
 
+    def test_quoting_a_reviewer_brief_is_not_a_role_assignment(self):
+        _add_thread(self.db, "quoted", payload={"createdBy": "agent"}, first_user_text="Check this brief for me:\nSeat: Reviewer")
+        self.assertEqual(self._run_stop("quoted").returncode, 2)
+
     def test_readonly_helpers_and_callers_cache_are_not_skipped(self):
         _add_thread(self.db, "t-scout", payload={"createdBy": "agent"}, first_user_text="Seat: Scout — Haiku.\nRead files.")
         _add_thread(self.db, "t-steward-ro", payload={"createdBy": "agent", "workflowRun": {"workflow": "steward-retro", "step": "run-steward"}}, first_user_text="Daily retro.")

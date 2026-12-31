@@ -68,7 +68,9 @@ class SkillFolderTest(unittest.TestCase):
             md = re.sub(r'{{-? if eq \.profile "personal" -?}}(.*?){{-? else -?}}(.*?){{-? end }}', branch, MD, flags=re.S)
             return md.split("## Standing audits", 1)[1]
         personal, work = text("personal"), text("work")
-        self.assertIn("> For every row ask one thing: is it answered, live, or on the board? One yes is `DONE`. A passed test, a green check or a merge is none of the three.", personal)
+        self.assertIn("> For every row ask one thing: is it answered, live, or on the board? For promises, check for delivery first.", personal)
+        self.assertIn("A task alone is board coverage only and keeps the promise tracked.", personal)
+        self.assertIn("For other rows one yes is `DONE`. A passed test, a green check or a merge is none of the three.", personal)
         self.assertIn("an open item of the AGENT project in Plane", personal)
         self.assertIn("a copy of a GitHub issue does not count", personal)
         self.assertIn("> For every row ask one thing: is it answered or live? One yes is `DONE`. A passed test, a green check or a merge is neither.", work)
@@ -99,7 +101,7 @@ class SkillFolderTest(unittest.TestCase):
         rule = MD.split("**What is a request.**", 1)[1].split("**The question.**", 1)[0]
         self.assertIn("The rows are what the owner asked for and what was promised to the owner. Nothing else in the file is a row.", rule)
         self.assertIn("one row, `promise`, for each thing the writer says they will still do for the owner or tell them", rule)
-        self.assertIn("From a message `written by: coordinator` or `written by: lead`: one row, `promise`, for each thing the writer says they will still do or tell the owner and each standing rule or commitment about how we will work going forward (for example saving a rule in memory or notes", rule)
+        self.assertIn("Internal promises made only between agents (Coordinator-to-lead or lead-to-Coordinator, never reaching the owner in Main or an owner thread) are never rows.", rule)
         self.assertIn("No row for the rest of an answer: explanations, results, plans", rule)
 
     def test_an_item_holds_a_request_only_as_far_as_its_finish_line_covers_it(self):

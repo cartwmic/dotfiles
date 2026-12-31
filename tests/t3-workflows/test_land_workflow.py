@@ -1,8 +1,39 @@
 """Run the native land definition in the repository workflow harness with isolated Git, T3 and service fixtures."""
 from pathlib import Path
+import json
+import subprocess
 import unittest
 
 from harness_lib import run_harness
+
+READ_REPLY = r"""IFS= read -r out && IFS= read -r err && IFS= read -r rc || exit 1
+printf '%b' "$out"
+printf '%b' "$err" >&2
+exit "${rc:-1}"
+"""
+
+
+class BackendReply(unittest.TestCase):
+    def test_reply_encodes_two_lines_then_status(self):
+        from land_backend import reply
+
+        self.assertEqual(reply("a\\n\n", "\x007\n\\c", 23), r"a\\n\n" + "\n" + r"\00007\n\\c" + "\n23\n")
+        self.assertEqual(reply("", "", 0), "\n\n0\n")
+
+    def test_complete_reply_preserves_both_streams_and_a_cut_reply_fails(self):
+        from land_backend import reply
+
+        out = " \t\n\\c\\n\\0\n☃\x007\n\n"
+        err = "stderr without a final newline"
+        for data, status, stdout, stderr in [
+            (reply(out, err, 3), 3, out, err),
+            (reply("", "", 0), 0, "", ""),
+            (reply(out, err, 0)[:-1], 1, "", ""),
+        ]:
+            with self.subTest(data=data):
+                result = subprocess.run(["sh", "-c", READ_REPLY], input=data.encode(), capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (status, stdout.encode(), stderr.encode()))
+
 
 SETUP = r"""
 runScenario(async () => {
@@ -21,7 +52,10 @@ git('config', 'url.' + origin + '.insteadOf', 'https://github.com/'+repo+'.git')
 const base = git('rev-parse','HEAD');
 function commit(branch, parent, files) {
   git('switch','-q','-c',branch,parent);
-  for (const [name, body] of Object.entries(files)) fs.writeFileSync(file(name), body);
+  for (const [name, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(file(name)), {recursive:true});
+    fs.writeFileSync(file(name), body);
+  }
   git('add',...Object.keys(files)); git('commit','-qm',branch); git('push','-q','origin',branch);
   return git('rev-parse','HEAD');
 }
@@ -57,18 +91,14 @@ mkfifo "$r" || exit 1
   if [ "\${0##*/}" = plane-item ] && [ "\${1:-}" = comment ]; then cat; fi
 } > "$q"
 printf '%s\\n' "$id" > "$d/req"
-IFS= read -r rc < "$r"
-[ -s "$d/o.$id" ] && cat "$d/o.$id"
-[ -s "$d/e.$id" ] && cat "$d/e.$id" >&2
-rm -f "$q" "$r" "$d/o.$id" "$d/e.$id"
-exit "\${rc:-1}"
-`;
+exec < "$r" || exit 1
+` + """ + json.dumps(READ_REPLY) + r""";
 const writeClient = to => { fs.mkdirSync(path.dirname(to), {recursive:true}); fs.writeFileSync(to, backendClient); fs.chmodSync(to, 0o755); };
 writeClient(path.join(ghDirForLand,'gh'));
 for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
-for (const name of ['hooks/pr_plane_key.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
+for (const name of ['hooks/pr_plane_key.py','hooks/parity_table.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
@@ -145,7 +175,7 @@ const saveRecord=r=>{
  });
 };
 const recordDir=pr=>path.join(tmpState,'coordinator/reviews',repo.replace('/','-')+'-'+pr);
-const record={repo,source:'owner-1',lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
+const record={repo,source:'owner-1',story:{what:'Order search keeps spaces across both files.',happened:'2026-01-01 A large list delayed 3 searches.',his_words:'he has not said anything on this, looked in Main chat and Plane',today:'No fix is proved yet.'},lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
   plane:'Plane: AGENT-467',design:'design: skipped A revert undoes it.',exceptions:[],recommendation:'Yes: one revert undoes it.',card:'card'};
 record.sha256=hashIntent(record);
 function decision(id, request, choice, message, reason='', evidence={}) {
@@ -158,6 +188,8 @@ function decision(id, request, choice, message, reason='', evidence={}) {
 }
 const readCard=id=>JSON.parse(command('python3','-IB',path.join(clients,'land-evidence.py'),'card',id));
 const personal = repo==='cartwmic/scratch';
+const declareNoCI=()=>fs.writeFileSync(path.join(bin,'ci-main-status'),
+ "def repos(): return {'sample': {'github': '"+repo+"', 'no_ci': True}}\n");
 if (personal) delete record.card;
 else decision('card',question(record),'approve','  approve\n');
 const kit=path.join(scratchHome,'.local/share/agent-kit/bin/change');
@@ -211,8 +243,8 @@ const reviewed=(pr,change=r=>r)=>{
  for(const seat of reviewers()) result=R.addReview(result,1,answerOf(seat),[]);
  saveRecord(change(result));
 };
-const note=(extra={})=>({key:'line-1',where:'price.py:1',breaks:'It loses a space.',happens:'Somebody prices a name with two spaces.',serious:false,already:false,...extra});
-const mark=(kind,extra={})=>({mark:kind,reason:'It is meant to.',at:'2026-12-22T00:00:00Z',card:'',...extra});
+const note=(extra={})=>({key:'principle-1',where:'price.py:1',breaks:'It loses a space.',happens:'Somebody prices a name with two spaces.',serious:false,already:false,...extra});
+const mark=(kind,extra={})=>({mark:kind,...(kind==='declined'?{proof:'price.py:1'}:{}),reason:'It is meant to.',at:'2026-12-22T00:00:00Z',card:'',...extra});
 // The last round again, with one finding from the first reviewer.
 const answerOf=(seat,extra={})=>({name:seat.name,model:seat.model,executedModel:seat.model,kind:'full',covered:[],skipped:[],fits:true,fitsReason:'',...extra});
 const withFinding=(extra={})=>r=>{
@@ -227,7 +259,7 @@ const doubted=(...rows)=>r=>rows.reduce((all,[seat,kind])=>{
  const next=R.addReview(all,1,answerOf(seat,{fits:false,fitsReason:seat.name+' misses line 2.'}),[]);
  return kind?R.addMark(next,doubt(seat),mark(kind)):next;
 },r);
-const openDoubt=(id,why)=>'one reviewer says #7 does not fit ('+why+'). Fix it, or run change settle 7 '+id+' declined "<reason>", then land 7';
+const openDoubt=(id,why)=>'one reviewer says #7 does not fit ('+why+'). Run change settle 7 '+id+' with fixed, wrong or cut';
 // What a reviewer says: by default a row for every key it was asked for and no finding.
 let says=()=>({});
 script.reply=(name,opts)=>{
@@ -253,7 +285,10 @@ async function review(pr=7,env={}){
  const id='review-'+(++seq);
  landStep('running review '+id);
  const out=await going('review',payload,id);
- return {...out.result,agents:out.calls.map(c=>({name:c.name,...c.opts})),sends:threadSends(),trace:log().filter(r=>r.change_id===payload.change_id),record:readRecord(repo,pr)};
+ const record=readRecord(repo,pr);
+ // Every notice says that the full review has finished exactly when it has.
+ same(/The full review has finished\./.test(out.result.summary),out.result.outcome==='reviewed'&&!record.rounds.at(-1).look);
+ return {...out.result,agents:out.calls.map(c=>({name:c.name,...c.opts})),sends:threadSends(),trace:log().filter(r=>r.change_id===payload.change_id),record};
 }
 let seq=0;
 // Run a workflow. T3 lists it as running meanwhile, unless the test says otherwise.
@@ -313,7 +348,7 @@ const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean
 const mainThread='a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
 const appendRow=row=>fs.appendFileSync(path.join(dir,'actions.jsonl'),JSON.stringify(row)+'\n');
 const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8').trim().split('\n').map(JSON.parse):[];
-const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
+const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin,...(s.full&&{full:s.full})}));
 // `change` edits the finished review land finds. Only plain land starts a run with several PRs. null leaves the record that is there.
 async function land(fault='',prs=[7],override='',{change=r=>r,...extra}={}){
  landStep('starting land for '+prs);
@@ -634,13 +669,54 @@ fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 await reject('',/Await owner decision/);
 const ask=JSON.parse(fs.readFileSync(file('decision')));
-assert.match(ask.decision,/spend/); assert(ask.key.includes(head)); assert(ask.decision.includes(head.slice(0,8)));
+assert.match(ask.decision,/spend/); assert(ask.key.includes(head)); assert(!ask.decision.includes(head.slice(0,8)));
 decision('reserved',ask,'approve','approve');
 const approved=await land();
 assert.equal(approved.outcome,'merged',JSON.stringify(approved));
 assert(!calls().some(args=>args.includes('--admin')));
 data[7].head.sha=member;
 await reject('',/answered owner card/);
+""")
+
+    def test_parity_board_item_gate_in_land(self):
+        self.journey(r"""
+const parityRel = 'dot_local/share/agent-harness/hooks/parity_table.py';
+const tableWithGap = item => [
+  'ACCEPTED_CARD = "4c28954e"',
+  'NO_JOBS = "Read-only jobs never start here."',
+  'LACKS = {',
+  item ? `    "claude": {"shartifact-vouch/Monitor": Gap(reason="tracked gap", item="${item}")},` : '    "claude": {},',
+  '    "codex": {"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD)},',
+  '}',
+  '',
+].join('\n');
+const closedHead = commit('parity-closed', base, {[parityRel]: tableWithGap('AGENT-9001')});
+const missingHead = commit('parity-missing', base, {[parityRel]: tableWithGap('AGENT-9002')});
+const unknownHead = commit('parity-unknown', base, {[parityRel]: tableWithGap('AGENT-9003')});
+const openHead = commit('parity-open', base, {[parityRel]: tableWithGap('AGENT-9004')});
+data.plane_items = {
+  'AGENT-9001': {group: 'completed'},
+  'AGENT-9002': {exit: 3},
+  'AGENT-9003': {exit: 1},
+  'AGENT-9004': {group: 'started'},
+};
+for (const sha of [closedHead, missingHead, unknownHead]) {
+  data[7].head.sha = sha;
+  await reject('', /Parity board-item check failed for #7/);
+}
+// An un-rebased PR branched before main removed a closed gap must still merge when combined.head is clean.
+const oldMain = commit('old-main-with-closed-gap', base, {[parityRel]: tableWithGap('AGENT-9001')});
+const unrelatedPr = commit('unrelated-pr-from-old-main', oldMain, {'unrelated.txt': 'ok\n'});
+const cleanMain = commit('clean-main-without-gap', oldMain, {[parityRel]: tableWithGap(null)});
+data.base = cleanMain;
+data[7].head.sha = unrelatedPr;
+const rebasedOk = await land();
+assert.equal(rebasedOk.outcome, 'merged', JSON.stringify(rebasedOk));
+// Reset base and verify an open board item on the composed head merges.
+data.base = base;
+data[7].head.sha = openHead;
+const ok = await land();
+assert.equal(ok.outcome, 'merged', JSON.stringify(ok));
 """)
 
     def test_shared_path_and_required_workflows(self):
@@ -702,6 +778,7 @@ const beforeLead=coordNews().length;
 const warning=await land('',[7],'',{notifyThreadId:'lead-thread',change:withFinding({serious:true,already:true})});
 same(warning.sends.map(s=>s.thread),['my-lead']);
 assert.match(warning.sends[0].body,/It loses a space/);
+assert(warning.sends[0].body.endsWith('\nJob: AGENT-467\nSeat: as my-lead'),'the turn it wakes is work on the item of the change');
 same(coordNews().length,beforeLead);
 assert.equal(savedNews().length,2);
 const small=await land('',[7],'',{change:withFinding({breaks:'Small but unresolved.'})});
@@ -713,6 +790,7 @@ openThread('settled-lead',{payload:JSON.stringify({settledAt:'2026-12-26T00:00:0
 const closedSerious=await land('',[7],'',{notifyThreadId:'lead-thread',change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-review'}))})});
 same(closedSerious.sends.map(s=>s.thread),['coord-thread']);
 assert.match(closedSerious.sends[0].body,/It loses a space/);
+assert.match(closedSerious.sends[0].full,/\nJob: AGENT-467\nSeat: as coord-thread$/);
 const earlier=r=>{
  const old=withFinding({serious:true,already:true})({...r,rounds:[{...r.rounds[0],head:base,run:'closed-review'}]});
  return reviewers().reduce((record,seat)=>R.addReview(record,2,answerOf(seat),[]),R.newRound(old,{...r.rounds[0],run:'closed-review'}));
@@ -810,11 +888,84 @@ for (const sha of [head,member]) {
 }
 const polls=events.flatMap((a,i)=>a[1]?.includes(target+'/statuses?')?[i]:[]);
 const published=events.findIndex(a=>a[1]?.endsWith('statuses/'+target));
-assert.equal(polls.length,4,JSON.stringify(events));
-assert(polls.at(-1)<published);
+assert.equal(polls.filter(i=>i<published).length,4,JSON.stringify(events));
+assert(polls.at(-1)>published && polls.at(-1)<events.findIndex(a=>a[1]==='merge'));
+process.env.MERGE_GATE_WAIT_MS='1';
+declareNoCI();
+for (const [fault,reason] of [['unprotected-active',/Timed out waiting for integration CI/],
+                              ['unprotected-404',/gh api failed/],
+                              ['unprotected-incomplete',/Incomplete GitHub Actions workflow list/]]) {
+ await reject(fault,reason,[7,8]);
+ assert(!calls().some(a=>a.includes('context=land/reviewed')));
+}
+""",repo='cartwmic/scratch')
+
+    def test_unlisted_integration_waits_for_external_checks(self):
+        self.journey(r"""
+copy(path.join(repoRoot,'dot_local/bin/executable_ci-main-status'),path.join(bin,'ci-main-status'));
+data.base=commit('new-main',base,{'unrelated':'new file'});
+process.env.MERGE_GATE_POLL_MS='1';
+await reject('unprotected-third-failure',/Failed commit status external/,[7]);
+assert(!calls().some(a=>a.includes('context=land/reviewed')));
 process.env.MERGE_GATE_WAIT_MS='1';
 await reject('unprotected-empty',/Timed out waiting for integration CI/,[7,8]);
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
+""",repo='cartwmic/scratch')
+
+    def test_listed_repository_requires_explicit_no_ci(self):
+        self.journey(r"""
+data.base=commit('new-main',base,{'unrelated':'new file'});
+process.env.MERGE_GATE_POLL_MS='1';
+for (const field of ["", ", 'no_ci': False", ", 'no_ci': 'false'"]) {
+ fs.writeFileSync(path.join(bin,'ci-main-status'),
+  "def repos(): return {'sample': {'github': '"+repo+"'"+field+"}, 'other': {'github': 'other/repo', 'no_ci': True}}\n");
+ data.polls=0;
+ await reject('unprotected-third-failure',/Failed commit status external/,[7]);
+ assert.equal(JSON.parse(fs.readFileSync(file('snapshot'))).polls,3);
+ assert(!calls().some(a=>a.includes('context=land/reviewed')));
+}
+""",repo='cartwmic/scratch')
+
+    def test_premerge_requires_late_source_status_on_the_combined_commit(self):
+        self.journey(r"""
+declareNoCI();
+await reject('unprotected-late-source',/Not finished yet: commit status source-only/,[7,8]);
+const events=calls();
+const published=events.findIndex(a=>a.includes('context=land/reviewed'));
+assert(published>=0);
+assert(events.slice(0,published).some(a=>a[1]?.includes(member+'/statuses?')));
+assert(events.slice(published+1).some(a=>a[1]?.includes(member+'/statuses?')));
+""",repo='cartwmic/scratch')
+
+    def test_integration_only_status_arriving_during_premerge(self):
+        self.journey(r"""
+declareNoCI();
+for (const [fault,reason] of [['unprotected-late-failure',/Failed commit status external/],
+                              ['unprotected-late-pending',/Not finished yet: commit status external/]]) {
+ await reject(fault,reason,[7,8]);
+ assert(calls().some(a=>a.includes('context=land/reviewed')));
+}
+""",repo='cartwmic/scratch')
+
+    def test_unprotected_integration_without_active_workflows(self):
+        self.journey(r"""
+declareNoCI();
+data.base=commit('advanced-main',base,{'unrelated':'new file'});
+for (const [fault,prs] of [['unprotected-none',[7]],['unprotected-empty',[7,8]]]) {
+ const result=await land(fault,prs);
+ assert.equal(result.outcome,'merged',JSON.stringify(result));
+ const target=result.trace.find(r=>r.outcome==='tested').head;
+ assert(![head,member].includes(target));
+ const events=calls();
+ const published=events.findIndex(a=>a.includes('context=land/reviewed'));
+ const merged=events.findIndex(a=>a[1]==='merge');
+ assert(published>0 && merged>published);
+ for (const phase of [events.slice(0,published),events.slice(published+1,merged)]) {
+  for (const route of [target+'/check-runs',target+'/statuses?','/actions/workflows']) {
+   assert.equal(phase.filter(a=>a[1]?.includes(route)).length,1,fault+' '+route);
+  }
+ }
+}
 """,repo='cartwmic/scratch')
 
     def test_land_skips_the_personal_wrapper_for_reads_and_writes(self):
@@ -939,6 +1090,7 @@ await reject('race',/Fix-forward/);
 const fixCard=JSON.parse(fs.readFileSync(file('decision')));
 const snap7=JSON.parse(fs.readFileSync(file('snapshot')))[7];
 assert.equal(fixCard.key,'land-fix-'+snap7.merge_commit_sha);
+assert.match(fixCard.background,/^\d{4}-\d\d-\d\d .*merge check.*not verified/);
 assert.equal(fixCard.decision,'Fix forward '+repo+'? The merged commit did not match what was tested.');
 const failed=await reject('race',/Fix forward/,[7,8]);
 const tested=failed.trace.find(r=>r.outcome==='tested');
@@ -1209,6 +1361,8 @@ addEntry(repo,7,()=>({type:'answer',round:2,reviewer:answerOf(second,{fits:false
 await tried('no, then another doubt',stops(fitWhy));
 for(const about of [doubt(first),doubt(second),'2-'+second.name+'-fits']) addEntry(repo,7,()=>({type:'mark',id:about,mark:mark('fixed')}));
 await tried('no, then every doubt fixed','merged');
+forget(); reviewed(7,doubted([first,'declined'])); answer('unfit',R.fitsQuestion(readRecord(repo,7),true),'reject',after);
+await tried('later no to the doubt of one reviewer',stops(fitWhy));
 // A no without a time may be the newest answer.
 forget(); answer('risk',risk(),'reject',null); answer('again',risk({at:'2026-12-22T01:00:00Z',card:'card-again'}),'approve',later);
 await tried('no without a time, then yes',stops(id+': '));
@@ -1264,7 +1418,7 @@ assert.equal(launch.notifyThreadId, 'lead-thread-123');
     def test_the_answer_to_a_card_goes_to_the_thread_that_asked(self):
         self.journey(r"""
 const asked=()=>JSON.parse(fs.readFileSync(file('decision')));
-const reserved={...record,exceptions:['spend'],card:'spend'};
+const reserved={...record,exceptions:['protected-paths','spend'],card:'spend'};
 reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
 fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
@@ -1272,16 +1426,18 @@ data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
 for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
  await reject('',/Await owner decision/,[7],'',{notifyThreadId});
- assert.match(asked().decision,/spend/); assert.equal(asked().replyThreadId,notifyThreadId);
+ assert.match(asked().decision,/spend/);
+assert.match(asked().background,/PR #7 .*separate approval/); assert.doesNotMatch(asked().background,/protected-paths/); assert.equal(asked().replyThreadId,notifyThreadId);
 }
 for(const extra of [{},{notifyThreadId:'not a thread'}]){
  await reject('',/Await owner decision/,[7],'',extra);
  assert(!('replyThreadId' in asked()),JSON.stringify(extra));
 }
 reviewed(7,withFinding({serious:true}));
-const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner'],{cwd:projectPath,env:{...process.env,...env}});
+const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--question','Keep this behavior as it is?','--approve','Merge now with this behavior','--reject','Hold the merge and change it','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior.','--today','Waiting for your decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
+assert.match(asked().background,/Order search keeps spaces.*2026-01-02 Reviewer flagged keeping line 2 behavior/);
 settle({});
 assert.match(asked().key,/^land-finding-/); assert(!('replyThreadId' in asked()));
 const request=(source,env)=>{ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source,examples:['You type a price and its spaces stay.']}));
@@ -1341,6 +1497,8 @@ console.log(JSON.stringify({ok:true}));
 const payload = { project: 'p', projectPath, repo, prs: [7], heads: [head], override: '', change_id: 'susp-1', notifyThreadId: 'lead-thread-susp' };
 flush(); fs.writeFileSync(file('calls'), ''); fs.rmSync(t3SendLog, { force: true });
 reviewed(7);
+const asked = '2026-12-01T00:00:00.000Z';
+fs.appendFileSync(path.join(dir, 'actions.jsonl'), JSON.stringify({ ts: asked, change_id: 'susp-1', action: 'land', stage: 'load', outcome: 'ok', duration_ms: 1 }) + '\n');
 script.suspendStepAt = name => name === 'land';
 const suspended = await runUntilSuspended('land', payload);
 assert.equal(suspended.suspended, true);
@@ -1354,6 +1512,7 @@ await endOfRun('land', payload, 'cancelled', suspended.runId);
 assert.equal(threadSends().length, 1);
 assert.equal(threadSends()[0].thread, 'lead-thread-susp');
 assert.match(threadSends()[0].body, /ended: cancelled/);
+assert(threadSends()[0].body.endsWith('\nJob: as lead-thread-susp at ' + asked + '\nSeat: as lead-thread-susp'), 'the job the lead had when it asked');
 // Unexpected failure also sends one end-notice.
 fs.rmSync(t3SendLog, { force: true });
 const failPayload = { ...payload, change_id: 'fail-1' };
@@ -1474,6 +1633,7 @@ const bodies=async(...rows)=>{ says=name=>({findings:name===first.name?rows:[]})
  same([...new Set(sends.map(s=>s.thread))],['lead-thread']); return sends.map(s=>s.body); };
 const [one,end,...rest]=await bodies(note({serious:true}),note({breaks:'It is slow.'}));
 assert.match(one,early); assert(one.startsWith(repo+'#7: '+first.name)); assert.match(end,/ended: reviewed/); same(rest,[]);
+for(const body of [one,end]) assert(body.endsWith('\nJob: AGENT-467\nSeat: as lead-thread'),body);
 // Not for a small one, one that was there before, one that never happens, or when nobody else reads.
 data[7]=pin(commit('again',head,{'price.py':"print('a  b')\n"}));
 assert.equal((await bodies(note({breaks:'It is odd.'}),note({serious:true,already:true}),note({serious:true,happens:''}))).length,1);
@@ -1506,13 +1666,67 @@ const early=async answers=>{ says=(name,brief,again)=>name===first.name?answers(
  data[7]=pin(commit('price-'+(++n),data[7].head.sha,{'price.py':"print('a"+' '.repeat(n+1)+"b')\n"}));
  const {sends}=await review(7,{T3CODE_THREAD_ID:'lead-thread'}); return sends.filter(({body})=>/found 1 serious so far/.test(body)).length; };
 assert.equal(await early(()=>({fits:false,fitsReason:'It misses line 2.'})),1);
-cli('settle','7',doubt(first),'declined','Line 2 is in price.py:1.');
+cli('settle','7',doubt(first),'wrong','Line 2 is in price.py:1.','price.py:1');
 assert.equal(await early(()=>({findings:[note({serious:true})]})),1);
 cli('settle','7','2-'+first.name+'-1','fixed','Repaired.');
 // Only the one who raised it reads the repair, so nobody else reads on: the end notice tells it.
 assert.equal(await early(()=>({findings:[note({key:'2-'+first.name+'-1',breaks:'It is still so.',serious:false})]})),0);
 fs.rmSync(recordDir(7),{recursive:true});
 assert.equal(await early(again=>again?{findings:[note({serious:true})]}:{rows:[]}),1);
+""")
+
+    def test_review_reads_the_early_report_without_private_asks(self):
+        self.journey(r"""
+cli('brief');
+const form=path.join(dir,'closeouts',record.sha256+'.json');
+const out=JSON.parse(fs.readFileSync(form));
+out.asked[0].words='private fixture ask 721';
+out.seconds=52;
+out.observations.personal={kind:'use',version:head,action:'private fixture ask 721',result:'private fixture value 947'};
+out.asked[0].evidence=['personal'];
+out.observations.use={kind:'use',version:head,action:'Opened the saved price',result:'Both spaces remained'};
+out.lines[0].evidence=['use'];
+out.observations.live={kind:'installation',version:base,action:'Check installed price',result:''};
+out.lines[1].evidence=['live'];
+fs.writeFileSync(form,JSON.stringify(out));
+const seen=await review();
+assert.equal(seen.outcome,'reviewed',JSON.stringify(seen));
+assert(seen.agents.length);
+for(const {brief} of seen.agents){
+ assert(brief.includes('Both spaces remained'));
+ assert(brief.includes('Different from this head: '+base));
+ assert(brief.includes('OPEN until installation is observed'));
+ assert(!brief.includes('private fixture ask 721') && !brief.includes('private fixture value 947'));
+}
+assert(log().some(row=>row.stage==='evidence'&&row.report_seconds===52&&row.pending===1&&row.other_versions===1));
+out.observations.use.result='Both spaces disappeared';
+fs.writeFileSync(form,JSON.stringify(out));
+const changed=await review();
+assert(changed.agents.length>0,'changed evidence was skipped');
+assert(changed.agents.every(agent=>agent.brief.includes('Both spaces disappeared')));
+out.asked[0].words='different private wording';
+fs.writeFileSync(form,JSON.stringify(out));
+assert.equal((await review()).agents.length,0);
+const problems=[];
+for(const length of [109000,121000]){
+ out.observations.use.result='y'.repeat(length)+' remaining spaces';
+ fs.writeFileSync(form,JSON.stringify(out));
+ const long=await review();
+ assert(long.agents.length);
+ for(const {brief} of long.agents){
+  if(brief.length>110000) problems.push('oversize');
+  if(brief.includes(form)) problems.push('private file');
+  const match=/Review evidence file: (.+)/.exec(brief);
+  if(!match){problems.push('no separate evidence');continue;}
+  const evidence=fs.readFileSync(match[1],'utf8');
+  assert(evidence.includes(out.observations.use.result));
+  assert(!evidence.includes('private fixture value 947')&&!evidence.includes('different private wording'));
+ }
+}
+assert.deepEqual(problems,[]);
+fs.writeFileSync(form,'{');
+const broken=await review();
+assert(broken.summary.includes(form),broken.summary);
 """)
 
     def test_the_diff_and_the_principles_come_with_the_brief(self):
@@ -1568,7 +1782,7 @@ process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
 assert.match(cli('brief'),/1\. Keep spaces exactly\.\n2\. Include the second file\.\nReviewers refer to these promises in order as line-1, line-2\.\nExclusions\nexclusion-1: No renames\./);
 const id='1-'+first.name+'-2', next='2-'+first.name+'-1';
 const observed='Saving two spaces failed. Reopening with one and two now preserves both.';
-const rows=R.lineKeys(record,principlesText).map(key=>({key,checked:key==='line-1'?'Traced the save button.':'Unrelated check.'}));
+const rows=R.lineKeys(record,principlesText).map(key=>({key,checked:key==='principle-1'?'Traced the save button.':'Unrelated check.'}));
 says=name=>name===first.name?{rows,findings:[note({key:'none',breaks:'An older suggestion.'}),note({serious:true})]}:{};
 await review();
 const before=cli('settle','7');
@@ -1631,7 +1845,7 @@ process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
 const why='It misses line 2.', answer='Line 2 is in price.py:1.', next=(name,text)=>{data[7]=pin(commit(name,data[7].head.sha,{'price.py':text}));};
 says=name=>name===first.name?{fits:false,fitsReason:why}:{};
 await review();
-cli('settle','7',doubt(first),'declined',answer);
+cli('settle','7',doubt(first),'wrong',answer,'price.py:1');
 next('price-two',"print('a  b')\n"); says=()=>({});
 const hears=seen=>seen.agents.filter(({name})=>name==='review-'+first.name).map(({brief})=>brief);
 const two=hears(await review());
@@ -1645,7 +1859,7 @@ assert(three.length===1&&three[0].includes(doubt(first)+': ')&&three[0].includes
 const reason='The second file was asked for.';
 next('price-four',"print('a    b')\n"); says=name=>name===first.name?{fits:false,fitsReason:'It adds a file.'}:{};
 await review();
-cli('settle','7','4-'+first.name+'-fits','declined',reason);
+cli('settle','7','4-'+first.name+'-fits','wrong',reason,'price.py:1');
 next('price-five',"print('a     b')\n"); says=()=>({});
 const five=hears(await review());
 assert(five.length===1&&five[0].includes('The lead marked that declined ('+reason),five[0]);
@@ -1731,17 +1945,17 @@ const prot=await land(); noCard();
 assert.equal(prot.outcome,'merged',JSON.stringify(prot));
 approve('both',['work-machine','protected-paths','spend']);
 await reject('',/Await owner decision reserved/);
-assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Approve spend for /);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Allow spend for /);
 approve('door',['one-way-door']);
 await reject('',/Await owner decision reserved/);
-assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Approve one-way-door for /);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Allow one-way-door for /);
 """)
 
     def test_two_reviewers_who_doubt_ask_the_owner_once(self):
         self.journey(r"""
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
 const asked=()=>JSON.parse(fs.readFileSync(file('decision')));
-const settle=(kind,...ids)=>{ for(const id of ids) cli('settle','7',id,kind,...(kind==='fixed'?[]:['Line 2 is in.'])); };
+const settle=(kind,...ids)=>{ for(const id of ids) cli('settle','7',id,...(kind==='fixed'?['fixed','Restored line 2.']:['wrong','Line 2 is in.','price.py:1'])); };
 const push=name=>{ git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
 const change=text=>{ git('switch','-q','price'); fs.writeFileSync(file('price.py'),text); git('commit','-qam',text); push(); };
 const merges=async()=>{ fs.rmSync(file('decision'),{force:true}); const got=await land('',[7],'',{change:null}); assert.equal(got.outcome,'merged',JSON.stringify(got)); return got; };
@@ -1750,11 +1964,11 @@ const told=(run,seat)=>/Last time you said it does not fit.*/.exec(run.agents.fi
 says=name=>unfit(name===first.name?'It drops line 2.':'It adds a page.');
 await review();
 assert.match(cli('settle','7'),new RegExp(doubt(first)+' \\| NOT MARKED \\| serious \\| fits \\| It drops line 2'));
-settle('declined',doubt(first)); cli('settle','7',doubt(second),'declined','The page was asked for.');
+settle('declined',doubt(first)); cli('settle','7',doubt(second),'wrong','The page was asked for.','price.py:1');
 await reject('',/reviewers said it does not fit what the owner approved\. Await owner decision fits,/,[7],'',{change:null});
 const ask=asked();
 assert.equal(ask.recommendation,'The lead would merge it. The reason: Line 2 is in. The page was asked for.');
-assert.match(ask.decision,new RegExp('reviewer '+first.name+' says: It drops line 2\\. And reviewer '+second.name+' says: It adds a page\\. A yes allows'));
+assert.match(ask.decision,new RegExp('Reviewer '+first.name+' says: It drops line 2\\. Reviewer '+second.name+' says: It adds a page\\.'));
 // The card may have another wording, but the owner has to have read each open doubt on it.
 decision('fits',{...ask,decision:'2 reviewers have said it does not fit. '+first.name+': It drops line 2.'},'approve','yes');
 await reject('',/Owner decision fits does not match this request/,[7],'',{change:null});
@@ -1765,6 +1979,7 @@ data.base=commit('main-moved',base,{unrelated:'from main\n'});
 git('switch','-q','price'); git('merge','-q','--no-edit',data.base); push();
 assert.equal((await review()).agents.length,0);
 await merges(); assert.equal(asked().key,ask.key);
+assert.match(asked().background,/PR #7 .*reviewers/);
 settle('fixed',doubt(first));
 change("print('a  b')\n");
 says=name=>name===second.name?unfit('It adds two pages.'):{};
@@ -1804,7 +2019,7 @@ same(last.sends.map(s=>s.thread),['coord-thread']); assert.match(last.sends[0].b
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
 says=name=>({fits:false,fitsReason:name+' misses line 2.'});
 await review();
-for(const seat of [first,second]) cli('settle','7',doubt(seat),'fixed');
+for(const seat of [first,second]) cli('settle','7',doubt(seat),'fixed','Restored line 2.');
 await reject('',new RegExp(doubt(first)+' is marked fixed but not rechecked; '+doubt(second)+' is marked'),[7],'',{change:null});
 says=()=>({});
 fs.rmSync(file('decision'),{force:true});
@@ -1813,7 +2028,7 @@ assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 assert(!fs.existsSync(file('decision')),'both are fixed');
 // The same for one reviewer's doubt.
 reviewed(7,doubted([first]));
-cli('settle','7',doubt(first),'fixed');
+cli('settle','7',doubt(first),'fixed','Restored line 2.');
 await review();
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 assert(!fs.existsSync(file('decision')),'the only doubt is fixed');
@@ -1973,6 +2188,148 @@ assert.deepEqual([row.action,row.stage,row.outcome,row.prs,row.attempts],['land'
 assert.match(row.merge_sha,/^[a-f0-9]{40}$/);
 """)
 
+    def cut_journey(self, code):
+        self.journey(r"""
+const stateFile=path.join(scratchHome,'.local/share/coordinator-workspace/STATE.md');
+fs.mkdirSync(path.dirname(stateFile),{recursive:true});
+fs.writeFileSync(stateFile,'SHARED LIST OF QUESTIONS AND CUTS (live): TASK-8;');
+const id='1-'+first.name+'-1', other='1-'+second.name+'-1';
+const sitting=()=>JSON.parse(cli('settle','7').split('Review answers and sitting: ')[1].split('\n')[0]);
+const cut=(who,impact='small',loss='Later')=>cli('settle','7',who,'cut',impact,loss,'Waiting','Accept','--question','Accept this cut for now?','--approve','Merge now with this cut','--reject','Hold the merge and finish it first','--happened','2026-01-02 Reviewer raised a cut.','--today','Waits for your decision on this cut.');
+const entries=()=>JSON.parse(fs.readFileSync(file('shared-list')));
+const questionAsked=()=>JSON.parse(fs.readFileSync(file('decision')));
+""" + code)
+
+    def test_an_expanded_doubt_still_requires_repair_after_refusal(self):
+        self.cut_journey(r"""
+reviewed(7,doubted([first]));
+await reject('',/fit|marked/,[7],'',{change:null});
+cut(doubt(first),'proof');
+decision('risk',questionAsked(),'reject','no');
+addEntry(repo,7,()=>({type:'answer',round:1,reviewer:answerOf(first,{fits:false,fitsReason:'Another gap.'}),findings:[]}));
+assert.throws(()=>cli('settle','7',doubt(first),'wrong','Detail present','price.py:1'),/owner was asked/);
+assert.throws(()=>cut(doubt(first),'proof'),/owner said no/);
+cli('settle','7',doubt(first),'fixed','Restored');
+await reject('',/fixed but not rechecked/,[7],'',{change:null});
+""")
+
+    def test_every_cut_of_a_small_repair_goes_to_the_owner(self):
+        self.cut_journey(r"""
+const {card:_,sha256:__,...rest}=record, small={...rest,small:{reason:'It repairs one of our own tests.',repaired:'Repaired the price test.'}}, sha256=hashIntent(small);
+fs.writeFileSync(path.join(dir,'intents',sha256+'.json'),JSON.stringify({...small,sha256,card:''}));
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+sha256);
+reviewed(7,withFinding({key:'line-1'}));
+await reject('',/is not marked/,[7],'',{change:null});
+fs.rmSync(file('decision'),{force:true});
+cut(id);
+assert.equal(questionAsked().key,R.markQuestion(readRecord(repo,7),id,readRecord(repo,7).marks[id]).key);
+assert.deepEqual(sitting().waiting,[id]);
+await reject('',/Await owner decision/,[7],'',{change:null});
+""")
+
+    def test_cut_corrections_keep_independent_finding_links(self):
+        self.cut_journey(r"""
+reviewed(7,r=>R.addReview(withFinding({key:'line-1'})(r),1,answerOf(second),[note({key:'line-2'})]));
+await reject("",/is not marked/,[7],"",{change:null});
+cut(id); cut(other); cut(other);
+const shared=sitting(), linked=entries().some(row=>row.text.includes('/'+other));
+cut(id,'noticeable','Less detail');
+const split=sitting();
+const ask=questionAsked();
+decision('risk',ask,'approve','yes');
+cli('settle','7',id,'fixed','Tried to restore detail');
+fs.writeFileSync(file('risk-id'),'clarify');
+cut(id,'proof','Fewer samples');
+const updated=questionAsked();
+assert.notEqual(updated.key,ask.key);
+assert.deepEqual(sitting().waiting,[id]);
+assert.throws(()=>cut(id,'proof','Clarified'),/Resolve the earlier/);
+event('decision',{id:'clarify',request:updated,result:{key:updated.key,outcome:'withdrawn',choice:''},answer:{withdrawn:{by:'cli',reason:'Clarify'}}});
+fs.writeFileSync(file('risk-id'),'replacement');
+cut(id,'proof','Clarified');
+assert.notEqual(questionAsked().key,updated.key);
+await reject('',/Await owner decision replacement/,[7],'',{change:null});
+assert(linked);
+assert.equal(shared.listed.length,1);
+assert.deepEqual(shared.duplicates,[]);
+assert.deepEqual(split.lost,[]);
+assert.equal(split.listed.length,2);
+assert.deepEqual(sitting().lost,[]);
+assert.equal(sitting().listed.length,2);
+cli('settle','7',other,'fixed','Repaired');
+cut(other,'small','Still delayed');
+assert.match(entries().at(-1).text,/Replaces comment: 2/);
+sql("DELETE FROM transcript WHERE event->>'$.id' IN ('risk','clarify')");
+reviewed(7,withFinding({key:'line-1'}));
+fs.writeFileSync(file('shared-list'),'[]');
+cli('settle','7',id,'wrong','It covers the line','price.py:1');
+assert(sitting().checkDelay);
+fs.writeFileSync(file('shared-list'),JSON.stringify([{id:'manual',text:'https://github.com/'+repo+'/pull/7\nClass: small\nLoss: delayed example'}]));
+assert(sitting().checkDelay);
+""")
+
+    def test_approved_cut_survives_delivery_and_a_failed_list_write(self):
+        self.cut_journey(r"""
+reviewed(7,withFinding({key:'line-1'}));
+await reject('',/is not marked/,[7],'',{change:null});
+assert.throws(()=>cli('settle','7',id,'declined','Later'),/evidence/);
+const delay=impact=>cut(id,impact,'Formatting later');
+assert.deepEqual(sitting().missing,[id]);
+fs.writeFileSync(file('lose-confirmation'),'');
+assert.throws(()=>delay('small'));
+assert.equal(readRecord(repo,7).marks[id].cut.comment,'pending');
+assert.match(JSON.parse(fs.readFileSync(file('shared-list')))[0].text.split('\n')[0],/^Review cut /);
+delay('small'); delay('small');
+assert.equal(entries().length,1);
+assert.match(entries()[0].text,/Formatting later/);
+assert(sitting().checkDelay);
+const row=entries()[0];
+const setList=rows=>fs.writeFileSync(file('shared-list'),JSON.stringify(rows));
+setList([]);
+assert.deepEqual(sitting().lost,[id]);
+setList([row,{...row,id:'dup'}]);
+assert.deepEqual(sitting().duplicates,[[row.id,'dup']]);
+setList([row,{id:'manual',text:'https://github.com/'+repo+'/pull/7\nClass: small\nLoss: delayed example'}]);
+assert.equal(readRecord(repo,7).marks[id].cut.comment,entries()[0].id);
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+const next=sitting();
+assert.deepEqual(next.listed,[row.id]);
+assert.deepEqual(next.manual,['manual']);
+assert.match(next.release,/^[a-f0-9]{40}$/);
+assert(!next.checkDelay);
+assert.match(entries()[0].text,/Keep open for the next sitting/);
+reviewed(7,withFinding({key:'line-2'}));
+fs.rmSync(file('shared-list'));
+fs.writeFileSync(file('lose-confirmation'),'');
+assert.throws(()=>delay('proof'),/Retry the same answer/);
+assert.equal(readRecord(repo,7).marks[id].cut.comment,'pending');
+const ask=questionAsked();
+fs.rmSync(file('shared-list'));
+decision('risk',ask,'reject','no');
+assert.throws(()=>delay('small'),/owner was asked/);
+fs.rmSync(file('decision'));
+delay('proof'); delay('proof');
+assert(!fs.existsSync(file('decision')));
+assert.equal(entries().length,1);
+assert.equal(ask.key,R.markQuestion(readRecord(repo,7),id,readRecord(repo,7).marks[id]).key);
+assert.match(entries()[0].text,/Approval: risk/);
+await reject('',/answered owner card/,[7],'',{change:null});
+sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
+event('decision',{id:'risk',request:ask,result:{key:ask.key,outcome:'withdrawn',choice:''},answer:{withdrawn:{by:'cli',reason:'Ask again'}}});
+delay('proof');
+assert.notEqual(JSON.parse(fs.readFileSync(file('decision'))).key,ask.key);
+assert.match(entries().at(-1).text,/Replaces comment: 1/);
+assert.equal(sitting().listed.length,1);
+sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
+reviewed(7,withFinding({key:'line-1'}));
+fs.rmSync(file('shared-list'));
+delay('small');
+delay('proof');
+assert.deepEqual(sitting().waiting,[id]);
+assert.deepEqual(sitting().duplicates,[]);
+await reject('',/Await owner decision risk/,[7],'',{change:null});
+""")
+
     def test_review_then_settle_then_land(self):
         self.journey(r"""
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
@@ -2014,10 +2371,10 @@ assert.equal(readRecord(repo,7).marks[id],undefined);
 assert.match(cli('settle','7',id,'declined','It is meant to.'),/must name what you checked: a code line, a test or a run\.[^]*is complete/);
 assert(!fs.existsSync(file('decision')));
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
-assert.match(cli('settle','7',id,'declined','It is meant to.','--owner'),/Asked the owner: card risk/);
+assert.match(cli('settle','7',id,'declined','It is meant to.','--owner','--question','Keep this risk left as it is?','--approve','Merge now with this behavior','--reject','Hold and fix','--happened','2026-01-02 Reviewer flagged this.','--today','Awaits your decision.'),/Asked the owner: card risk/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left as it is/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
-assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner'),/Asked the owner: card risk/);
+assert.match(cli('settle','7',id,'follow-up','Fix it next week.','--owner','--question','Leave this risk left for a follow-up?','--approve','Merge now and fix next week','--reject','Hold until fixed','--happened','2026-01-02 Reviewer flagged follow-up.','--today','Awaits your decision.'),/Asked the owner: card risk/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left for a follow-up/);
 await reject('',/Await owner decision risk/,[7],'',{change:null});
 assert.throws(publishCheck,/Await owner decision risk/);
@@ -2091,7 +2448,10 @@ const id='1-'+first.name+'-1';
 const original=mark('follow-up',{card:'original',at:'2026-12-21T00:00:00Z'});
 reviewed(7,marked('follow-up',original,{serious:true}));
 const reviewRecord=readRecord(repo,7);
-decision('original',R.markQuestion(reviewRecord,id,original),'approve','yes');
+const approved=R.markQuestion(reviewRecord,id,original);
+event('decision',{id:'off',name:'off-notice',request:approved,result:{key:approved.key,outcome:'off',choice:''}});
+decision('original',approved,'approve','yes');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 const again=mark('follow-up',{card:'duplicate'});
 addEntry(repo,7,()=>({type:'mark',id,mark:again}));
 const request=R.markQuestion(reviewRecord,id,again);
@@ -2127,7 +2487,7 @@ const fix=(name,text)=>{
 };
 const tried=()=>{ fs.rmSync(file('decision'),{force:true}); return land('',[7],'',{change:null}); };
 says=()=>({findings:[note({breaks:why,serious:true})]});
-await review(); cli('settle','7',id,'follow-up','Later.','--owner');
+await review(); cli('settle','7',id,'follow-up','Later.','--owner','--question','Defer this fix?','--approve','Merge now and fix later','--reject','Hold until fixed','--happened','2026-01-02 Reviewer flagged follow-up.','--today','Awaits your decision.');
 const asked=ask();
 cli('settle','7',id,'fixed'); fix('try-1',"print('a  b')\n");
 says=()=>({findings:[note({key:id,breaks:'It still charges twice.',serious:true})]});
@@ -2137,7 +2497,7 @@ const refused=async as=>{ const out=await tried(); assert.equal(out.outcome,'ref
 assert.equal((await tried()).outcome,'merged'); Object.assign(data[7],{state:'open',merged:false});
 decision('risk',asked,'reject','no'); await refused(later+' is '+id+' again');
 // The lead cannot ask him again under the new number, whatever mark it has.
-for(const kind of ['declined','follow-up']) assert.throws(()=>cli('settle','7',later,kind,'It is rare.','--owner'),new RegExp(later+' is '+id+' again, and the owner said no to this fault\\. Fix it'));
+for(const kind of ['declined','follow-up']) assert.throws(()=>cli('settle','7',later,kind,'It is rare.','--owner','--question','Accept this risk?','--approve','Merge now','--reject','Hold and fix','--happened','2026-01-02 Reviewer flagged this again.','--today','Awaits your decision.'),new RegExp(later+' is '+id+' again, and the owner said no to this fault\\. Fix it'));
 assert(!fs.existsSync(file('decision')));
 // A third number, and one that nobody has to mark because the fault is older than the change.
 cli('settle','7',later,'fixed'); fix('try-2',"print('a   b')\n");
@@ -2278,7 +2638,7 @@ cli('settle','7','1-'+first.name+'-1','fixed'); fix('try-1',"print('a  b')\n");
 const two=await review(); prove(two);
 same(two.agents.map(c=>c.name),['review-'+first.name]); same(two.agents[0].thread?.threadId,chat);
 same(two.record.rounds[1].look,'first'); same(two.record.rounds[1].required.map(r=>r.name),[first.name]);
-assert.match(two.sends.at(-1).body,/First look: only .* not done yet\. The other reviewers were not woken\./);
+assert.match(two.sends.at(-1).body,/First look: only .* did not accept it yet\. The other reviewers were not started, so nothing is still running\./);
 await reject('',/has not finished/,[7],'',{change:null});
 // It is done: the raiser says so, then all three read the final commit as before, and it can land.
 cli('settle','7','2-'+first.name+'-1','fixed'); fix('try-2',"print('a   b')\n"); bad=false;
@@ -2287,7 +2647,7 @@ fs.writeFileSync(meter,'console.log(JSON.stringify('+JSON.stringify({rule:'any-t
 const three=await review(); prove(three);
 same(three.agents.map(c=>c.name),['review-'+first.name,...[first,roster[2]].map(s=>'review-'+s.name+'-full')]);
 same(three.record.rounds.map(r=>r.look||'whole'),['whole','first','first','whole']);
-assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: .*finished. The whole review started/);
+assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: passed by [^.]*\. The full review has finished\./);
 assert.match(three.agents.at(-1).brief,/Earlier review rounds/);
 assert(three.agents.at(-1).brief.includes('1-'+first.name+'-1'));
 assert(three.record.rounds.at(-1).reviewers.find(r=>r.name===roster[2].name).covered.includes('2-'+first.name+'-1'));
@@ -2312,15 +2672,38 @@ cli('settle','7','1-'+first.name+'-1','fixed'); fix('try-1',"print('a  b')\n");
 const two=await review();
 same(two.agents.map(c=>c.name),['review-'+first.name]); same(two.agents[0].thread?.threadId,chat);
 same(two.record.rounds[1].look,'first'); same(two.record.rounds[1].required.map(r=>r.name),[first.name]);
-assert.match(two.sends.at(-1).body,/First look: only .* not done yet\. The other reviewers were not woken\./);
+assert.match(two.sends.at(-1).body,/First look: only .* did not accept it yet\. The other reviewers were not started, so nothing is still running\./);
 await reject('',/has not finished/,[7],'',{change:null});
 // It is done: the raiser says so, then all three read the final commit as before, and it can land.
 cli('settle','7','2-'+first.name+'-1','fixed'); fix('try-2',"print('a   b')\n"); bad=false;
 const three=await review();
 same(three.agents.map(c=>c.name),['review-'+first.name,...[first,second,third].map(s=>'review-'+s.name+'-full')]);
 same(three.record.rounds.map(r=>r.look||'whole'),['whole','first','first','whole']);
-assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: .*finished. The whole review started/);
+assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: passed by [^.]*\. The full review has finished\./);
 same((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_the_notice_calls_the_full_review_finished_only_when_every_reviewer_is(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+says=name=>name===first.name?{findings:[note({serious:true})]}:{};
+await review();
+cli('settle','7','1-'+first.name+'-1','fixed');
+data[7]=pin(commit('fix',data[7].head.sha,{'price.py':"print('a  b')\n"}));
+says=name=>name===second.name?{fault:'wrong-model'}:{};
+const partial=await review();
+same(partial.outcome,'incomplete');
+const body=partial.sends.at(-1).body;
+assert(body.includes('Not finished: '+second.name+'. First look: passed by '+first.name+'. '),body);
+assert.doesNotMatch(body,/full review has finished/i);
+says=()=>({}); const retried=await review(); same(retried.outcome,'reviewed'); same(retried.agents.map(a=>a.name),['review-'+second.name]);
+assert.match(retried.sends.at(-1).body,/The full review has finished\./); assert.doesNotMatch(retried.sends.at(-1).body,/First look/);
+cli('settle','7','1-'+first.name+'-1','fixed');
+data[7]=pin(commit('again',data[7].head.sha,{'price.py':"print('a   b')\n"}));
+says=()=>{ process.env.SEAT_MODELS_PATH=path.join(scratchHome,'gone.json'); return {}; };
+const stopped=await review(); same(stopped.outcome,'refused'); same(stopped.agents.length,1);
+assert(stopped.summary.startsWith('First look: passed by '+first.name+'. seat models file '+process.env.SEAT_MODELS_PATH+' is missing'),stopped.summary);
+assert(stopped.summary.endsWith('. The other reviewers were not started, so nothing is still running.')); assert(stopped.sends.at(-1).body.includes(stopped.summary));
 """)
 
     def test_retry_uses_the_chat_that_answered_and_resumes_the_whole_review(self):
@@ -2337,12 +2720,12 @@ for(const file of fs.readdirSync(recordDir(7))){
  const pathName=path.join(recordDir(7),file), entry=JSON.parse(fs.readFileSync(pathName));
  if(entry.type==='answer'){ delete entry.reviewer.thread; fs.writeFileSync(pathName,JSON.stringify(entry)); }
 }
-cli('settle','7',doubt(first),'fixed');
+cli('settle','7',doubt(first),'fixed','Restored line 2.');
 data[7]=pin(commit('fix',data[7].head.sha,{'price.py':"print('a  b')\n"}));
 says=()=>({fits:false,fitsReason:'The date changed.'});
 const firstCheck=await review();
 same(firstCheck.agents.map(a=>a.thread?.threadId),[chat]);
-cli('settle','7','2-'+first.name+'-fits','declined','The date was requested.');
+cli('settle','7','2-'+first.name+'-fits','wrong','The date was requested.','price.py:1');
 says=()=>({fault:'wrong-model'});
 const interrupted=await review();
 same(interrupted.outcome,'incomplete');
@@ -2364,7 +2747,7 @@ const original=await review();
 data[7]=pin(commit('fix',data[7].head.sha,{'price.py':"print('a  b')\n"}));
 says=()=>({fault:'wrong-model'});
 same((await review()).record.rounds[1].reviewers,[]);
-for(const seat of [first,second]) cli('settle','7',doubt(seat),'fixed');
+for(const seat of [first,second]) cli('settle','7',doubt(seat),'fixed','Restored line 2.');
 says=name=>name===first.name?{fits:false,fitsReason:'Still missing.'}:{};
 const retry=await review();
 same(retry.agents.map(c=>c.name),[first,second].map(s=>'review-'+s.name));
@@ -2385,10 +2768,10 @@ says=name=>name===second.name?{fault:'wrong-model'}:{fits:false,fitsReason:'Miss
 const partial=await review();
 same(partial.outcome,'incomplete');
 same(partial.agents.length,2);
-assert.match(partial.summary,/First look: .*incomplete/);
-assert.doesNotMatch(partial.summary,/not done yet/);
+assert.match(partial.sends.at(-1).body,/First look: incomplete\. The other reviewers were not started, so nothing is still running\./);
+assert.doesNotMatch(partial.summary,/did not accept/);
 for(const agent of partial.agents) assert(one.record.rounds[0].reviewers.some(r=>r.thread===agent.thread.threadId));
-cli('settle','7','2-'+first.name+'-fits','declined','Line 1 is covered.');
+cli('settle','7','2-'+first.name+'-fits','wrong','Line 1 is covered.','price.py:1');
 says=()=>({});
 const next=await review();
 same(next.agents.map(c=>c.name),['review-'+second.name,...[first,second,third].map(s=>'review-'+s.name+'-full')]);
@@ -2459,6 +2842,47 @@ assert.deepEqual(reading.sort(),[first,second,third].map(s=>'review-'+s.name).so
 same(two.agents.length,3); same(two.record.rounds.map(r=>r.look||'whole'),['whole','whole']);
 """)
 
+    def test_google_review_settles_only_after_the_last_saved_answer(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+// Capture the actual record at the moment the CLI is called.
+const snapshot=path.join(tmpRoot,'before-settlement');
+fs.writeFileSync(t3Path,t3Text.replace("let inp = '';",`
+if(process.argv[3]==='settle')fs.cpSync(${JSON.stringify(recordDir(7))},${JSON.stringify(snapshot)},{recursive:true});
+let inp = '';`));
+const settled=()=>t3Calls().filter(c=>c.args[1]==='settle').map(c=>c.args);
+says=(name,brief,again)=>{
+ if(name!==second.name)return {};
+ same(settled(),[]);
+ return again?{findings:[note({serious:true})]}:{rows:[]};
+};
+const result=await review();
+const google=result.record.rounds[0].reviewers.find(r=>r.name===second.name);
+assert.equal(result.outcome,'reviewed');
+assert.equal(result.agents.find(a=>a.name.endsWith('-again')).thread.threadId,google.thread);
+same(settled(),[['thread','settle',google.thread]]);
+const entries=fs.readdirSync(snapshot).map(f=>JSON.parse(fs.readFileSync(path.join(snapshot,f))));
+const savedGoogle=entries.find(e=>e.reviewer?.thread===google.thread && !e.reviewer.skipped.length);
+assert.equal(savedGoogle.findings[0].breaks,'It loses a space.');
+const finding=result.record.findings[0];
+cli('settle','7',finding.id,'fixed');
+data[7]=pin(commit('fix',data[7].head.sha,{'price.py':"print('a  b')\n"}));
+says=()=>({});
+const repair=await review();
+assert.equal(repair.agents[0].thread.threadId,google.thread);
+assert.equal(repair.record.findings[0].breaks,finding.breaks);
+assert.equal(settled()[0][2],google.thread);
+""")
+
+    def test_failed_release_keeps_the_verdict_and_names_the_chat(self):
+        self.journey(r"""
+setSendMode('fail');
+const result=await review();
+const google=result.record.rounds[0].reviewers.find(r=>r.name===second.name);
+assert.equal(result.outcome,'reviewed');
+assert(result.summary.includes('Retry with t3 thread settle '+google.thread),result.summary);
+""")
+
     def test_only_the_claude_reviewer_leaves_plan_mode(self):
         self.journey(r"""
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
@@ -2466,6 +2890,129 @@ same([first,second].map(seat=>seat.instanceId),['claudeAgent','antigravity'],'on
 const {agents}=await review();
 same(agents.map(c=>[c.name,c.interactionMode]).sort(),[['review-'+first.name,'default'],['review-'+second.name,'plan']].sort(),'mode');
 """)
+
+    def test_a_small_repair_needs_no_card_and_one_reviewer_can_send_it_to_the_owner(self):
+        self.journey(r"""
+const small=(change={})=>{
+ const {card:_,sha256:__,...rest}=record;
+ fs.writeFileSync(file('intent.json'),JSON.stringify({...rest,examples:['You type a price and its spaces stay.'],small:{reason:'It repairs one of our own tests.',repaired:'Repaired the price test.'},...change}));
+ cli('intent','intent.json');
+ assert.match(cli('brief','intent.json'),/'New for you: Repaired the price test\.'/);
+ return JSON.parse(fs.readFileSync(file('intent.json')));
+};
+const request=small();
+assert.equal(request.card,'');
+assert.throws(()=>cli('intent','intent.json','--ask'),/Take out small to ask the owner/);
+assert.throws(()=>small({exceptions:['spend']}),/exceptions is not small/);
+assert.throws(()=>small({small:{reason:'It repairs one of our own tests.',repaired:' '}}),/one line in small\.repaired/);
+small();
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256)+'\nNew for you: nothing  new';
+const seen=await review();
+assert.equal(seen.outcome,'reviewed',JSON.stringify(seen.summary));
+for (const {brief} of seen.agents) {
+ assert.match(brief,/The owner was not asked\. The lead says this is a small repair .*"It repairs one of our own tests\.".*Afterwards he reads only this: "Repaired the price test\."/);
+ assert.match(brief,/update of an outside library that closes known security flaws, that he would not notice and that one step undoes/);
+ assert.match(brief,/It is not small if he would notice it, if it is not one-step reversible, or if it cuts something, weakens safety or proof, costs money, touches access, sign-ins, data, privacy, or any other security behavior, changes a promise, or touches the work computer in a new way\./);
+ assert.match(brief,/Set fits to false if the diff changes anything beyond that narrow scope/);
+ assert.doesNotMatch(brief,/Treat it as approved/);
+}
+const {card:_c,sha256:_s,...libRest}=record;
+fs.writeFileSync(file('intent.json'),JSON.stringify({...libRest,examples:['You type a price and its spaces stay.'],small:{reason:'Bumps an outside library lockfile to close a known CVE; unnoticeable and one-step reversible.',repaired:'Updated foo library to 1.2.4 to close CVE-2026-0001 — held by code.'}}));
+cli('intent','intent.json');
+cli('brief','intent.json');
+const libRequest=JSON.parse(fs.readFileSync(file('intent.json')));
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+libRequest.sha256);
+const libSeen=await review();
+assert.equal(libSeen.outcome,'reviewed',JSON.stringify(libSeen.summary));
+for (const {brief} of libSeen.agents) {
+ assert.match(brief,/Bumps an outside library lockfile to close a known CVE/);
+ assert.match(brief,/Updated foo library to 1\.2\.4 to close CVE-2026-0001 — held by code\./);
+ assert.match(brief,/Set fits to false if the diff changes anything beyond that narrow scope/);
+}
+small();
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256);
+reviewed(7,doubted([first,'declined']));
+await reject('',/Await owner decision fits,/,[7],'',{change:null});
+const ask=JSON.parse(fs.readFileSync(file('decision')));
+assert.match(ask.decision,/^Merge this repair although a reviewer objects\? You were not asked before, because the lead called it a small repair\./);
+decision('fits',ask,'reject','no');
+await reject('',/answered owner card/,[7],'',{change:null});
+sql("DELETE FROM transcript WHERE event->>'$.id'='fits'");
+const ops=path.join(tmpState,'agent-ops'), news=path.join(ops,'waiting-main.json'); fs.mkdirSync(ops,{recursive:true});
+const lands=async()=>{
+ fs.rmSync(news,{force:true});
+ const got=await land('',[7],'',{change:null});
+ assert.equal(got.outcome,'merged',JSON.stringify(got.summary));
+ assert.match(JSON.parse(fs.readFileSync(news)).map(item=>item.text).join(),/\nSmall repair: Repaired the price test\.$/);
+ return got;
+};
+fs.rmSync(file('decision'),{force:true}); reviewed(7);
+const told=await land('',[7],'',{change:null});
+same(told.sends.map(s=>s.thread),['coord-thread',mainThread]);
+assert.match(told.sends[1].body,/^(?!.*Merged)[^]*Small repair: Repaired the price test\.$/);
+assert.equal(fs.existsSync(file('decision')),false);
+fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
+await lands();
+const catchUp=execFileSync('python3',['-c',`
+import shutil, sys
+from pathlib import Path
+sys.path.insert(0, "tests/fleet-view")
+from test_fleet_view import CatchUp
+case = CatchUp()
+try:
+    case.setUp()
+    workflows = Path(case.home()) / ".t3/workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
+    shutil.copyfile(sys.argv[1], case.state / "waiting-main.json")
+    print(case.view(HOME=case.home()))
+finally:
+    case.doCleanups()
+`,news],{cwd:repoRoot,encoding:'utf8'});
+assert.match(catchUp,/# Unread results and answers[^]*Small repair: Repaired the price test\./);
+fs.rmSync(news); fs.mkdirSync(news); reviewed(7);
+const direct=await land('',[7],'',{change:null});
+same(direct.sends.map(s=>s.thread),[mainThread]);
+assert.match(direct.sends[0].body,/^(?!.*Merged)[^]*Small repair: Repaired the price test\.$/);
+assert.match(JSON.stringify(direct),/Could not save the merge for main/);
+const ownText=data[7].body; data[7].body=pin(data[7].head).body; reviewed(7);
+const ordinary=await land('',[7],'',{change:null});
+same(ordinary.sends.map(s=>s.thread),[]);
+assert.match(JSON.stringify(ordinary),/Could not save the merge for main/);
+data[7].body=ownText;
+fs.rmdirSync(news);
+fs.rmSync(recordDir(7),{recursive:true,force:true});
+says=name=>name===first.name?{fits:false,fitsReason:'He would notice it.'}:{};
+await review();
+await reject('',/does not fit/,[7],'',{change:null});
+cli('settle','7',doubt(first),'fixed','It no longer changes what he sees.');
+git('switch','-q','price'); fs.writeFileSync(file('price.py'),"print('a      b')\n"); git('commit','-qam','Change it'); git('push','-q','origin','price');
+const kept=data[7].body; data[7]=pin(git('rev-parse','HEAD')); data[7].body=kept;
+await reject('',/review/,[7],'',{change:null});
+says=()=>({});
+const again=await review();
+assert.match(again.agents.find(c=>c.name==='review-'+first.name).brief,/Last time you said it does not fit: He would notice it\./);
+await lands();
+reviewed(7,doubted([first,'declined'])); decision('fits',ask,'approve','yes');
+const yes=await land('',[7],'',{change:null});
+assert.equal(yes.outcome,'merged',JSON.stringify(yes.summary));
+""")
+
+    def test_a_small_repair_on_a_shared_path_still_needs_a_card(self):
+        self.journey(r"""
+const bars=JSON.parse(fs.readFileSync(process.env.BARS_PATH));
+bars.shared_paths.push({remotes:['github.com/'+repo],paths:['price.py']});
+process.env.BARS_PATH=file('bars.json');
+fs.writeFileSync(process.env.BARS_PATH,JSON.stringify(bars));
+const {card:_,sha256:__,...rest}=record, small={...rest,small:{reason:'It repairs one of our own tests.',repaired:'Repaired the price test.'}};
+const request={...small,sha256:hashIntent(small),card:''};
+fs.writeFileSync(path.join(dir,'intents',request.sha256+'.json'),JSON.stringify(request));
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256);
+reviewed(7);
+await reject('',/approved intent/,[7],'',{change:null});
+bars.shared_paths=[]; fs.writeFileSync(process.env.BARS_PATH,JSON.stringify(bars));
+await reject('',/Work here needs no card/,[7],'',{change:null});
+""", repo="cartwmic/other")
 
     def test_a_review_may_start_before_the_owner_answers_and_a_merge_may_not(self):
         self.journey(r"""
@@ -2829,7 +3376,7 @@ const refused=async match=>{
  assert.equal(again.outcome,'refused'); assert.match(again.summary,match); assert.equal(again.agents.length,0);
  await reject('',match,[7],'',{change:null}); nothing();
  fs.rmSync(file('decision'),{force:true});
- assert.throws(()=>cli('settle','7',id,'declined','It is meant to.','--owner'),match);
+ assert.throws(()=>cli('settle','7',id,'declined','It is meant to.','--owner','--question','Keep this behavior?','--approve','Merge now','--reject','Hold and fix','--happened','2026-01-02 Reviewer flagged this.','--today','Awaits your decision.'),match);
  assert(!fs.existsSync(file('decision')),'no card for a mark that is not saved');
  assert.equal(fs.readdirSync(recordDir(7)).length,before,'nothing was saved');
 };
@@ -2860,7 +3407,7 @@ const lock=path.join(recordDir(7),fs.readdirSync(recordDir(7)).length+1+'.json')
 fs.mkdirSync(path.join(bin,'t3-aside')); fs.renameSync(path.join(bin,'t3'),path.join(bin,'t3-aside','t3'));
 fs.writeFileSync(path.join(bin,'t3'),'#!/bin/sh\n[ "$3" = decision ] && echo \'{"type":"lock","run":"other"}\' >'+lock+'\nexec '+path.join(bin,'t3-aside/t3')+' "$@"\n',{mode:0o755});
 t3Runs({other:{status:'running'}});
-assert.throws(()=>cli('settle','7',id,'declined','It is right.','--owner'),/Run other has #7/);
+assert.throws(()=>cli('settle','7',id,'declined','It is right.','--owner','--question','Keep this behavior?','--approve','Merge now','--reject','Hold and fix','--happened','2026-01-02 Reviewer flagged this.','--today','Awaits your decision.'),/Run other has #7/);
 assert.equal(readRecord(repo,7).marks[id].reason,'It is meant to.');
 fs.renameSync(path.join(bin,'t3-aside','t3'),path.join(bin,'t3')); t3Runs({});
 // A merge has it, from before it reads the review.
@@ -3515,13 +4062,14 @@ says=(name,brief,again)=>again?{rows:[{key:'line-1',checked:' '}],findings:[note
  :{...without('line-1','line-2'),findings:[note()]};
 const result=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.deepEqual(result.agents.map(c=>c.name).sort(),['review-'+first.name,'review-'+first.name+'-again','review-'+second.name].sort());
-assert(result.agents.find(c=>c.name.endsWith('-again')).brief.endsWith('line-1, line-2'));
+assert(result.agents.find(c=>c.name.endsWith('-again')).brief.endsWith('line-1, line-2\nJob: AGENT-467\nSeat: as '+result.agents.find(c=>c.name.endsWith('-again')).thread.threadId));
 assert.equal(result.outcome,'incomplete');
 assert.match(result.sends.at(-1).body,new RegExp('Not finished: '+first.name+'\\. '+first.name+' skipped line-2\\. Run change review 7 again'));
 assert(result.trace.some(r=>r.outcome==='incomplete'&&r.reviewer===first.name&&r.skipped.join()==='line-2'));
 const ids=['1-'+first.name+'-1','1-'+first.name+'-2'];
 same(result.record.findings.map(f=>[f.id,f.breaks]),[[ids[0],'It loses a space.'],[ids[1],'It is slow.'],[doubt(first),'It drops line 2.']]);
-for(const id of [...ids,doubt(first)]) cli('settle','7',id,'declined','It is meant to.');
+for(const id of ids) cli('settle','7',id,'declined','It is meant to.');
+cli('settle','7',doubt(first),'wrong','It is meant to.','price.py:1');
 await reject('',new RegExp('complete\\. #7: '+first.name+' has not finished and skipped line-2\\.'),[7],'',{change:null});
 // The same reviewer reads it all again. What it said before stands.
 says=()=>({findings:[note()]});
@@ -3668,11 +4216,31 @@ const [a,b]=[{name:'astra',model:'m1'},{name:'nova',model:'m2'}];
 const empty={repo:intent.repo,pr:7,rounds:[],findings:[],marks:{}};
 const at=(head,text='text')=>({head:head.repeat(40),fork:'f'.repeat(40),intent:text,run:'run-'+head});
 const done=(seat,extra={})=>({...seat,executedModel:seat.model,kind:'full',covered:[],skipped:[],fits:true,fitsReason:'yes',...extra});
-const found={key:'line-1',where:'price.py:1',breaks:'It loses a space.',serious:false};
+const found={key:'principle-1',where:'price.py:1',breaks:'It loses a space.',serious:false};
 const risk={...found,serious:true};
-const mark=(kind,reason='because',card='')=>({mark:kind,reason,at:'2026-12-22T00:00:00Z',card});
+const mark=(kind,reason='because',card='')=>({mark:kind,...(kind==='declined'?{proof:'price.py:1'}:{}),reason,at:'2026-12-22T00:00:00Z',card});
 const open=(record,head='a',text='text',seats=[a,b])=>R.openReasons(record,head.repeat(40),text,seats);
 """ + code + "\nconsole.log(JSON.stringify({ok:true}));")["ok"])
+
+    def test_cut_history_grouping_and_possible_waits(self):
+        self.check(r"""
+const first={id:'1',text:'Review cut one'}, second={id:'2',text:'Review cut two\nSame delay as comment: 1'};
+const correction={id:'3',text:'Review cut one\nReplaces comment: 1'};
+same(R.activeComments([first,second]).map(R.delayGroup),['1','1']);
+same(R.activeComments([first,second,correction]).map(R.delayGroup),['1','3']);
+assert(R.checkDelay(false,false,[],[],[]));
+for(const reason of [[true,false,[],[],[]],[false,true,[],[],[]],[false,false,['open'],[],[]],
+                     [false,false,[],['waiting'],[]],[false,false,[],[],['lost']]])
+  assert(!R.checkDelay(...reason));
+const doubt=why=>done(a,{fits:false,fitsReason:why});
+const once=R.addReview(R.newRound(empty,at('a')),1,doubt('Missing detail'),[]);
+const id='1-astra-fits', cut={impact:'proof',loss:'Detail',recommendation:'Wait',list:'TASK-8',comment:'7'};
+const asked=R.addMark(once,id,{...mark('follow-up','why','old'),cut});
+for(const changed of [R.addReview(asked,1,doubt('Another gap'),[]),R.addMark(asked,id,mark('fixed'))]){
+  assert(!changed.marks[id]?.cut);
+  same(changed.lastCuts[id],asked.marks[id]);
+}
+""")
 
     def test_a_record_is_complete_only_when_every_reviewer_finished_and_every_serious_finding_is_marked(self):
         self.check(r"""
@@ -3700,14 +4268,14 @@ for(const [id,bad] of [['9-astra-1',mark('declined')],['1-astra-1',mark('ignored
     def test_a_failed_repair_brings_back_the_checks_of_the_earlier_reports(self):
         self.check(r"""
 const earlier=R.addReview(R.newRound(empty,at('a')),1,done(a),[found,risk]);
-const waiting=R.addReview(earlier,1,done(b,{skipped:['line-2'],checks:[{key:'line-1',checked:'Read the caller.'}]}),[risk]);
+const waiting=R.addReview(earlier,1,done(b,{skipped:['line-2'],checks:[{key:'principle-1',checked:'Read the caller.'}]}),[risk]);
 const first=R.addReview(waiting,1,done(b,{checks:[{key:'line-2',checked:'Read another caller.'}]}),[]);
 const fixed=R.addMark(first,'1-nova-1',mark('fixed'));
 const second=R.addReview(R.newRound(fixed,at('b')),2,done(a),[{...risk,key:'1-nova-1'}]);
 const third=R.addReview(R.newRound(R.addMark(second,'2-astra-1',mark('fixed')),at('c')),3,done(b),
  [{...risk,key:'2-astra-1'}, {...risk,key:'1-nova-1',breaks:'Also on exit.'}]);
 same(R.repairList(third).findings.map(({item,active,checks})=>[item.id,active,checks]),[
- ['1-astra-2',true,[{reviewer:'nova',key:'line-1',checked:'Read the caller.'}]],['3-nova-1',true,[]],['2-astra-1',true,[]],
+ ['1-astra-2',true,[{reviewer:'nova',key:'principle-1',checked:'Read the caller.'}]],['3-nova-1',true,[]],['2-astra-1',true,[]],
  ['1-nova-1',true,[]],['3-nova-2',true,[]],['1-astra-1',false,[]]]);
 same(R.repairList(earlier).findings.map(row=>row.checks),[[],[]]);
 const recheck=R.addReview(R.newRound(fixed,at('b')),2,done(a,{checks:[
@@ -3718,7 +4286,7 @@ same(R.repairList(recheck).repairs.flatMap(row=>row.checks).map(({key,checked})=
  {key:'1-nova-1',checked:'Read the other caller.'},{key:'1-astra-1',checked:'Read the first path.'}]);
 const changed=R.addReview(R.newRound(fixed,at('b','different')),2,recheck.rounds[1].reviewers[0],[risk]);
 same(R.repairList(changed).findings.flatMap(row=>row.checks),
- [{reviewer:'nova',key:'line-1',checked:'Read the caller.'}]);
+ [{reviewer:'nova',key:'principle-1',checked:'Read the caller.'}]);
 """)
 
     def test_fit_and_other_promises_keep_the_original_repair_evidence(self):
@@ -3739,6 +4307,17 @@ same(R.repairList(both).repairs.flatMap(r=>r.checks).map(x=>[x.reviewer,x.key,x.
 const personal=R.addReview(R.newRound(fixed,at('c','changed')),2,done(b,fit),[
  {...risk,key:'fits',breaks:'1-astra-1: Still missing the text.'}]);
 same(R.repairList(personal).findings.filter(r=>r.active).map(r=>r.item.id),['2-nova-1','1-astra-1']);
+""")
+
+    def test_report_edits_need_a_read_even_on_the_same_commit(self):
+        self.check(r"""
+const first={...at('a'),report:'original'};
+const read=R.addReview(R.newRound(empty,first),1,done(a),[]);
+same(R.newRound(read,first).rounds.length,1);
+const changed=R.newRound(read,{...first,report:'edited'});
+same(changed.rounds.length,2);
+assert.equal(R.assignment(changed,a).since,undefined);
+same(R.assignment(R.newRound(read,{...at('b'),report:'original'}),a).since.head,first.head);
 """)
 
     def test_the_mark_dates_the_fix_and_the_finding_identifies_its_reviewer(self):
@@ -3948,6 +4527,27 @@ same([revised.wrong, revised.right], [2, 3]);
 same(revised.reasons, {'o/r#5@3':{grade:'right',reason:'Same fault on replay'}});
 """)
 
+    def test_minor_approved_findings_need_checked_answers(self):
+        self.check(r"""
+for(const key of ['line-1','exclusion-1','fits']){
+ const rec=R.addReview(R.newRound(empty,at('a')),1,done(a),[{...found,key,already:true}]);
+ const id='1-astra-1', left=r=>open(r,'a','text',[a]);
+ same(left(rec),[id+' is not marked']);
+ assert.throws(()=>R.addMark(rec,id,{...mark('declined'),proof:''}),/evidence/);
+ assert.throws(()=>R.addMark(rec,id,mark('follow-up')),/cut/);
+ same(left(R.addMark(rec,id,mark('declined'))),[]);
+ const fixed=R.addMark(rec,id,mark('fixed','Restored spacing'));
+ same(left(fixed),[id+' is marked fixed but not rechecked']);
+ const repeat=R.addReview(R.newRound(fixed,at('b')),2,done(a),[{...found,key:id}]);
+ same(open(repeat,'b','text',[a]),['2-astra-1 is not marked']);
+ const cut={impact:'small',loss:'later',recommendation:'accept',list:'TASK-1',comment:'saved'};
+ same(left(R.addMark(rec,id,{...mark('follow-up'),cut})),[]);
+ assert.match(left(R.addMark(rec,id,{...mark('follow-up'),cut:{...cut,comment:'pending'}}))[0],/confirm the shared entry/);
+ for(const impact of ['cost','proof','safety','noticeable'])
+   assert.throws(()=>R.addMark(rec,id,{...mark('follow-up'),cut:{...cut,impact}}),/approval/);
+}
+""")
+
     def test_a_small_finding_stops_nothing_and_an_unknown_one_is_serious(self):
         self.check(r"""
 const with_=(...items)=>R.replay(intent.repo,7,[{type:'round',...at('a')},{type:'answer',round:1,reviewer:done(a),findings:items}]);
@@ -4018,7 +4618,7 @@ const start=R.newRound(empty,at('a'));
 same([start.rounds[0],undefined,undefined,undefined],[R.askedRound(start,1,at('a')),R.askedRound(start,1,at('b')),R.askedRound(start,1,at('a','other')),R.askedRound(null,1,at('a'))]);
 const half=R.addReview(start,1,done(a,{skipped:['line-2'],fits:false,fitsReason:'It drops line 2.'}),[risk]);
 same(open(half,'a','text',[a]),['astra has not finished and skipped line-2','1-astra-1 is not marked',
- 'one reviewer says #7 does not fit (It drops line 2.). Fix it, or run change settle 7 1-astra-fits declined "<reason>", then land 7']);
+ 'one reviewer says #7 does not fit (It drops line 2.). Run change settle 7 1-astra-fits with fixed, wrong or cut']);
 assert.equal(R.assignment(R.newRound(half,at('b')),a).since,undefined,'it reads the whole change again');
 const slow={...found,breaks:'It is slow.'};
 const whole=R.addReview(half,1,done(a),[found,slow]);
@@ -4135,7 +4735,7 @@ const doubt=(n,seat,breaks)=>({id:n+'-'+seat.name+'-fits',round:n,reviewer:seat.
 const start=R.newRound(empty,at('a')), once=R.addReview(start,1,no(a,'It drops line 2.'),[found]);
 same(once.findings.slice(1),[doubt(1,a,'It drops line 2.')]);
 same(R.addReview(once,1,no(a,'It drops line 2.'),[found]),once,'a repeated answer adds nothing');
-assert.throws(()=>R.addMark(once,'1-astra-fits',mark('follow-up')),/Add --owner/);
+assert.throws(()=>R.addMark(once,'1-astra-fits',mark('follow-up')),/cut/);
 // A new reason in the same round is not covered by the mark on the first one.
 const more=R.addReview(R.addMark(R.addMark(once,'1-astra-fits',mark('declined')),'1-astra-1',mark('declined')),1,no(a,'It adds a page.'),[]);
 same(more.findings.slice(1),[doubt(1,a,'It drops line 2. It adds a page.')]);
@@ -4196,7 +4796,7 @@ same(R.leftOpen(both),[
         self.check(r"""
 const no=(seat,why)=>done(seat,{fits:false,fitsReason:why});
 const round=(record,head,found,...answers)=>answers.reduce((all,answer,i)=>R.addReview(all,all.rounds.length,answer,i?[]:found),R.newRound(record,at(head)));
-const marks=(record,kind,card,...ids)=>ids.reduce((all,id)=>R.addMark(all,id,mark(kind,'because',card)),record);
+const marks=(record,kind,card,...ids)=>ids.reduce((all,id)=>R.addMark(all,id,{...mark(kind,'because',card),...(kind==='follow-up'?{cut:{impact:'noticeable',loss:'missing line',recommendation:'wait',list:'TASK-8',comment:'1'}}:{})}),record);
 const left='Findings left as they are:', count=n=>'#7: '+n+' solved doubt'+(n>1?'s':'')+' about the fit left out. Read with: change settle 7';
 const both=(record,coordinator,main)=>{ same(R.leftOpen([record]),coordinator); same(R.leftOpen([record],true),main); };
 // astra holds its doubt over two rounds and nova takes its own back. A finding that is no doubt stays.
@@ -4250,9 +4850,10 @@ const again='This change was reviewed before.', only='Judge only the fixes: this
 const claim='The author says this PR covers', hint='Look at price.py.', last='Last time you said it does not fit:';
 const fixed=[{id:'1-astra-1',...found,serious:true},{id:'1-astra-2',...found,where:'other:2',breaks:'It is slow.'}];
 const full=sent({},[hint]);
-has(full,'stop the main use, if you cannot tell, or if the fault was there before this change');
+has(full,'owner-calls.md','Report every unexplained cut to a claimed line, including small ones','Never quote private answers');
+has(full,'weaken safety or agreed proof, remove an outcome the owner would notice','stop the main use, if you cannot tell, or if the fault was there before this change');
 has(full,'happens (what somebody does in normal use so that it occurs)','Empty means dropped','stand-ins','a thing we do not have','a reply nobody has seen');
-has(full,'Seat: Reviewer Astra','Bar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
+has(full,'Seat: Reviewer Astra\nJob: '+intent.plane.slice(7)+'\nBar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
  'principle-1, principle-2: the numbered sections of /rules.md','what would break for a user','one for every key above','Hints from a small model. They may be wrong.\n'+hint);
 lacks(full,again,claim,last,'the ID of a listed finding');
 lacks(sent(),'Hints');
@@ -4279,8 +4880,8 @@ lacks(fixes,'Hints',hint,'one for every key above',whole);
 has(sent({kind:'fixes'}),again+' '+only+'.');
 const conflict=sent({kind:'fixes',fixed,conflict:true});
 has(conflict,again+' Main was merged in since then '+whole+' and the findings below'); lacks(conflict,only);
-// The owner's sentences come right after the two header lines, on every read.
-const starts=(job,ask)=>{ const text=sent(job,[],[],['You see the price.']), top='Seat: Reviewer Astra\nBar: cartwmic/scratch = shared\nWhat the owner will be able to do. '+ask+':\nYou see the price.\n';
+// The owner's sentences come right after the three header lines, on every read.
+const starts=(job,ask)=>{ const text=sent(job,[],[],['You see the price.']), top='Seat: Reviewer Astra\nJob: '+intent.plane.slice(7)+'\nBar: cartwmic/scratch = shared\nWhat the owner will be able to do. '+ask+':\nYou see the price.\n';
  assert(text.startsWith(top),'the brief does not start with the sentences:\n'+text); lacks(sent(job),'What the owner will be able to do'); };
 for(const job of [{},{kind:'fixes',conflict:true}]) starts(job,'Report a sentence this PR should deliver that has no test proving it');
 starts({kind:'fixes'},'Judge the fixes against it');
@@ -4355,12 +4956,12 @@ let record=R.addReview(R.newRound(empty,at('a')),1,done(a,{fits:false,fitsReason
 record=R.addReview(record,1,done(b,{fits:false,fitsReason:'It adds a page.'}),[]);
 const ask=R.markQuestion(record,'1-astra-1',mark('declined'));
 assert.match(ask.key,/^land-finding-cartwmic\/scratch#7-1-astra-1-2026/);
-assert.match(ask.decision,/It loses a space\. The lead says: because/);
+assert.match(ask.decision,/It loses a space\. Why: because/);
 assert.notEqual(ask.key,R.markQuestion(record,'1-astra-1',{...mark('declined'),at:'2026-12-22T00:00:01Z'}).key,'asking again is a new card');
 const fits=R.fitsQuestion(record);
 assert.equal(fits.key,R.fitsKey(record)+'1-astra-fits-1-nova-fits');
-assert.equal(fits.decision,'Merge change 7 although a reviewer says it does not fit what you approved? In cartwmic/scratch, '+
- 'reviewer astra says: It drops line 2. And reviewer nova says: It adds a page. A yes allows the merge as it is. A no stops it until this is solved.');
+assert.equal(fits.decision,'Merge this change although a reviewer says it does not fit what you approved? '+
+ 'Reviewer astra says: It drops line 2. Reviewer nova says: It adds a page.');
 // A round later one reviewer took its doubt back and the other gave a new one. The owner reads that one and the lead's reason.
 record=R.newRound(record,at('b'));
 record=R.addReview(record,2,done(a,{fits:false,fitsReason:'It drops line 3.'}),[]);
@@ -4368,8 +4969,8 @@ record=R.addReview(record,2,done(b),[]);
 record=R.addMark(record,'2-astra-fits',mark('declined','Line 3 is in the next change.'));
 const later=R.fitsQuestion(record);
 assert.equal(later.key,R.fitsKey(record)+'1-astra-fits-1-nova-fits-2-astra-fits');
-assert.equal(later.decision,'Merge change 7 although a reviewer says it does not fit what you approved? In cartwmic/scratch, '+
- 'reviewer astra says: It drops line 3. Other doubts, solved, no longer raised or asked on their own card: 2. A yes allows the merge as it is. A no stops it until this is solved.');
+assert.equal(later.decision,'Merge this change although a reviewer says it does not fit what you approved? '+
+ 'Reviewer astra says: It drops line 3. Other doubts, solved, no longer raised or asked on their own card: 2.');
 assert.equal(later.recommendation,'The lead would merge it. The reason: Line 3 is in the next change.');
 """)
 

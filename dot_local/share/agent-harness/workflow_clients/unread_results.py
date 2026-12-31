@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import copy
@@ -126,7 +126,7 @@ Rules:
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
 4. NEVER auto-clear items. Clearing happens only through the explicit seen command.
-5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs.
+5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs. Never invent missing facts. For a single answer whose message has one `Background:` line, omit the `Background:` facts from `result` (the program attaches that line separately) and keep `result` to 1-2 plain sentences on the answer itself. When a message has no `Background:` line or mixes multiple answers, include only the relevant background facts (what it is, why and when it came up, what happened with a number if known, what remains unproved) in each entry's `result`.
 6. Messages labeled COORDINATOR carry results sent to Main by agents. Check every part of each COORDINATOR message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it.
 7. If <board_items> is present, set "board_items" to matching key(s) ONLY when the question, quote, decision number, or result clearly belongs to that item; leave [] when unsure (never guess). Never invent an answer: when an owner question has no answer in <messages>, write "Waiting — no answer yet." and set "open_question": true.
 """
@@ -366,6 +366,14 @@ def write_log(path: Path, row: dict) -> None:
         pass
 
 
+def display_result(it: dict, *, brief=False) -> str:
+    result = flat(it.get("result"))
+    note = it.get("background")
+    if brief and not note:
+        return first_sentence(result)
+    return f"{note} {result}" if note and note not in result else result
+
+
 def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[str], list[str], dict[str, str]]:
     items = store.get("items") or []
     active = [it for it in items if it.get("status") == "unread" and not it.get("in_backlog")]
@@ -400,7 +408,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             versions[it["id"]] = item_time(it)
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{n}. [{it['id']}] {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
-            lines.append(f"   {flat(it.get('result'))}{lnk}")
+            lines.append(f"   {display_result(it)}{lnk}")
 
     if new_ans:
         lines.append("## New answers, results and news")
@@ -410,7 +418,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             versions[it["id"]] = item_time(it)
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{n}. [{it['id']}] {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
-            lines.append(f"   {flat(it.get('result'))}{lnk}")
+            lines.append(f"   {display_result(it)}{lnk}")
 
     if old_docs:
         lines.append("## Older unread reports, pages and files")
@@ -429,10 +437,10 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
                 shown_ids.append(it["id"])
                 versions[it["id"]] = item_time(it)
                 if is_verbatim_notice_item(it):
-                    lines.append(f"{n}. [{it['id']}] {flat(it.get('result'))}")
+                    lines.append(f"{n}. [{it['id']}] {display_result(it)}")
                 else:
                     lnk = f" {it['links'][0]}" if it.get("links") else ""
-                    lines.append(f"{n}. [{it['id']}] {flat(it.get('title'))} — {first_sentence(it.get('result') or '')}{lnk}")
+                    lines.append(f"{n}. [{it['id']}] {flat(it.get('title'))} — {display_result(it, brief=True)}{lnk}")
 
     if old_ans:
         lines.append("## Older unread answers, results and news")
@@ -472,7 +480,7 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
         for i, it in enumerate(matched, 1):
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{i}. [{it['id']}] ({it.get('subject')}) {flat(it.get('title'))} — {flat(it.get('request'))}")
-            lines.append(f"   {flat(it.get('result'))}{lnk}")
+            lines.append(f"   {display_result(it)}{lnk}")
         return lines, [], {}
 
     unread = [it for it in items if it.get("status") == "unread"]
@@ -499,7 +507,7 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
         versions[it["id"]] = item_time(it)
         lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
         lines.append(f"{i}. [{it['id']}] {flat(it.get('title'))} — {flat(it.get('request'))}")
-        lines.append(f"   {flat(it.get('result'))}{lnk}")
+        lines.append(f"   {display_result(it)}{lnk}")
     lines.append('Clear with "seen 1", "seen all" (this list only), or "seen <subject>".')
     return lines, shown_ids, versions
 
@@ -540,7 +548,7 @@ def render_backlog_page(store: dict, before: str | None = None) -> tuple[list[st
             idx += 1
             date_s = format_day_month(item_time(it))
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
-            lines.append(f"{idx}. **{flat(it.get('title'))}** ({date_s}) — {first_sentence(it.get('result') or '')}{lnk}")
+            lines.append(f"{idx}. **{flat(it.get('title'))}** ({date_s}) — {display_result(it, brief=True)}{lnk}")
         lines.append("")
     return lines, shown_ids, versions
 
@@ -862,6 +870,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 "title": flat(first_sentence(new_res) if new_res else it.get("title") or req_u)[:80],
                 "request": req_u,
                 "result": new_res or "Updated link.",
+                **({"background": u["background"]} if u.get("background") else {}),
                 "links": links_u,
                 "asked_at": eff_at,
                 "asked_message_id": src_u,
@@ -896,6 +905,8 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             continue
         new_res = flat(u.get("result") or "")
         src_u = str(u.get("source_message_id") or "")
+        if u.get("background"):
+            it["background"] = u["background"]
         if new_res:
             old_res = flat(it.get("result") or "")
             if (
@@ -956,6 +967,8 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                         counts["updated"] = int(counts["updated"]) + 1
                         counts["updated_ids"].append(dup["id"])
                 continue
+            if a.get("background"):
+                dup["background"] = a["background"]
             dup["result"] = res
             dup["links"] = prepend_unique_links(list(dup.get("links") or []), links)
             if a.get("kind") == "doc" or any(is_doc_url(x) for x in dup["links"]):
@@ -985,6 +998,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             "title": flat(a.get("title") or req)[:80],
             "request": req,
             "result": res,
+            **({"background": a["background"]} if a.get("background") else {}),
             "links": links,
             "asked_at": asked_at,
             "asked_message_id": str(a.get("asked_message_id") or ""),
@@ -1293,6 +1307,9 @@ def _norm_iso_utc(ts: str) -> str:
     return s
 
 
+JOB_LINES_RE = re.compile(r"\nJob: [^\n]+\nSeat: as \S+\s*\Z")   # the last lines of a message a program sent, for the cost reports only
+
+
 def split_flushed_bundle(full_text: str) -> list[tuple[int, str, str, str]]:
     text = full_text or ""
     matches = list(FLUSH_BLOCK_RE.finditer(text))
@@ -1574,7 +1591,7 @@ def read_messages_range(
             payload = json.loads(raw or "{}")
         except ValueError:
             continue
-        orig_text = str(payload.get("text") or "")
+        orig_text = JOB_LINES_RE.sub("", str(payload.get("text") or ""))
         raw_citations = []
         for cm in _CITATION_URL_RE.finditer(orig_text):
             raw_cid = cm.group(2)
@@ -1674,6 +1691,8 @@ def _append_verbatim_notice_item(
     clean_body: str,
     now_s: str,
 ) -> str:
+    notes = [flat(line) for line in clean_body.splitlines() if line.startswith("Background: ")]
+    clean_body = flat(clean_body)
     body_links = list(dict.fromkeys(_norm_url(u) for u in URL_RE.findall(clean_body)))
     store["seq"] = int(store.get("seq", 0)) + 1
     new_id = f"m-{store['seq']:04d}"
@@ -1686,6 +1705,7 @@ def _append_verbatim_notice_item(
         "title": title,
         "request": f"Saved update from {sender}",
         "result": clean_body,
+        **({"background": notes[0]} if len(notes) == 1 else {}),
         "links": body_links,
         "asked_at": ts,
         "asked_message_id": source_id,
@@ -1736,11 +1756,11 @@ def ingest_saved_notices_deterministic(
             ts = datetime.fromtimestamp(float(at_val), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         else:
             ts = now_s
-        clean_body = flat(scrub_text(str(entry.get("text") or ""), sign_in_prefix, extra_terms))
+        clean_body = scrub_text(str(entry.get("text") or ""), sign_in_prefix, extra_terms).strip()
         if not clean_body:
             continue
         sender = flat(scrub_text(str(entry.get("sender") or "agent"), sign_in_prefix, extra_terms))
-        matched = _find_matching_verbatim_notice(store, key, ts, sender, clean_body)
+        matched = _find_matching_verbatim_notice(store, key, ts, sender, flat(clean_body))
         if matched is not None:
             item_id = matched["id"]
         else:
@@ -1768,11 +1788,11 @@ def ingest_flushed_bundles_deterministic(
         for blk_idx, blk_ts, blk_sender, blk_body in fb["blocks"]:
             src_id = f"{safe_raw_id}#block:{blk_idx}"
             ts = blk_ts or fb["at"] or now_s
-            clean_body = flat(scrub_text(blk_body, sign_in_prefix, extra_terms))
+            clean_body = scrub_text(blk_body, sign_in_prefix, extra_terms).strip()
             if not clean_body:
                 continue
             sender = flat(scrub_text(blk_sender, sign_in_prefix, extra_terms))
-            matched = _find_matching_verbatim_notice(store, src_id, ts, sender, clean_body)
+            matched = _find_matching_verbatim_notice(store, src_id, ts, sender, flat(clean_body))
             if matched is not None:
                 continue
             added_ids.append(_append_verbatim_notice_item(store, src_id, ts, sender, clean_body, now_s))
@@ -2414,6 +2434,21 @@ def normalize_chunk_ops(raw_ops: dict, by_sid: dict[str, dict], id_map: dict[str
             "source_message_id": id_map.get(sid, sid),
             "updated_at": sm["at"] if sm else ch[-1]["at"],
         })
+    # Use the scrubbed source, never an inferred link or a model-supplied field.
+    operations = adds + updates
+    counts = Counter(op["source_message_id"] for op in operations)
+    for op in operations:
+        op.pop("background", None)
+        source_id = op["source_message_id"]
+        result = flat(op.get("result"))
+        if counts[source_id] != 1 or op.get("open_question") or result in ("", "Waiting — no answer yet."):
+            continue
+        parts = [m for m in ch if id_map.get(m["id"], m["id"]) == source_id]
+        if not parts or len(parts) != parts[0].get("part_count", 1) or parts[0].get("speaker") not in ("MAIN", "COORDINATOR"):
+            continue
+        notes = [line for part in parts for line in part["text"].splitlines() if line.startswith("Background: ")]
+        if len(notes) == 1:
+            op["background"] = notes[0]
     return {"adds": adds, "updates": updates}
 
 

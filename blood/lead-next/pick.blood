@@ -122,9 +122,12 @@ pub struct PickReport {
     pub wake_model: Option<str> = .None
     pub wake_id: str = ""
     pub running: Vec<str> = []
+    pub backlog_total: u64 = 0
+    pub backlog_available: u64 = 0
     pub paused: Vec<str> = []
     pub finished: u64 = 0
-    pub pause: Option<str> = .None
+    pub over_pace_plans: Vec<str> = []
+    pub running_plans: Map<str, str> = Map.new()
     pub wake: Option<str> = .None
     pub move_first: Option<str> = .None
     pub models: Vec<ModelStatus>
@@ -159,21 +162,21 @@ pub fn row_reading_ns(row: AllowanceRow, scan_ns: i64) -> i64 {
     scan_ns - pre_ns
 }
 
-priv fn cmp_items(a: QueueItem, b: QueueItem, today: str) -> Ordering {
-    let due_a = a.target_date is .Some(ad) && std.text.cmp(ad, today) != .Greater
-    let due_b = b.target_date is .Some(bd) && std.text.cmp(bd, today) != .Greater
-    if due_a != due_b { return if due_a { .Less } else { .Greater } }
-    if !due_a || a.target_date == b.target_date {
-        let x = a.sort_order ?? 1e30
-        let y = b.sort_order ?? 1e30
-        if x != y { return if x < y { .Less } else { .Greater } }
+priv fn priority_level(priority: str) -> u64 {
+    match priority {
+        "urgent" => 1
+        "high" => 2
+        "medium" => 3
+        "low" => 4
+        _ => 5
     }
-    if a.target_date.is_some() != b.target_date.is_some() { return if a.target_date.is_some() { .Less } else { .Greater } }
-    if a.target_date is .Some(ta) && b.target_date is .Some(tb) {
-        let c = std.text.cmp(ta, tb)
-        if c != .Equal { return c }
-    }
-    if (a.priority == "urgent") != (b.priority == "urgent") { return if a.priority == "urgent" { .Less } else { .Greater } }
+}
+
+/// Priority in Plane is the only order. Among equals the job that waits longest goes first.
+priv fn cmp_items(a: QueueItem, b: QueueItem) -> Ordering {
+    let level_a = priority_level(a.priority)
+    let level_b = priority_level(b.priority)
+    if level_a != level_b { return if level_a < level_b { .Less } else { .Greater } }
     if a.created_at.is_empty() != b.created_at.is_empty() { return if a.created_at.is_empty() { .Greater } else { .Less } }
     let c_ts = std.text.cmp(a.created_at, b.created_at)
     if c_ts != .Equal { return c_ts }
@@ -234,7 +237,7 @@ pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: st
         if item.start_date is .Some(sd) && !sd.is_empty() && std.text.cmp(sd, today_date) == .Greater { continue }
         out.push(item.clone())
     }
-    out.sort_by { a, b => cmp_items(a, b, today_date) }
+    out.sort_by { a, b => cmp_items(a, b) }
     held.sort_by { a, b => std.text.cmp(a, b) }
     (out, held)
 }
@@ -270,6 +273,17 @@ pub fn budget_id(driver: str, scope: str) -> str {
     if scope.is_empty() { driver.clone() } else { "$driver/$scope" }
 }
 
+priv fn reading_problem(row: AllowanceRow, now_ns: i64, scan_ns: Option<i64>) -> Option<str> {
+    if row.state == "not known" { return .Some("reading not known") }
+    if weekly_reset(row, now_ns) { return .Some("weekly window reset; awaiting fresh scan") }
+    if scan_ns is .Some(sn) && now_ns - row_reading_ns(row, sn) > FRESH_NS { return .Some("reading stale (>2h)") }
+    .None
+}
+
+priv fn exceeds_pace(row: AllowanceRow) -> bool {
+    row.over_pace || (row.headroom_per_hour ?? 0.0) < 0.0
+}
+
 priv fn eval_model(
     entry: RotationEntry,
     allowances: Vec<AllowanceRow>,
@@ -283,10 +297,8 @@ priv fn eval_model(
     let reason = "no weekly reading"
     for row in allowances {
         if row.driver != entry.instance_id || row.kind != "weekly" || row.scope != allowance_scope(entry.instance_id, entry.model) { continue }
-        if row.state == "not known" { reason = "reading not known"; continue }
-        if weekly_reset(row, now_ns) { reason = "weekly window reset; awaiting fresh scan"; continue }
-        if scan_ns is .Some(sn) && now_ns - row_reading_ns(row, sn) > FRESH_NS { reason = "reading stale (>2h)"; continue }
-        if row.over_pace || (row.headroom_per_hour ?? 0.0) < 0.0 { over = true }
+        if reading_problem(row, now_ns, scan_ns) is .Some(problem) { reason = problem; continue }
+        if exceeds_pace(row) { over = true }
         if (row.left ?? 0.0) <= 0.0 {
             if seen_score is .None { seen_score = .Some((0.0, false)) }
             reason = "weekly allowance used up"
@@ -354,6 +366,13 @@ pub fn pick_next(
     }
     let (ranked, held_owner_waits) = rank_waiting(items, owner_waits, today_date)
     let owner_wait_count = held_owner_waits.len()
+    let over_pace_plans: Vec<str> = []
+    for row in allowances {
+        if row.kind != "weekly" || row.driver.is_empty() || !exceeds_pace(row) { continue }
+        if reading_problem(row, now_ns, scan_ns).is_some() { continue }
+        let plan = budget_id(row.driver, row.scope)
+        if !over_pace_plans.contains(plan) { over_pace_plans.push(plan) }
+    }
     let (any_choice, models) = pick_model(rotation, allowances, net_new, now_ns, scan_ns)
     let skipped: Vec<SkippedItem> = []
     let picked: Option<PickedLead> = .None
@@ -370,7 +389,7 @@ pub fn pick_next(
         .Some(p) => "Pick ${p.item.key} on ${p.model.name} (${fmt_signed_f2(p.model.headroom_per_hour ?? 0.0)} pts/h)",
         .None => if waiting.is_empty() { "Idle: no ready waiting items" } else { "Wait: no model has spare room (${waiting.len()} waiting)" },
     }
-    PickReport { pick: picked, reading_utc: reading_utc.clone(), owner_wait_count, owner_waits: held_owner_waits, waiting, skipped, models, summary }
+    PickReport { over_pace_plans, pick: picked, reading_utc: reading_utc.clone(), owner_wait_count, owner_waits: held_owner_waits, waiting, skipped, models, summary }
 }
 
 priv fn room_wait(handoff: str) -> bool {
@@ -378,35 +397,46 @@ priv fn room_wait(handoff: str) -> bool {
     h.starts_with("waits for: renewal:") || h.starts_with("waits for: room on ") || h.starts_with("waits for: a place") || h.starts_with("waits for: a free place")
 }
 
-pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns: i64) -> Vec<QueueItem> {
+pub fn current_waits(items: Vec<QueueItem>, today: str, now_ns: i64) -> Vec<QueueItem> {
     let done: Set<str> = Set.new()
     for item in items { if item.group == "completed" { let _ = done.insert(item.key.clone()) } }
     let out: Vec<QueueItem> = []
     for item in items {
-        if item.handoff.starts_with("Waits for:") && !room_wait(item.handoff) {
+        if item.handoff.starts_with("Waits for:") {
             let parts = item.handoff.split(", until ")
-            if parts.len() < 2 { continue }
-            let end = parts[parts.len() - 1].trim()
-            let words = end.split(" ")
-            let answered = words.len() == 2 && words[0] == "card" && !cards.contains(words[1])
-            let past = if end.len() == 10 {
-                try { let _ = std.time.parse_date(end)?; std.text.cmp(end, today) != .Greater } catch { std.Malformed { .. } => false }
-            } else {
-                let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
-                try { std.time.parse_rfc3339(time)?.ns <= now_ns } catch { std.Malformed { .. } => false }
+            if parts.len() >= 2 && parts[parts.len() - 1].trim().starts_with("card ") { continue }
+            if !room_wait(item.handoff) {
+                if parts.len() < 2 { continue }
+                let end = parts[parts.len() - 1].trim()
+                let past = if end.len() == 10 {
+                    try { let _ = std.time.parse_date(end)?; std.text.cmp(end, today) != .Greater } catch { std.Malformed { .. } => false }
+                } else {
+                    let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
+                    try { std.time.parse_rfc3339(time)?.ns <= now_ns } catch { std.Malformed { .. } => false }
+                }
+                if !item.dependency_done && !done.contains(end) && !past { continue }
             }
-            if !item.dependency_done && !done.contains(end) && !answered && !past { continue }
         }
         out.push(item.clone())
     }
     out
 }
 
+pub fn describe_backlog(mut report: PickReport, items: Vec<QueueItem>, eligible: Vec<QueueItem>, owners: Set<str>, today: str) {
+    let backlog = items.filter { item => item.group == "backlog" }
+    let unassigned = eligible.filter { item => item.group == "backlog" && !item.handoff.starts_with("Given to:") && !room_wait(item.handoff) }
+    let (available, _) = rank_waiting(unassigned, owners, today)
+    report.backlog_total = backlog.len()
+    report.backlog_available = available.len()
+    let lead = if report.wake.is_some() { report.summary.clone() } else { "Nothing ready in Todo." }
+    report.summary = "$lead Backlog: ${backlog.len()} items, ${available.len()} with no recorded block. Review them before starting work."
+}
+
 priv fn model_pool(m: ModelStatus) -> str {
     budget_id(m.instance_id, allowance_scope(m.instance_id, m.model))
 }
 
-pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<str, str>, owners: Set<str>, today: str) {
+pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<str, str>, owners: Set<str>) {
     let work: Vec<QueueItem> = []
     let first = if report.waiting.is_empty() { "" } else { report.waiting[0].key.clone() }
     for item in items {
@@ -414,12 +444,10 @@ pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<st
         if item.waits_for_owner || owners.contains(item.key) { continue }
         if item.group == "started" || item.key == first { work.push(item.clone()) }
     }
-    work.sort_by { a, b => cmp_items(a, b, today) }
-    let over: Set<str> = Set.new()
+    work.sort_by { a, b => cmp_items(a, b) }
     let ready: Map<str, str> = Map.new()
     let best: Option<ModelStatus> = .None
     for m in report.models {
-        if m.over_pace { let _ = over.insert(model_pool(m)) }
         if m.eligible {
             ready.insert(model_pool(m), m.name.clone())
             if best is .None || (best is .Some(prev) && (m.headroom_per_hour ?? 0.0) > (prev.headroom_per_hour ?? 0.0)) { best = .Some(m.clone()) }
@@ -439,8 +467,8 @@ pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<st
         let key = if h.starts_with("Given to: ") && given.len() >= 3 { given[2].clone() } else { job.key.clone() }
         let pool = accounts.lookup(key) ?? accounts.lookup(job.key) ?? accounts.lookup(job.lead) ?? ""
         if pool.is_empty() { continue }
+        report.running_plans.insert(job.key.clone(), pool.clone())
         report.running.push(job.key.clone())
-        if over.contains(pool) { report.pause = .Some(job.key.clone()) }
     }
     if best is .Some(dest) && !new_first && resting is .Some(job) {
         let key = job.key.clone()

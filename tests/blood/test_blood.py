@@ -1,10 +1,12 @@
 """Offline, zero-mock tests for Blood toolchain setup, builds, profile gating, work byte parity, and CI filtering."""
 from __future__ import annotations
 
+import datetime
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,7 +43,170 @@ def tree_hashes(root: Path) -> dict[str, str]:
     }
 
 
+class NightlyTimerTests(unittest.TestCase):
+    slots = [f"{minute // 60:02}:{minute % 60:02}" for minute in range(315, 436, 15)]
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "needs the systemd calendar parser")
+    def test_pacific_timer_and_service_cover_the_whole_window(self):
+        units = ROOT / "dot_config/systemd/user"
+        service = (units / "nightly-full-check.service.tmpl").read_text()
+        self.assertIn("Environment=TZ=America/Los_Angeles", service.splitlines())
+        timer = (units / "nightly-full-check.timer").read_text()
+        for day in ("2027-01-03", "2027-07-04"):
+            starts = []
+            for rule in re.findall(r"^OnCalendar=(.*)$", timer, re.M):
+                output = subprocess.check_output(
+                    ["systemd-analyze", "calendar", "--base-time=" + day + " 00:00", "--iterations=10", rule],
+                    env=dict(os.environ, TZ="America/Los_Angeles", LC_ALL="C"), text=True)
+                starts.extend(re.findall(r"(?:Next elapse|Iter(?:ation|\.) #\d+): \w+ " + day + r" (\d+:\d+:\d+)", output))
+            self.assertCountEqual(starts, [slot + ":00" for slot in self.slots])
+        minutes = int(re.search(r"^TimeoutStartSec=(\d+)min$", service, re.M)[1])
+        self.assertGreaterEqual(minutes, 140)
+
+    @unittest.skipUnless(sys.platform == "linux", "desktop timer uses GNU date")
+    def test_nightly_disables_the_timer_and_skips_the_worker_without_an_early_catch(self):
+        compiler = os.environ.get("BLOOD_BIN") or shutil.which("blood")
+        if not compiler or not (os.environ.get("BLOOD_CC") or shutil.which("clang")):
+            self.skipTest("needs the desktop Blood toolchain")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "nightly"
+            subprocess.run([compiler, "--db", root / "db", "build", "--release", "-o", binary],
+                           cwd=ROOT / "scripts/nightly-full-check", check=True, timeout=180)
+            repo = root / "repo"
+            def git(*args):
+                subprocess.run(["git", "-C", repo, *args], check=True)
+            repo.mkdir()
+            git("init", "-q", "-b", "main")
+            git("-c", "user.email=t@t", "-c", "user.name=test", "commit", "-qm", "base", "--allow-empty")
+            git("remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            exe(root / "date", """case "$1" in
+"+%F %H:%M") echo "$TODAY $SLOT";;
+"+%H:%M") if test -f "$HOME/finished"; then echo 07:30; else echo "$SLOT"; fi;;
+*) exec /usr/bin/date "$@";;
+esac""")
+            exe(root / "kgate", '''echo "$TODAY $SLOT" >>"$HOME/calls"
+echo "$TODAY $4" >>"$HOME/deadlines"
+if [ "$OUTCOME" = stop ]; then kill -TERM "$SCHEDULER"; exit 143; fi
+if [ "$OUTCOME" = long ]; then touch "$HOME/finished"; exit 1; fi
+if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
+exit "$OUTCOME"''')
+            exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
+            manager = shutil.which("systemctl")
+            exe(root / "systemctl", """echo "$@" >>"$HOME/calls"
+test "$*" = "--user disable --now nightly-full-check.timer" || exit 2
+if test -n "$MANAGER"; then
+    exec "$MANAGER" --root "$HOME" disable "$4"
+fi""")
+            def run(day, slot="05:30", outcome="busy", expected=0):
+                env = dict(os.environ, HOME=tmp, TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY=day,
+                           SLOT=slot, OUTCOME=outcome, MANAGER=manager or "")
+                result = subprocess.run([binary], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                return result.stderr
+            for slot in ("00:15", "02:25", "03:00", "05:00", "07:30"):
+                run("2027-01-03", slot)
+            self.assertFalse((root / "calls").exists())
+            for day, outcome in (("2027-01-03", "0"), ("2027-01-04", "1")):
+                self.assertIn("not run: backup", run(day, "05:15"))
+                log = run(day, "05:30", outcome, expected=int(outcome))
+                status = "pass" if outcome == "0" else "reported-failure"
+                self.assertIn(f"nightly date={day} slot=05:30 outcome={status}", log)
+                for slot in self.slots[2:]:
+                    self.assertIn(f"not run: {day} {slot} already completed", run(day, slot, "0"))
+            state = root / ".local/state/nightly-full-check"
+            self.assertEqual((state / "until").read_text(), "2027-01-17")
+            if manager:
+                timer = "nightly-full-check.timer"
+                units = root / "etc/systemd/system"
+                units.mkdir(parents=True)
+                shutil.copyfile(ROOT / "dot_config/systemd/user" / timer, units / timer)
+                subprocess.run([manager, "--root", tmp, "enable", timer], check=True)
+                enabled = units / "timers.target.wants" / timer
+                self.assertTrue(enabled.is_symlink())
+            (state / "confirmed").write_text("early catch: AGENT-N")
+            run("2027-01-17")
+            self.assertEqual((root / "calls").read_text().splitlines(),
+                             ["2027-01-03 05:15", "2027-01-03 05:30",
+                              "2027-01-04 05:15", "2027-01-04 05:30", "reported", "--user disable --now nightly-full-check.timer"])
+            with self.subTest(check="timer disabled at expiry"):
+                if not manager:
+                    self.skipTest("systemctl required to verify removal of the timer startup link")
+                self.assertFalse(enabled.is_symlink())
+            (state / "confirmed").write_text("early catch: AGENT-123")
+            run("2027-01-17")
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-17 05:30")
+            for idx, code in enumerate(("124", "143")):
+                day = f"2027-01-{18 + idx}"
+                run(day, outcome=code, expected=1)
+                self.assertEqual((root / "calls").read_text().splitlines()[-2:], [f"{day} 05:30", "reported"])
+            env = dict(os.environ, HOME=tmp, TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-20", SLOT="05:15", OUTCOME="stop")
+            stopped = subprocess.run(["sh", "-c", 'export SCHEDULER=$$; exec "$1"', "test", binary],
+                                     cwd=repo, env=env, capture_output=True, timeout=60)
+            self.assertEqual(stopped.returncode, -15, stopped.stderr)
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-20 05:15")
+            for slot in self.slots:
+                self.assertIn("not run: backup", run("2027-07-04", slot))
+            for record in (root / "deadlines").read_text().splitlines():
+                day, epoch = record.split()
+                hour = 14 if day == "2027-07-04" else 15
+                expected = datetime.datetime.fromisoformat(f"{day}T{hour}:30:00+00:00")
+                self.assertEqual(int(epoch), int(expected.timestamp()))
+            log = run("2027-01-21", "05:15", "long", expected=1)
+            for slot in self.slots[1:]:
+                self.assertIn(f"not run: {slot} occupied by the 05:15 check", log)
+            self.assertNotIn("not run: 05:15", log)
+
+
 class PinAndChangedTests(unittest.TestCase):
+    def test_compiler_rejects_old_home_and_explicit_versions(self):
+        from blood_toolchain import BLOOD_CLI
+        pin = BLOOD_CLI.read_pin(PINS, "blood", BLOOD_CLI.host_platform())
+        if not pin:
+            self.skipTest("no compiler pin for this platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            old = exe(home / ".local/bin/blood", "echo 'blood 0.0.22 (old)'")
+            clang = exe(home / "clang", "echo 'clang version 16.0.0'")
+            env = dict(os.environ, HOME=tmp, PATH=str(old.parent), BLOOD_BIN="", BLOOD_CC=str(clang))
+
+            def select():
+                return subprocess.run(
+                    [sys.executable, "-B", "-c", "from blood_toolchain import compiler; print(compiler())"],
+                    cwd=ROOT / "tests/blood", env=env, text=True, capture_output=True, timeout=30)
+
+            result = select()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "None")
+            current = exe(home / "bin/blood", f"echo 'blood {pin[0].removeprefix('v')} (current)'")
+            env["PATH"] = str(current.parent)
+            self.assertEqual(select().stdout.strip(), str(current))
+            env["BLOOD_BIN"] = str(old)
+            result = select()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("BLOOD_BIN requires", result.stderr)
+
+    def test_no_compiler_and_newer_source_reports_each_review_gaps_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in ("scripts", "tests/blood", "tests/support"):
+                (root / directory).mkdir(parents=True)
+            for name in ("scripts/ci-tool-pins.txt", "scripts/blood.py", "tests/support/t3_store.py",
+                         "tests/blood/blood_toolchain.py", "tests/blood/test_review_gaps.py"):
+                shutil.copyfile(ROOT / name, root / name)
+            shutil.copytree(ROOT / "blood", root / "blood", ignore=shutil.ignore_patterns(".blood"))
+            with (root / "blood/review-gaps/main.blood").open("a") as source:
+                source.write("\n// changed since release\n")
+            result = subprocess.run(
+                [sys.executable, "-B", ROOT / "scripts/ci-par.py", "tests/blood"],
+                cwd=root, env=dict(os.environ, BLOOD_BIN="", BLOOD_CC=str(root / "no-clang"),
+                                   CI_NIGHTLY_EVENTS=str(root / "events"), CI_PAR_JOBS="1"),
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(result.stdout.count("skipped 'not run here, no compiler"), 3, result.stdout)
+            self.assertIn("tests/blood: 3 ran, 3 skipped", result.stdout)
+
     def test_workspace_covers_every_package_checked_by_ci(self):
         root = ROOT / "blood"
         manifest = (root / "workspace.blood").read_text()
@@ -108,6 +273,97 @@ class PinAndChangedTests(unittest.TestCase):
                     self.assertIsNotNone(row)
                     self.assertEqual(row[2], f"{name}-{stamp[:12]}-{platform}.tar.gz")
 
+    @staticmethod
+    def release_image(machine, code):
+        import struct
+        image = bytearray(512)
+        if machine is None:
+            struct.pack_into("<8I", image, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 152, 0, 0)
+            struct.pack_into("<II56xI", image, 32, 0x19, 152, 1)
+            struct.pack_into("<16s16s8xQI12xI", image, 104, b"__text", b"__TEXT",
+                             len(code), 512, 0x80000000)
+        else:
+            struct.pack_into("<7s9xHH20xQ10xHHH", image, 0, b"\x7fELF\x02\x01\x01",
+                             3, machine, 64, 64, 3, 1)
+            struct.pack_into("<IIQQQQ", image, 128, 0, 3, 0, 0, 256, 7)
+            struct.pack_into("<IIQQQQ", image, 192, 1, 1, 6, 0, 512, len(code))
+            image[256:263] = b"\0.text\0"
+        return bytes(image) + code
+
+    def test_release_preserves_data_and_embedded_addresses(self):
+        import runpy
+        release_text = runpy.run_path(str(ROOT / "scripts/blood_release.py"))["release_text"]
+
+        noise = b"\x01x@2.ab3c\x01"
+        address = b"person@domain.test"
+        code = noise + b"\x01" + address + b"\x01a@b.co\x01literal\x00"
+        for machine in (62, 183, None):
+            with self.subTest(machine=machine):
+                raw = self.release_image(machine, code) + b"\x01" + address + b"\x01"
+                text = release_text(raw)
+                self.assertNotIn(noise[1:-1], text)
+                self.assertEqual(text.count(address), 2)
+                self.assertIn(b"a@b.co", text)
+                self.assertIn(b"literal", text)
+                with self.assertRaises(ValueError):
+                    release_text(raw[:512])
+        self.assertEqual(release_text(address), address)
+
+    def test_prepare_checks_the_committed_inputs_before_tagging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = home / "checkout"
+            repo.mkdir()
+            (home / ".gitconfig").write_text("[user]\nname = Redtoken Bluetoken\nemail = test@example.invalid\n")
+            terms = home / ".config/public-text-check/terms"
+            terms.parent.mkdir(parents=True)
+            terms.write_text("syntheticterm\n")
+            classes = home / "classes.json"
+            classes.write_text(json.dumps({"classes": [{"name": "address", "pattern": r"\w+@\w+\.test"}]}))
+            exe(home / "gh", "echo false")
+            (home / "public-text-check").symlink_to(ROOT / "dot_local/bin/executable_public-text-check")
+            env = dict(HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       PUBLIC_TEXT_CLASSES_FILE=str(classes), PUBLIC_TEXT_SKIP="ignored", GIT_CONFIG_NOSYSTEM="1")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
+
+            git("init", "-q")
+            for path in ("scripts/blood_release.py", "scripts/blood.py"):
+                (repo / path).parent.mkdir(exist_ok=True)
+                shutil.copy(ROOT / path, repo / path)
+            import runpy
+            helpers = runpy.run_path(str(BLOOD_SCRIPT))["report_helpers"](repo)
+            for path in [*helpers.values(), repo / "scripts/ci-install-tool.sh",
+                         repo / ".github/workflows/blood-release.yml", repo / "scripts/ci-tool-pins.txt"]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("blood fixture\n")
+            source = repo / "blood/demo/shim.c"
+            source.parent.mkdir(parents=True)
+            for value in ("person@domain.test", "syntheticterm", "clean"):
+                source.write_text(value)
+                git("add", ".")
+                git("commit", "-qm", "fixture")
+                source.write_text("clean working copy")
+                result = subprocess.run([sys.executable, "-IB", "scripts/blood_release.py", "prepare"],
+                                        cwd=repo, env=env, capture_output=True, text=True)
+                log = home / ".local/state/blood/release.jsonl"
+                record = json.loads(log.read_text().splitlines()[-1])
+                self.assertEqual(record["commit"], git("rev-parse", "HEAD"))
+                self.assertGreaterEqual(record["duration_ms"], 0)
+                self.assertNotIn(value, log.read_text())
+                if value == "clean":
+                    self.assertEqual(record["outcome"], "ok")
+                    self.assertEqual(git("cat-file", "-t", git("tag")), "commit")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(git("tag"), "blood-bins-" + git("rev-parse", "HEAD")[:12])
+                else:
+                    self.assertEqual(record["outcome"], "failed")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("body:", result.stderr)
+                    self.assertNotIn(value, result.stderr)
+                    self.assertEqual(git("tag"), "")
+
     def test_publication_checks_every_file_without_disclosing_local_terms(self):
         import tarfile
 
@@ -116,21 +372,31 @@ class PinAndChangedTests(unittest.TestCase):
             (home / ".gitconfig").write_text("[user]\nname = Redtoken Bluetoken\n")
             terms = home / ".config/public-text-check/terms"
             terms.parent.mkdir(parents=True)
-            terms.write_text("greentoken\n")
+            terms.write_text("greentoken\nsynthetic\n")
             classes = home / "classes.json"
-            classes.write_text('{"classes":[]}')
+            classes.write_text(json.dumps({"classes": [
+                {"name": "home path", "pattern": r"/home/\w+"},
+                {"name": "email address or secret reference",
+                 "pattern": r"\bop://[A-Za-z0-9_-]+/\S|\b[\w.+-]+@[\w-]+\.[\w.-]+\b"},
+                {"name": "custom", "pattern": "marked@literal"},
+            ]}))
             exe(home / "gh", "echo false")
             (home / "public-text-check").symlink_to(ROOT / "dot_local/bin/executable_public-text-check")
             env = dict(HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"],
                        PUBLIC_TEXT_CLASSES_FILE=str(classes), PUBLIC_TEXT_SKIP="ignored")
             archive = home / "release.tar.gz"
             program = home / "program"
-            for word, expected in [("redtokens", 0), ("REDtoken", 1), ("bluetoken", 1), ("greentoken", 1)]:
+            for word, expected in [
+                ("redtokens", 0), ("REDtoken", 1), ("bluetoken", 1), ("greentoken", 1),
+                ("synthetic", 1), ("/home/" + "fixture", 1), ("op:" + "//vault/item", 1),
+                ("marked@literal", 1), ("a@b.co", 1),
+            ]:
                 with self.subTest(word=word):
                     with tarfile.open(archive, "w:gz") as bundle:
                         program.write_bytes(b"clean")
                         bundle.add(program, arcname="first")
-                        program.write_bytes(b"binary\xff\x00" + word.encode() + b"!")
+                        code = b"\x01" + word.encode() + b"!\x01x@2.ab3c\x01"
+                        program.write_bytes(word.encode() if word == "synthetic" else self.release_image(None, code))
                         bundle.add(program, arcname="second")
                     result = subprocess.run(
                         [sys.executable, "-I", "-c",
@@ -142,7 +408,7 @@ class PinAndChangedTests(unittest.TestCase):
                     if expected:
                         self.assertIn("body:", result.stderr)
                         self.assertNotIn(word.lower(), (result.stderr + result.stdout).lower())
-            self.assertEqual(terms.read_text(), "greentoken\n")
+            self.assertEqual(terms.read_text(), "greentoken\nsynthetic\n")
 
     def test_blood_pins_cover_all_three_personal_architectures_at_one_version(self):
         rows = [
@@ -152,7 +418,7 @@ class PinAndChangedTests(unittest.TestCase):
         ]
         blood = {row[2]: row for row in rows if row[0] == "blood"}
         self.assertEqual(set(blood), {"linux-amd64", "linux-arm64", "darwin-arm64"})
-        self.assertEqual({row[1] for row in blood.values()}, {"v0.0.25"})
+        self.assertEqual({row[1] for row in blood.values()}, {"v0.0.26"})
         for plat, row in blood.items():
             with self.subTest(plat=plat):
                 self.assertEqual(len(row), 7)
@@ -384,7 +650,7 @@ class ProfileGateAndRenderTests(unittest.TestCase):
             self.assertIn("blood/demo/data.txt", r1)
             self.assertIn("# Clang: \n", r1)
             for line in r1.splitlines():
-                if "blood-0.0.25-" in line:
+                if "blood-0.0.26-" in line:
                     self.assertTrue(line.startswith("# "), line)
             self.assertEqual(subprocess.run(["sh", "-n"], input=r1, text=True, capture_output=True, timeout=30).returncode, 0)
 
@@ -425,7 +691,7 @@ class BloodBuildAndCheckTests(unittest.TestCase):
         self.fake_blood = exe(
             self.fake_bin / "blood",
             """
-if [ "$1" = "--version" ]; then echo "blood 0.0.25 (test)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "blood 0.0.26 (test)"; exit 0; fi
 if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then db="$2"; shift 2; fi
 [ -n "${db:-}" ] || { echo "missing --db" >&2; exit 2; }
@@ -1218,7 +1484,7 @@ printf "LN=%s\\n" "$ln_out"
         crash_blood = exe(
             self.tmp / "crash-blood",
             """
-if [ "$1" = "--version" ]; then echo "blood 0.0.25 (test)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "blood 0.0.26 (test)"; exit 0; fi
 if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then shift 2; fi
 case "$1" in

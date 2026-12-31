@@ -1,6 +1,117 @@
 // Pure approval contract. Storage, the decision inbox and Main are adapters.
 import { createHash } from "node:crypto";
 
+export type CardStory = {
+  what: string;
+  happened: string;
+  his_words: string;
+  today: string;
+};
+
+const STORY_FIELDS = ["what", "happened", "his_words", "today"] as const;
+export { STORY_FIELDS };
+const NO_SAID_LOOKED_RE = /^he has not said anything on this\b.*?\blooked in\s+(.+)$/i;
+const MSG_LINK_RE = /(?:t3-citation|t3-thread):\/\/\S+/i;
+const ISO_DATE_RE = /\b(\d{4})-(\d{2})-(\d{2})\b/g;
+const ORIGIN_NOT_FOUND_RE = /^origin not found in the records,\s*looked in\s+(.+)$/i;
+const FILLER_PATTERNS = [
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?(?:the\s+)?review(?:\s+of\s+change\s+\d+(?:\s+in\s+\S+)?)?\s+left\s+(?:one|\d+)\s+issues?\s+unresolved\.?(?:\s+the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?)?$/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+lead\s+needs\s+your\s+decision\s+before\s+the\s+change\s+can\s+go\s+ahead\.?$/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?the\s+release\s+check\s+for\s+change\s+\d+\s+needs\s+your\s+decision\.?$/i,
+  /^(?:\d{4}-\d{2}-\d{2}\s+)?check\s+the\s+numbered\s+lines(?:\s+and\s+exclusions)?(?:\s+against\s+the\s+original\s+request)?\.?$/i,
+  /^(?:tbd|todo|n\/?a|none|see above|as before|same as before|unknown)\.?$/i,
+];
+
+function cleanStory(value: unknown): string {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+
+export function extractStory(input: Record<string, unknown> | undefined | null): CardStory {
+  const src = input && typeof input === "object" ? input : {};
+  const nested = src.story && typeof src.story === "object" ? (src.story as Record<string, unknown>) : {};
+  return {
+    what: cleanStory("what" in nested ? nested.what : src.what),
+    happened: cleanStory("happened" in nested ? nested.happened : src.happened),
+    his_words: cleanStory("his_words" in nested ? nested.his_words : src.his_words),
+    today: cleanStory("today" in nested ? nested.today : src.today),
+  };
+}
+
+export function isFiller(text: string): boolean {
+  const s = cleanStory(text);
+  return !s || FILLER_PATTERNS.some(pat => pat.test(s));
+}
+
+function invalidCalendarDate(text: string): string | null {
+  for (const m of text.matchAll(ISO_DATE_RE)) {
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== mo || dt.getUTCDate() !== d) return m[0];
+  }
+  return null;
+}
+
+export function hisWordsOk(text: string): boolean {
+  const s = cleanStory(text);
+  if (!s) return false;
+  for (const pat of [NO_SAID_LOOKED_RE, ORIGIN_NOT_FOUND_RE]) {
+    const m = pat.exec(s);
+    if (m) {
+      const tail = m[1].replace(/^[ .…)]+|[ .…)]+$/g, "");
+      return Boolean(tail) && !isFiller(tail);
+    }
+  }
+  if (MSG_LINK_RE.test(s)) {
+    const words = s.replace(new RegExp(MSG_LINK_RE.source, "gi"), " ").replace(/[\[\]()\"'.,;:!?-]+/g, " ").trim();
+    return Boolean(words) && !isFiller(words);
+  }
+  return false;
+}
+
+export function storyProblem(input: Record<string, unknown> | undefined | null, requireChoices = true): string | null {
+  const story = extractStory(input);
+  const missing: string[] = STORY_FIELDS.filter(f => !story[f]);
+  if (requireChoices) {
+    const choices = input && typeof input === "object" ? input.choices : undefined;
+    if (!Array.isArray(choices) || choices.length === 0) missing.push("choices");
+  }
+  if (missing.length) {
+    return (
+      "missing required story field(s): " + missing.join(", ") +
+      '. Supply what (what it is and does), happened (what happened and when), ' +
+      'his_words (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this"), ' +
+      "today (what is true today), and top-level choices."
+    );
+  }
+  for (const field of ["what", "happened", "today"] as const) {
+    if (isFiller(story[field])) {
+      return `story field "${field}" is generic filler and does not tell the story: "${story[field].slice(0, 120)}". Write the real plain-English facts for this item.`;
+    }
+  }
+  if (!/\b\d{4}-\d{2}-\d{2}\b/.test(story.happened)) return 'story field "happened" must include a real YYYY-MM-DD date saying when it happened.';
+  const badDate = invalidCalendarDate(story.happened);
+  if (badDate) return `story field "happened" has an invalid calendar date "${badDate}". Use a real YYYY-MM-DD date.`;
+  const eventBody = cleanStory(story.happened.replace(ISO_DATE_RE, " ")).replace(/^[ .:\-—–]+|[ .:\-—–]+$/g, "");
+  if (!eventBody || isFiller(eventBody)) return 'story field "happened" must describe what happened in addition to the YYYY-MM-DD date.';
+  if (!hisWordsOk(story.his_words)) {
+    return 'story field "his_words" must include the owner\'s words with a message link (t3-citation:// or t3-thread://), or say "he has not said anything on this" / "Origin not found in the records, looked in <places>" after checking.';
+  }
+  return null;
+}
+
+function ensureSentence(text: string): string {
+  const s = cleanStory(text);
+  if (!s) return "";
+  return /[.?!\"'”’)]$/.test(s) ? s : s + ".";
+}
+
+export function formatStory(input: Record<string, unknown> | CardStory, decision = ""): string {
+  const story = extractStory(input as Record<string, unknown>);
+  const body = STORY_FIELDS.map(f => ensureSentence(story[f])).filter(Boolean).join(" ");
+  const q = cleanStory(decision || (typeof (input as Record<string, unknown>)?.decision === "string" ? (input as Record<string, unknown>).decision : ""));
+  return q && body ? `${q}\n\n${body}` : body || q;
+}
+
 export type Intent = {
   repo: string;
   source: string;
@@ -11,15 +122,27 @@ export type Intent = {
   exceptions: string[];
   /** What the owner will be able to do. Absent only on intents approved before the field existed. */
   examples?: string[];
+  small?: { reason: string; repaired: string };
   /** What the owner's card advises. It is not hashed, and only `change intent --ask` needs it. */
   recommendation?: string;
+  /** Writer context, outside the approved terms. Historical records may omit it. */
+  background?: string;
+  /** Structured story fields (what, happened, his_words, today), outside the approved hash. */
+  story?: Partial<CardStory>;
+  what?: string;
+  happened?: string;
+  his_words?: string;
+  today?: string;
+  /** Plain-English descriptions of what approve and reject do for the owner (outside the approved hash). */
+  approve?: string;
+  reject?: string;
 };
 export type RecordFile = Intent & { sha256: string; card: string };
 export type Card = {
   id: string;
   key: string;
   decision: string;
-  choices: string[];
+  choices: Array<string | { value: string; description?: string }>;
   choice: string;
   answeredBy: string;
   reason?: string;
@@ -38,7 +161,7 @@ export function planeLine(given: unknown): unknown {
 }
 
 export function intentBody(input: Intent): string {
-  const { repo, source, lines, exclusions, plane, design, exceptions, examples } = input;
+  const { repo, source, lines, exclusions, plane, design, exceptions, examples, small } = input;
   requireText(repo, "owner/repo");
   if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo)) throw Error("Expected owner/repo");
   requireText(source, "owner ask or message ID");
@@ -65,8 +188,13 @@ export function intentBody(input: Intent): string {
     if (!Array.isArray(examples) || !examples.length) throw Error("List examples: plain sentences on what the owner will be able to do");
     examples.forEach(example => requireText(example, "one plain sentence per example"));
   }
+  if (small !== undefined) {
+    requireText(small?.reason, "one line in small.reason: why the owner would not notice this repair");
+    requireText(small.repaired, "one line in small.repaired: what was repaired, as the owner reads it afterwards");
+    if (exceptions.length) throw Error("A request with exceptions is not small. Take out small and run change intent <file> --ask");
+  }
   // JSON.stringify drops an undefined field, so an intent without examples keeps its hash.
-  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples });
+  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples, small: small && { reason: small.reason, repaired: small.repaired } });
 }
 
 export function hashIntent(input: Intent): string {
@@ -102,6 +230,10 @@ export function checkAsk(intent: Intent): void {
     throw Error("The first sentence of line 1 is " + length + " characters and the limit is " + LONGEST + ". Put a short sentence in front of it that says what " +
       'is asked and ends with a full stop, and start the next sentence with a capital letter. Sample:\n  "lines": ["1. Make the shop page fit one screen. It now takes three."]');
   }
+  const problem = storyProblem(intent as Record<string, unknown>, false);
+  if (problem) throw Error(problem);
+  if (intent.approve !== undefined && isFiller(intent.approve)) throw Error("intent.approve must be a plain sentence, not placeholder text.");
+  if (intent.reject !== undefined && isFiller(intent.reject)) throw Error("intent.reject must be a plain sentence, not placeholder text.");
 }
 
 function intentSummary(intent: Intent): string {
@@ -117,12 +249,20 @@ function intentSummary(intent: Intent): string {
 export function question(intent: Intent) {
   const body = intentBody(intent);
   const key = "land-intent-" + createHash("sha256").update(body).digest("hex");
+  const story = extractStory(intent as Record<string, unknown>);
+  const hasStory = Boolean(story.what || story.happened || story.his_words || story.today);
+  const background = hasStory ? formatStory(story) : intent.background;
   return {
     key,
     decision: intentSummary(intent),
     intent: JSON.parse(body),
     recommendation: intent.recommendation,
-    choices: ["approve", "reject"],
+    ...(hasStory ? { story } : {}),
+    ...(background ? { background } : {}),
+    choices: [
+      { value: "approve", description: intent.approve?.trim() || "Start building this as described above" },
+      { value: "reject", description: intent.reject?.trim() || "Do not start; say what should change" },
+    ],
   };
 }
 
@@ -133,22 +273,32 @@ export function legacyReservedDecision(intent: RecordFile, pr: number, head: str
     "@" + head + " under intent " + intent.sha256 + "?";
 }
 
+export function legacyShortReservedDecision(intent: RecordFile, pr: number, head: string): string | undefined {
+  const reserved = intent.exceptions.filter(action => action !== "work-machine" && action !== "protected-paths");
+  if (!reserved.length) return;
+  return "Approve " + reserved.join(", ") + " for " + intent.repo + "#" + pr +
+    " (commit " + head.slice(0, 8) + ", intent " + intent.sha256.slice(0, 8) + ")?";
+}
+
 export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
   const reserved = intent.exceptions.filter(action => action !== "work-machine" && action !== "protected-paths");
   if (!reserved.length) return;
   const actions = reserved.join(", ");
   return {
     key: "land-intent-reserved-" + intent.sha256 + "-" + pr + "-" + head,
-    decision: "Approve " + actions + " for " + intent.repo + "#" + pr +
-      " (commit " + head.slice(0, 8) + ", intent " + intent.sha256.slice(0, 8) + ")?",
-    recommendation: "Check " + actions + " on " + intent.repo + "#" + pr + " before approving; independent review still applies.",
-    choices: ["approve", "reject"],
+    decision: "Allow " + actions + " for this change?",
+    recommendation: "Check " + actions + " before approving; independent review still applies.",
+    choices: [
+      { value: "approve", description: "Allow " + actions + " and continue" },
+      { value: "reject", description: "Block " + actions + " and hold this change" },
+    ],
   };
 }
 
 export function answered(card: Card, id: string, key: string, choice: string): void {
   requireText(id, "answered card ID");
-  if (card.id !== id || card.key !== key || card.choice !== choice || !card.choices.includes(choice)) {
+  const hasChoice = card.choices.some(c => (typeof c === "string" ? c : c?.value) === choice);
+  if (card.id !== id || card.key !== key || card.choice !== choice || !hasChoice) {
     throw Error("An answered owner card for this exact request is required");
   }
   if (card.answeredBy === "Main") {
@@ -167,79 +317,110 @@ export function authorize(record: RecordFile, card: Card): void {
   if (card.decision !== request.decision && card.decision !== legacy) throw Error("Card does not contain the approved intent");
 }
 
-// Closing out: the owner's ask, checked against the approved record. The change command reads files and Git and writes the logs.
-export type Result = { proof: string; not_done: string };
+type Result = { evidence: string[]; not_done: string };
+type Observation = {
+  kind: "use" | "instructions" | "installation";
+  version: string; action: string; result: string; reader?: string; materials?: string;
+};
 export type Closeout = {
   intent: string;
+  observations: Record<string, Observation>;
   asked: (Result & { words: string })[];
   lines: (Result & { line: string })[];
-  examples: (Result & { example: string; test: string })[];
+  examples: (Result & { example: string; test: { command: string; version: string; result: string } })[];
+  seconds?: number | null;
   friction: string;
 };
 
 export function closeoutTemplate(record: RecordFile): Closeout {
-  const blank = { proof: "", not_done: "" };
+  const blank = () => ({ evidence: [], not_done: "" });
   return {
-    intent: record.sha256,
-    asked: [{ words: "", ...blank }],
-    lines: record.lines.map(line => ({ line, ...blank })),
-    examples: (record.examples ?? []).map(example => ({ example, test: "", ...blank })),
-    friction: "",
+    intent: record.sha256, observations: {},
+    asked: [{ words: "", ...blank() }],
+    lines: record.lines.map(line => ({ line, ...blank() })),
+    examples: (record.examples ?? []).map(example => ({ example, test: { command: "", version: "", result: "" }, ...blank() })),
+    seconds: null, friction: "",
   };
 }
 
-function checkResult(result: Result, what: string, more: string[] = []): void {
-  for (const field of ["proof", "not_done", ...more]) {
-    if (typeof (result as Record<string, unknown>)[field] !== "string") throw Error("Add the field " + field + ' (use "" when it is empty) for: ' + what);
-  }
-  const done = Boolean(result.proof.trim());
-  if (done === Boolean(result.not_done.trim())) {
-    throw Error("Fill exactly one of proof (what you saw working) or not_done (why, and where it went) for: " + what);
-  }
-  requireText(done ? result.proof : result.not_done, "one line of proof or not_done for: " + what);
-}
-
-function sameItems(rows: unknown, expected: string[], field: string, key: string): void {
-  if (!Array.isArray(rows)) throw Error("Add the field " + field);
-  rows.forEach((row, i) => {
-    if (typeof row?.[key] !== "string") throw Error("Add the field " + key + " to row " + (i + 1) + " of " + field);
-  });
-  if (JSON.stringify(rows.map(row => row[key])) !== JSON.stringify(expected)) throw Error("Closeout " + field + " must repeat the approved intent exactly, in order");
-}
-
-/** Refuse a gap. `onMain` gives the text of a file on main and throws if main has no such file. No test is run here, so none is reported as proven. */
-export function checkCloseout(record: RecordFile, input: Closeout, onMain: (path: string) => string) {
+export function checkCloseout(record: RecordFile, input: Closeout, reviewing = false) {
   if (input?.intent !== record.sha256) throw Error("This closeout is for another intent");
-  if (!Array.isArray(input.asked) || !input.asked.length) throw Error("Copy each thing the owner asked for, in the owner's words, into asked");
-  for (const part of input.asked) {
-    requireText(part?.words, "words: the owner's words, on every row of asked");
-    checkResult(part, part.words);
-  }
-  sameItems(input.lines, record.lines, "lines", "line");
-  input.lines.forEach(row => checkResult(row, row.line));
-  sameItems(input.examples, record.examples ?? [], "examples", "example");
-  requireText(input.friction, 'friction: "none" is the normal answer; one line only if something really cost time');
-  const found = input.examples.map(row => {
-    checkResult(row, row.example, ["test"]);
-    if (!row.proof.trim()) return "";
-    const [path, name, extra] = row.test.split("::");
-    if (!path || !name?.trim() || extra !== undefined) throw Error("Name the test as path::name for: " + row.example);
-    const whole = RegExp("(?<![\\p{L}\\p{N}_])" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\p{L}\\p{N}_])", "u"); // test_old_text is not test_old
-    try {
-      const text = onMain(path).split("\n");
-      const at = text.findIndex(part => whole.test(part));
-      if (at < 0) throw Error("that name is not in the file on origin/main");
-      return "\n  Test named, not run: " + row.test + "\n  Found at line " + (at + 1) + ": " + text[at].trim();
-    } catch (err) { throw Error(row.test + ": " + (err as Error).message + ". Correct the name, or run git fetch if main is behind"); }
-  });
-  const line = (text: string, row: Result) => (row.proof.trim() ? "Done: " : "NOT DONE: ") + text + "\n  " + (row.proof.trim() || row.not_done.trim());
-  return {
-    notDone: [...input.asked, ...input.lines, ...input.examples].filter(row => row.not_done.trim()).length,
-    notRun: input.examples.filter(row => row.proof.trim()).length,
-    report: [
-      ...input.asked.map(row => line(row.words, row)),
-      ...input.lines.map(row => line(row.line, row)),
-      ...input.examples.map((row, i) => line(row.example, row) + found[i]),
-    ],
+  const { observations, asked, lines, examples, friction } = input;
+  if (!observations || typeof observations !== "object" || Array.isArray(observations)) throw Error("Add observations");
+  if (!Array.isArray(lines) || JSON.stringify(lines.map(row => row?.line)) !== JSON.stringify(record.lines))
+    throw Error("The lines must repeat the intent in order");
+  if (!Array.isArray(examples) || JSON.stringify(examples.map(row => row?.example)) !== JSON.stringify(record.examples ?? []))
+    throw Error("The examples must repeat the intent in order");
+  const seconds = input.seconds ?? null;
+  if (seconds !== null && (!Number.isFinite(seconds) || seconds < 0)) throw Error("Give measured seconds or null");
+  const versions = new Set<string>(), used = new Set<string>(), pending = new Set<string>();
+  const version = (sha: string) => {
+    if (typeof sha !== "string" || !/^[a-f0-9]{40}$/.test(sha)) throw Error("Give the full commit for each version");
+    versions.add(sha);
   };
+  const report: string[] = [];
+  const visible = new Set([...lines, ...examples].flatMap(row => row.evidence));
+  for (const [key, obs] of Object.entries(observations)) {
+    if (reviewing && !visible.has(key)) continue;
+    requireText(key, "an observation name");
+    if (!["use", "instructions", "installation"].includes(obs?.kind)) throw Error("Choose use, instructions or installation for " + key);
+    requireText(obs.action, "action for " + key);
+    if (obs.kind === "installation" && obs.result === "") pending.add(key);
+    else requireText(obs.result, "observed result for " + key);
+    if (!pending.has(key) || obs.version !== "") version(obs.version);
+    const details = [key + " (" + obs.kind + (obs.version ? " at " + obs.version : "") + ")"];
+    if (obs.kind === "instructions") {
+      requireText(obs.reader, "fresh reader for " + key);
+      requireText(obs.materials, "complete materials for " + key);
+      details.push("Reader: " + obs.reader, "Materials: " + obs.materials);
+    }
+    report.push([...details, "Action: " + obs.action, "Observed: " + (obs.result || "OPEN until installation is observed")].join("\n  "));
+  }
+  let notDone = 0, missing = 0, tests = 0;
+  function account(label: string, row: Result) {
+    if (!Array.isArray(row.evidence) || typeof row.not_done !== "string") throw Error("Add evidence and not_done for " + label);
+    if (!row.evidence.length) {
+      if (!reviewing || row.not_done) requireText(row.not_done, "evidence or not_done for " + label);
+      missing++;
+      notDone++;
+      report.push("NOT DONE: " + label + "\n  " + (row.not_done || "No observation yet"));
+      return;
+    }
+    if (row.not_done) throw Error("Use evidence or not_done, never both");
+    for (const key of row.evidence) {
+      if (typeof key !== "string" || !Object.hasOwn(observations, key)) throw Error("Unknown observation for " + label);
+      used.add(key);
+    }
+    const open = row.evidence.some(key => pending.has(key));
+    if (open) notDone++;
+    report.push((open ? "OPEN: " : "Done: ") + label + "\n  Evidence: " + row.evidence.join(", "));
+  }
+  if (!reviewing) {
+    if (!Array.isArray(asked) || !asked.length) throw Error("Copy the owner's words into asked");
+    for (const row of asked) {
+      requireText(row?.words, "the owner's words");
+      account(row.words, row);
+    }
+    requireText(friction, "friction or none");
+  }
+  for (const row of lines) account(row.line, row);
+  for (const row of examples) {
+    account(row.example, row);
+    const t = row.test;
+    if ((reviewing || row.not_done) && t?.command === "" && t.version === "" && t.result === "") {
+      report.push("Test: no result recorded");
+      continue;
+    }
+    requireText(t?.command, "test command for " + row.example);
+    requireText(t.result, "test result for " + row.example);
+    version(t.version);
+    tests++;
+    report.push("Test at " + t.version + ": " + t.command + " — " + t.result);
+  }
+  if (!reviewing) for (const key of Object.keys(observations)) {
+    if (!used.has(key)) throw Error("Unreferenced observation: " + key);
+  }
+  const filled = used.size || tests || [...lines, ...examples].some(row => row.not_done);
+  const digest = filled ? createHash("sha256").update(JSON.stringify(report)).digest("hex") : undefined;
+  return { notDone, missing, seconds, tests, pending: pending.size, versions: [...versions], report, digest };
 }

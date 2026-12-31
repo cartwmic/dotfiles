@@ -6,7 +6,7 @@ Reads `plane-item show <ITEM>`, loads those T3 messages (+1 preceding turn), str
 reader (`seat-models get lead --json`) what the owner asked for that is missing.
 Author sees findings first (exit 1); `--send-with-missing` after a prior refusal for the same `(item, text, pointers)`
 returns one short `Missing:` line (<=120 chars). On reader failure or >60s timeout, logs `reader-error` and exits 0
-with no Missing line so the card still opens.
+with a warning on retries after a refusal, including attempts to repair the request.
 Log: `WORDS_CHECK_LOG` or `$XDG_STATE_HOME/agent-ops/words-check.jsonl` (never owner text, message IDs, or secrets).
 """
 import argparse
@@ -192,17 +192,44 @@ def format_missing_line(how, limit=MISSING_MAX):
     return (cut if len(cut) >= limit // 2 else line[: limit - 3]).rstrip(" ,;:") + "..."
 
 
-def has_prior_refusal(rows, item, digest, p_digest):
+def has_prior_refusal(rows, item, digest, p_digest, request=None):
     want = str(item or "").upper()
     return any(
         isinstance(row, dict)
         and row.get("outcome") == "refused"
         and row.get("loss") is True
         and str(row.get("item") or "").upper() == want
+        and (not request or not row.get("request_sha256") or row["request_sha256"] == request)
         and row.get("text_sha256") == digest
         and row.get("pointers_sha256") == p_digest
         for row in rows
     )
+
+
+def retry_warning(rows, current):
+    request = current.get("request_sha256")
+    if not request:
+        return ""
+    sender = current["caller"].partition(":")[0]
+    restored_only = False
+    for row in reversed(rows):
+        if row.get("item") != current["item"] or row.get("request_sha256") != request:
+            continue
+        if str(row.get("caller", "")).partition(":")[0] != sender:
+            continue
+        # A clean repair ends the warning for edits. Restoring a previously
+        # refused draft still needs its own most recent result.
+        same_draft = row.get("text_sha256") == current["text_sha256"]
+        if restored_only and not same_draft:
+            continue
+        # The checker finishes before the sender tries to open the card.
+        if row.get("outcome") in ("refused", "sent_with_missing"):
+            return "The earlier check found a gap. We couldn’t check this retry."
+        if row.get("outcome") == "clean":
+            if same_draft:
+                break
+            restored_only = True
+    return ""
 
 
 def extract_effort(seat_obj):
@@ -394,6 +421,16 @@ def load_shartifacts(urls):
     )
 
 
+def claude_command(model, effort, system_prompt):
+    """A fresh Claude that has only its system prompt and what it reads from stdin: no tools, hooks, project files or saved session."""
+    return [
+        "claude", "-p", "--model", model, "--output-format", "json", "--tools", "",
+        "--setting-sources", "user", "--settings", '{"disableAllHooks":true}',
+        "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
+        "--system-prompt", system_prompt, *(["--effort", effort] if effort else []),
+    ]
+
+
 def invoke_reader(model, effort, prompt, system_prompt=SYSTEM_PROMPT):
     started = time.monotonic()
     runner = os.environ.get("WORDS_CHECK_RUNNER")
@@ -403,14 +440,7 @@ def invoke_reader(model, effort, prompt, system_prompt=SYSTEM_PROMPT):
         if runner:
             done = subprocess.run(shlex.split(runner), input=prompt, capture_output=True, text=True, timeout=timeout, env=env)
         else:
-            cmd = [
-                "claude", "-p", "--model", model, "--output-format", "json", "--tools", "",
-                "--setting-sources", "user", "--settings", '{"disableAllHooks":true}',
-                "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
-                "--system-prompt", system_prompt,
-            ]
-            if effort:
-                cmd += ["--effort", effort]
+            cmd = claude_command(model, effort, system_prompt)
             with tempfile.TemporaryDirectory(prefix="words-check-") as workdir:
                 done = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, env=env, cwd=workdir)
     except subprocess.TimeoutExpired:
@@ -477,7 +507,9 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         p_digest = pointers_digest(pointers)
         rec["text_sha256"] = digest
         rec["pointers_sha256"] = p_digest
-        if send_with_missing and not has_prior_refusal(read_log_rows(), item_key, digest, p_digest):
+        if request := os.environ.get("WORDS_CHECK_REQUEST"):
+            rec["request_sha256"] = text_digest(request)
+        if send_with_missing and not has_prior_refusal(read_log_rows(), item_key, digest, p_digest, rec.get("request_sha256")):
             print(
                 "words-check: --send-with-missing requires seeing the reader's finding on this exact text and message set first. "
                 "Run once without --send-with-missing.",
@@ -511,7 +543,8 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         return finish(1, "refused", loss=True, cost_usd=cost, seconds=reader_s)
     except ReaderError as exc:
         print("words-check: %s (card still opens)" % mask_sign_in(str(exc)), file=sys.stderr)
-        return finish(0, "reader-error", {"status": "reader_error", "missing": ""}, error=exc.code)
+        warning = retry_warning(read_log_rows(), rec)
+        return finish(0, "reader-error", {"status": "reader_error", "missing": warning}, error=exc.code, warning_shown=bool(warning))
     except CheckError as exc:
         print("words-check: %s" % mask_sign_in(str(exc)), file=sys.stderr)
         return finish(2, "error", error=exc.code)

@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_setup_record import link_tools, spotify_steps
+from test_setup_record import TEST_HOST, link_tools
 
 REPO = Path(__file__).resolve().parents[2]
 CHEZMOI = shutil.which("chezmoi")
@@ -57,7 +57,7 @@ class SetupScriptsRecordTest(unittest.TestCase):
         config = self.root / "chezmoi.yaml"
         config.write_text((SETTING.group(1) if setting else "") + "data:\n  profile: personal\n")
         r = subprocess.run([CHEZMOI, "--source", str(self.src), "--config", str(config), "--destination", str(self.home), "--persistent-state",
-                            str(self.root / "state.boltdb"), "--no-tty", "apply", "--force"],
+                            str(self.root / "state.boltdb"), "--no-tty", "apply", "--force", "--override-data", TEST_HOST],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, env=self.env(), timeout=60)
         return r.returncode, r.stdout, re.sub(r"\S*?\d+\.(?=\d\d_)", "", r.stderr)  # chezmoi's temporary copy has another number in each run
 
@@ -135,7 +135,7 @@ class SetupScriptsRecordTest(unittest.TestCase):
         self.stand_in("mise", FAKE_MISE)
         code, _, stderr = self.apply()
         self.assertEqual(code, 0, stderr)
-        self.assertEqual([s["step"] for s in self.records()], ["setup-ubuntu-essentials", "mise install", "bootstrap", *spotify_steps("personal")])
+        self.assertEqual([s["step"] for s in self.records()], ["setup-ubuntu-essentials", "mise install", "bootstrap"])
 
 
 if __name__ == "__main__":

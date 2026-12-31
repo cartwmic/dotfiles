@@ -11,9 +11,9 @@ hook environment to require `land` everywhere on personal, or
 ## Before code
 
 Run `change intent intent.json` outside version control. Fill in the template
-and run the command again. Add `--ask` for shared repositories and changes
-to `shared_paths` in personal repositories. Other personal changes need
-a hashed intent without an owner card. The command hashes the following
+and run the command again. Add `--ask` for shared repositories,
+except for a small repair (`small` below), and for changes to `shared_paths`
+in personal repositories. Other personal changes need a hashed intent without an owner card. The command hashes the following
 fields in order as compact UTF-8 JSON with SHA-256.
 
 | Field | Required value |
@@ -26,21 +26,44 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
+| `small` | Only for a small repair of our own tests or agent set-up, or an update of an outside library that closes known security flaws, that the owner would not notice and that one step undoes: `{"reason": "why the owner would not notice it", "repaired": "what was repaired, in one plain sentence"}`. Leave it out otherwise |
 
-`examples` is hashed last and only when present, so an intent approved before
+A request with `small` needs no card, also in a shared repository, because the
+owner does not want to be asked about such repairs. Personal work needs no
+card anyway, so `small` is refused there. It is hashed when present.
+It is refused when `reason` or `repaired` is empty, together with `exceptions`
+or `--ask`, and on a path listed in `shared_paths`. `land` saves `repaired` from
+the request for his next catch-up, where it stays until he has acknowledged it.
+A cut of a small repair always goes to the owner. The reviewers get both
+sentences and the list of what is never small (a cut, weaker safety or proof,
+money, access, sign-ins, data, privacy, any other security change, a changed
+promise, anything the owner would notice, anything not one-step reversible, or
+touching the work computer in a new way). One of them who says it does not
+fit is enough: the lead repairs that, or `land` asks the owner. If the repair
+turns out differently, correct the request, run `change intent` and
+`change brief` again and put the two lines that changed in the PR body. That
+needs no card either while it stays small. Undo: revert the commit.
+
+`examples` is hashed only when present, so an intent approved before
 the field existed keeps its hash. `change intent` refuses a new or edited
 intent without it. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
 
-`--ask` also needs `recommendation`: one plain sentence that tells the owner
-what you advise and why, for example "Yes: the page gets shorter and one
-revert undoes it." The owner's check-in shows a request as the first sentence
-of line 1 and this recommendation, so `--ask` also refuses a line 1 whose
-first sentence is over 120 characters. When the owner's own words start with a
-longer one, put a short sentence in front of them. The field is not hashed, so
-it changes no intent that is already approved, and only `--ask` reads it. A
-card that is already open for the same request text stays as it is, with or
-without the field.
+`--ask` also needs `recommendation` and the four structured story fields
+(`what`, `happened`, `his_words`, `today`). `recommendation` is one plain
+sentence that tells the owner what you advise and why, for example "Yes: the
+page gets shorter and one revert undoes it." `what` says what the thing is and
+does for the owner; `happened` says what happened and when (with real
+`YYYY-MM-DD` dates); `his_words` quotes the owner with a `t3-citation://` or
+`t3-thread://` message link, or says `"he has not said anything on this, looked in …"` (or
+`"Origin not found in the records, looked in …"`) after checking; `today` says
+what is true today. The owner's check-in shows a request as the first sentence
+of line 1, this assembled story and this recommendation, so `--ask` also
+refuses a line 1 whose first sentence is over 120 characters. When the owner's
+own words start with a longer one, put a short sentence in front of them. None
+of these fields are hashed, so they change no intent that is already approved,
+and only `--ask` reads them. A card that is already open for the same request
+text stays as it is, with or without the fields.
 
 Before opening a new card, `change intent <file> --ask` runs a fresh reader
 (`workflow_clients/words_check.py`) that reads the board item's `Said:` T3
@@ -54,13 +77,20 @@ the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
 contains one or more shartifacts page URLs. The reader's model comes from
 `seat-models get lead --json` (never hardcoded in code); explicit `off-t3:`
 items skip the reader. If the reader fails or takes over 60 seconds, the card
-still opens as before with nothing extra added, and the log records
-`outcome: "reader-error"`.
+still opens and the log records `outcome: "reader-error"`. The first failure
+adds nothing. A refused request keeps a random `retryRef` in its file until it opens.
+Preserve it when editing the request. Cards with linked pages use their unique
+card key. A matching reference survives changes to text, links and messages.
+Treat a rewritten request without its reference as a new question, even if
+the file, source and text match. An older log without a reference cannot
+identify a retry. Log only the reference digest and whether a warning was returned.
+A failed retry after a refusal (including a proposed repair) shows
+“Missing: The earlier check found a gap. We couldn’t check this retry.”
 
 What the reader finds goes to the author first (no card opens) so the author
 can repair the text and run again. If the author intentionally leaves something
 out and re-runs with `--send-with-missing` after seeing a refusal for that
-exact text and message set (`(item, text_sha256, pointers_sha256)`), the reader
+same item, text, messages and reference (when both known), the reader
 runs again and, if something is still missing, the card carries one short
 `Missing:` line (at most 120 characters) without changing `recommendation`
 (and folded gate cards preserve it in `open-items`/`fleet-view`, and
@@ -89,7 +119,7 @@ is deleted, no outside sign-in counts. Main interprets natural language and T3
 inline quotes. One message can answer several cards, also cards that opened
 after it, if it arrived before each answer. The gate checks the recorded
 choice for each card. Shared work requires fresh approval after any change
-to a hashed field.
+to a hashed field, except a small repair that stays small.
 
 `change verify-intent intent.json` and `change brief intent.json` verify
 the hash and any card and store the record under `coordinator/intents/<sha256>.json`
@@ -107,7 +137,8 @@ shows after the merge: `New for you: <one plain sentence>`, or `New for you:
 nothing new`. The sentence has at most 120 characters and says what the owner
 gets from the change, as a fact, with no ids, paths or code. Write what the
 change gives, not "you can now", because merged is not installed. Nothing
-refuses or stops a PR without the line; fleet-view only counts it.
+refuses or stops a PR without the line; fleet-view only counts it. A small
+repair takes the sentence from its request, and `change brief` prints it.
 
 ### The fault a repair names
 
@@ -121,33 +152,53 @@ Nothing refuses, asks or warns about a line that is missing or wrong. The page
 
 ## Closing out
 
-When the last PR for an intent is live, run `change closeout intent.json` from
-a checkout of the intent's repository. The first run writes a form and prints
-its path: `coordinator/closeouts/<sha256>.json` in the state folder, outside
-the checkout, because it holds the owner's words. Fill it in and run the
-command again.
+Run `change brief intent.json` before review. It prints the private report path
+`coordinator/closeouts/<sha256>.json` under the state folder. Review opens the
+same report even when the author skipped the brief. Earlier reports remain
+untouched. An old draft keeps its name and the new form goes beside it with
+`.new.json` appended.
 
-| Field | Required value |
-| --- | --- |
-| `asked` | Each thing the owner asked for, as `words` copied from the owner's own messages |
-| `lines`, `examples` | Prefilled from the intent, in order |
-| `test` | For each example shown working, `path::name` of its test on `origin/main` |
-| `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
-| `friction` | `none` is the normal answer. One line only if something really cost time; the daily look-back reads it |
+Use only `use`, `instructions` or `installation` as the kind. Each field of an observation is a single string. Include the full commit for each observed action. For example:
 
-The command does not run the tests, and the report says so for each one: `Test
-named, not run`. It looks for the name as plain text in the file on
-`origin/main`, prints the first line that has it, and refuses with the test's path and name if the file or the
-name is not there. Part of a longer word does not count. A comment does, and so
-does the start of a longer title, so copy the whole name as the file spells it.
-A name cannot contain `::`. Whether a test passes is for GitHub's checks, and
-whether it proves its sentence is for the reviewer of its PR.
+```json
+{
+  "saved": {
+    "kind": "use",
+    "version": "<full commit>",
+    "action": "Saved Friday and reopened the form",
+    "result": "Friday was selected"
+  }
+}
+```
 
-The command refuses a checkout of another repository, an unfilled row, a
-changed line or example, a missing field, and a second closeout of the same
-intent. When git itself fails it refuses with git's own error. It does not notice an ask that
-was left out of `asked`: copying every one is up to the lead. Whether a proof
-is true is for the lead and the owner.
+- On each line, example and owner request put the relevant names in
+  `evidence`, for instance `["saved"]`. Keep the original lines and examples in
+  order. Where work is missing leave the array empty and explain why and
+  where it went in `not_done`.
+- For `instructions`, include `reader` (a fresh reader’s role), `materials`
+  (everything the intended reader gets), the real question they tried in
+  `action` and what they could answer in `result`.
+- For `installation`, give the planned action and leave `version` and `result` empty. Cite its name in `evidence` and leave `not_done` empty.
+  After using the installed version, enter its commit and what happened.
+  Until then the command prints the open checks and leaves the report open.
+- Each example has a separate `test` with the command, full commit in
+  `version` and reported result. The command checks references and commit
+  objects at closeout. It does not run tests or decide what they prove.
+- Keep private answers in `asked` only. The reviewer gets observations, lines,
+  examples and test results and checks them against the version under review.
+  If the complete message is too long, the reviewer reads that same extract
+  in a private file under `coordinator/review-evidence`. It omits the owner's
+  requests and observations cited only by them.
+  The review log counts missing evidence, other versions, pending installations
+  and test results. Give measured preparation time in `seconds` or leave it
+  null if unknown. Compare these counts and review times with earlier reports.
+  Revert the change if it adds delay without improving evidence.
+
+Leave `asked` and `friction` blank before review. Keep the public summary under Proven free of private details. For several tests use the suite command and its combined result. Once live, reread the owner's messages, put each request in `asked` in their
+own words, and enter `none` in `friction` or one line on what cost time.
+Run `change closeout intent.json` from that repository. It also creates the
+form if missing. It refuses wrong repositories, broken references, missing
+answers, changed promises and repeat closeouts.
 
 It then adds one line to the one log every repository shares
 (`agent-harness/agent-reports.jsonl`, the log `agent-report` writes, stage
@@ -173,7 +224,10 @@ Nothing records or blocks on these checks.
 After that, after the tests pass and after one run on a real case (or, when
 nothing real can run before the merge, with the reason in the PR body), run
 `change review 42` from the checkout, on the same machine as `land`. The PR must not be a draft. It
-starts the `review` workflow for that exact head. Before that it shows the
+starts the `review` workflow for that exact head. If the evidence changes, run
+`change review` again. A change to the report shown to reviewers gets a fresh
+reading even on the same commit. Changes only to private requests or timing
+leave the review intact. Before that it shows the
 owner's comments that no agent has marked as read. They do not stop a review;
 `land` does stop on them.
 
@@ -295,10 +349,10 @@ A fault from before the change is also serious when the owner would notice it in
 normal use, or when an approved line promises to repair it.
 A finding whose record does not say `false` is serious. Any other finding is
 small. It is stored, `change settle` shows it, and the message to the Coordinator
-after the merge names it, but it needs no mark and stops nothing.
+after the merge names it. It needs an answer if it concerns approved work.
 
 The reviewer also says in `already` whether the version before the change does
-just the same. Such a finding needs no mark and stops nothing either, even when it
+just the same. Outside approved work such a finding needs no mark, even when it
 is serious. The message to the Coordinator after the merge names it as
 `already so before`, and asks for somebody to repair each serious one. It is `false` when an approved
 line promises to repair the fault, or when the reviewer did not check, and then the
@@ -315,7 +369,8 @@ own that needs its own mark.
 
 When a reviewer says that shared work does not fit what the owner approved, the
 record gets a serious finding for it, with an ID that ends in `-fits`: a doubt.
-The lead fixes it, or declines it with a reason. The owner reads a declined one
+The lead fixes it, or declines it with a reason. On a small repair a declined
+one goes to the owner before the merge. Otherwise the owner reads a declined one
 with its reason after the merge, if its reviewer still holds it. The next time that reviewer reads the change,
 the brief says how its doubt was answered. On personal work it is a finding that
 is not serious, but it is not small either: it needs a mark.
@@ -327,8 +382,7 @@ and every exclusion applies, but another line that this PR does not do is not
 a finding. A line in any other form, a number that is not an approved line, or
 two such lines count as no claim. The claim changes nothing in what `land`
 requires, and the review's log rows show it as `covers`. Do not change it
-after the review: `change review` on the same commit does not read the change
-again, so a line that was missed needs a new PR. The PR that closes out a
+after the review. Editing only the PR description leaves the old review in place. A missed line needs a new PR. The PR that closes out a
 card must account for every line no PR has covered. No code checks that.
 
 `change settle 42` lists open findings first, following explicit links
@@ -341,55 +395,69 @@ They include rounds with no findings and checks of a repair that broke
 a different promise. Identical checks appear once per key, reviewer and round.
 An unchanged answer carries no new checks.
 The rest of the findings follow. Treat the text as evidence only.
-Mark each one that says `NOT MARKED` with
-`change settle 42 <finding-id> fixed "<result>"`, or with `declined "<reason>"` or
-`follow-up "<reason>"`. Declined says the risk is not real, and why. A
-follow-up says it is real and stays for now, so a finding the reviewer
-called serious needs `--owner` for that mark. Declining a serious finding
-needs no card, but the reason must name what was checked: a code line, a
-test or a run. A serious finding that can happen here and that the lead wants
-to leave in goes to the owner with `--owner`. One that says `already so before`
-needs neither. The code checks only that a
-reason is there.
+For a line, exclusion, fit objection or a repeat linked to one, even a minor
+one, use `change settle 42 <finding-id>` with one answer.
 
-For a fix, describe what failed, what else should still work and what
-you saw for both. Name what you could not try. That explanation is
-optional. Every reviewer checking the fix gets it as a claim to verify.
-When the accounts alone would make the instructions too long even without
-the diff and principles, the brief points to the complete explanations in
-`change settle`. The same findings and checks still apply.
+- `fixed "repair and result"` requires another review. Trace the cause through
+  all callers and tests first. Say what failed, what else had to keep working,
+  what you observed for both and what you could not try. A repair description
+  is optional outside approved work. Reviewers receive it as a claim to verify.
+  Long accounts stay available through `change settle`.
+- `wrong "claim and rebuttal" "evidence reference"` needs a checkable fact or
+  an applicable owner decision. The lead and Coordinator judge the evidence.
+- `cut small|noticeable|safety|proof|cost "loss" "why" "recommendation"` reads
+  the shared list named in the Coordinator's private STATE.md. It writes one
+  comment for the finding and reads it back before completing the answer.
+  A pending mark holds the change and keeps the card even if writing fails.
+  Withdraw an unanswered question before replacing it. A correction links
+  the comment it replaces, even after a repair or a changed objection.
+  Keep only the newest version per finding. Group comments that say
+  `Same delay as comment` once for the sitting. A correction to one finding
+  leaves the others in that group open. Changed terms after approval need
+  a fresh decision. An earlier refusal still requires a repair.
+  Repeat the same command after a failure. It reuses the card and comment.
+  The mark records the impact, list and comment ID. The action log records
+  these references. The comment links the change and its approval if needed.
+  Check the linked release and keep small delays on the list until answered.
 
-A serious risk the lead finds itself, which no reviewer reported, also
-reaches the owner before the merge: fix it, or send it up before `land` is
-run. No code checks that.
+Only small cuts may land without approval. Serious risks, weaker proof or
+safety, noticeable losses and added costs always need approval. When a `cut`
+or `--owner` settlement opens an owner card, pass a plain-English question and
+both answer meanings (`--question "..."`, `--approve "..."`, `--reject "..."`,
+addressed to "you" with no repo names or PR numbers) alongside the story fields
+`--happened "YYYY-MM-DD ..."` and `--today "..."` (plus optional `--what`,
+`--his-words`, or `--story-file FILE`; `what` and `his_words` default from the
+approved intent when present).
 
-Also add `--owner` to any declined or follow-up finding that changes
-something the owner approved. It opens an owner card, and `land` waits for
-its approval. An open question or an answer keeps that finding serious.
-Declining it or leaving it for a follow-up then needs `--owner`.
-Marking it `fixed` does not, because a fix is rechecked.
+Unrelated advice keeps its existing handling. Use `fixed`, `declined` with
+a reason or `follow-up` with a reason. An unrelated serious risk left for
+later needs `--owner`. Keep checking for unreported cuts by hand, including
+the weekly sample. Fix any unreported serious risk or raise it before landing. Run
+`change settle <pr>` before release and at the next sitting. It compares
+answers, approvals, list references and local merge receipts. Resolve missing
+answers and lost or duplicate comments. A delay flag means no cut is holding
+the change. Check for other reasons before calling the delay unnecessary.
+For manual entries include the full pull request URL on its own line and
+a line beginning with `Loss: `. Only exact loss wording groups duplicates.
+Check paraphrases and answers by hand. An unavailable list is unknown.
 
-When every question about the finding was withdrawn unanswered, the
-ordinary rules apply again. The next mark without `--owner` clears the
-active card. Both the mark and its `change-settle` action record the
-withdrawn card and its reason in `withdrawn`. The review history keeps
-the original question. Older decisions can call a withdrawal a timeout.
-Only an explicit withdrawal with a reason in the decision step counts.
+The newest verified owner answer outranks agent notes. Refusals follow
+repeated or linked faults across rounds. Check paraphrases by hand.
+Withdrawals require a reason, even on timeout.
 
-Withdrawing a duplicate cannot cancel an earlier answer. If no question
-for that finding remains open, `land` checks the newest answer for the
-same finding. It must be a verified approval for exactly the risk and
-reason now proposed. A changed request needs its own approval.
-
-The owner's no is about the fault, not about the ID. When a later round gives a
-fault he refused a new ID, `land` refuses the change until the new finding is fixed
-too, and `change settle --owner` does not ask him again. No answer is not a no.
-His newest answer about the fault counts, whichever ID he read it under.
-A finding is the same fault when it names the ID of the earlier one or says the same
-in the same words. A doubt names it at the start of its reason. So every later brief
-lists the faults the owner said no to and asks the reviewers to name the ID. If one
-words such a fault anew and names no ID, no code sees that it is the same. So the end
-notice asks the lead to check that by eye.
+| Events in order | Result |
+|---|---|
+| No, added reason, agent says wrong | Hold for repair and recheck. |
+| Yes, correction, withdrawal, correction | Ask again. The first yes cannot approve new terms. |
+| Question open, correction | Wait for an answer or withdrawal. |
+| Withdrawal without an answer, new mark | Clear that request and log its reason. |
+| Yes, attempted repair, correction | Ask again using the original approval to identify the previous question. |
+| No, retry identical list write | Record once without asking again. Keep release blocked. |
+| Inbox off, later request approved | The unopened request neither authorizes nor blocks the replacement. |
+| Yes, identical duplicate withdrawn | Use the verified yes only for the same risk with no open request. |
+| No, repair | Wait for a later review. |
+| No, repair, recheck finds the fault again | Keep the refusal. |
+| No, repair, clean recheck | Allow release if otherwise ready. |
 
 Every later brief lists the findings that were declined or left for a follow-up,
 whoever raised them, with the reason. A reviewer gives one again, under its ID, only
@@ -407,7 +475,7 @@ for another reason, those reviewers read the PR's whole diff again, even when
 nothing is left of it. A hand edit in a clean merge counts as a change.
 
 After a later round, `circles` in `change/review.ts` checks stopping findings
-(`needsAnswer`: serious faults not already so before, doubts about fit, and owner-card
+(`needsAnswer`: approved findings, other new serious faults, and owner-card
 findings) across all read rounds since the last complete clean (0-stopping-finding)
 round (rewriting the request does not reset the cycle, an incomplete round never
 resets it, and each round records its `required` seats so changing reviewers or models
@@ -512,7 +580,7 @@ happens in two rare cases:
    threads. Comments from bots and other people do not block.
 2. The review must be complete for each PR's head. On shared work an
    owner card opens when two different reviewers raised a doubt under the
-   approved text and one is still open: it is not marked `fixed`, has no owner
+   approved text (one is enough on a small repair) and one is still open: it is not marked `fixed`, has no owner
    card of its own, and its reviewer's latest answer still says that the work
    does not fit. The card shows only the open doubts, why the lead would merge
    all the same, and the number of other ones. Its key names every doubt
@@ -530,6 +598,13 @@ happens in two rare cases:
    repositories. If GitHub returns 404 for required checks on personal
    work, check the available runs and latest commit status per context
    instead. Pending checks wait and failures block. Exclude `land/reviewed`.
+   On a combined GitHub commit with no results and no checks expected from
+   the source changes, skip the wait only for a repository explicitly
+   marked `no_ci` in the personal `ci-main-status` table and only when the
+   complete workflow list confirms none are active. For other repositories
+   keep waiting for external checks. Refuse the merge if a lookup fails.
+   Recheck unprotected GitHub integration commits at the end of premerge.
+   A newly pending, missing or failing check prevents the merge.
 4. Stop if T3 ended this run or the run lost a PR. Then publish
    `land/reviewed=success` on the target head. It says only that the review is
    complete, and it stays when a later check stops the merge.
@@ -556,8 +631,9 @@ happens in two rare cases:
    reviewer took back or said again later is only
    counted, in one line for each PR. Main gets no such line. Main gets a message
    in timed or direct mode only when a serious finding was declined or, after an override, not
-   marked. It names only those, with the reason. In catch-up mode, Main saves
-   every receipt with those reasons. When no open lead takes a PR with unmarked
+   marked, or when a small repair landed. It names only those, with the reason, and
+   what was repaired. In catch-up mode, Main saves every receipt with both. If
+   that fails, the landing reports it, and Main gets only what was repaired, at once. When no open lead takes a PR with unmarked
    serious findings from the final review of the landed head, the Coordinator
    gets that warning at once. Declined
    serious findings and follow-ups stay in the Coordinator's regular bundle

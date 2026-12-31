@@ -27,6 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
+import t3_store  # noqa: E402
 import source_tree  # noqa: E402  (the source with its archives replaced: chezmoi downloads nothing)
 SCRIPT = ROOT / "dot_local/share/agent-harness/t3-nightly/t3_nightly.py"
 CONFIG = "dot_config/private_agent-harness/"
@@ -251,6 +252,16 @@ class Nights(Case):
         self.assertEqual(self.slept, [15] * 120)   # the 30 minutes
         self.assertFalse((self.job.LOGS / "t3-nightly.unsent").exists())
 
+    def test_personal_warnings_append_to_the_existing_plain_text_queue(self):
+        queue = self.job.LOGS / "t3-nightly.unsent"
+        self.put(queue, "previous night\n")
+        with queue.open() as original:
+            with self.assertRaises(SystemExit):
+                self.night({"agent-host": "refused"}, takes=lambda now: "offline")
+            self.assertEqual(original.read(), queue.read_text())
+        self.assertTrue(queue.read_text().startswith("previous night\nThe nightly update"))
+        self.assertIn("T3 refused the update", queue.read_text())
+
     def test_a_message_that_cannot_be_sent_never_holds_up_an_update(self):
         unsent = self.job.LOGS / "t3-nightly.unsent"
         self.put(unsent, "from the night before\n")
@@ -306,6 +317,38 @@ class Nights(Case):
         self.assertEqual(self.asked, [ask for name in ALL[:-1] for ask in ((name, "renew"), (name, NEW))] + [("omarchy", NEW)])
         self.assertEqual([(line["result"], line.get("launcher"), line.get("launcher_minutes"), line["minutes_away"]) for line in lines], [("done", OLD, 0.5, 4.0)] * (len(ALL) - 1) + [("done", None, None, 4.0)])
         self.assertEqual(self.told, [])
+
+    def test_a_google_job_no_hook_could_name_is_told_and_holds_nothing_up(self):
+        runs = "orchestration_v2_projection_runs"
+        for thread, program, status, at in [("workflow:job", "antigravity", "completed", "2026-12-30T01"), ("workflow:job", "antigravity", "completed", "2026-12-30T03"),
+                                            ("workflow:stopped", "antigravity", "interrupted", "2026-12-30T04"), ("workflow:claude", "claudeAgent", "completed", "2026-12-30T04"), ("mcp:main", "antigravity", "completed", "2026-12-30T04")]:
+            t3_store.add(self.home / ".t3", runs, thread_id=thread, provider_instance_id=program, status=status, requested_at=at + ":00:00.000Z", completed_at=at + ":10:00.000Z")
+        rows = self.home / ".local/state/pace-check/log.jsonl"
+        def line(at, action="hook", harness="antigravity", time=":00:02.5Z"):
+            return json.dumps({"utc": at + time, "action": action, "harness": harness, "thread": "workflow:job"}) + "\n"
+        for text, result in ((None, "unknown"), (line("2026-12-30T01"), "unknown"), (line("2026-12-30T03", "release"), "unknown"), (line("2026-12-30T03", harness="codex"), "unknown"), (line("2026-12-30T04"), "unknown"), (line("2026-12-30T03", time=":10:00.500Z"), "unknown"), (line("2026-12-30T03"), "known"), ("not json workflow:job \"workflow:job\"", "failed")):
+            with self.subTest(text=text):
+                rows.parent.mkdir(parents=True, exist_ok=True)
+                if text:
+                    rows.write_text(text)
+                before = len(self.lines_of_the_night())
+                self.night()
+                new = self.lines_of_the_night()[before:]
+                self.assertEqual([r["result"] for r in new if r["machine"] == "google-hooks"], [result])
+                self.assertEqual([(r["machine"], r["result"], r["after"]) for r in new if r["machine"] != "google-hooks"], [(name, "done", NEW) for name in self.names])
+                words = {"unknown": "did not know the chat of its last job (2026-12-30T03", "failed": "did not run: JSONDecodeError"}
+                self.assertEqual([words[result] in told for told in self.told], [True]) if result in words else self.assertEqual(self.told, [])
+
+    def test_a_night_whose_t3_record_has_moved_says_that_the_google_look_did_not_run(self):
+        rows = self.home / ".local/state/pace-check/log.jsonl"
+        rows.parent.mkdir(parents=True)
+        rows.write_text("{}\n")
+        self.night()
+        self.assertEqual(["did not run: OperationalError" in told for told in self.told], [True])
+
+    def lines_of_the_night(self):
+        log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"
+        return [json.loads(text) for text in log.read_text().splitlines()] if log.exists() else []
 
     def test_a_night_without_a_new_build_restarts_nothing(self):
         self.night(versions=dict.fromkeys(ALL, NEW), launchers=dict.fromkeys(ALL, OLD))
@@ -403,6 +446,16 @@ class Nights(Case):
 
 
 class Checks(Case):
+    def test_settings_notices_name_only_changed_holds_and_every_failure(self):
+        previous = ["~/a"]
+        failure = {"result": "failed", "why": "pull failed"}
+        self.assertEqual(self.job.work_notice({"held": previous}, previous), [])
+        self.assertEqual(self.job.work_notice({"held": []}, previous), [])
+        self.assertIn("~/b", self.job.work_notice({"held": ["~/b"]}, previous)[0])
+        warning, = self.job.work_notice(failure, previous)
+        self.assertIn("pull failed", warning)
+        self.assertNotIn("~/a", warning)
+
     def test_a_backup_or_a_volume_with_its_only_whole_copy_here_says_no(self):
         def replica(node="other", **spec):
             return {"metadata": {}, "spec": {"volumeName": "v1", "nodeID": node, "healthyAt": "x", **spec}, "status": {"currentState": "running"}}
@@ -450,7 +503,7 @@ class Checks(Case):
         up.touch()
         self.job.main([])
         self.job.main([])
-        self.assertEqual(((self.home / "sent").read_text(), unsent.exists()), ("thread send the-coordinator -\nThe nightly update stopped.\n", False))
+        self.assertEqual(((self.home / "sent").read_text(), unsent.exists()), ("thread send the-coordinator -\nThe nightly update stopped.\nJob: checks\nSeat: as the-coordinator", False))
 
     def test_a_cluster_that_does_not_answer_says_no(self):
         world = self.job.World()
@@ -662,6 +715,8 @@ esac
         self.put(self.home / "bin/osascript", '#!/bin/sh\n[ ! -e "$HOME/told" ] || exit 1\nfor last; do :; done\necho "$last" >> "$HOME/notices"\n')
         self.put(self.home / "bin/caffeinate", '#!/bin/sh\necho "$*" >> "$HOME/awake"\n')
         self.put(self.home / ".local/state/agent-ops/coordinator-thread-id", "the-coordinator\n")
+        self.put(self.home / "bin/zsh", '#!/bin/sh\n[ "$1" = -lc ] && exec sh -c "$2"\n')
+        self.update_of_our_files()
         self.chats = self.base / "userdata/statev2.sqlite"
         with contextlib.closing(sqlite3.connect(self.chats)) as database:
             database.executescript("pragma journal_mode = wal; create table chats (text); insert into chats values ('hello');")
@@ -722,8 +777,30 @@ esac
         with contextlib.redirect_stdout(io.StringIO()) as said:
             self.job.main(["mac"], Mac())
         self.said += said.getvalue()
+        lines = [line for line in self.lines() if line["machine"] != "files"]
+        return lines[-1] if lines else None
+
+    def lines(self):
         log = self.job.LOGS / "t3-nightly.jsonl"
-        return json.loads(log.read_text().splitlines()[-1]) if log.exists() else None
+        rows = []
+        for line in log.read_text().splitlines() if log.exists() else []:
+            with contextlib.suppress(json.JSONDecodeError):
+                rows.append(json.loads(line))
+        return rows
+
+    def files(self):
+        return [line for line in self.lines() if line["machine"] == "files"]
+
+    def update_of_our_files(self, *held, code=0, says="dotfiles-update: applied 1 file(s)", more=None):
+        """A stand-in for dotfiles-update, with the log line that the real one writes."""
+        row = {"source_was": "aaa", "source_now": "bbb", "applied": ["~/one"], "scripts": [] if held else [{"name": "10_x.sh", "exit": 0}], "held": [{"path": path, "reason": "edited here"} for path in held], "exit": code, **(more or {})}
+        self.put(self.home / "bin/dotfiles-update", """#!/bin/sh
+echo "$#" >> "$HOME/updates"
+mkdir -p "$HOME/.local/state/dotfiles-update"
+echo '%s' >> "$HOME/.local/state/dotfiles-update/log.jsonl"
+echo '%s'
+exit %d
+""" % (json.dumps(row), says, code))
 
     def program(self, name, command, can=True):
         """What T3 has saved about a program, and how it would update it."""
@@ -755,7 +832,7 @@ esac
         self.copy.unlink()
         line = self.night()
         self.assertEqual((line["result"], line["after"], len(self.t3.asked), self.copy.exists()), ("done", NEW, 2, False))
-        self.assertEqual((self.left("notices"), self.left("told"), len((self.job.LOGS / "t3-nightly.jsonl").read_text().splitlines())), ("", "", 2))
+        self.assertEqual((self.left("notices"), self.left("told"), len(self.lines()) - len(self.files())), ("", "", 2))
 
     def test_the_app_may_install_something_newer_than_asked(self):
         self.brings = "0.1.18-nightly.20261225.6733"
@@ -943,7 +1020,198 @@ esac
 
     def test_the_off_file_works_there_too(self):
         self.put(self.home / OFF, "")
-        self.assertEqual((self.night(), self.t3.asked), (None, []))
+        self.assertEqual((self.night(), self.t3.asked, self.left("updates")), (None, [], ""))
+
+    def test_our_files_are_updated_once_a_night_after_t3_also_when_t3_failed(self):
+        self.night()
+        self.assertEqual([line["machine"] for line in self.lines()], ["work-computer", "files"])
+        line, = self.files()
+        self.assertEqual((line["run"], line["minutes"]), (self.lines()[0]["run"], 0))
+        self.assertEqual({key: line[key] for key in ("result", "before", "after", "applied", "scripts", "held")},
+                         {"result": "done", "before": "aaa", "after": "bbb", "applied": 1, "scripts": ["10_x.sh"], "held": []})
+        self.assertEqual((self.left("updates"), self.left("told"), self.left("notices")), ("0\n", "", ""))
+        self.brings = OLD
+        self.t3.version = OLD
+        self.assertEqual((self.night()["result"], self.files()[-1]["result"], len(self.files())), ("failed", "done", 2))
+
+    def test_a_file_changed_there_is_named_once_and_again_only_when_the_list_changes(self):
+        for held, told in ((["~/a"], 1), (["~/a"], 1), (["~/b", "~/a"], 2), ([], 2), (["~/a"], 3)):
+            self.update_of_our_files(*held, code=3 if held else 0)
+            self.night()
+            self.assertEqual((self.files()[-1]["held"], self.left("told").count("were changed on this computer")), (sorted(held), told))
+        self.assertIn("left them as they are: ~/a, ~/b.", self.left("told"))
+
+    def test_an_update_of_our_files_that_fails_is_told_each_night_with_its_last_words(self):
+        self.update_of_our_files(code=1, says="dotfiles-update: the pull failed")
+        for nights in (1, 2):
+            self.assertEqual(self.night()["result"], "done")
+            line = self.files()[-1]
+            self.assertEqual((line["result"], line["why"], self.left("told").count("The nightly update of our set-up failed: dotfiles-update: the pull failed.")), ("failed", "dotfiles-update: the pull failed", nights))
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi applies the files")
+    def test_a_broken_remote_is_reported_on_both_nights(self):
+        self.real_update()
+        (self.home / "upstream").rename(self.home / "offline")
+        for night in (1, 2):
+            self.night()
+            self.assertEqual(self.files()[-1]["result"], "failed")
+            self.assertEqual(self.left("told").count("The nightly update of our set-up failed: pull failed."), night)
+
+    def four_am(self):
+        utc = time.gmtime()
+        four_am = "UTC%d:%02d" % ((utc.tm_hour - 4) % 24, utc.tm_min)
+        return dict(os.environ, TZ=four_am)
+
+    def run_files_night(self):
+        (self.home / "t3.is.up").touch()
+        return subprocess.run([sys.executable, "-I", self.job.__file__, "mac"], env=self.four_am(), capture_output=True, text=True, timeout=30)
+
+    def test_restarting_during_the_desktop_notice_delivers_the_hold_once(self):
+        self.update_of_our_files("~/a", code=3)
+        self.put(self.home / "bin/osascript", '#!/bin/sh\nkill -KILL "$PPID"\n')
+        self.assertNotEqual(self.run_files_night().returncode, 0)
+        self.assertEqual(([row["result"] for row in self.files()], self.left("told")), (["held"], ""))
+        self.put(self.home / "bin/osascript", "#!/bin/sh\nexit 0\n")
+        self.assertEqual(self.run_files_night().returncode, 0)
+        self.assertEqual(self.left("told").count("left them as they are: ~/a."), 1)
+
+    def test_both_failures_wait_in_the_same_plain_text_message(self):
+        self.brings = OLD
+        self.update_of_our_files("~/a", code=1, more={"error": "refresh failed"})
+        with self.assertRaisesRegex(SystemExit, "T3 did not take"):
+            self.night(up_after=10 ** 9)
+        pending = (self.job.LOGS / "t3-nightly.unsent").read_text()
+        self.assertTrue(pending.startswith("The nightly update of "))
+        for part in ("It stopped at work-computer", "left them as they are: ~/a.", "set-up failed: refresh failed.", "Log:"):
+            self.assertEqual(pending.count(part), 1)
+        self.brings = NEW
+        self.update_of_our_files("~/a", code=3)
+        self.night()
+        self.assertEqual(self.left("told").strip(), pending.strip() + "\nJob: checks\nSeat: as the-coordinator")
+        self.assertFalse((self.job.LOGS / "t3-nightly.unsent").exists())
+
+    def test_a_missing_history_never_silences_a_new_warning(self):
+        self.update_of_our_files("~/a", code=3)
+        self.night()
+        (self.job.LOGS / "t3-nightly.jsonl").unlink()
+        self.update_of_our_files("~/b", code=3)
+        self.night()
+        self.assertIn("left them as they are: ~/b.", self.left("told"))
+
+    def test_a_failed_refresh_still_names_held_files_and_a_failed_script_is_named(self):
+        self.update_of_our_files("~/a", code=1, more={"error": "external refresh failed"})
+        self.night()
+        self.assertEqual((self.files()[-1]["result"], self.files()[-1]["held"]), ("failed", ["~/a"]))
+        self.assertIn("left them as they are: ~/a.", self.left("told"))
+        self.assertIn("set-up failed: external refresh failed.", self.left("told"))
+        self.update_of_our_files(code=1, more={"error": "script run stopped", "scripts": [{"name": "10_x.sh", "exit": 0}, {"name": "47_y.sh", "exit": 1}]})
+        self.night()
+        self.assertIn("set-up failed: script run stopped: 47_y.sh.", self.left("told"))
+
+    def test_a_log_line_that_was_cut_off_stops_no_update(self):
+        self.update_of_our_files("~/a", code=3)
+        self.night()
+        for log in (self.job.LOGS / "t3-nightly.jsonl", self.home / ".local/state/dotfiles-update/log.jsonl"):
+            with open(log, "a") as handle:
+                handle.write('{"run": "cut o\n')
+        self.night()
+        self.assertEqual((self.left("updates"), self.left("told").count("~/a"), self.files()[-1]["result"]), ("0\n0\n", 1, "held"))
+
+    def test_a_missing_login_shell_is_reported(self):
+        (self.home / "bin/zsh").unlink()
+        (self.home / "bin/cat").symlink_to(shutil.which("cat"))
+        os.environ["PATH"] = os.pathsep.join(map(str, (self.base / "bin", self.home / "bin")))
+        self.night(hour=4)
+        self.assertEqual((self.files()[-1]["result"], self.left("updates")), ("failed", ""))
+        self.assertIn("The nightly update of our set-up failed: FileNotFoundError", self.left("told"))
+
+    def test_no_other_word_starts_the_work_computers_night(self):
+        self.put(self.home / OFF, "")
+        def never():
+            raise AssertionError("this is the work computer's night")
+        self.job.Mac = never
+        for words in (["--help"], ["files"], []):
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                self.job.main(words)
+            self.assertIn("t3-nightly: off", said.getvalue())
+
+    def real_update(self, **initial):
+        """The real dotfiles-update and chezmoi, with a small set-up of our own in a repository."""
+        upstream, source = self.home / "upstream", self.home / "source"
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+        def commit(**files):
+            for name, text in files.items():
+                (upstream / name).parent.mkdir(parents=True, exist_ok=True)
+                (upstream / name).write_text(text)
+            subprocess.run([*git, "-C", str(upstream), "add", "-A"], check=True)
+            subprocess.run([*git, "-C", str(upstream), "commit", "-qm", "x"], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(upstream)], check=True)
+        commit(dot_a="one\n", dot_b="one\n", **initial)
+        subprocess.run(["git", "clone", "-q", str(upstream), str(source)], check=True)
+        (self.home / "bin/zsh").unlink()
+        os.environ["ZDOTDIR"] = str(self.home)
+        self.put(self.home / ".zprofile", 'export PATH="$HOME/bin:$PATH"\n')
+        (self.home / "bin/dotfiles-update").unlink()
+        shutil.copy(ROOT / "dot_local/bin/executable_dotfiles-update", self.home / "bin/dotfiles-update")
+        (self.home / "bin/dotfiles-update").chmod(0o755)
+        self.put(self.home / "chezmoi.yaml", "")
+        flags = "--config %s --config-format yaml --source %s --destination %s" % (self.home / "chezmoi.yaml", source, self.home)
+        os.environ["DOTFILES_UPDATE_CHEZMOI_ARGS"] = flags
+        subprocess.run(["chezmoi", "--no-tty", *flags.split(), "apply"], check=True, stdin=subprocess.DEVNULL)
+        return commit
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi applies the files")
+    def test_what_landed_in_the_evening_is_there_in_the_morning_and_a_hand_changed_file_stays(self):
+        commit = self.real_update()
+        (self.home / ".b").write_text("by hand\n")
+        commit(dot_a="two\n", dot_b="two\n", **{"run_onchange_after_10_x.sh": '#!/bin/sh\necho ran >> "$HOME/ran"\n'})
+        for night in (1, 2):
+            self.night()
+            self.assertEqual((self.left(".a"), self.left(".b"), self.left("ran"), self.files()[-1]["held"], self.left("told").count("~/.b")), ("two\n", "by hand\n", "", ["~/.b"], 1))
+        (self.home / ".b").write_text("one\n")
+        self.night()
+        self.assertEqual((self.left(".b"), self.left("ran"), self.files()[-1]["result"], self.files()[-1]["scripts"]), ("two\n", "ran\n", "done", ["10_x.sh"]))
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi applies the files")
+    def test_an_update_that_replaces_this_job_finishes_and_leaves_it_loaded(self):
+        """The real update and the real loader. launchctl is a stand-in that does what launchd does: it ends the job with its whole process group."""
+        (self.home / "t3.is.up").touch()
+        self.put(self.home / ".local/share/launchd-reload/launchd_reload.sh", (ROOT / "dot_local/share/launchd-reload/launchd_reload.sh").read_text())
+        self.put(self.home / "bin/launchctl", """#!/bin/sh
+echo "$1" >> "$HOME/calls"
+case "$1" in
+  bootout) rm -f "$HOME/loaded"; if [ -f "$HOME/job" ]; then kill -9 "-$(cat "$HOME/job")"; fi ;;
+  print) [ -e "$HOME/loaded" ] ;;
+  bootstrap) cp "$3" "$HOME/loaded" ;;
+esac
+""")
+        plist = "Library/LaunchAgents/local.t3-nightly.plist.tmpl"
+        loader = "run_onchange_after_98_t3_nightly_launchd.sh.tmpl"
+        current = (ROOT / plist).read_text()
+        previous = current.replace("<integer>3</integer>", "<integer>2</integer>")
+        commit = self.real_update(**{plist: previous, loader: (ROOT / loader).read_text()})
+        self.assertEqual(plistlib.loads((self.home / "loaded").read_bytes())["StartCalendarInterval"]["Hour"], 2)
+        (self.home / "calls").unlink()
+        commit(**{plist: current})
+        start = ['sh', '-c', 'echo $$ > "$HOME/job"; exec "$@"', 'launch', sys.executable, "-I", self.job.__file__, "mac"]
+        job = subprocess.Popen(start, env=self.four_am(), stdout=subprocess.PIPE, start_new_session=True)
+        job.communicate(timeout=60)
+        self.assertEqual((job.returncode, self.left("calls").split(), (self.home / "loaded").exists()), (-signal.SIGKILL, ["bootout", "print", "bootstrap"], True))
+        self.assertEqual((self.files()[-1]["result"], self.files()[-1]["scripts"]), ("done", ["98_t3_nightly_launchd.sh"]))
+        loaded = (self.home / "loaded").read_bytes()
+        self.assertEqual(loaded, (self.home / plist.removesuffix(".tmpl")).read_bytes())
+        self.assertEqual(plistlib.loads(loaded)["StartCalendarInterval"], {"Hour": 3, "Minute": 0})
+
+    def test_our_files_wait_for_the_next_night_in_the_working_day_and_have_an_off_file_of_their_own(self):
+        self.night(hour=9)
+        off = self.home / ".config/agent-harness/dotfiles-nightly.off"
+        self.put(off, "")
+        self.assertEqual(self.night()["after"], NEW)
+        self.assertEqual(([(line["result"], line["why"]) for line in self.files()], self.left("updates"), self.left("told")),
+                         ([("skipped", "it is not between 03:00 and 05:00"), ("skipped", "%s is there" % off)], "", ""))
+        off.unlink()
+        self.night(hour=4, minute=30)   # too late for T3, not for the files
+        self.assertEqual(self.files()[-1]["result"], "done")
 
     def test_a_message_that_nobody_takes_ends_before_the_next_night(self):
         self.t3.answer = {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"reason": "No."}}]}

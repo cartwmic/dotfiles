@@ -3,16 +3,16 @@ namespace taskcost
 test "share splits each kind by tokens and adds up to the row" {
     let costs = [CostRow { day: "d", provider: "codex", model: "m", kinds: [3.0, 1.0, 0.0, 2.0], tokens: [3u64, 5u64, 0u64, 2u64], t3_cap: 6.0, outside: 0.0 }]
     let turns = [
-        Turn { thread: "a", day: "d", provider: "codex", model: "m", tokens: [1u64, 0u64, 0u64, 1u64] },
-        Turn { thread: "b", day: "d", provider: "codex", model: "m", tokens: [2u64, 0u64, 0u64, 1u64] },
-        Turn { thread: "c", day: "x", provider: "codex", model: "m", tokens: [9u64, 9u64, 9u64, 9u64] },
+        Turn { payer: "a", day: "d", provider: "codex", model: "m", tokens: [1u64, 0u64, 0u64, 1u64] },
+        Turn { payer: "b", day: "d", provider: "codex", model: "m", tokens: [2u64, 0u64, 0u64, 1u64] },
+        Turn { payer: "c", day: "x", provider: "codex", model: "m", tokens: [9u64, 9u64, 9u64, 9u64] },
     ]
     let out = share(costs, turns)
     let total = 0.0
     let a = 0.0
     for s in out {
         total = total + s.dollars
-        if s.thread == "a" { a = s.dollars }
+        if s.payer == "a" { a = s.dollars }
     }
     assert(total > 5.999 && total < 6.001)
     assert(a > 1.999 && a < 2.001)
@@ -20,10 +20,10 @@ test "share splits each kind by tokens and adds up to the row" {
 
 test "cost with no matching tokens is not placed" {
     let costs = [CostRow { day: "d", provider: "claude", model: "opus", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64], t3_cap: 1.0, outside: 0.0 }]
-    let turns = [Turn { thread: "a", day: "d", provider: "claude", model: "sonnet", tokens: [5u64, 0u64, 0u64, 0u64] }]
+    let turns = [Turn { payer: "a", day: "d", provider: "claude", model: "sonnet", tokens: [5u64, 0u64, 0u64, 0u64] }]
     let out = share(costs, turns)
     assert(out.len() == 1u64)
-    assert(out[0u64].thread.is_empty())
+    assert(out[0u64].payer.is_empty())
 }
 
 test "a chat pays only for its own part of the tokens T3 counted" {
@@ -31,10 +31,10 @@ test "a chat pays only for its own part of the tokens T3 counted" {
     let row = CostRow { day: "d", provider: "antigravity", model: "opus", kinds: [2.0, 0.0, 0.0, 0.0], tokens: [20u64, 0u64, 0u64, 0u64], t3_cap: 2.0, outside: 0.0 }
     let costs = merged([row.clone(), row])
     assert(costs.len() == 1u64)
-    let out = share(costs.view_of(), [Turn { thread: "a", day: "d", provider: "antigravity", model: "opus", tokens: [10u64, 0u64, 0u64, 0u64] }])
+    let out = share(costs.view_of(), [Turn { payer: "a", day: "d", provider: "antigravity", model: "opus", tokens: [10u64, 0u64, 0u64, 0u64] }])
     let a = 0.0
     let rest = 0.0
-    for s in out.view_of() { if s.thread == "a" { a = a + s.dollars } else { rest = rest + s.dollars } }
+    for s in out.view_of() { if s.payer == "a" { a = a + s.dollars } else { rest = rest + s.dollars } }
     assert(a > 0.999 && a < 1.001)
     assert(rest > 2.999 && rest < 3.001)
 }
@@ -42,20 +42,20 @@ test "a chat pays only for its own part of the tokens T3 counted" {
 test "outside cost stays unplaced when turns exceed priced tokens, and exact per-kind rates hold under the cap" {
     // Excess turns: bucket is $10 with $8 T3 cap; turns exceed priced tokens, so chats get capped at $8 and $2 stays unplaced.
     let over = [CostRow { day: "d", provider: "codex", model: "astra", kinds: [10.0, 0.0, 0.0, 0.0], tokens: [100u64, 0u64, 0u64, 0u64], t3_cap: 8.0, outside: 0.0 }]
-    let out = share(over, [Turn { thread: "a", day: "d", provider: "codex", model: "astra", tokens: [120u64, 0u64, 0u64, 0u64] }])
+    let out = share(over, [Turn { payer: "a", day: "d", provider: "codex", model: "astra", tokens: [120u64, 0u64, 0u64, 0u64] }])
     let a = 0.0
     let rest = 0.0
-    for s in out.view_of() { if s.thread == "a" { a = a + s.dollars } else { rest = rest + s.dollars } }
+    for s in out.view_of() { if s.payer == "a" { a = a + s.dollars } else { rest = rest + s.dollars } }
     assert(a > 7.999 && a < 8.001)
     assert(rest > 1.999 && rest < 2.001)
 
     // Mixed multi-kind bucket under cap: $10 input (100 tok) + $100 cache read (1000 tok), t3_cap = $105 ($5 outside in input).
     // T3 turns have 50 input + 990 cache read -> exact bucket rates give $5 + $99 = $104 (<= $105), NOT distorted by 105/110.
     let mixed = [CostRow { day: "d", provider: "claude", model: "opus", kinds: [10.0, 100.0, 0.0, 0.0], tokens: [100u64, 1000u64, 0u64, 0u64], t3_cap: 105.0, outside: 0.0 }]
-    let out2 = share(mixed, [Turn { thread: "b", day: "d", provider: "claude", model: "opus", tokens: [50u64, 990u64, 0u64, 0u64] }])
+    let out2 = share(mixed, [Turn { payer: "b", day: "d", provider: "claude", model: "opus", tokens: [50u64, 990u64, 0u64, 0u64] }])
     let b = 0.0
     let rest2 = 0.0
-    for s in out2.view_of() { if s.thread == "b" { b = b + s.dollars } else { rest2 = rest2 + s.dollars } }
+    for s in out2.view_of() { if s.payer == "b" { b = b + s.dollars } else { rest2 = rest2 + s.dollars } }
     assert(b > 103.999 && b < 104.001)
     assert(rest2 > 5.999 && rest2 < 6.001)
 }
@@ -63,174 +63,17 @@ test "outside cost stays unplaced when turns exceed priced tokens, and exact per
 test "a turn with no model is not placed when its provider had two models that day" {
     let one = CostRow { day: "d", provider: "codex", model: "x", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64], t3_cap: 1.0, outside: 0.0 }
     let two = CostRow { day: "d", provider: "codex", model: "y", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64], t3_cap: 1.0, outside: 0.0 }
-    let out = share([one, two], [Turn { thread: "a", day: "d", provider: "codex", model: "", tokens: [5u64, 0u64, 0u64, 0u64] }])
-    for s in out.view_of() { assert(s.thread.is_empty()) }
+    let out = share([one, two], [Turn { payer: "a", day: "d", provider: "codex", model: "", tokens: [5u64, 0u64, 0u64, 0u64] }])
+    for s in out.view_of() { assert(s.payer.is_empty()) }
 }
 
 test "effort suffix and nameless turns match the cost row" {
     let costs = [CostRow { day: "d", provider: "antigravity", model: "gemini-4-neon", kinds: [2.0, 0.0, 0.0, 0.0], tokens: [2u64, 0u64, 0u64, 0u64], t3_cap: 2.0, outside: 0.0 }]
     let turns = [
-        Turn { thread: "a", day: "d", provider: "antigravity", model: "gemini-4-neon-medium", tokens: [1u64, 0u64, 0u64, 0u64] },
-        Turn { thread: "b", day: "d", provider: "antigravity", model: "", tokens: [1u64, 0u64, 0u64, 0u64] },
+        Turn { payer: "a", day: "d", provider: "antigravity", model: "gemini-4-neon-medium", tokens: [1u64, 0u64, 0u64, 0u64] },
+        Turn { payer: "b", day: "d", provider: "antigravity", model: "", tokens: [1u64, 0u64, 0u64, 0u64] },
     ]
     let out = share(costs, turns)
     assert(out.len() == 2u64)
     assert(cost_provider("claudeAgent") == "claude")
-}
-
-test "item keys stand alone" {
-    let k = item_keys("Fix it (AGENT-713) and HOME-4, not xAGENT-9 or AGENT-12b, AGENT-713 again")
-    assert(k.len() == 2u64)
-    assert(k[0u64] == "AGENT-713")
-    assert(k[1u64] == "HOME-4")
-    let slash = item_keys("Fix AGENT-7/8/9 and AGENT-1/2b")
-    assert(slash.len() == 4u64)
-    assert(slash[0u64] == "AGENT-7" && slash[1u64] == "AGENT-8" && slash[2u64] == "AGENT-9" && slash[3u64] == "AGENT-1")
-    let p = keys_on_lines("Closes #1\nPlane: AGENT-713\nSee AGENT-1", "Plane:")
-    assert(p.len() == 1u64 && p[0u64] == "AGENT-713")
-}
-
-test "given to reads chat ids" {
-    let ids = given_to("x\nGiven to: mcp:launch:abc\nGiven to: thread:d1, more")
-    assert(ids.len() == 2u64)
-    assert(ids[0u64] == "mcp:launch:abc")
-    assert(ids[1u64] == "thread:d1")
-}
-
-priv fn book() -> Book {
-    let links: Map<str, Vec<Link>> = Map.new()
-    links.insert("lead", [Link { item: "AGENT-1", how: "given to" }])
-    links.insert("both", [Link { item: "AGENT-1", how: "title" }, Link { item: "AGENT-2", how: "pull request" }])
-    let events: Map<str, Vec<Event>> = Map.new()
-    events.insert("both", [
-        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-1", how: "given to" },
-        Event { at: "2026-12-27T05", until: "2026-12-28T05", item: "AGENT-2", how: "message" },
-        Event { at: "2026-12-27T08", until: "2026-12-28T08", item: "several tasks", how: "message" },
-    ])
-    events.insert("told", [Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-3", how: "message" }])
-    let parents: Map<str, str> = Map.new()
-    parents.insert("helper", "lead")
-    parents.insert("helper2", "both")
-    parents.insert("orphan", "gone")
-    let created: Map<str, str> = Map.new()
-    created.insert("helper2", "2026-12-27T03")
-    links.insert("main", [Link { item: "AGENT-1", how: "given to" }])
-    parents.insert("helper3", "main")
-    let shared: Set<str> = Set.new()
-    let _ = shared.insert("main")
-    let checks: Set<str> = Set.new()
-    let _ = checks.insert("vouch")
-    let _ = checks.insert("landing")
-    links.insert("landing", [Link { item: "AGENT-1", how: "title" }])
-    Book { links: links, events: events, parents: parents, created: created, shared: shared, checks: checks }
-}
-
-test "a chat with one task keeps all its turns, and a helper follows its parent" {
-    let b = book()
-    let a = place("helper", "2026-12-27T01", "2026-12-27T02", b)
-    assert(a.bucket == "AGENT-1")
-    assert(a.how == "parent chat (given to)")
-    assert(place("orphan", "2026-12-27T01", "2026-12-27T02", b).bucket == "no link")
-    assert(place("main", "2026-12-27T01", "2026-12-27T02", b).bucket == "all tasks")
-    assert(place("helper3", "2026-12-27T01", "2026-12-27T02", b).bucket == "all tasks")
-    assert(place("vouch", "2026-12-27T01", "2026-12-27T02", b).bucket == "checks")
-    assert(place("landing", "2026-12-27T01", "2026-12-27T02", b).bucket == "checks")
-    assert(place("lead", "2026-12-27T01", "2026-12-27T02", b).bucket == "AGENT-1")
-    assert(place("told", "2026-12-27T01", "2026-12-27T01", b).how == "before the first known time: AGENT-3")
-    assert(place("told", "2026-12-29T01", "2026-12-29T01", b).bucket == "AGENT-3")
-}
-
-test "a chat with several tasks is split by the time each was given" {
-    let b = book()
-    let early = place("both", "2026-12-27T01", "2026-12-27T01", b)
-    assert(early.bucket == "several tasks")
-    assert(early.how == "before the first known time: AGENT-1 AGENT-2")
-    let one = place("both", "2026-12-27T03", "2026-12-27T04", b)
-    assert(one.bucket == "AGENT-1")
-    assert(one.how == "by time, given to (since 2026-12-27T02)")
-    assert(place("both", "2026-12-27T06", "2026-12-27T07", b).bucket == "AGENT-2")
-    assert(place("both", "2026-12-27T03", "2026-12-27T06", b).how == "changed during the turn: AGENT-1 AGENT-2")
-    assert(place("both", "2026-12-27T09", "2026-12-27T09", b).how == "one message for several: AGENT-1 AGENT-2")
-}
-
-test "a helper stays with the task its parent had when the helper was made" {
-    let p = place("helper2", "2026-12-27T06", "2026-12-27T07", book())
-    assert(p.bucket == "AGENT-1")
-    assert(p.how == "parent chat (by time, given to (since 2026-12-27T02))")
-}
-
-priv fn told(text: str, first: bool) -> str {
-    let e = subject(text, first) ?? Event { at: "", until: "", item: "nothing", how: "" }
-    "${e.how} ${e.item}"
-}
-
-test "a message gives a task when it addresses it, and otherwise only names it" {
-    assert(told("Seat: Lead\nItem: AGENT-7 (see AGENT-7)\nafter AGENT-9", false) == "message AGENT-7")
-    assert(told("AGENT-7, order of your next pieces, after AGENT-9", false) == "message AGENT-7")
-    assert(told("From the Coordinator, AGENT-7: good", false) == "message AGENT-7")
-    assert(told("One small job more for you, AGENT-7, because you know it", false) == "message AGENT-7")
-    assert(told("AGENT-7/8: accepted", false) == "message several tasks")
-    assert(told("Item: AGENT-7/8", false) == "message several tasks")
-    assert(told("Board item: AGENT-7/8", false) == "message several tasks")
-    assert(told("${std.text.repeat("word ", 30u64)}AGENT-9", false) == " nothing")
-    // Real openings of 27 December that were taken for a new task and were none.
-    assert(told("Close AGENT-709 when Michael has read it. Now the main job, AGENT-654: 8 of 13", false) == "named AGENT-709")
-    assert(told("Do not widen AGENT-485: its approved text lists its files", false) == "named AGENT-485")
-    assert(told("The council on the browser check is AGENT-672.", false) == "named AGENT-672")
-    assert(told("One small addition: AGENT-547 (setup errors) is proven", false) == "named AGENT-547")
-    assert(told("Lead. CI speed (AGENT-95) goal", true) == "message AGENT-95")
-}
-
-test "a turn after a message that only named another task is not placed" {
-    let b = book()
-    b.events.insert("both", [
-        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-1", how: "given to" },
-        Event { at: "2026-12-27T03", until: "2026-12-28T03", item: "AGENT-1", how: "named" },
-        Event { at: "2026-12-27T05", until: "2026-12-28T05", item: "AGENT-2", how: "named" },
-        Event { at: "2026-12-27T07", until: "2026-12-28T07", item: "AGENT-2", how: "message" },
-    ])
-    assert(place("both", "2026-12-27T04", "2026-12-27T04", b).bucket == "AGENT-1")
-    assert(place("both", "2026-12-27T06", "2026-12-27T06", b).how == "a message only named another task: AGENT-1 AGENT-2")
-    assert(place("both", "2026-12-27T08", "2026-12-27T08", b).bucket == "AGENT-2")
-    assert(place("both", "2026-12-28T06", "2026-12-28T06", b).bucket == "AGENT-2")
-    assert(place("both", "2026-12-28T08", "2026-12-28T08", b).how == "nothing newer than a day: AGENT-1 AGENT-2")
-}
-
-test "one task in messages does not take what a message for several, or about another, left open" {
-    let b = book()
-    b.events.insert("mix", [
-        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-7", how: "message" },
-        Event { at: "2026-12-27T04", until: "2026-12-28T04", item: "several tasks", how: "message" },
-    ])
-    b.events.insert("other", [
-        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-7", how: "message" },
-        Event { at: "2026-12-27T04", until: "2026-12-28T04", item: "AGENT-9", how: "named" },
-    ])
-    b.events.insert("open", [Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "several tasks", how: "message" }])
-    b.parents.insert("open", "lead")
-    assert(place("mix", "2026-12-27T03", "2026-12-27T03", b).bucket == "AGENT-7")
-    assert(place("mix", "2026-12-27T05", "2026-12-27T05", b).bucket == "several tasks")
-    assert(place("other", "2026-12-27T03", "2026-12-27T03", b).bucket == "AGENT-7")
-    assert(place("other", "2026-12-27T05", "2026-12-27T05", b).bucket == "several tasks")
-    assert(place("open", "2026-12-27T03", "2026-12-27T03", b).bucket == "several tasks")
-}
-
-test "an earlier mention does not move a chat's first assignment earlier" {
-    let b = book()
-    b.events.insert("late", [
-        Event { at: "2026-12-27T01", until: "2026-12-28T01", item: "AGENT-485", how: "named" },
-        Event { at: "2026-12-27T05", until: "2026-12-28T05", item: "AGENT-485", how: "given to" },
-    ])
-    b.parents.insert("early_helper", "late")
-    b.created.insert("early_helper", "2026-12-27T03")
-    assert(place("late", "2026-12-27T02", "2026-12-27T03", b).how == "before the first known time: AGENT-485")
-    assert(place("early_helper", "2026-12-27T06", "2026-12-27T07", b).how == "parent chat (before the first known time: AGENT-485)")
-    assert(place("late", "2026-12-27T06", "2026-12-27T07", b).bucket == "AGENT-485")
-}
-
-test "a review chat's title names its pull request, and workflow checks are known by name" {
-    assert(reviewed("Review cartwmic/dotfiles#2876 astra") == "cartwmic/dotfiles#2876")
-    assert(reviewed("Land cartwmic/dotfiles#2876") == "")
-    assert(reviewed("Review the plan #3") == "")
-    assert(is_check("Vouch r1 facts: page") && !is_check("Implement: page"))
 }

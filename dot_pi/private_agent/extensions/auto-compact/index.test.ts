@@ -1,4 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect } from "bun:test";
+import { nightlyTest } from "../../../../scripts/nightly-bun.ts";
+const test = nightlyTest(import.meta.path.split("/").slice(-2).join("/"));
 import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

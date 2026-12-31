@@ -10,6 +10,7 @@ Outside a chat the default covers the last day.
 
 fleet.jsonl records UTC, thread, action, duration, outcome and source errors.
 Check-ins include decision and group counts, chat span, merges and output size.
+Catch-ups also log pace_scan and pace_outcome from the last non-test scan or a missing or unreadable source.
 An item lookup records the check-in and run it refers to.
 
 Gate counts (null when the read behind one failed, never 0):
@@ -27,6 +28,7 @@ import fcntl
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import json
 import os
 from pathlib import Path
@@ -41,10 +43,12 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
 try:
     import fleet_sources as fs
+    import card_story
     import item_context as ic
     from plain_sentence import first_sentence, is_plain
 except ImportError as error:
     fs = None
+    card_story = None
     ic = None
     SOURCE_ERROR = str(error)
 
@@ -62,6 +66,7 @@ UNREAD = {
     "actions": "refused merges", "workflows": "alerts", "notes": "notes from the Coordinator",
     "paused_since": "how long jobs were paused", "talk": "what was said in this chat",
     "unread_results": "unread reports and answers", "plane_context": "owner ask context from Plane",
+    "background": "older card background",
     "owner_context": "owner ask context", "pace_check": "allowance holds", "handoffs": "board wait lines",
 }
 
@@ -273,7 +278,30 @@ def strip_card_key(question, card_key=None):
     return CARD_KEY.sub("", question)
 
 
-def need_of(row):
+def _board_key_from(val):
+    raw = flat(val or "").upper()
+    if not raw:
+        return ""
+    if ic is not None and hasattr(ic, "extract_plane_keys"):
+        ks = ic.extract_plane_keys(raw)
+        return ks[0] if ks else ""
+    m_k = re.search(r"\b([A-Z]{2,12})-(\d+)\b", raw)
+    return ("%s-%d" % (m_k.group(1), int(m_k.group(2)))) if (m_k and int(m_k.group(2)) > 0) else ""
+
+
+def _item_key_from_card(card):
+    if not isinstance(card, dict):
+        return ""
+    k = _board_key_from(card.get("item"))
+    if k:
+        return k
+    intent = card.get("intent")
+    if isinstance(intent, dict):
+        return _board_key_from(intent.get("plane"))
+    return ""
+
+
+def need_of(row, paragraphs=None):
     question, recommendation = str(row.get("question") or "").strip(), str(row.get("recommendation") or "").strip()
     missing = flat(row.get("missing")) if isinstance(row.get("missing"), str) and row.get("missing").strip() else ""
     also = [flat(a["text"]) for a in row.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")]
@@ -323,14 +351,44 @@ def need_of(row):
         [str(fid) for fid in (row.get("folds") or []) if str(fid).strip()]
         + [str(c.get("runId") or "") for c in (row.get("folded_cards") or []) if isinstance(c, dict) and str(c.get("runId") or "").strip()]
     ))
+    item_key = _item_key_from_card(row)
+    if not item_key:
+        for card in (row.get("folded_cards") or []):
+            cand = _item_key_from_card(card)
+            if cand:
+                item_key = cand
+                break
+    stories = []
+    has_story = False
+    for card in [row, *(row.get("folded_cards") or [])]:
+        if not isinstance(card, dict):
+            continue
+        rid = card.get("runId")
+        stored = (paragraphs or {}).get(rid) if isinstance(rid, str) else None
+        card_has_structured = card_story is not None and isinstance(card.get("story"), dict) and any(str(card["story"].get(f) or "").strip() for f in card_story.STORY_FIELDS)
+        if isinstance(stored, str) and stored.strip():
+            note = stored.strip()
+            if card_has_structured or "\n\n" in note:
+                has_story = True
+        elif card_has_structured:
+            note = card_story.format_story(card["story"])
+            has_story = True
+        else:
+            note = card.get("background") if isinstance(card.get("background"), str) else ""
+        if note and note.strip() and note.strip() not in stories:
+            stories.append(note.strip())
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
+        "item": item_key,
+        "background": stories,
+        "has_story": has_story,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
-        "runId": row["runId"], "folds": folded_ids, "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
+        "runId": row["runId"], "folds": folded_ids, "is_gate": row.get("kind") != "card", "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
         "reply_to": row.get("reply_to"),
+        **({"reply_thread_id": row["replyThreadId"]} if isinstance(row.get("replyThreadId"), str) and row["replyThreadId"].strip() else {}),
     }
 
 
@@ -340,7 +398,9 @@ def undelivered_row(decision):
     asked = decision["asked"]
     return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
             "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
+            "background": asked.get("background"), "item": flat(asked.get("item") or ""),
             "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or "",
+            **({"story": asked["story"]} if isinstance(asked.get("story"), dict) else {}),
             **({"card_key": decision["key"]} if decision.get("key") else {}),
             **({"intent": asked["intent"]} if isinstance(asked.get("intent"), dict) else {})}
 
@@ -455,7 +515,7 @@ def gather_view(data, now, compact=False, results_since=None):
     lost = [undelivered_row(d) for d in db["decisions_ended"] if d["outcome"] == "off-undelivered"]
     chat = [d for d in db["decisions_ended"] if d["outcome"] == "off"]
     answered = [d for d in db["decisions_ended"] if d["outcome"] not in ("off", "off-undelivered")]
-    needs = order_needs([need_of(row) for row in [r for r in rows if r["section"] == "needs"] + lost])
+    needs = order_needs([need_of(row, data.get("paragraphs")) for row in [r for r in rows if r["section"] == "needs"] + lost])
     groups = {
         "Working": threads["working"],
         "Active jobs": [run_name(run) for run in jobs],
@@ -472,35 +532,126 @@ def gather_view(data, now, compact=False, results_since=None):
         "Alerts": [flat("%s: %s. %s" % (a["workflow"], a["outcome"], a["detail"])) for a in data["alerts"]],
         "Notes from the Coordinator": data["notes"],
     }
-    return {"needs": [dict(need, n=n) for n, need in enumerate(needs, 1)], "groups": groups}
+    if card_story is not None and needs:
+        try:
+            num_map = card_story.assign_card_numbers(
+                state_dir(), [n.get("runId") or "" for n in needs if n.get("runId")], prune=False
+            )
+        except (OSError, ValueError) as error:
+            raise Failure("Could not read or update card-numbers.json: %s" % error) from error
+        numbered = []
+        fallback_n = max(num_map.values(), default=0)
+        for need in needs:
+            rid = need.get("runId")
+            folded_nums = [num_map[fid] for fid in (need.get("folds") or []) if fid in num_map]
+            if rid and rid in num_map:
+                numbered.append(dict(need, n=num_map[rid], folded_numbers=folded_nums))
+            else:
+                fallback_n += 1
+                numbered.append(dict(need, n=fallback_n, folded_numbers=folded_nums))
+        return {"needs": numbered, "groups": groups}
+    return {"needs": [dict(need, n=n, folded_numbers=[]) for n, need in enumerate(needs, 1)], "groups": groups}
+
+
+_RAW_ID_RE = re.compile(r"^(?:mcp:|thread[:\-]|t3:|[0-9a-f]{8}-[0-9a-f]{4}-|[0-9a-f]{16,})", re.I)
+
+
+def _plane_description_lines(pe):
+    raw_html = str(pe.get("description_html") or "")
+    if raw_html:
+        if ic is not None and hasattr(ic, "strip_html_lines"):
+            return ic.strip_html_lines(raw_html)
+        import html as _html
+        text = re.sub(r"</?(?:p|br|div|li|tr)[^>]*>", "\n", raw_html, flags=re.I)
+        return [flat(ln) for ln in _html.unescape(re.sub(r"<[^>]+>", "", text)).splitlines() if flat(ln)]
+    return [flat(ln) for ln in str(pe.get("description") or "").splitlines() if flat(ln)]
+
+
+def resolve_need_owner(need, handoffs_map, thread_titles, plane_items_map):
+    """Return a plain human-readable follow-up owner for the card's own explicit item key or reply thread, or 'not recorded'."""
+    handoffs_map = handoffs_map if isinstance(handoffs_map, dict) else {}
+    thread_titles = thread_titles if isinstance(thread_titles, dict) else {}
+    plane_items_map = plane_items_map if isinstance(plane_items_map, dict) else {}
+    bk = _item_key_from_card(need)
+    if bk:
+        h = handoffs_map.get(bk) if isinstance(handoffs_map.get(bk), dict) else {}
+        tid = str(h.get("lead") or "").strip()
+        if tid and tid in thread_titles and not _RAW_ID_RE.match(thread_titles[tid]):
+            return thread_titles[tid]
+        ho = str(h.get("handoff") or "").strip()
+        if ho.startswith("Given to:"):
+            who = ho.removeprefix("Given to:").strip().rstrip(".")
+            if who in thread_titles and not _RAW_ID_RE.match(thread_titles[who]):
+                return thread_titles[who]
+            if who and not _RAW_ID_RE.match(who):
+                return who
+        pe = plane_items_map.get(bk) if isinstance(plane_items_map.get(bk), dict) else {}
+        for ln in _plane_description_lines(pe):
+            m_who = re.match(r"(?i)^Who does it:\s*(.+)$", ln)
+            if m_who:
+                who = flat(m_who.group(1))
+                if who in thread_titles and not _RAW_ID_RE.match(thread_titles[who]):
+                    return thread_titles[who]
+                if who and not _RAW_ID_RE.match(who):
+                    return who
+    reply_tid = str(need.get("reply_thread_id") or "").strip()
+    if reply_tid and reply_tid in thread_titles and not _RAW_ID_RE.match(thread_titles[reply_tid]):
+        return thread_titles[reply_tid]
+    return "not recorded"
 
 
 def need_lines(need, now, *, expand_cached=False):
-    """One numbered item in full (or its memoized text verbatim when unchanged, with fresh age outside)."""
+    """Always include the full question. Saved wording is only a writing aid."""
     asked = fs.parse_time(need["askedAt"])
-    if not expand_cached and need.get("cached_text"):
-        tag = need.get("memo_tag") or ""
-        age_s = ("; %s old" % ago(now - asked)) if asked else ""
-        return [
-            "**%d. [CACHED — unchanged, paste verbatim%s; key=%s]**" % (need["n"], age_s, tag),
-            str(need["cached_text"]).strip(),
-            "(Current card #%d; to answer: fleet-view --item %d)" % (need["n"], need["n"]),
-        ]
-    tag_s = (" [WRITE NEW — save as === %s ===]" % need["memo_tag"]) if (not expand_cached and need.get("memo_tag")) else ""
-    out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), ", %s old" % ago(now - asked) if asked else "", tag_s)]
+    age = ", %s old" % ago(now - asked) if asked else ""
+    has_story = bool(need.get("has_story") and need.get("background"))
+    tag = None if (expand_cached or has_story) else need.get("memo_tag")
+    saved = None if (expand_cached or has_story) else need.get("cached_text")
+    suffix = " [WRITE NEW — save as === %s ===]" % tag if tag and not saved else ""
+    out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), age, suffix)]
+    if saved:
+        out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
+    if has_story:
+        out.append("[VERBATIM — copy word for word]")
     if need["request"]:
         out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
+        if has_story:
+            out.append("")
+            for story_block in need["background"]:
+                out.extend(line.rstrip() for line in story_block.splitlines())
+        elif need.get("background"):
+            out.extend(need.get("background", []))
         for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
             if need["request"][key]:
                 out += ["", title] + ["- " + line for line in need["request"][key]]
         out += ["", "Repository: " + need["request"]["repo"]] if need["request"]["repo"] else []
         out += ["Needs your yes for: " + ", ".join(need["request"]["exceptions"])] if need["request"]["exceptions"] else []
     else:
-        out += [line.rstrip() for line in need["question"].splitlines()] or ["It has no text."]
+        q_text = str(need.get("question") or "").strip()
+        story_joined = "\n".join(need.get("background") or [])
+        replaces_old_q = has_story and not need.get("is_gate") and not need.get("folds") and any("\n\n" in s for s in need.get("background") or [])
+        show_q = bool(q_text) and not replaces_old_q and not (has_story and q_text in story_joined)
+        if has_story:
+            if show_q:
+                out += [line.rstrip() for line in q_text.splitlines()]
+                out.append("")
+            for story_block in need["background"]:
+                out.extend(line.rstrip() for line in story_block.splitlines())
+        else:
+            out.extend(need.get("background", []))
+            if show_q:
+                out += [line.rstrip() for line in q_text.splitlines()]
+            elif not q_text:
+                out += ["It has no text."]
     out += ["", "→ " + (flat(need["recommendation"]) or "No recommendation yet.")]
     if need.get("missing"):
         out.append("Missing: %s" % need["missing"])
     out += [line.rstrip() for text in need["also"] for line in ("Also: " + text).splitlines()] + need["links"]
+    if asked and need.get("reply_to") is None:
+        asked_u = asked.astimezone(timezone.utc)
+        out.append("Opened: %d %s" % (asked_u.day, asked_u.strftime("%b")))
+    if need.get("owner"):
+        out.append("After your answer: %s" % need["owner"])
     if need.get("context_lines"):
         out += [""] + list(need["context_lines"])
     answers = ["- %s%s%s" % (c.get("value"), ": " + flat(c["description"]) if c.get("description") else "", " (needs a reason)" if c.get("requireReason") else "")
@@ -519,6 +670,7 @@ def answer_lines(need, shot):
                 % (need["reply_to"] or "the Coordinator, who finds out who asked")]
     asked = fs.parse_time(shot["utc"]).astimezone().strftime("%H:%M")
     return ["", "From the check-in of %s. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:" % asked, "",
+            "For an approval or override on a decision card, append --owner-message '<messageId>' from the owner's reply in Main.",
             "    decision-answer send --run %s --wait %s --id ans-%s-<n> --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), need["runId"])]
 
 
@@ -1063,11 +1215,10 @@ def log_row(row):
         pass
 
 
-# The B1, B2 and B5 outcomes that gate tracking, gate-park, decision-open and decision-close write to workflows.jsonl (none ends in -failed, so the watchdog
-# does not count them). open-cleared and open-carded are left out: paused runs write them too, so a count would not be about gates.
-WORKFLOW_OUTCOMES = ("gate-recommended", "gate-park-refused", "gate-park-error", "gate-park-usage", "dup-refused", "dup-check-error",
-                     "card-closed", "card-close-none", "card-close-error", "card-close-usage",
-                     "gate-track-miss", "gates-untracked", "gates-table-missing", "gate-duplicate", "owner-lookup-error")
+# The outcomes that decision-open and decision-close write to workflows.jsonl (none ends in -failed, so the watchdog
+# does not count them).
+WORKFLOW_OUTCOMES = ("dup-refused", "dup-check-error",
+                     "card-closed", "card-close-none", "card-close-error", "card-close-usage")
 
 
 def workflow_rows_24h(now):
@@ -1326,6 +1477,15 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         errors["talk"] = talk_error
     if unread_error:
         errors["unread_results"] = unread_error
+    try:
+        paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
+        if not isinstance(paragraphs, dict):
+            raise ValueError
+        data["paragraphs"] = paragraphs
+    except FileNotFoundError:
+        pass
+    except (ValueError, OSError):
+        errors["background"] = "Could not read older card paragraphs."
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
     ctx_bundle = None
@@ -1334,6 +1494,12 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     memo_stats = {"hits": 0, "misses": 0}
     memo_hit_ids = []
     memo_entries = {}
+    thread_titles = {}
+    for t in list((data.get("db") or {}).get("threads") or []) + list((data.get("db") or {}).get("running_threads") or []) + list(((data.get("db") or {}).get("unsettled_thread_meta") or {}).values()):
+        if isinstance(t, dict) and t.get("threadId"):
+            title_t = flat(t.get("title") or "")
+            if title_t and not _RAW_ID_RE.match(title_t):
+                thread_titles.setdefault(str(t["threadId"]), title_t)
     unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
     if ic is not None and os.environ.get("FLEET_VIEW_OWNER_CONTEXT", "1") != "0":
         db_path = Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB)
@@ -1347,6 +1513,23 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             main_thread_id=thread if main else None,
             plane_prefetched=data.get("plane_prefetched"),
         )
+    plane_items_map = {}
+    if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
+        for k, v in data["plane_prefetched"]["index"].items():
+            if isinstance(v, dict):
+                plane_items_map[k] = dict(v)
+    try:
+        cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
+        for k, v in (cached_plane.get("items") or {}).items():
+            if not isinstance(v, dict):
+                continue
+            if k not in plane_items_map:
+                plane_items_map[k] = dict(v)
+            elif not plane_items_map[k].get("description_html") and v.get("description_html"):
+                plane_items_map[k]["description_html"] = v["description_html"]
+    except (OSError, ValueError):
+        pass
+    if ctx_bundle is not None and ic is not None:
         if ctx_bundle.get("plane_error"):
             errors["plane_context"] = ctx_bundle["plane_error"]
         memo_store, memo_err = ic.load_memo_store(state_dir()) if use_memo else ({"version": 1, "entries": {}}, None)
@@ -1358,6 +1541,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         memo_entries = memo_store.get("entries") if isinstance(memo_store, dict) else {}
         for need in needs:
             need["board_keys"] = list(ctx_bundle["need_keys"].get(need["n"], []))
+            need["owner"] = resolve_need_owner(need, data.get("handoffs"), thread_titles, plane_items_map)
             n_ctxs = ctx_bundle["need_contexts"].get(need["n"], [])
             rel_state = ic.related_state_for_keys(ctx_bundle, need["board_keys"])
             memo_id, fp_hash = ic.build_need_memo_key_and_hash(need, n_ctxs, plane_error=plane_global_err, related_state=rel_state)
@@ -1365,28 +1549,18 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             cached = memo_entries.get(memo_id) if (use_memo and isinstance(memo_entries, dict)) else None
             if isinstance(cached, dict) and str(cached.get("hash") or "") == fp_hash and str(cached.get("text") or "").strip():
                 need["cached_text"] = str(cached["text"]).strip()
-                need["context_lines"] = []
                 memo_stats["hits"] += 1
                 memo_hit_ids.append(memo_id)
             else:
-                need["context_lines"] = ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
                 memo_stats["misses"] += 1
-    elif pre_context_error:
-        errors["owner_context"] = pre_context_error
+            need["context_lines"] = ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
+    else:
+        for need in needs:
+            need["owner"] = resolve_need_owner(need, data.get("handoffs"), thread_titles, plane_items_map)
+        if pre_context_error:
+            errors["owner_context"] = pre_context_error
     coordinator_id, _ = fs.coordinator_thread_id(state_dir())
     steward_ids, _ = fs.load_steward_ids(state_dir())
-    plane_items_map = {}
-    if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
-        for k, v in data["plane_prefetched"]["index"].items():
-            if isinstance(v, dict):
-                plane_items_map[k] = v
-    try:
-        cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
-        for k, v in (cached_plane.get("items") or {}).items():
-            if k not in plane_items_map and isinstance(v, dict):
-                plane_items_map[k] = v
-    except (OSError, ValueError):
-        pass
     in_flight = fs.build_in_flight(
         db=data["db"],
         now=now,
@@ -1430,9 +1604,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         if isinstance(cached, dict) and str(cached.get("hash") or "") == fp_h and str(cached.get("text") or "").strip():
             memo_stats["hits"] += 1
             memo_hit_ids.append(m_id)
-            return ["- [CACHED — unchanged, paste verbatim; key=%s@%s] %s" % (m_id, fp_h, str(cached["text"]).strip())]
-        memo_stats["misses"] += 1
-        out_b = ["- %s [WRITE NEW — save as === %s@%s ===]" % (bullet_text, m_id, fp_h)]
+            out_b = ["- %s [CACHED — check against full item; key=%s@%s] %s" % (bullet_text, m_id, fp_h, str(cached["text"]).strip())]
+        else:
+            memo_stats["misses"] += 1
+            out_b = ["- %s [WRITE NEW — save as === %s@%s ===]" % (bullet_text, m_id, fp_h)]
         if ctxs or require_context_line:
             out_b.append(ic.format_context_inline(ctxs, p_err, seen_keys=seen_keys))
         return out_b
@@ -1492,11 +1667,11 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                 if isinstance(n_cached, dict) and str(n_cached.get("hash") or "") == n_fp_hash and str(n_cached.get("text") or "").strip():
                     memo_stats["hits"] += 1
                     memo_hit_ids.append(n_memo_id)
-                    sec_lines.append("- [CACHED — unchanged, paste verbatim; key=%s@%s] %s" % (n_memo_id, n_fp_hash, str(n_cached["text"]).strip()))
+                    sec_lines.append("- %s [CACHED — check against full item; key=%s@%s] %s" % (note_txt, n_memo_id, n_fp_hash, str(n_cached["text"]).strip()))
                 else:
                     memo_stats["misses"] += 1
                     sec_lines.append("- %s [WRITE NEW — save as === %s@%s ===]" % (note_txt, n_memo_id, n_fp_hash))
-                    sec_lines.append(ic.format_context_inline(n_ctxs, p_err, seen_keys=seen_keys))
+                sec_lines.append(ic.format_context_inline(n_ctxs, p_err, seen_keys=seen_keys))
         else:
             for value in items:
                 if ctx_bundle is not None and ic is not None:
@@ -1525,16 +1700,15 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                 memo_stats["hits"] += 1
                 memo_hit_ids.append(h_id)
                 held_section_lines = [
-                    "", "# Held threads [CACHED — unchanged, paste verbatim; key=%s@%s]" % (h_id, h_fp),
+                    "", "# Held threads [CACHED — check against full item; key=%s@%s]" % (h_id, h_fp),
                     str(h_cached["text"]).strip(),
                 ]
             else:
                 memo_stats["misses"] += 1
                 held_section_lines = [
                     "", "# Held threads [WRITE NEW — save as === %s@%s ===]" % (h_id, h_fp),
-                    data["held"],
-                    ic.format_context_inline(h_ctxs, ctx_bundle.get("plane_error"), seen_keys=seen_keys),
                 ]
+            held_section_lines.extend([data["held"], ic.format_context_inline(h_ctxs, ctx_bundle.get("plane_error"), seen_keys=seen_keys)])
         else:
             held_section_lines = ["", "# Held threads", data["held"]]
 
@@ -1577,6 +1751,12 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
+    lines += data["db"].get("linked_questions", [])
+    if main or thread == "cli":
+        entry, read_error = last_allowances(state_dir() / "workflows.jsonl")
+        row["pace_scan"] = entry.get("checkedAt") or entry.get("utc")
+        row["pace_outcome"] = "unreadable" if read_error else entry.get("outcome", "ok" if entry else "missing")
+        lines += pace_table(entry, now)
     lines += rendered_group_sections
     lines += held_section_lines
     if omitted_counts:
@@ -1590,6 +1770,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                groups={k: len(v) for k, v in groups.items()},
                in_flight={k: len(in_flight[k]) for k in ("running", "waiting", "held", "resting")},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None,
+               linked_questions=len(data["db"].get("linked_questions", [])) if "threads" not in errors else None,
                db_ms=data["db"]["elapsed_ms"],
                owner_context_ms=(ctx_bundle or {}).get("elapsed_ms"),
                memo_hits=memo_stats["hits"],
@@ -1605,7 +1786,16 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             except OSError:
                 pass
     else:
-        current_shot = {"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs}
+        # A single-card view has no preceding subject to refer to.
+        details = needs
+        if ctx_bundle is not None and ic is not None:
+            details = [
+                dict(need, context_lines=ic.format_context_block(
+                    ctx_bundle["need_contexts"].get(need["n"], []), ctx_bundle.get("plane_error")
+                ))
+                for need in needs
+            ]
+        current_shot = {"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": details}
         try:
             staged_name, staged_path = stage_shot(current_shot)
         except Failure:
@@ -1648,14 +1838,111 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
 def item(now, row, n):
     shot = load_shot()
     row["check_in"] = shot["id"]
-    if not 1 <= n <= len(shot["needs"]):
+    need = next((it for it in shot["needs"] if it.get("n") == n or n in (it.get("folded_numbers") or [])), None)
+    has_explicit_numbers = any(isinstance(it.get("n"), int) for it in shot["needs"])
+    if need is None and not has_explicit_numbers and 1 <= n <= len(shot["needs"]):
+        need = shot["needs"][n - 1]
+    if need is None:
         row.update(outcome="usage-error", error="no such item")
-        print("fleet-view: the check-in shown in this thread has the items 1 to %d." % len(shot["needs"]) if shot["needs"]
+        nums = [str(it.get("n")) for it in shot["needs"] if it.get("n") is not None]
+        print("fleet-view: no open item %d in the check-in shown in this thread (open: %s)." % (n, ", ".join(nums)) if nums
               else "fleet-view: nothing waited for an answer in the check-in shown in this thread.", file=sys.stderr)
         return 2
-    need = shot["needs"][n - 1]
     print_lines(need_lines(need, now, expand_cached=True) + answer_lines(need, shot))
     row.update(outcome="ok", item=need["runId"])
+    return 0
+
+
+def gather_cards_only(now):
+    """Lightweight gather for --card N and --cards-json: skips GitHub PRs, Plane network fetch, and pace checks."""
+    errors = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        entries = pool.submit(read_entries)
+        db = pool.submit(read_t3, now, errors, now - timedelta(days=3))
+    read = entries.result()
+    handoffs, handoffs_error = fs.read_board_handoffs(state_dir())
+    if handoffs_error:
+        errors["handoffs"] = handoffs_error
+    if read["entries"] is None:
+        errors["open_items"] = read["json_error"]
+    elif read["table_missing"]:
+        errors["gate_table"] = "missing: %s" % read["table_path"]
+    paused_since, _, paused_error = read_open_items(state_dir() / "open-items.json")
+    if paused_error:
+        errors["paused_since"] = paused_error
+    return {
+        "db": db.result(), "entries": read["entries"], "merged": [], "opened": [],
+        "refused": [], "alerts": [], "notes": [], "held": None,
+        "paused_since": paused_since, "pace_check": None, "handoffs": handoffs,
+        "plane_prefetched": None, "errors": errors,
+    }
+
+
+def _prepare_numbered_cards(now):
+    """Load all numbered open cards/gates/undelivered decisions with resolved follow-up owners in one pass."""
+    if card_story is None:
+        raise Failure("card_story module unavailable")
+    data = gather_cards_only(now)
+    errs = data.get("errors") or {}
+    open_err = errs.get("open_items")
+    if open_err:
+        raise Failure("Could not read open questions: %s" % open_err)
+    try:
+        paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
+        if not isinstance(paragraphs, dict):
+            raise ValueError("card-paragraphs.json must contain a JSON object")
+        data["paragraphs"] = paragraphs
+    except FileNotFoundError:
+        pass
+    except (ValueError, OSError) as error:
+        raise Failure("Could not read card-paragraphs.json: %s" % error) from error
+    view = gather_view(data, now, compact=True)
+    needs = view["needs"]
+    thread_titles = {}
+    for t in list((data.get("db") or {}).get("threads") or []) + list((data.get("db") or {}).get("running_threads") or []) + list(((data.get("db") or {}).get("unsettled_thread_meta") or {}).values()):
+        if isinstance(t, dict) and t.get("threadId"):
+            title_t = flat(t.get("title") or "")
+            if title_t and not _RAW_ID_RE.match(title_t):
+                thread_titles.setdefault(str(t["threadId"]), title_t)
+    plane_items_map = {}
+    try:
+        cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
+        for k, v in (cached_plane.get("items") or {}).items():
+            if isinstance(v, dict):
+                plane_items_map[k] = dict(v)
+    except (OSError, ValueError):
+        pass
+    for it in needs:
+        it["owner"] = resolve_need_owner(it, data.get("handoffs"), thread_titles, plane_items_map)
+    return needs
+
+
+def card_cmd(now, row, n):
+    """Print one open question finished (story, choices, advice, owner) under its fixed number, ready to paste without writer-only notes."""
+    needs = _prepare_numbered_cards(now)
+    target = next((it for it in needs if it.get("n") == n or n in (it.get("folded_numbers") or [])), None)
+    if target is None:
+        row.update(outcome="usage-error", error="no such open card")
+        open_nums = ", ".join(str(it.get("n")) for it in needs if it.get("n") is not None)
+        print("fleet-view: no open question with fixed number %d (open: %s)." % (n, open_nums or "none"), file=sys.stderr)
+        return 2
+    print_lines(need_lines(target, now, expand_cached=True))
+    row.update(outcome="ok", item=target["runId"])
+    return 0
+
+
+def cards_json_cmd(now, row):
+    """Print all currently numbered open questions (including gates, folded numbers, and undelivered decisions) as JSON in one pass."""
+    needs = _prepare_numbered_cards(now)
+    cards = {}
+    for it in needs:
+        rendered = "\n".join(need_lines(it, now, expand_cached=True)).strip()
+        if it.get("n") is not None:
+            cards[str(it["n"])] = rendered
+        for fn in (it.get("folded_numbers") or []):
+            cards[str(fn)] = rendered
+    print(json.dumps({"cards": cards}, ensure_ascii=False))
+    row.update(outcome="ok", count=len(cards))
     return 0
 
 
@@ -1717,13 +2004,82 @@ def last_allowances(path):
                 if "allowances" not in line:
                     continue
                 entry = fs.json_object(line)
-                if entry.get("action") == "allowances" and not entry.get("test"):
+                if entry.get("action") == "allowances" and not (entry.get("test") or entry.get("isTest")):
                     last = entry
     except FileNotFoundError:
         pass
     except (OSError, UnicodeError) as error:
         return {}, "%s: %s" % (path.name, one_line(error, 200))
     return last, None
+
+
+def pace_table(entry, now):
+    pacific = ZoneInfo("America/Los_Angeles")
+
+    def when(t):
+        return t.astimezone(pacific).strftime("%b %-d %-I:%M %p").replace("AM", "am").replace("PM", "pm") if t else "—"
+
+    def number(n):
+        if type(n) not in (float, int) or not 0 <= n < float("inf"):
+            return "—"
+        return "<0.01" if 0 < n < .01 else f"{n:.2f}".rstrip("0").rstrip(".")
+
+    providers = {"claudeAgent": "Claude", "codex": "Codex", "antigravity": "Google", "cursor": "Cursor"}
+    primary = ["Claude", "Codex", "Google", "Claude on Google's plan"]
+    plans = {name: [] for name in primary}
+    items = entry.get("allowances")
+    if isinstance(items, list) and entry.get("outcome") != "off":
+        for a in items:
+            if not isinstance(a, dict) or a.get("kind") not in ("weekly", "monthly"):
+                continue
+            driver = str(a.get("driver") or "Unknown")
+            scope = str(a.get("scope") or "")
+            if driver == "antigravity" and scope == "Claude and GPT":
+                name = "Claude on Google's plan"
+            else:
+                provider = providers.get(driver, driver)
+                name = scope if scope.startswith(provider + " ") else (provider + " " + scope).strip()
+            if a["kind"] == "monthly":
+                name += " monthly"
+            name = one_line(name, 100).replace("|", "／")
+            plans.setdefault(name, []).append(a)
+    stamp = fs.parse_time(entry.get("checkedAt") or entry.get("utc"))
+    lines = ["", "# Allowance pace",
+             "Pacific time. Last scan %s. Claude and Codex report whole points." % when(stamp),
+             "", "| Plan | Left | Renews | Target | Used per hour (points, last period) | May use per hour (points) | Lasts until | Read at |",
+             "|---|---|---|---|---|---|---|---|"]
+    rows = [(name if len(group) < 2 else f"{name} {i}", a)
+            for name, group in plans.items() for i, a in enumerate(group or [{}], 1)]
+    for name, a in rows:
+        read = fs.parse_time(a.get("readingAt"))
+        reset = fs.parse_time(a.get("resetsAt"))
+        left = number(a.get("left"))
+        if (a.get("state") == "not known" or left == "—" or not read
+                or not timedelta() <= now - read <= timedelta(hours=2) or (reset and reset <= now)):
+            lines.append(f"| {name} | — | — | — | — | — | too few readings to say | {when(read)} |")
+            continue
+        order = a["expected"] if isinstance(a.get("expected"), dict) else {}
+        target = fs.parse_time(order.get("resetsAt"))
+        goal = f"{number(order.get('keep'))}% by {when(target)}" if target else "Renewal"
+        if not target and a.get("heldBack"):
+            goal = f"{number(a['heldBack'])}% at renewal"
+        budget = number(a.get("mayUsePerHour"))
+        recent = a["recent"] if isinstance(a.get("recent"), dict) else {}
+        rate = number(recent.get("perHour"))
+        minutes = recent.get("minutes")
+        used = f"{rate} ({minutes} min)" if rate != "—" and type(minutes) is int and 30 <= minutes <= 60 else "—"
+        lasts = when(fs.parse_time(recent.get("lastsUntil"))) if used != "—" else "too few readings to say"
+        if target and recent.get("aboveTarget") and used != "—":
+            lasts = f"Above {number(order.get('keep'))}% at {when(target)}"
+        if now - read >= timedelta(hours=1):
+            lasts = "Reading at least an hour old" + (f", {lasts}" if used == "—" else "")
+            used, budget = "—", "—"
+        if target and target <= now:
+            goal, budget = "Target ended", "—"
+            if used != "—":
+                lasts = "Awaiting next scan"
+        lines.append(f"| {name} | {left}% | {when(reset)} | {goal} | {used} | {budget} | {lasts} | {when(read)} |")
+    return lines
 
 
 LEAD_ALLOWANCE_ORDER = ("Claude weekly allowance", "Antigravity weekly allowance", "Codex weekly allowance")
@@ -1746,7 +2102,7 @@ def allowances_lines(entry, now):
         return ["Allowances (%s%s): no readings (%s)." % (when, age, entry.get("outcome") or "unknown")]
     rank = {name: i for i, name in enumerate(LEAD_ALLOWANCE_ORDER)}
     ordered = sorted(items, key=lambda a: (rank.get(a.get("name"), len(rank)), str(a.get("name") or "")))
-    lines = ["Allowances (last scan %s%s; headroom = %% left / hours to reset - pts/h used):" % (when, age)]
+    lines = ["Allowances (%s%s; job headroom first, in pts/h):" % (when, age)]
     for item in ordered:
         name = str(item.get("name") or "unknown")
         state = str(item.get("state") or "not known")
@@ -1756,14 +2112,13 @@ def allowances_lines(entry, now):
             continue
         is_num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
         headroom = item.get("headroomPerHour")
-        head_text = "%+.2f pts/h" % headroom if is_num(headroom) else "not known yet"
+        head_text = "%+.2f" % headroom if is_num(headroom) else "not known yet"
         parts = []
         if is_num(item.get("left")):
             parts.append("%g%% left" % item["left"])
-        if is_num(item.get("perHour")):
-            parts.append("uses %.2f/h" % item["perHour"])
+        parts.append(item.get("recentPace") or "no 30–60 min reading")
         if is_num(item.get("mayUsePerHour")):
-            parts.append("may use %.2f/h" % item["mayUsePerHour"])
+            parts.append("budget %.2f/h" % item["mayUsePerHour"])
         if is_num(item.get("sessionLeft")) and item["sessionLeft"] < 15:
             session_reset = fs.parse_time(item.get("sessionResetsAt"))
             if session_reset is None or session_reset > now:
@@ -1776,7 +2131,7 @@ def allowances_lines(entry, now):
         if state != "ok":
             parts.append(state)
         detail = " (%s)" % ", ".join(parts) if parts else ""
-        lines.append("  %s: headroom %s%s" % (name, head_text, detail))
+        lines.append("  %s: %s%s" % (name, head_text, detail))
     return lines
 
 
@@ -1845,11 +2200,14 @@ def main(argv=None):
             return finish(1, outcome="failed", error=str(error)[:300])
 
     parser = Parser(prog="fleet-view", description="Live material for one check-in.")
+    parser.epilog = "To clear a linked question, send the answer (including a withdrawal) with its request id or cancel the job."
     parser.log_usage = lambda message: finish(
         2, outcome="usage-error", error="unrecognized arguments" if message.startswith("unrecognized arguments") else message[:300])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--since", metavar="ISO_TIME", help="start of the last check-in that covered finished work, UTC unless an offset is given")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
+    mode.add_argument("--card", type=int, metavar="N", help="print open question N finished (story, choices, advice) under its fixed number, ready to paste")
+    mode.add_argument("--cards-json", dest="mode", action="store_const", const="cards-json", help="print all currently numbered open questions as JSON in one pass")
     mode.add_argument("--chat-for", metavar="ITEM", help="raw Main chat history for one board item (e.g. AGENT-725) or search term")
     mode.add_argument("--gate-measures", dest="mode", action="store_const", const="gate-measures", help="the live counts about gates and cards")
     mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last allowance reading: headroom, burn rate and reset time")
@@ -1858,7 +2216,7 @@ def main(argv=None):
     parser.add_argument("--all-sections", action="store_true", help="include chat history plus merged PRs and historical waiting/idle/failed sections")
     parser.add_argument("--no-memo", action="store_true", help="ignore saved memoized item text and print full fresh material")
     args = parser.parse_args(raw_argv)
-    row["action"] = "item" if args.item is not None else ("chat-for" if args.chat_for else (args.mode or "check-in"))
+    row["action"] = "card" if args.card is not None else ("item" if args.item is not None else ("chat-for" if args.chat_for else (args.mode or "check-in")))
     try:
         if fs is None:
             raise Failure("could not load fleet_sources: %s" % SOURCE_ERROR)
@@ -1868,6 +2226,10 @@ def main(argv=None):
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
         row["utc"] = fs.utc_stamp(now)
+        if args.card is not None:
+            return finish(card_cmd(now, row, args.card))
+        if args.mode == "cards-json":
+            return finish(cards_json_cmd(now, row))
         if args.item is not None:
             return finish(item(now, row, args.item))
         if args.chat_for:
@@ -1884,6 +2246,9 @@ def main(argv=None):
     except Failure as error:
         print("fleet-view: %s" % error, file=sys.stderr)
         return finish(1, outcome="failed", error=str(error)[:300])
+    except Exception as error:
+        print("fleet-view: internal error: %s" % error, file=sys.stderr)
+        return finish(1, outcome="failed", error=("%s: %s" % (type(error).__name__, error))[:300])
 
 
 if __name__ == "__main__":

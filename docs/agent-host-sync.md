@@ -26,6 +26,14 @@ A file edited by hand on the agent host is never overwritten by a run: the apply
 
 While it follows, a `dotfiles-apply` without `--kept-commit` and a `dotfiles-update` typed on the agent host are refused: only this computer changes the dotfiles there.
 
+## Questions for held chats
+
+When a linked job returns a question and its starting chat is held or stopped, the desktop tells the Coordinator. A hold alone is enough, even before a turn queues. The notice gives the chat, job, destination, request id, age and how to answer. Read the original result and check for an existing card before opening one. Never redirect an answer or start a replacement job.
+
+Keep the original reply address. On the desktop, use `t3 workflow show <run id> --json` and read the result of `log-answered` for that card. Wait for an actual answer or withdrawal. Check the original job before sending, even if the starting chat is still held. Use the exact answer and the original request id. A notice receipt does not mean the answer arrived.
+
+The desktop supports one pinned Coordinator. Hold changes and blocked turns trigger `agent-host-sync questions`. The ten-minute notice pass retries unconfirmed sends. Before sending, the desktop checks the fleet view’s records for an answer or cancellation and checks the hold again. A receipt under `agent-ops/held-questions` prevents a second notice for the same question even after release and another hold. A pending notice stays bound to the pinned chat. See `agent-host-sync.jsonl` for attempts and failures. Revert the change and apply the previous version to return to manual checks in the fleet view.
+
 ## Comparing
 
 `agent-host-sync compare` reads both computers, changes nothing and prints one JSON line. Exit 0: equal. 1: different, and `different` names what. 2: it could not read one of them within a minute. The daily [main-audit](./main-audit.md) job runs it once a night as its last step (`compare --tell`) while following is on. On 1 or 2 it sends one message to the Coordinator thread, with what differs or why it could not read, and the job fails.
@@ -61,3 +69,28 @@ Set `follow = false`, merge, and apply here. The agent host gets that commit too
 With that commit `~/.config/codex-system/config.toml` and Codex's mise line go away by themselves, so Codex there cannot answer any more and nothing of it grows old unseen. What stays is harmless: the installed program, `~/.codex/AGENTS.md` and `~/.codex/rules`, and T3's `codex` entry, which shows as not ready. To remove them: take the entry out in T3's settings, then `mise uninstall --all codex` and `rm ~/.codex/AGENTS.md ~/.codex/rules/agent-guard.rules` there.
 
 Tests: `tests/agent-host-sync`.
+
+## Mac mini
+
+After a successful install, the same background job also asks the personal Mac mini to run
+`dotfiles-apply --contains COMMIT`. The two updates run independently. The mini asks its
+own gate and can take a newer tested commit. It receives no seat list, settings file or
+pinned checkout. Local edits stay in place and hold back setup scripts.
+
+When another install finishes here during a transfer, the active sender checks the
+latest successful local install again after releasing its lock. A later successful install triggers another attempt,
+even for the same revision. The overlapping request logs `coalesced`.
+
+The installer, builds and Mac tests each create `~/.mini-worker-lock` on the mini
+with `mkdir -m 700` and remove it only after their own foreground job ends. An existing
+directory blocks the install, even after a crash. Check the worker before clearing a
+stale lock. A busy or offline mini is reported and retries on the next successful
+install here. No timer is involved.
+
+Read the `mini` rows in `~/.local/state/agent-ops/agent-host-sync.jsonl` here for the
+requested and installed revisions, a disabled switch or the reason for failure. Failures and held edits go
+to the Coordinator. Check `not_told` if delivery failed. The `source_line` and `receipt_line` fields point to
+the corresponding lines in `~/.local/state/dotfiles-apply/log.jsonl` here and on the mini.
+
+Return to manual updates here with `echo off > ~/.config/agent-harness/mini-follow`.
+Use `on` to resume. The file is created once. Switching off leaves running jobs alone.

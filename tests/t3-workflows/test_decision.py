@@ -125,7 +125,7 @@ const strays = () => fs.readdirSync('/tmp').filter((f) => f.startsWith('decision
 const runRuleCommandStatus = (command, refuse = false) => {
   fs.writeFileSync(rlog, '');
   const before = strays();
-  const env = { ...process.env, PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0', DECISION_T3_BIN: path.join(rdir, 't3'), OPEN_ITEMS_BIN: openItemsStub, DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
+  const env = { ...process.env, STEWARD_HOSTNAME: "omarchy", PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0', DECISION_T3_BIN: path.join(rdir, 't3'), OPEN_ITEMS_BIN: openItemsStub, DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
   delete env.T3CODE_CLI_PATH;
   const res = require('node:child_process').spawnSync('bash', ['-c', `${command}\necho "STILL-OPEN:$?"`], { encoding: 'utf8', env });
   const after = strays();
@@ -149,7 +149,7 @@ const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => 
   const at = (flag) => argv[argv.indexOf(flag) + 1];
   return { run: at('--run'), wait: at('--wait'), id: at('--id'), value: argv[argv.length - 1] };
 };
-const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const calls = () => (fs.existsSync(flog) ? fs.readFileSync(flog, 'utf8').trim().split('\n').filter(Boolean).map((l) => { const c = JSON.parse(l); const jobs = (/^Job: .*\nSeat: .*\n|\nJob: .*\nSeat: .*\s*$/.exec(c.stdin) ?? [''])[0]; return { ...c, jobs, stdin: c.stdin.replace(jobs, '') }; }) : []);
 const toThread = (id) => calls().filter((c) => c.id === id);
 const isNewCard = (c) => c.stdin.startsWith('New decision: ');
 const newCards = (id) => toThread(id).filter(isNewCard);      // the messages about a new card that a thread got
@@ -288,8 +288,10 @@ const notified = logRows().filter((x) => x.stage === 'ask-owner');
 same(notified.map((x) => [x.outcome, x.ask, x.notified, x.notifyOff]), [['ask-notified', 'decision', false, true]], 'the wrapper row the watchdog counts as a wait is still written, with no notify-skipped or notify-failed beside it');
 const r = await sim.signal(q.runId, q.name, `ans-${q.runId}-1`, '{"choice":"pick","reason":"because"}');
 same([r.code, r.stdout], [0, 'Delivered.'], 'signal');
+same(script.journal.reply.release, true, 'a delivered answer releases its board waits');
 const lines = toThread(REPLY).map((c) => c.stdin);
 if (lines.length !== 1 || lines[0] !== 'Decision k1: pick. because' + BY) fail(`the reply thread got ${JSON.stringify(lines)}`);
+if (!/^Job: as reply-thread at \S+Z\nSeat: as reply-thread\n$/.test(toThread(REPLY)[0].jobs)) fail(`no job above the answer: ${toThread(REPLY)[0].jobs}`);
 same(toThread('coord-thread').length, 1, 'the Coordinator is told once: when the card opens, not again on the answer');
 same(toThread(MAIN).length, 0, 'Main is not woken');
 same(sim.questions('decision').length, 0, 'the card is closed');
@@ -340,6 +342,7 @@ for (const [text, raw, reason] of bad) {
   if (lines[0] !== want) fail(`choice not on the card: the reply for ${text} is ${JSON.stringify(lines[0])}, wanted ${JSON.stringify(want)}`);
   if (/^Decision k1: (yse|PICK)\./.test(lines[0])) fail(`the reply passes on a bad choice as a real one: ${lines[0]}`);
   same(result, { outcome: 'answered', key: 'k1', choice: 'other' }, `${text}: result`);
+  same(script.journal.reply.release, false, 'an unlisted answer does not free work');
 }
 // a bare JSON string that IS a listed choice is read as that choice
 {
@@ -434,11 +437,12 @@ const coordLines = () => besides(COORD).map((c) => c.stdin);
 // 1. route: the card's reply thread is the Coordinator. The answer arrives once (from reply) and the forward sends only the routing line.
 fresh();
 matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
-const s1 = await sim.start('k1', base({ replyThreadId: COORD }));
+const s1 = await sim.start('k1', base({ replyThreadId: COORD, item: 'AGENT-7' }));
 const q1 = sim.questions('decision')[0];
 await sim.signal(s1.runId, q1.name, `ans-${s1.runId}-1`, '{"choice":"pick","reason":"because"}');
 const c1 = coordLines();
 same(c1.length, 2, 'route: the Coordinator gets the reply and the routing line, nothing else');
+same(toThread(COORD).map((c) => c.jobs.trim()), Array(3).fill(`Job: AGENT-7\nSeat: as ${COORD}`), 'the new card, the answer and the routing line name the item');
 same(c1[0], 'Decision k1: pick. because' + BY, 'route: the answer once, from reply');
 same(c1[1], `Card ${s1.runId} answers gate ${GATE} with the answer above; deliver it once with: ${SEND}`, 'route: the routing line');
 same(forwardRows().map((x) => [x.outcome, x.mode, x.card, x.gate]), [['card-answer-forwarded', 'route', s1.runId, GATE]], 'route: one forwarded row');
@@ -513,6 +517,17 @@ same([coordLines(), forwardRows().length], [['Decision k1: dismissed.' + BY], 0]
 
 # T3 restarts in the middle of the reply step, so the step runs again from its start and cannot know whether it already sent the answer. T3's own record decides.
 RESTART = r"""
+for (const [choice, wantRelease] of [['pick', true], ['dismissed', false]]) {
+  fresh();
+  const s = await sim.start('k1', base());
+  await sim.signal(s.runId, 'decision', 'a-1', JSON.stringify({ choice }));
+  const rec = recs.find((r) => r.id === s.runId);
+  const { reply, 'forward-gate': forward, ...journal } = JSON.parse(JSON.stringify({ ...rec.journal, ...script.journal }));
+  delete journal['log-answered'].release;
+  record(toThread(REPLY));
+  await resume({ ...rec, journal, ended: false }, () => {});
+  same([script.journal.reply.ok, script.journal.reply.release], [true, wantRelease], `pre-install log-answered without release (${choice})`);
+}
 for (const [what, recordIs, sends, warned] of [
   ['the record shows the answer', () => record(toThread(REPLY)), 1, 0],
   ['the record shows the answer inside a message that somebody passed on', () => record(toThread(REPLY).map((c) => ({ ...c, stdin: `Passed on by the Coordinator:\n${c.stdin}` }))), 1, 0],
@@ -678,13 +693,15 @@ same(rows.find((x) => x.outcome === 'answered').hasReason, true, 'hasReason');
 // a start input written the Coordinator's way: the command of `decision-open --help` (quoted heredoc, validated and compacted by jq, then `t3 workflow start`), read out of that text and run
 fresh();
 const c = RULES.c16;
-const body = '{"key":"k2","decision":"Don\'t merge \\"it\\"?","recommendation":"hold","choices":["yes","no"],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
+const body = '{"key":"k2","story":{"what":"Order search keeps receipts fast.","happened":"2026-01-01 A large list delayed 3 searches.","his_words":"he has not said anything on this, looked in Main chat and Plane","today":"No fix is proved yet."},"decision":"Don\'t merge \\"it\\"?","recommendation":"hold","choices":["yes","no"],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
 const argv = runRuleCommand(`${c.open}\n${body}\n${c.close}`);
 same(argv.slice(0, 4), ['workflow', 'start', 'decision', '--key'], 'the start command');
 same(argv[argv.indexOf('--key') + 1], 'k2', 'the key');
 const input = argv[argv.indexOf('--input') + 1];
 const s = await sim.start('k2', JSON.parse(input));
 const q = sim.questions('decision')[0];
+same(q.request.data.background, JSON.parse(body).background, 'writer notes survive');
+if (q.request.title.includes('A large list')) fail('background in card title');
 if (!q.request.title.includes('Don\'t merge "it"?')) fail(`the title lost the quotes: ${q.request.title}`);
 // the gate command (`decision-answer --help`): the same recipe with a note, ending in the cleanup
 const g = runRuleCommand(`${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`);
@@ -915,7 +932,7 @@ for (const mode of ['explicit','off','failed','fallback']) {
   }
   const count = calls().length;
   send(['flush'],'');
-  if (calls().length !== count+1 || !calls().at(-1).stdin.endsWith('Earlier estimate\n') || calls().at(-1).stdin.includes('Prior card')) errors.push(mode+' stale retry');
+  if (calls().length !== count+1 || !calls().at(-1).stdin.endsWith('Earlier estimate') || calls().at(-1).stdin.includes('Prior card')) errors.push(mode+' stale retry');
 }
 same(errors,[],'all correction routes');
 """)
@@ -999,7 +1016,10 @@ same(toThread(REPLY).length, 0, 'no reply on a timeout');
 if (rows.some((x) => x.outcome === 'answered')) fail('answered row on a timeout');
 // withdraw on a card with no timeout records withdrawn, not timeout; missing travels in data when given
 fresh();
-const s = await sim.start('k1', base({ missing: 'Drops the off switch.' }));
+const background = '2026-01-01 One test failed. Its cause is unknown.';
+const s = await sim.start('k1', base({ background, missing: 'Drops the off switch.' }));
+if (!newCards('coord-thread')[0].stdin.includes(background)) fail('announcement lost the background');
+if (!decMod.offNoticeText({ ...base(), background, links: [], choices: [] }).includes(background)) fail('inbox-off message lost the background');
 const q = sim.questions('decision')[0];
 same(q.request.data.missing, 'Drops the off switch.', 'missing in request.data');
 if (!q.request.title.endsWith(' Missing: Drops the off switch.')) fail(`title missing Missing line: ${q.request.title}`);
@@ -1068,6 +1088,8 @@ for (const [what, failing, db, replyThreadId, outcome, told] of [
   const s = await sim.start('k1', base({ replyThreadId }));
   await sim.signal(s.runId, 'decision', 'a-1', '{"choice":"pick"}');
   const row = decRows().pop();
+  const relay = told.find(t => t.state !== 'absent');
+  same([script.journal.reply.forwarder, script.journal.reply.recipient], [relay ? relay.thread : undefined, replyThreadId], 'record recipient even when no relay accepted the warning');
   same([row.outcome, row.thread, row.told, toThread(replyThreadId).length], [outcome, replyThreadId, told, 1], what);
 }
 """)
@@ -1093,7 +1115,7 @@ same([sim.questions('decision').length, script.openCards.length], [0, 1], 'no ne
 
     def test_seeded_fault_skipping_the_reply_step_fails_the_happy_path(self):
         src = workflow_source("decision.ts")
-        anchor = "yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered));"
+        anchor = "yield* Effect.promise(() => deliverToThread(runCommand, replyThreadId, given.text, !justAnswered, job ?? jobAt(replyThreadId, opened.startedAtMs)));"
         self.assertIn(anchor, src, "the seeded fault's anchor moved: update the test")
         mutant = src.replace(anchor, '{ state: "delivered", detail: "" };')
         scenario("decision-seeded-real-reply", HAPPY)
@@ -1141,11 +1163,19 @@ same([calls().filter((c) => !isNewCard(c)).map((c) => c.id), besides('coord-thre
 same(toThread(MAIN).length, 0, 'nothing in Main');
 same(sim.result(s.runId).outcome, 'answered', 'the run still ends answered');
 // ids t3 itself uses are fine
-for (const ok of ['mcp:ab-12', 'a.b_c-1', 'x'.repeat(200)]) {
+for (const ok of ['thread:delegated-task:command%3Amcp%3Aab-12%3Adelegate-task%3Acd-34', 'mcp:ab-12', 'a.b_c-1', 'x'.repeat(200)]) {
   fresh();
   const t = await sim.start('k1', base({ replyThreadId: ok }));
   await sim.signal(t.runId, 'decision', 'a-1', '{"choice":"pick"}');
   same(toThread(ok).length, 1, `a reply to ${ok.slice(0, 12)}`);
+  same(calls().filter((c) => !isNewCard(c)).map((c) => [c.id, c.stdin.trimEnd()]), [[ok, 'Decision k1: pick.' + BY]], `the answer goes once to ${ok.slice(0, 12)}, and nothing goes to any other thread`);
+}
+// a % that starts no %XX code is an address that was cut off
+for (const cut of ['%', 'thread:delegated-task:command%', 'thread:delegated-task:command%3', 'command%zzmcp']) {
+  fresh();
+  const t = await sim.start('k1', base({ replyThreadId: cut }));
+  await sim.signal(t.runId, 'decision', 'a-1', '{"choice":"pick"}');
+  same([calls().filter((c) => !isNewCard(c)).map((c) => c.id), decRows().map((x) => x.detail).pop()], [['coord-thread'], 'bad reply thread id'], `${cut} is cut off`);
 }
 fresh();
 const long = await sim.start('k1', base({ replyThreadId: 'x'.repeat(201) }));

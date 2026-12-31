@@ -17,7 +17,7 @@ priv fn qi(key: str, priority: str, td: Option<str>, sd: Option<str>, labels: Ve
     QueueItem { key: key.clone(), title: "Title $key", priority: priority.clone(), target_date: td.clone(), start_date: sd.clone(), labels: labels.clone(), created_at: created.clone() }
 }
 
-test "rank_waiting orders deadlines, urgent, then oldest waiting, skipping owner waits and future start_date" {
+test "rank_waiting orders by priority in Plane, then oldest waiting, whatever the due date, skipping owner waits and future start_date" {
     let waits_item = QueueItem { key: "AGENT-478", title: "Title AGENT-478", priority: "urgent", target_date: .Some("2026-12-25"), start_date: .None, labels: [], waits_for_owner: true, created_at: "2026-12-17T01:00:00Z" }
     let items: Vec<QueueItem> = [
         qi("AGENT-400", "medium", .None, .None, [], "2026-12-24T10:00:00Z"),
@@ -34,7 +34,7 @@ test "rank_waiting orders deadlines, urgent, then oldest waiting, skipping owner
     let (ranked, held) = rank_waiting(items, waits, "2026-12-25")
     assert held.len() == 2 && ranked.len() == 5
     assert held[0] == "AGENT-406 (card)" && held[1] == "AGENT-478 (description)"
-    assert ranked[0].key == "AGENT-403" && ranked[1].key == "AGENT-402" && ranked[2].key == "AGENT-401" && ranked[3].key == "AGENT-404" && ranked[4].key == "AGENT-400"
+    assert ranked[0].key == "AGENT-401" && ranked[1].key == "AGENT-404" && ranked[2].key == "AGENT-400" && ranked[3].key == "AGENT-402" && ranked[4].key == "AGENT-403"
     assert extract_plane_key("Plane: AGENT-650") is .Some(k1) && k1 == "AGENT-650"
     assert extract_plane_key("agent-651-review-alerts") is .Some(k2) && k2 == "AGENT-651"
     assert extract_plane_key("https://plane.internal/personal/browse/AGENT-652") is .Some(k3) && k3 == "AGENT-652"
@@ -143,17 +143,18 @@ test "Google Claude and Gemini have separate weekly and short limits" {
     assert choice is .Some(c) && c.account_key == "third" && c.name == "third"
 }
 
-test "one board order for starting, pausing and returning" {
-    let a = qi("JOB-1", "none", .None, .None, [], "")
-    let b = qi("JOB-2", "urgent", .Some("2026-12-28"), .None, [], "")
-    a.sort_order = .Some(1.0)
-    b.sort_order = .Some(2.0)
+test "one board order for starting, reporting running jobs and returning" {
+    let a = qi("JOB-1", "high", .None, .None, [], "")
+    let b = qi("JOB-2", "medium", .Some("2026-12-28"), .None, [], "")
+    // The drag order says the opposite and no longer counts.
+    a.sort_order = .Some(2.0)
+    b.sort_order = .Some(1.0)
     let outside = qi("JOB-3", "urgent", .Some("2026-12-01"), .None, [], "")
     outside.handoff = "Waits for: delivery: drive, until Monday"
-    let (first, _) = rank_waiting(current_waits([outside,b.clone(),a.clone()], Set.new(), "2026-12-27", 0), Set.new(), "2026-12-27")
+    let (first, _) = rank_waiting(current_waits([outside,b.clone(),a.clone()], "2026-12-27", 0), Set.new(), "2026-12-27")
     assert first[0].key == "JOB-1"
     let (due, _) = rank_waiting([a.clone(),b.clone()], Set.new(), "2026-12-28")
-    assert due[0].key == "JOB-2"
+    assert due[0].key == "JOB-1"
     let rows: Vec<AllowanceRow> = [
         al("codex", "c", 50.0, .Some(-0.4), .None, .None, .None, .None, .None),
         al("claudeAgent", "o", 50.0, .Some(0.4), .None, .None, .None, .None, .None),
@@ -169,24 +170,27 @@ test "one board order for starting, pausing and returning" {
     a.handoff = "Given to: lead"
     b.handoff = "Given to: other"
     let rep = base.clone()
-    plan_jobs(mut rep, [b.clone(),a.clone()], ids, Set.new(), "2026-12-27")
-    assert rep.pause is .Some(k) && k == "JOB-1"
+    plan_jobs(mut rep, [b.clone(),a.clone()], ids, Set.new())
+    assert rep.running.len() == 2
+    assert rep.running_plans.lookup("JOB-1") == .Some("codex") && rep.running_plans.lookup("JOB-2") == .Some("claudeAgent")
     b.handoff = "Given to: lead"
     let both = base.clone()
-    plan_jobs(mut both, [b.clone(),a.clone()], ids, Set.new(), "2026-12-27")
-    assert both.pause is .Some(k) && k == "JOB-2"
-    b.sort_order = .Some(0.5)
+    plan_jobs(mut both, [b.clone(),a.clone()], ids, Set.new())
+    assert both.running.len() == 2
+    assert both.running_plans.lookup("JOB-1") == .Some("codex") && both.running_plans.lookup("JOB-2") == .Some("codex")
+    b.priority = "urgent"
     let swapped = base.clone()
-    plan_jobs(mut swapped, [b.clone(),a.clone()], ids, Set.new(), "2026-12-27")
-    assert swapped.pause is .Some(k) && k == "JOB-1"
+    plan_jobs(mut swapped, [b.clone(),a.clone()], ids, Set.new())
+    assert swapped.running.len() == 2
+    assert swapped.running_plans.lookup("JOB-1") == .Some("codex") && swapped.running_plans.lookup("JOB-2") == .Some("codex")
     a.handoff = "Waits for: a place in his order, until JOB-4"
     b.handoff = "Waits for: a place, until JOB-4"
     let next = base.clone()
-    plan_jobs(mut next, [a.clone(),b.clone()], ids, Set.new(), "2026-12-27")
+    plan_jobs(mut next, [a.clone(),b.clone()], ids, Set.new())
     assert next.wake is .Some(k) && k == "JOB-2" && next.move_first.is_none()
-    b.sort_order = .Some(2.0)
+    b.priority = "medium"
     let moved = base.clone()
-    plan_jobs(mut moved, [a,b], ids, Set.new(), "2026-12-27")
+    plan_jobs(mut moved, [a,b], ids, Set.new())
     assert moved.move_first is .Some(k) && k == "JOB-1"
     assert moved.wake_model is .Some(m) && m == "opus"
 }
@@ -198,7 +202,23 @@ test "a wait for capacity stays in Todo while an outside dependency stays out" {
     blocked.handoff = "Waits for: the linked work, until JOB-3"
     for note in ["a place, until JOB-3", "a free place, until JOB-3", "a place in the order, until JOB-3", "room on the account, until JOB-3", "renewal: allowance, until 2027-01-01"] {
         job.handoff = "Waits for: $note"
-        let (ranked, _) = rank_waiting(current_waits([blocked.clone(), job.clone()], Set.new(), "2026-12-27", 0), Set.new(), "2026-12-27")
+        let (ranked, _) = rank_waiting(current_waits([blocked.clone(), job.clone()], "2026-12-27", 0), Set.new(), "2026-12-27")
         assert ranked.len() == 1 && ranked[0].key == "JOB-1"
     }
+}
+
+test "a card wait needs a receipt even when no open card is listed" {
+    let ready = qi("JOB-1", "none", .None, .None, [], "")
+    ready.group = "backlog"
+    let blocked = ready.clone()
+    blocked.key = "JOB-2"
+    blocked.handoff = "Waits for: answer, until card aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let room_card = ready.clone()
+    room_card.key = "JOB-3"
+    room_card.handoff = "Waits for: a place on codex, until card bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let items: Vec<QueueItem> = [ready,blocked,room_card]
+    let eligible = current_waits(items, "2026-12-27", 0)
+    let report = pick_next([], rot(), [], Set.new(), Map.new(), "2026-12-27", 0, .None)
+    describe_backlog(mut report, items, eligible, Set.new(), "2026-12-27")
+    assert report.backlog_total == 3 && report.backlog_available == 1 && report.pick.is_none()
 }

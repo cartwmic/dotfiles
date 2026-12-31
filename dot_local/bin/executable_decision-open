@@ -28,20 +28,23 @@ Opening a card never withdraws other open cards that share the same `item`: two 
 
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
 1 cli-error (fail closed: t3 failed, board item pointers/page could not be read, or the run is paused or in a status this does not know), 2 already-ended (the key was used
-before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main: use gate-park --recommend, or --separate),
-64 usage-error, refused-question (no recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
+before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main; pass --separate for a different question),
+64 usage-error, refused-question (missing background or recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
 agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON or owner text. open-items is OPEN_ITEMS_BIN,
 else the sibling open-items, else open-items on PATH.
 """
 import argparse
+import copy
 import datetime
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -49,6 +52,7 @@ from pathlib import Path
 WORKFLOW_CLIENTS = Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"
 sys.path.insert(0, str(WORKFLOW_CLIENTS))
 from plain_sentence import LONGEST, first_sentence   # the one first-sentence rule, shared with fleet-view and tests/fleet-view/test_plain_sentence.py
+import card_story   # noqa: E402
 import words_check   # noqa: E402
 
 GENERIC_RECOMMENDATION = "Check the numbered lines and exclusions"   # the default change intent.ts wrote before it asked for a recommendation
@@ -57,7 +61,7 @@ EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_USAGE = 0, 1, 2, 3
 PROG = "decision-open"
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
 OPEN_STATUSES = ("waiting", "running")
-THREAD_ID_SHAPE = re.compile(r"[A-Za-z0-9._:-]{1,200}")  # the same shape as THREAD_ID_SHAPE in decision.ts
+THREAD_ID_SHAPE = re.compile(r"(?=.{1,200}$)(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+")  # the same shape as THREAD_ID_SHAPE in ask-owner.ts
 PLANE_KEY_ONLY = re.compile(r"^([A-Za-z][A-Za-z0-9]*-[1-9]\d*)(?:-[A-Za-z][A-Za-z0-9._-]*)?$")
 PLANE_PREFIX = re.compile(r"^plane:\s*", re.I)
 
@@ -119,10 +123,10 @@ def sibling_bin(command, override):
     return command
 
 
-def run_bin(argv, stdin_text, seconds=None):
+def run_bin(argv, stdin_text, seconds=None, env=None):
     """(exit code, stdout, stderr) of one command that reads stdin_text. The code is None when it cannot be started or runs longer than `seconds`."""
     try:
-        done = subprocess.run(argv, input=stdin_text, capture_output=True, text=True, check=False, timeout=seconds)
+        done = subprocess.run(argv, input=stdin_text, capture_output=True, text=True, check=False, timeout=seconds, env=env)
     except OSError as error:
         return None, "", str(error)
     except subprocess.TimeoutExpired:
@@ -247,10 +251,10 @@ def question_problem(payload):
     if length > LONGEST:
         return ('the first sentence of "decision" is %d characters; the limit is %d. Ask the question in a short first sentence that ends with "?" or "." '
                 'and start the next one with a capital letter, for example "decision": "Merge PR 12 into main? It adds the search page."' % (length, LONGEST))
-    return None
+    return card_story.story_problem(payload, require_choices=True)
 
 
-def check_words(call, item, urls, send_with_missing):
+def check_words(call, item, urls, send_with_missing, key):
     """Run `words_check.py` once across all shartifacts links on a Plane item card.
     Returns (missing_line, exit_code, outcome, err_text). `exit_code` is None when the card may open."""
     script = os.environ.get("WORDS_CHECK_SCRIPT") or str(WORKFLOW_CLIENTS / "words_check.py")
@@ -259,7 +263,7 @@ def check_words(call, item, urls, send_with_missing):
         argv += ["--shartifact-url", url]
     if send_with_missing:
         argv.append("--send-with-missing")
-    code, out, err = run_bin(argv, "", CHECK_SECONDS)
+    code, out, err = run_bin(argv, "", CHECK_SECONDS, env={**os.environ, "WORDS_CHECK_REQUEST": key})
     if code == 0:
         parsed = parse_object(out)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("missing"), str):
@@ -332,6 +336,47 @@ def has_text(value):
 
 # ---- the command ----
 
+def linked_question(call, payload, separate, send_with_missing):
+    job = os.environ.get("T3CODE_THREAD_ID")
+    if not job or (os.environ.get("STEWARD_HOSTNAME") != "agent-host" and not (Path(state_dir()) / "coordinator-relay-thread-id").exists()):
+        return
+    db = Path(os.environ.get("ASK_OWNER_T3_DB") or Path.home() / ".t3/userdata/statev2.sqlite")
+    failure = "database-unavailable"
+    try:
+        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as store:
+            row = store.execute("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?", (job,)).fetchone()
+        if row is None:
+            failure = "job-missing"
+            raise ValueError
+        failure = "invalid-route"
+        source = json.loads(row[0]).get("delegatedFrom")
+        if source is None:
+            return
+        parent = source["threadId"]
+        failure = "environment-unavailable"
+        host = (db.parent / "environment-id").read_text().strip()
+        failure = "invalid-route"
+        if not all(THREAD_ID_SHAPE.fullmatch(x) for x in (host, job, parent, source["environmentId"])):
+            raise ValueError
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        call.rec.update(job=job, failure=failure)
+        print("Cannot verify the starting chat. Stop and return the problem to it. Nothing opened.", file=sys.stderr)
+        return call.finish(EXIT_ERROR, "parent-unverified")
+    key = "linked-" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([host, job, source["environmentId"], parent, payload["key"]])).hex
+    call.rec.update(key=key, parent=parent, job=job)
+    payload.update(key=key, replyThreadId=parent)
+    for field in ("notifyThreadId", "mainThreadId"):
+        payload.pop(field, None)
+    flags = (" --separate" if separate else "") + (" --send-with-missing" if send_with_missing else "")
+    print("No local card. End your turn with stdout unchanged as your result. Wait for the answer before acting.", file=sys.stderr)
+    print(f"Linked question {key} from {host} {job} for {parent}. Run decision-open{flags} here once with the JSON below as stdin, "
+          f"then send Michael’s answer via t3_thread_send to environmentId {host}, threadId {job}, clientRequestId {key}, "
+          f"message 'Answer {key} card <run id or Main>: <exact answer or withdrawn>'. Keep this open until received. "
+          "If uncertain check that job first, wait while disconnected and retry only if missing with the same destination and request id.")
+    print(json.dumps(payload, ensure_ascii=False))
+    return call.finish(EXIT_ERROR, "question-returned")
+
+
 def do_open(call, separate=False, send_with_missing=False):
     payload, key = read_input()
     if payload is None:
@@ -339,6 +384,7 @@ def do_open(call, separate=False, send_with_missing=False):
     call.rec.update(action="open", key=key)
     if "planRecord" in payload:
         return usage(call, "planRecord is retired: attach T3 message pointers to the board item (plane-item add PROJECT-SEQ --said t3:<thread>/<msg>) and pass item + shartifacts link")
+    original = copy.deepcopy(payload)
     problem = fix_choices(payload)
     reply = payload.get("replyThreadId")
     if problem is None and reply not in (None, "") and not (isinstance(reply, str) and THREAD_ID_SHAPE.fullmatch(reply.strip())):
@@ -348,7 +394,22 @@ def do_open(call, separate=False, send_with_missing=False):
     question = question_problem(payload)
     if question is not None:
         print("%s: refused: %s. Run `decision-open --help` for the input format." % (PROG, question), file=sys.stderr)
+        if "story" in question or "background" in question:
+            # The input came from stdin. Keep it for the author, outside shared logs.
+            folder = Path(state_dir()) / "decision-drafts"
+            try:
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, suffix=".json", delete=False) as draft:
+                    json.dump(original, draft, ensure_ascii=False, indent=2)
+                print(f"Draft saved at {draft.name}", file=sys.stderr)
+            except OSError as error:
+                print(f"Could not save the draft. Keep your original input. {error}", file=sys.stderr)
         return call.finish(EXIT_USAGE, "refused-question")
+    handoff = linked_question(call, payload, separate, send_with_missing)
+    if handoff is not None:
+        return handoff
+    story_obj = card_story.extract_story(payload)
+    payload["story"] = story_obj
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
     if not separate:
@@ -357,19 +418,15 @@ def do_open(call, separate=False, send_with_missing=False):
             append_row({"workflow": "decision-open", "run": None, "stage": "decision-open", "outcome": "dup-check-error", "item": item, "detail": detail})
         elif gate is not None:
             run_of_gate = gate.rpartition(":")[0] or None
-            recommendation = payload.get("recommendation") if isinstance(payload.get("recommendation"), str) else ""
-            by = payload.get("replyThreadId") if isinstance(payload.get("replyThreadId"), str) else ""
             append_row({"workflow": "decision-open", "run": run_of_gate, "stage": "decision-open", "outcome": "dup-refused",
                         "item": item, "gate": gate, "rule": rule})
-            append_row({"workflow": "gate-park", "run": run_of_gate, "stage": "gate-park", "outcome": "gate-recommended",
-                        "gate": gate, "text": recommendation, "by": by, "source": "decision-refused"})
-            print("Not opened: this gate already has its line in Main: %s. Add a recommendation with gate-park GATE --recommend TEXT --by YOU, or for a different question pass --separate." % gate,
+            print("Not opened: this gate already has its line in Main: %s. For a different question pass --separate." % gate,
                   file=sys.stderr)
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     plane_item = normalize_plane_item(item)
     urls = shartifact_urls(payload)
     if plane_item and urls:
-        missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing)
+        missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing, key)
         if fail_code is not None:
             print("%s: %s" % (PROG, fail_msg), file=sys.stderr)
             return call.finish(fail_code, fail_outcome)
@@ -394,6 +451,11 @@ def do_open(call, separate=False, send_with_missing=False):
         append_row({"workflow": "decision-open", "run": call.rec["run_id"], "stage": "decision-open", "outcome": "dup-override",
                     "card": call.rec["run_id"], "item": item})
     if outcome == "ok":
+        if call.rec["run_id"] and card_story.numbers_path(state_dir()).exists():
+            try:
+                card_story.assign_card_numbers(state_dir(), [call.rec["run_id"]], prune=False)
+            except (OSError, ValueError) as error:
+                print("%s: could not update card number (%s); card is still open" % (PROG, error), file=sys.stderr)
         print("Card open: run %s." % call.rec["run_id"])
     elif outcome == "off":
         print("The decision inbox is off: decision sent the question to Main.")
@@ -407,13 +469,15 @@ def do_open(call, separate=False, send_with_missing=False):
 HELP_EPILOG = """\
 stdin JSON (quoted heredoc):
   decision-open <<'DECISION_INPUT_END'
-  {"key":"<short-name>-<yyyymmdd>-<n>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
+  {"key":"<short-name>-<yyyymmdd>-<n>","what":"<what it is and does for the owner>","happened":"YYYY-MM-DD <what happened and when>","his_words":"<his words with t3-citation:// or t3-thread:// link, or 'he has not said anything on this, looked in Main chat and Plane'>","today":"<what is true today>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
   DECISION_INPUT_END
 
 Notes:
   - key is unique forever (<short-name>-<yyyymmdd>-<n>, n starts at 1).
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
+  - Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
+  - Required story fields (either top-level or under "story"): "what" (what it is and does), "happened" (what happened and when, with real YYYY-MM-DD dates), "his_words" (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this, looked in <places>" / "Origin not found in the records, looked in <places>"), and "today" (what is true today); plus top-level "choices". Generic filler is refused.
   - Required: "decision" (first sentence at most 120 characters) and "recommendation" (advice and why).
   - Both appear as written. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
   - Use "urgent":false only for routine cards. For a correction set "correction":true and include the earlier text in "original".
@@ -421,13 +485,79 @@ Notes:
   - When "item" names a Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card. If the reader fails or takes over 60 seconds, the card opens and the log records it.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
+For a linked job on the agent host, exit 1 with a Linked question means end your turn with stdout unchanged as the result. The parent asks and sends the answer. Do not open a local copy.
+The parent or Coordinator sends the answer with the supplied request id, including a withdrawal as 'withdrawn'.
+To clear an outstanding question in the fleet view, send that answer or cancel the linked job.
+
 Exit codes:
   0  ok (card open) or off (inbox off; question sent to Main)
-  1  cli-error (fail closed; stop and tell Main)
+  1  Linked question (return stdout as above) or local cli-error (fail closed; stop and tell Main)
   2  already-ended (key used before; bump n and open a new card)
-  3  refused-duplicate (open owner gate; use gate-park --recommend, or --separate)
+  3  refused-duplicate (open owner gate; pass --separate for a different question)
   64 usage-error; or the card has no recommendation, its first sentence is over 120 characters, or the fresh reader found missing owner content (repair or pass --send-with-missing)
 """
+
+
+def do_import_stories(call, md_path):
+    call.rec.update(action="import-stories")
+    try:
+        md_text = Path(md_path).read_text(encoding="utf-8")
+    except OSError as error:
+        return usage(call, "cannot read stories file %s: %s" % (md_path, error))
+    code, out, err = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
+    call.rec["t3_exit"] = code
+    if code != 0:
+        print((err.strip() or "t3 workflow questions failed with exit %s." % code), file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
+    qs = parse_object(out)
+    if not isinstance(qs, list):
+        print("decision-open: t3 workflow questions did not return a JSON list.", file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
+    run_ids = [str(q.get("runId") or "").strip() for q in qs if isinstance(q, dict) and q.get("runId")]
+    mapping, errors = card_story.resolve_story_imports(md_text, run_ids)
+    if errors:
+        call.rec.update(error="; ".join(errors)[:300])
+        for msg in errors:
+            print("%s: %s" % (PROG, msg), file=sys.stderr)
+        return call.finish(EXIT_USAGE, "refused-import")
+    try:
+        existing = card_story.load_card_stories(state_dir())
+        for rid, text in mapping.items():
+            card_story.save_card_story(state_dir(), rid, text)
+        backfilled = 0
+        backfilled_ids = []
+        for q in qs:
+            if not isinstance(q, dict):
+                continue
+            rid = str(q.get("runId") or "").strip()
+            if not rid or rid in mapping or (rid in existing and existing[rid].strip()):
+                continue
+            data = (q.get("request") or {}).get("data") or {}
+            if not isinstance(data, dict):
+                continue
+            if isinstance(data.get("story"), dict) and any(str(data["story"].get(f) or "").strip() for f in card_story.STORY_FIELDS):
+                fallback = card_story.format_story(data["story"])
+            else:
+                dec = str(data.get("decision") or q.get("title") or "").strip()
+                bg = str(data.get("background") or "").strip()
+                fallback = f"{dec}\n\n{bg}" if (dec and bg and bg not in dec) else (dec or bg)
+            if fallback.strip():
+                card_story.save_card_story(state_dir(), rid, fallback.strip())
+                backfilled += 1
+                backfilled_ids.append(rid)
+        card_story.assign_card_numbers(state_dir(), run_ids, prune=False)
+    except (OSError, ValueError) as error:
+        call.rec.update(error=str(error)[:300])
+        print("%s: import store error: %s" % (PROG, error), file=sys.stderr)
+        return call.finish(EXIT_ERROR, "store-error")
+    call.rec.update(
+        imported_count=len(mapping),
+        backfilled_count=backfilled,
+        imported_ids=sorted(mapping.keys()),
+        backfilled_ids=backfilled_ids,
+    )
+    print("Imported %d card stories (%d additional open cards backfilled) into %s." % (len(mapping), backfilled, card_story.stories_path(state_dir())))
+    return call.finish(EXIT_OK, "imported")
 
 
 def main(argv=None):
@@ -438,10 +568,14 @@ def main(argv=None):
                         help="open the card even when its item or link is an open owner gate (a different question)")
     parser.add_argument("--send-with-missing", action="store_true",
                         help="after seeing a fresh-reader refusal on this exact text, open the card with one short Missing line if still missing")
+    parser.add_argument("--import-stories", metavar="FILE",
+                        help="import finished stories from a markdown file ('### Title <!-- 8hex -->') into card-paragraphs.json by open run ID")
     try:
         args = parser.parse_args(argv)
     except Usage as error:
         return usage(call, str(error))
+    if args.import_stories:
+        return do_import_stories(call, args.import_stories)
     return do_open(call, separate=args.separate, send_with_missing=args.send_with_missing)
 
 

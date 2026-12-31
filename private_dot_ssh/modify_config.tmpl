@@ -178,7 +178,7 @@ esac
 cat <<EOF
 $TERMUX_BEGIN
 # Homelab targets from Termux. IdentityFile is the shared cartwmic-homelab key
-# provisioned to ~/.ssh/homelab (see 05_provision_termux_ssh_keys).
+# provisioned to ~/.ssh/homelab (see 05_provision_ssh_keys).
 # \`remote\` is retained as an alias of cartwmic-server so a missing jump host
 # still sshs over that ControlMaster. Jumpable aliases (mac-mini, remote,
 # cartwmic-server, macbook, laptop) all share ControlMaster/ControlPath/ControlPersist.
@@ -227,7 +227,7 @@ Host mac-kvm
 
 # Whonix Workstation via Gateway ProxyJump.
 # Path: phone -> whonix-gw -> whonix-ws.
-# Key: ~/.ssh/whonix-homelab (also provisioned by 05_provision_termux_ssh_keys).
+# Key: ~/.ssh/whonix-homelab (also provisioned by 05_provision_ssh_keys).
 # NOTE: /home/user on the workstation is root-owned (Kicksecure) -> write to /tmp only.
 Host whonix-gw
     StrictHostKeyChecking accept-new

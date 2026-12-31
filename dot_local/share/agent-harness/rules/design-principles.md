@@ -86,17 +86,17 @@ When uncertainty could determine the architecture, resolve it with the smallest 
 
 <!-- rule design-proof tier=4 target=3 -->
 ## 12. Verified from the outside
-Prove a change by driving the same path a user or caller drives, to a completed outcome: black-box journeys for apps (actually opening and using them), contract-level tests for components. Where that path calls an external system, use a dummy or scripted backend unless the test is about that system. Fail closed if the outer path cannot finish. The proof has two lanes. **The base** is wide and instant: logic that does no I/O gets a pure test that runs in-process with no mocks, and new pure logic must have one. **There is no mocked middle:** mocks, patches and hand-written stand-ins of I/O ports are not proof, because they pass while the real thing is broken. **The top** is thin, parallel and capped: wiring and effects are proven by real-caller journeys that run the real entry point end to end. A scripted outside backend stays allowed.
+Use the app as a user would or test the component through its contract. Show the action and completed result. A screenshot can show the saved value, a recording the interaction, or command output the resulting state. If the evidence would look the same after failure, proof is missing. If the path cannot finish, fail closed. The proof has two lanes. **The base** is wide and instant: logic that does no I/O gets a pure test that runs in-process with no mocks, and new pure logic must have one. **There is no mocked middle:** mocks, patches and hand-written stand-ins of I/O ports are not proof, because they pass while the real thing is broken. **The top** is thin, parallel and capped: wiring and effects are proven by real-caller journeys that run the real entry point end to end. Use a dummy or scripted backend unless testing that external service.
 
 Every test you keep must pass two imagined edits. Break the behaviour it covers (a wrong value, a skipped or doubled effect) and the test fails. Change only the internals and keep every observable result, and the test still passes. A test that survives the first edit proves nothing; one that fails the second is pinned to the implementation.
 
 The code and its tests are the requirements. Maintain no `REQUIREMENTS.md` beside them, in any repository.
 
-A claim of done or passing that comes from an earlier session, another agent or a summary is not proof. Re-prove it on the real path before anything relies on it.
+Recheck inherited claims on the real path before relying on them.
 
 Nothing may stop work unless it can happen in normal use and the owner would lose something they notice; one named lead decides. A blocking review finding must identify the violated obligation, supporting evidence and concrete consequence. Reviewers should also identify machinery that can be removed while preserving required behavior. Preferences remain suggestions. Revalidate affected work and preserve applicable evidence.
 
-**Plan from the proof.** Before cutting work into pieces, name what will prove it is done, from the outside. If that proof already exists, as the old system's journeys do for a port, a migration or a rewrite, it is the plan's first piece: run it against the new code, watch it fail, and build until it passes. If none exists, write it first. The pieces are whatever turns it green; none needs its own goal or sign-off. Every plan states what it delivers and its cost in sign-offs, pages and check rounds. Report progress as proof steps passing out of the total, not as activity.
+**Shift left on verification.** Before splitting the work, name the real user or caller path and the outcome that proves success. Reuse existing journeys or write the proof first. Watch it fail on the new code. Try the riskiest assumption first with the smallest piece that runs on that path. Verify each piece as you finish it, then run the full path to completion before review. Pieces need no separate goal or sign-off. State the delivery and cost in sign-offs, pages and check rounds. Report proof steps passed out of the total.
 
 <!-- rule design-intent tier=4 -->
 ## 13. Resolve intent tensions and preserve design freedom
@@ -116,7 +116,7 @@ Coverage: every user action a change adds or changes (a command or flag, a refus
 
 <!-- rule design-speed tier=4 target=3 -->
 ## 15. Fast proof
-Observable proof tests and journeys should be optimized aggressively for time. In practice, wait for a fact when one can be observed instead of sleeping a fixed time, run independent tests and journeys in parallel, measure and report suite time, and treat a slow suite as a defect. Pay a start-up cost once, not once per test: share the compile cache with child processes, call a command's function inside the test process, copy a prepared fixture instead of building it again. Keep at least one test per command that starts it for real.
+**Shift left on testing.** Catch faults as early as possible through design, types, lint and fast local tests, before review and CI. Keep tests and journeys fast. Wait for a fact when one can be observed instead of sleeping a fixed time, run independent tests and journeys in parallel, measure and report suite time, and treat a slow suite as a defect. Pay a start-up cost once, not once per test: share the compile cache with child processes, call a command's function inside the test process, copy a prepared fixture instead of building it again. Keep at least one test per command that starts it for real.
 
 The two lanes of §12 have different shapes. The pure base is wide and instant: most tests, in-process, no I/O. The journey top is thin, runs in parallel, and is capped in count and time. Formatting, counting and classifying cases belong in pure tests, not in journeys.
 
@@ -138,6 +138,8 @@ The Gate lines in §2, §3 and §7 and items 1 and 2 below apply to new componen
 2. Scaffold: new components start with the core/adapter split, the clean-architecture layers, a contract file, an empty conformance suite and the boundary checks configured.
 3. Design review: designs are reviewed against this document before code is written (§1, §3, §4, §8, §9, §10, §11, §12, §13, §14, §16).
 
-For a mistake agents repeat, fix the pattern above the class, not the case. First remove the step that produces it, then make the right way the normal one, then add a check. A written rule comes last, because nothing fails when an agent skips it. The `correcting-repeated-mistakes` skill walks this.
+**Shift left on enforcement.** Start at the top of the inverted pyramid. Design out mistakes. Make the right path easiest. Move down only after showing why the higher layer falls short. After runtime checks and before prose, a decision model can flag missing evidence (§12). A flag proves nothing and cannot block on its own. Move late fixes up instead of adding a final check. See `correcting-repeated-mistakes`.
+
+**Lasting owner guidance.** When the owner states a lasting preference about how the stack should work, default to code (Tier 1) whenever an existing tool can make the right way normal with no extra check. Wait for a real case that hurt the owner before adding a new refusal check or guard (Tiers 2–3). Keep a preference as a written rule (Tier 4) only when it requires judgment code cannot make. Whenever code takes over or a newer owner word replaces a rule, delete the old written rule in the same change; ask on a card before removing an unwaived guard.
 
 **Two-Halves Rule.** Where a check is needed, pair a hard gate (Tier 2 or 3 in the canonical instructions' pyramid) that refuses the wrong path with a paved road (Tier 1) that takes fewer steps or lines than improvising. Every refusal must print the exact command, helper or pattern to use instead. Only a pure ban, such as force-pushing `main`, has no alternative. In that case, say exactly what to stop doing.

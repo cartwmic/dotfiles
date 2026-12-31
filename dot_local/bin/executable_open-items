@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""open-items: the open decision cards and owner gates as data, for the other commands (fleet-view, gate-park, decision-open, the watchdog).
+"""open-items: the open decision cards and owner gates as data, for the other commands (fleet-view, decision-open, the watchdog).
 
     open-items --json
         Prints one JSON array, one object per open question (cards, and every gate including agent gates): key (runId:name), kind (card or gate), mover,
@@ -270,6 +270,9 @@ def entry(question, table):
         "complete": bool(question_text) and (not page or bool(link_urls(links))),
         "urgent": bool(data.get("urgent") is True),
         **({"card_key": card_key_text} if card_key_text else {}),
+        **({"replyThreadId": data["replyThreadId"].strip()} if isinstance(data.get("replyThreadId"), str) and data["replyThreadId"].strip() else {}),
+        **({"background": data["background"]} if isinstance(data.get("background"), str) else {}),
+        **({"story": data["story"]} if isinstance(data.get("story"), dict) else {}),
         **({"intent": intent_data} if intent_data else {}),
         **({"missing": missing_text} if missing_text else {}),
         **({"status_unknown": True} if question.get("status_unknown") else {}),
@@ -378,6 +381,8 @@ def attach_folds(entries, folded):
                     "runId": run_id,
                     "rule": rule,
                     "question": by_run[run_id]["question"],
+                    **({"background": by_run[run_id]["background"]} if by_run[run_id].get("background") else {}),
+                    **({"story": by_run[run_id]["story"]} if by_run[run_id].get("story") else {}),
                     **({"card_key": by_run[run_id]["card_key"]} if by_run[run_id].get("card_key") else {}),
                     **({"item": by_run[run_id]["item"]} if by_run[run_id].get("item") else {}),
                     **({"missing": by_run[run_id]["missing"]} if by_run[run_id].get("missing") else {}),

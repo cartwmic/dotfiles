@@ -45,6 +45,21 @@ class Codex(Reader):
                 raise Refuse(f"a {sub} with no text in `message`")
             if message.strip():
                 yield make(n, when, "user" if sub == "user_message" else "agent", message)
+        elif kind == "event_msg" and sub == "item_completed":
+            item = payload.get("item")
+            if not isinstance(item, dict):
+                raise Refuse("an item_completed with no item object")
+            item_type = item.get("type")
+            if item_type in ("UserMessage", "AgentMessage"):
+                content = item.get("content")
+                if not isinstance(content, list):
+                    raise Refuse(f"a {item_type} with no content list")
+                parts = [part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip()]
+                text = "\n".join(parts)
+                if text.strip():
+                    yield make(n, when, "user" if item_type == "UserMessage" else "agent", text)
+            else:
+                yield other(n, f"codex:{kind}/{sub}/{item_type}" if item_type else f"codex:{kind}/{sub}")
         elif kind == "response_item" and sub in ("function_call", "custom_tool_call", "local_shell_call"):
             yield self.tool(n, when, sub, payload)
         else:

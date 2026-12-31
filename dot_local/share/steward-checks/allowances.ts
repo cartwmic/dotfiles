@@ -16,8 +16,8 @@ const HUB_REFRESH_AGE_MS = 10 * 60_000;
 const LOW_PERCENT = 10;
 /** A fall in the used share larger than this is a reset. A smaller one is rounding or jitter. */
 const RESET_FALL = 1;
-/** Recent pace: newest same-reset reading >= 1.5h old (within 6h), falling back to oldest >= 1h old right after a reset. */
-const PACE = { lookBackHours: 6, recentTargetHours: 1.5, leastHistoryHours: 1, resetFall: RESET_FALL };
+/** Lead picking: newest same-reset reading >= 1.5h old (within 6h), falling back to oldest >= 1h old right after a reset. */
+const PICKER_PACE = { lookBackHours: 6, recentTargetHours: 1.5, leastHistoryHours: 1, resetFall: RESET_FALL };
 
 const PROVIDERS: Record<string, string> = { claudeAgent: "Claude", codex: "Codex", cursor: "Cursor", antigravity: "Antigravity" };
 /** The providers our own account hub can read too, by the hub's name. */
@@ -82,16 +82,18 @@ export interface Judged {
   state: "ok" | "low" | "used up" | "not known";
   why?: string;
   left?: number;
-  /** Points used per day at the recent pace; null while there are too few readings. */
+  /** Points used per day at the job picker’s pace; null while there are too few readings. */
   perDay?: number | null;
-  /** Points used per hour at the recent pace; null while there are too few readings. */
+  /** Points used per hour at the job picker’s pace; null while there are too few readings. */
   perHour?: number | null;
+  recentPace?: string | null;
   /** Allowed points per hour to reach the reset (`left / hoursToReset`); null when no reset is known. */
   mayUsePerHour?: number | null;
   /** `mayUsePerHour - perHour` (positive = room to spare, negative = over budget); null when either is unknown. */
   headroomPerHour?: number | null;
   /** Hours spanned by the two readings behind `perHour`; null when `perHour` is null. */
   basisHours?: number | null;
+  recent?: { perHour: number; minutes: number; lastsUntil: string | null; aboveTarget?: boolean };
   /** Five-hour session share left for the same account (matching weekly scope); null when absent. */
   sessionLeft?: number | null;
   sessionResetsAt?: string | null;
@@ -252,16 +254,19 @@ export function needsHub(t3: T3Reading, now: number): boolean {
   return t3 === undefined || t3.unread.some(onHub) || t3.allowances.some((a) => onHub(a) && staleForHub(a, now));
 }
 
-const day = (iso: string | number): string => {
+const day = (iso: string | number, compact = false): string => {
   const at = new Date(iso);
+  if (compact) return at.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }).replace(",", "");
   const date = at.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" }).replace(",", "");
   return `${date} at ${at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
 };
 
-const fmtRates = (usedRate: number, maxRate: number): [string, string] => {
-  const [u1, m1] = [usedRate.toFixed(1), maxRate.toFixed(1)];
-  return u1 !== m1 ? [u1, m1] : [usedRate.toFixed(2), maxRate.toFixed(2)];
-};
+function meterChange(driver: string, basis: { points: number; hours: number } | null): string | null {
+  if (!basis) return null;
+  const points = Number(basis.points.toFixed(2));
+  const whole = driver === "claudeAgent" || driver === "codex";
+  return `${points} point${points === 1 ? "" : "s"} in ${Math.round(basis.hours * 60)} minutes${whole ? " (whole points)" : ""}`;
+}
 
 /** The provider, with the plan when two accounts of it have the same kind of allowance. */
 function ownerOf(a: Allowance, all: readonly Allowance[]): string {
@@ -271,21 +276,20 @@ function ownerOf(a: Allowance, all: readonly Allowance[]): string {
 }
 
 /** The message about the pace: the pace, the allowed one, how much to shift, and what happens otherwise. */
-function paceText({ name, range, end, early, left, a }: { name: string; range?: Range; end: number | null; early?: Expected[string]; left: number; a: Allowance }, mark: PaceMark): string {
-  const { perHour, hours, mayUse } = range!;
-  const [uses, may] = fmtRates(perHour ?? 0, mayUse);
-  const span = hours === null ? "" : hours < 0.95 ? ` over the last ${Math.round(hours * 60)} minutes` : ` over the last ${hours.toFixed(1).replace(/\.0$/, "")} hours`;
-  const rates = `${uses} points an hour${span}, may use ${may}`;
+function paceText({ name, log, range, end, early, left, a }: { name: string; log: Judged; range?: Range; end: number | null; early?: Expected[string]; left: number; a: Allowance }, mark: PaceMark): string {
+  const { perHour, mayUse } = range!;
+  const rates = `${log.recentPace ?? "no 30–60 min reading"}, budget ${mayUse.toFixed(2)}/h`;
   const reset = early ? `the reset expected on ${day(end!)} (keeping ${early.keep}%)` : `it resets on ${day(end!)}`;
   if (mark.side === "in") return `${name} is back in its range: ${rates}. It has ${left}% left; ${reset}.`;
+  const trend = range!.hours === null ? "Trend" : `${Math.round(range!.hours * 60)} min trend`;
   const off = Math.abs((perHour ?? 0) - mayUse);
   const shift = off.toFixed(off < 1 ? 2 : 1);
   if (mark.side === "too fast") {
     const out = perHour ? a.at + ((100 - a.usedPercent) / perHour) * HOUR_MS : end!;
-    return `${name} is used too fast: ${rates}. Shift about ${shift} points an hour away from it. It has ${left}% left and runs out on ${day(out)} at this pace; ${reset}.`;
+    return `${name} is used too fast: ${rates}. ${trend}: shift ${shift}/h away. ${left}% left, empty on ${day(out)}; ${reset}.`;
   }
   const over = Math.round(100 - a.usedPercent - (perHour ?? 0) * ((end! - a.at) / HOUR_MS));
-  return `${name} is used too slowly: ${rates}. There is room for about ${shift} points an hour more. At this pace ${over}% is left over; ${reset}.`;
+  return `${name} is used too slowly: ${rates}. ${trend}: room for ${shift}/h more, ${over}% unused; ${reset}.`;
 }
 
 // Through the end of tomorrow in Pacific time, including the day clocks go back.
@@ -324,8 +328,10 @@ function deadline(text: string, posted: number): number {
   if (/\b(?:UTC|GMT|[ECM][DS]?T|won['’]t|will not|not land|instead of|or \d+|on (?:\d+|[A-Za-z]+ \d+))\b/i.test(text)) return NaN;
   const times = [...text.matchAll(/\b\d+(?::\d+)?\s*[ap]m\b|\b(?:EOD|midnight)\b/gi)];
   const match = /\b(?:by|before|around|at|landing)\s+(?:(1[0-2]|[1-9])(?::([0-5]\d))?\s*([ap])m\s+P[DS]?T|EOD|midnight)\b/i.exec(text);
-  if (times.length !== 1 || !match) return NaN;
-  const [, hour, minute, half] = match;
+  const dayOnly = /^(?:@\w+\s+)*(?:(?:we(?:'ll| will)|global|another|codex)\s+)?reset(?: again)? tomorrow[.!]*$/i.test(text.trim()) ||
+    /^tomorrow,? we (?:will )?reset(?: again)?[.!]*$/i.test(text.trim());
+  if (!dayOnly && (times.length !== 1 || !match)) return NaN;
+  const [, hour, minute, half] = match ?? [];
   const tomorrow = /\btomorrow\b/i.test(text);
   if (tomorrow && /\btoday\b/i.test(text)) return NaN;
   const day = pacificParts(posted);
@@ -339,6 +345,23 @@ function deadline(text: string, posted: number): number {
   return matches.length === 1 ? matches[0]! : NaN;
 }
 
+function scheduledPost(announcedAt: unknown, targetAt: unknown, text: unknown, now: number): Announcement | undefined {
+  if (typeof announcedAt !== "string" || typeof text !== "string") return;
+  const posted = timestamp(announcedAt);
+  const target = timestamp(targetAt);
+  if (!(posted <= now && target > posted && target <= posted + TWO_PACIFIC_DAYS)) return;
+  const end = deadline(text, posted);
+  if (end > now) return { announcedAt, resetsAt: new Date(end).toISOString() };
+}
+
+export function codexReset(feed: unknown, now: number): Announcement | undefined {
+  const row = (feed as { scheduled?: Record<string, unknown> } | null)?.scheduled;
+  if (row?.reset_type !== "regular" || typeof row.tweet_url !== "string" ||
+      !/^https:\/\/x\.com\/thsottiaux\/status\/\d+$/.test(row.tweet_url) ||
+      typeof row.text !== "string" || /\b(?:only|banked|business|enterprise|pro|plus|free|team|model)\b/i.test(row.text)) return;
+  return scheduledPost(row.announced_at, row.scheduled_for, row.text, now);
+}
+
 export function announcedReset(feed: unknown, now: number): Announcement | undefined {
   const items = (feed as { items?: unknown[] } | null)?.items;
   if (!Array.isArray(items)) return;
@@ -347,12 +370,8 @@ export function announcedReset(feed: unknown, now: number): Announcement | undef
     if (!row || row.scope !== "all" || row.eventKind !== "scheduled" || row.status !== "active" ||
         row.kind !== "special_global" || row.evidenceClass !== "named_public_source" || row.supersededBy ||
         typeof row.summaryFull !== "string") continue;
-    const posted = timestamp(row.announcedAt);
-    const target = timestamp(row.targetAt);
-    if (!(posted <= now && target > posted && target <= posted + TWO_PACIFIC_DAYS)) continue;
-    const end = deadline(row.summaryFull, posted);
-    if (!(end > now) || (latest && row.announcedAt <= latest.announcedAt)) continue;
-    latest = { announcedAt: row.announcedAt, resetsAt: new Date(end).toISOString() };
+    const post = scheduledPost(row.announcedAt, row.targetAt, row.summaryFull, now);
+    if (post && (!latest || post.announcedAt > latest.announcedAt)) latest = post;
   }
   return latest;
 }
@@ -395,7 +414,10 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
   const judged = usable.map((a) => {
     const owner = ownerOf(a, usable);
     const thing = [a.kind, a.scope, "allowance"].filter(Boolean).join(" ");
-    const burn = burnRate({ now: new Date(a.at), accounts: [a.key], readings: [{ name: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt }], history, ...PACE }).accounts[0]!;
+    const input = { now: new Date(a.at), accounts: [a.key], readings: [{ name: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt }], history };
+    const burn = burnRate({ ...input, ...PICKER_PACE }).accounts[0]!;
+    const recent = burnRate({ ...input, lookBackHours: 1, leastHistoryHours: 0.5, resetFall: RESET_FALL }).accounts[0]!;
+    const recentPace = meterChange(a.driver, recent.basis);
     const rest = Math.max(0, 100 - a.usedPercent);
     const left = rest === 0 ? 0 : Math.max(1, Math.round(rest)); // for the text: 0% only when nothing is left
     const resetMs = a.resetsAt === null ? null : Date.parse(a.resetsAt);
@@ -434,7 +456,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     const stage: WarningStage | undefined = a.resetsAt === null ? undefined : rest === 0 ? "used up" : belowTen ? "below-10" : undefined;
     const state: Judged["state"] = stage === "used up" ? "used up" : stage !== undefined || range?.side === "too fast" ? "low" : "ok";
     const log: Judged = {
-      name: `${owner} ${thing}`, key: a.key, driver: a.driver, kind: a.kind, scope: a.scope, state, left: rest,
+      name: `${owner} ${thing}`, key: a.key, driver: a.driver, kind: a.kind, scope: a.scope, state, left: rest, recentPace,
       perDay: burn.rate === null ? null : Number((burn.rate * 24).toFixed(2)),
       perHour: burn.rate === null ? null : Number(burn.rate.toFixed(2)),
       mayUsePerHour: mayUse === null ? null : Number(mayUse.toFixed(2)),
@@ -445,14 +467,23 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
       ...(early ? { expected: early } : held ? { heldBack: held } : {}),
       runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, readingAt: new Date(a.at).toISOString(), ageMinutes: Math.round((now - a.at) / 60_000), source: a.source,
     };
+    if (recent.basis && recent.rate !== null) {
+      const usable = Math.max(0, rest - held);
+      const until = usable === 0 ? a.at : recent.rate > 0 ? a.at + usable / recent.rate * HOUR_MS : Infinity;
+      log.recent = {
+        ...(early && end !== null && until > end ? { aboveTarget: true } : {}),
+        perHour: recent.rate, minutes: Math.round(recent.basis.hours * 60),
+        lastsUntil: end === null ? null : new Date(Math.min(end, until)).toISOString(),
+      };
+    }
     const name = `${owner}'s ${thing}`.replace(/^one /, "One ");
     const amount = `${name} has ${left}% left${a.resetsAt === null ? "" : ` and resets on ${day(a.resetsAt)}`}.`;
-    const spanHours = burn.basis !== null ? Math.round(burn.basis.hours) : 0;
-    const period = burn.basis !== null && burn.basis.hours < 18 ? (spanHours <= 1 ? "the last hour" : `the last ${spanHours} hours`) : "the last day";
-    const [usesNow, mayNow] = fmtRates(burn.rate ?? 0, mayUse ?? 0);
     const text = rest === 0 ? `${name} is used up. It comes back on ${day(a.resetsAt ?? now)}.`
-      : burn.shortByHours !== null ? `At the pace of ${period}, ${name.replace(/^One /, "one ")} runs out on ${day(burn.runOutAt!)}, before it resets on ${day(a.resetsAt!)}. It has ${left}% left; uses ${usesNow} points an hour, may use ${mayNow}.`
-      : `${amount} ${burn.rate === null ? "How long it will last is not known yet." : `At the pace of ${period} it lasts until then.`}`;
+      : !recentPace || !a.resetsAt ? `${amount} Too few readings in the last hour.`
+      : `${[owner, a.kind, a.scope].filter(Boolean).join(" ")}: ${left}% left. ${recentPace}. ` +
+        (recent.shortByHours !== null
+          ? `Aim ${mayUse!.toFixed(2)}/h. Out ${day(recent.runOutAt!, true)}, reset ${day(a.resetsAt, true)}.`
+          : `At this pace it lasts to reset ${day(a.resetsAt, true)}.`);
     return { a, log, stage, text, amount, name, range, told, over, paceKey, end, early, left };
   });
 
@@ -545,7 +576,8 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
   const nullRates = { perDay: null, perHour: null, mayUsePerHour: null, headroomPerHour: null } as const;
   const unknown: Judged[] = [
     ...(t3 === undefined ? [{ name: "what only T3 shows", state: "not known" as const, why: "T3 could not be read", ...nullRates }] : []),
-    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, state: "not known", why: outdated(a, now, repeatAt), ...nullRates })),
+    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, driver: a.driver, kind: a.kind, scope: a.scope,
+      readingAt: new Date(a.at).toISOString(), state: "not known", why: outdated(a, now, repeatAt), ...nullRates })),
     ...(t3?.unread ?? []).filter((u) => !hub.some((h) => h.driver === u.driver)).map((u): Judged => ({ name: u.provider, state: "not known", why: "T3 has no reading", ...nullRates })),
   ];
   const least = [...speaks].sort((x, y) => x.log.left! - y.log.left!)[0];

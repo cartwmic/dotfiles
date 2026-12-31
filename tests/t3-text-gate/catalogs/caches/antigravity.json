@@ -1,0 +1,4 @@
+{"models": [
+  {"slug": "gemini-4-neon", "capabilities": {"optionDescriptors": [{"id": "thought_level", "options": [{"id": "low"}, {"id": "medium"}, {"id": "high"}, {"id": "xhigh"}]}]}},
+  {"slug": "gemini-pro-orchestrator-neon", "capabilities": {"optionDescriptors": []}}
+]}

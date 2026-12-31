@@ -1,0 +1,12 @@
+[Unit]
+Description=Check Linux on spare processors overnight
+
+[Timer]
+OnCalendar=*-*-* 05:15,30,45:00 America/Los_Angeles
+OnCalendar=*-*-* 06:00,15,30,45:00 America/Los_Angeles
+OnCalendar=*-*-* 07:00,15:00 America/Los_Angeles
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

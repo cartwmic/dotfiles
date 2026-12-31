@@ -148,14 +148,21 @@ test "build_chat_messages uses UTF-16 unit limit, omits guessed items, and split
         kind: "markdown",
         version: 3,
         writer_thread: .Some("thread-writer-1"),
+        written_at: .Some("2026-12-30T12:00:00Z"),
     }
     let ex = Extracted { markdown: "Section one.\n\nSection two.", omissions: [], omission_kinds: [] }
     let msgs = build_chat_messages(meta, ex, 120000)
     assert msgs.len() == 1
-    assert msgs[0].contains("Writing chat: thread-writer-1")
+    assert msgs[0].contains("Writing chat: thread-writer-1\nJob: as thread-writer-1 at 2026-12-30T12:00:00Z\n")
     assert !msgs[0].contains("Items:")
     assert msgs[0].contains("Do not summarize the page.")
     assert msgs[0].ends_with("End of page: Long Plan (UTF-8) (0123456789abcdef01234567, version 3).")
+
+    let long = Extracted { markdown: std.text.repeat("Section with some words.\n\n", 200u64), omissions: [], omission_kinds: [] }
+    let parts = build_chat_messages(meta, long, 1500, "planner")
+    assert parts[0].starts_with("Seat: planner\n")
+    assert parts.len() > 2
+    for part in parts { assert part.contains("\nJob: as thread-writer-1 at 2026-12-30T12:00:00Z\n") && part.contains("Seat: planner\n") }
 
     let printed = format_print_output(meta, "https://example.test", ex)
     assert printed.contains("URL: https://example.test/view/0123456789abcdef01234567?version=3\n")

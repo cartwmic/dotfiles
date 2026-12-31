@@ -7,7 +7,6 @@ Runs against the compiled binary when Blood + Clang 16+ are available (the CI `b
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import shutil
@@ -18,24 +17,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from blood_toolchain import BLOOD_CLI, require_compiler
+
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/lead-next"
 sys.path.insert(0, str(REPO / "tests/support"))
 import t3_store  # noqa: E402
-
-_spec = importlib.util.spec_from_file_location("blood_cli", REPO / "scripts/blood.py")
-BLOOD_CLI = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(BLOOD_CLI)
-
-
-def _find_blood() -> str | None:
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin and os.access(env_bin, os.X_OK):
-        return env_bin
-    cand = Path.home() / ".local/bin/blood"
-    if cand.is_file() and os.access(cand, os.X_OK):
-        return str(cand)
-    return shutil.which("blood")
 
 
 def _write_fake_bin(path: Path, body: str) -> Path:
@@ -50,12 +37,11 @@ class LeadNextCli(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        blood_bin = _find_blood()
-        cc_ok, _, cc_detail = BLOOD_CLI.check_clang()
-        if not blood_bin or not cc_ok:
-            if os.environ.get("BLOOD_BIN"):
-                raise RuntimeError(f"BLOOD_BIN is set but blood or clang 16+ is unusable ({blood_bin=}, {cc_detail})")
-            raise unittest.SkipTest(f"blood toolchain or clang 16+ unavailable ({blood_bin=}, {cc_detail})")
+        if os.environ.get("LEAD_NEXT_BINARY"):
+            cls._binary = Path(os.environ["LEAD_NEXT_BINARY"]).resolve(strict=True)
+            cls._build_dir = None
+            return
+        blood_bin = require_compiler()
         cls._build_dir = tempfile.TemporaryDirectory(prefix="lead-next-blood-test-")
         out = Path(cls._build_dir.name) / "lead-next"
         db = Path(cls._build_dir.name) / "db"
@@ -162,6 +148,7 @@ class LeadNextCli(unittest.TestCase):
         env.update({
             "HOME": str(self.dir),
             "TZ": "UTC",
+            "XDG_STATE_HOME": str(self.dir / ".local/state"),
             "LEAD_NEXT_NOW": now,
             "LEAD_NEXT_STATE_DIR": str(self.state_dir),
             "LEAD_NEXT_LOG": str(self.log_path),
@@ -279,7 +266,7 @@ class LeadNextCli(unittest.TestCase):
         self.plane_file.write_text(json.dumps([dict(key="JOB-1", title="Work", priority="urgent", labels=[],
                                                    waits_for_owner=False, created_at=at(-160))]))
         brief = self.dir / "brief"
-        brief.write_text("Seat: Lead\nBoard item: JOB-1\nDo the work")
+        brief.write_text("Seat: Lead\nBoard item: JOB-1\nJob: JOB-1\nDo the work")
         meters = self.dir / "steward-checks/allowances"
         meters.mkdir(parents=True)
         readings, accounts = [], []
@@ -320,7 +307,13 @@ case "$1 $2" in
     if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
     if test -f "$HOME/interrupted"; then exit 130; fi
     if test -f "$HOME/refuse"; then echo "Model example is not advertised by provider sample." >&2; exit 1; fi
+    if test -f "$HOME/request-helper"; then
+      python3 "$HOME/request-helper" new < "$HOME/received" || exit 14
+    fi
     echo '{"threadId":"new"}' ;;
+  "delegate task")
+    test -n "$T3CODE_THREAD_ID" || exit 15
+    cat > "$HOME/$T3CODE_THREAD_ID-helper" ;;
   *) exit 11 ;;
 esac""")
         env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
@@ -341,26 +334,59 @@ esac""")
             self.assertEqual(hook.returncode, 2, hook.stderr)
             self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start", *extra):
-            if "--rank" not in extra:
-                extra = (*extra, "--rank", "5")
             return self.run_cli(flag,"JOB-1",str(brief),*extra,now=at(0),extra_env=env)
-        # Missing --rank is rejected on --start and --player.
+        # A rank by hand is refused: the place comes from the priority in Plane.
         env["XDG_CONFIG_HOME"] = str(self.dir / ".config")
         marks_log = self.dir / "pace-marks.jsonl"
         fake_pace = _write_fake_bin(self.dir / "fake-pace-check", f'python3 -c \'import json,sys; open({json.dumps(str(marks_log))},"a").write(json.dumps(sys.argv[1:])+"\\n")\' "$@"')
+        fake_pace.write_text(fake_pace.read_text().replace("#!/bin/sh\n", """#!/bin/sh
+if [ "$1" = list ]; then echo '{"off":false,"paces":[],"stopped_plans":[]}'; exit 0; fi
+"""))
         env["PACE_CHECK_BIN"] = str(fake_pace)
-        self.assertNotEqual(self.run_cli("--start", "JOB-1", str(brief), now=at(0), extra_env=env).returncode, 0)
-        self.assertNotEqual(self.run_cli("--player", "JOB-1", str(brief), now=at(0), extra_env=env).returncode, 0)
-        # Over-pace usable accounts now launch (pace-check governs turns) and record --rank/--top via pace-check mark.
+        self.assertNotEqual(self.run_cli("--start", "JOB-1", str(brief), "--rank", "4", now=at(0), extra_env=env).returncode, 0)
+        self.assertNotEqual(self.run_cli("--player", "JOB-1", str(brief), "--rank", "4", now=at(0), extra_env=env).returncode, 0)
+        # Over-pace usable accounts now launch (pace-check governs turns) and record their place via pace-check mark.
         over_codex = json.loads(json.dumps(accounts[0]))
         over_codex["limits"]["windows"][0]["usedPercent"] = 70
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[1], over_codex])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
-        started_over = start("--start", "--rank", "4", "--top")
+        # Feed the compiled start path the actual board reader's result. Two
+        # assignments share one answer. A third has since acquired a newer wait.
+        import runpy
+        import sqlite3
+        fixtures = runpy.run_path(str(REPO / "tests/plane-page/test_plane_item.py"))
+        board = fixtures["PlaneItemTests"]()
+        board.setUp()
+        self.addCleanup(board.doCleanups)
+        board.state.update(identifier="JOB", items=fixtures["items"](4))
+        board.state["items"][0]["priority"] = "high"
+        card = "a"*32
+        for n in (2, 3, 4):
+            self._add_thread(f"assigned-{n}", "codex", at(-200))
+            board.state["comments"][f"item-{n}"] = [dict(id=str(n), created_at="1",
+                comment_html=f"Given to: assigned-{n}<br>Waits for: answer, until card {card}")]
+        board.state["comments"]["item-4"].append(dict(id="later",created_at="2",
+            comment_html="Waits for: answer, until card " + "b"*32))
+        receipt_db = Path(board.tmp.name) / ".t3/userdata/statev2.sqlite"
+        receipt_db.parent.mkdir(parents=True)
+        with sqlite3.connect(receipt_db) as db:
+            db.execute("CREATE TABLE workflow_steps(run_id TEXT,name TEXT,status TEXT,result_json TEXT)")
+            db.execute("INSERT INTO workflow_steps VALUES (?, 'reply','completed',?)",
+                       (card,json.dumps(dict(ok=True,release=True))))
+        original = self.plane_file.read_text()
+        result = board.run_script("list","JOB","--state","Todo","--json","--leads","--include-backlog")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.plane_file.write_text(result.stdout)
+        active = json.loads(self.run_cli("--json",now=at(0),extra_env=env).stdout)
+        self.assertCountEqual(active["running"], ["JOB-2","JOB-3"])
+        self.assertIsNone(active["wake"])
+        self.assertEqual([row["key"] for row in active["waiting"]], ["JOB-1"])
+        started_over = start("--start", "--top")
+        self.plane_file.write_text(original)
         self.assertIn("Started new", started_over.stdout, started_over.stderr)
         marks = [json.loads(line) for line in marks_log.read_text().splitlines()]
-        self.assertEqual(marks[-2], ["mark", "item:JOB-1", "--rank", "4", "--top"])
-        self.assertEqual(marks[-1], ["mark", "new", "--rank", "4", "--top", "--clear-item", "JOB-1"])
+        self.assertEqual(marks[-2], ["mark", "item:JOB-1", "--rank", "20", "--top"])
+        self.assertEqual(marks[-1], ["mark", "new", "--rank", "20", "--top", "--clear-item", "JOB-1"])
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
         # An exhausted (100% used) account or one that cannot cover the job's estimated cost still waits at start.
@@ -392,7 +418,27 @@ esac""")
         self.assertFalse((self.dir / "received").exists())
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
+        # The simulated thread service runs the lead request only once it has received
+        # the real picker's brief. Pass the helper call through the installed hook.
+        request = self.dir / "request-helper"
+        request.write_text("""
+import json, os, subprocess, sys
+from pathlib import Path
+brief = sys.stdin.read()
+item = next(line.removeprefix("Board item: ") for line in brief.splitlines() if line.startswith("Board item: "))
+assert brief.splitlines().count("Job: JOB-1") == 1, brief
+os.environ["T3CODE_THREAD_ID"] = sys.argv[1]
+args = {"task": "Seat: Builder" + chr(10) + "Check " + item}
+payload = dict(tool_name="mcp__t3_code_direct__delegate_task", tool_input=args)
+hook = Path.home() / ".local/share/agent-harness/hooks/t3_text_gate.py"
+if subprocess.run([sys.executable, "-I", hook, "--harness", "codex"], input=json.dumps(payload), text=True).returncode != 10:
+    sys.exit(1)
+subprocess.run([os.environ["ASK_OWNER_T3_BIN"], "delegate", "task"], input=json.dumps(args), text=True, check=True)
+""")
         self.assertIn("Started new", start().stdout)
+        request.unlink()
+        self.assertEqual(json.loads((self.dir / "new-helper").read_text())["task"], "Seat: Builder\nCheck JOB-1 (hard-build)")
+        self.assertIn('"reason": "permitted"', (self.dir / ".local/state/agent-harness/guard.jsonl").read_text())
         saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         self.assertEqual(sorted(saved["reviews"]), ["claudeAgent", "codex"])
         def select(run, *prior):
@@ -404,6 +450,9 @@ esac""")
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google])))
         t3_store.add(self.t3_home, "workflow_runs", run_id="page", workflow="vouch",
                      started_at=at(-1), status="running", input_json=json.dumps({"file":"report.md","notifyThreadId":"new"}))
+        env["PACE_CHECK_BIN"] = str(self.dir / "missing-list")
+        self.assertIn("verify stops", select("page")["reason"])
+        env["PACE_CHECK_BIN"] = str(fake_pace)
         self.assertEqual(select("page")["accounts"], ["codex","antigravity"])
         page_state = json.loads((meters / "dispatch.json").read_text())
         self.assertEqual(page_state["starts"][-1]["reviews"], saved["reviews"])
@@ -452,12 +501,12 @@ esac""")
         for n in range(3, 9):
             self._add_thread(f"active-{n}", "codex", at(-200))
         queue = self.plane_file.read_text()
-        jobs = [dict(key=f"JOB-{n}", group="started", handoff=f"Given to: active-{n}", sort_order=n)
+        jobs = [dict(key=f"JOB-{n}", group="started", handoff=f"Given to: active-{n}")
                 for n in range(3, 9)]
-        jobs.append(dict(key="JOB-9", group="started", sort_order=1, handoff="Waits for: renewal: room, until tomorrow"))
-        jobs.append(dict(key="JOB-10", group="started", sort_order=0, handoff="Waits for: delivery: laptop, until tomorrow"))
+        jobs.append(dict(key="JOB-9", group="started", priority="urgent", created_at=at(-210), handoff="Waits for: renewal: room, until tomorrow"))
+        jobs.append(dict(key="JOB-10", group="started", priority="urgent", created_at=at(-220), handoff="Waits for: delivery: laptop, until tomorrow"))
         waiting = json.loads(queue)
-        waiting[0].update(sort_order=2, group="unstarted", handoff="Waits for: a free place, until JOB-3")
+        waiting[0].update(group="unstarted", handoff="Waits for: a free place, until JOB-3")
         self.plane_file.write_text(json.dumps(waiting + jobs))
         self._write_allowances(at(-1), [dict(driver="claudeAgent", key="kc", kind="weekly", scope="", state="ok",
             left=80, headroomPerHour=0.5, sessionLeft=80, resetsAt=at(60), jobReady=True)])
@@ -497,13 +546,13 @@ fi
         jobs[-2]["handoff"] = "Waits for: Google and Cursor gaps, until 2020-01-01"
         self.plane_file.write_text(json.dumps(waiting + jobs))
         for options in (env, dict(env, LEAD_NEXT_MOVE="JOB-9:neon")):
-            replacement = self.run_cli("--start", "JOB-9", str(brief), "--rank", "5", now=at(0), extra_env=options)
+            replacement = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=options)
             self.assertFalse((self.dir / "received").exists(), replacement.stdout)
             self.assertIn("Resume JOB-9", replacement.stdout)
         (meters / "dispatch.json").unlink()
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, reviewer_only])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
-        jobs[-2]["sort_order"] = 12
+        jobs[-2]["priority"] = "low"
         self.plane_file.write_text(json.dumps(waiting + jobs))
         alone = start()
         self.plane_file.write_text(queue)
@@ -526,7 +575,7 @@ fi
         (meters / "dispatch.json").write_text(json.dumps(dict(since=at(-120), starts=[
             dict(key="claudeAgent", at=at(-1), cost=5, id="earlier", kind="lead", item="JOB-3")
         ])))
-        blocked = self.run_cli("--start", "JOB-2", str(brief), "--rank", "5", now=at(0), extra_env=env)
+        blocked = self.run_cli("--start", "JOB-2", str(brief), now=at(0), extra_env=env)
         self.assertIn("JOB-1", blocked.stdout)
         self.assertFalse((self.dir / "received").exists())
         launched = start()
@@ -576,22 +625,43 @@ fi
         self.assertIn("Already started", start().stdout)
         (meters/"dispatch.json").unlink()
         (self.dir/"received").unlink()
+        stops = {"off": True, "stopped_plans": [{"plan": name} for name in ("codex", "claudeAgent", "antigravity", "antigravity/Claude and GPT")]}
+        stopped_bin = _write_fake_bin(self.dir / "pace-stopped", f"""echo '{json.dumps(stops)}'""")
+        for flag in ("--start", "--player"):
+            blocked = self.run_cli(flag, "JOB-1", str(brief), "--top", now=at(0),
+                                   extra_env={**env, "PACE_CHECK_BIN": str(stopped_bin)})
+            self.assertIn("stopped", blocked.stdout, blocked.stderr)
+            self.assertFalse((self.dir / "received").exists())
+        for body in ("exit 1", "echo '{}'", "echo bad"):
+            broken = _write_fake_bin(self.dir / "broken-stop-list", body)
+            refused = self.run_cli("--start", "JOB-1", str(brief), "--top", now=at(0),
+                                   extra_env={**env, "PACE_CHECK_BIN": str(broken)})
+            self.assertIn("verify stops", refused.stdout, refused.stderr)
+            self.assertFalse((self.dir / "received").exists())
+        changed = _write_fake_bin(self.dir / "late-stop", f"""
+            if [ "$1" = mark ]; then touch "{self.dir}/stop-now"; exit 0; fi
+            if [ -f "{self.dir}/stop-now" ]; then echo '{json.dumps(stops)}'; else echo '{{"off":true,"stopped_plans":[]}}'; fi
+        """)
+        raced = self.run_cli("--start", "JOB-1", str(brief), "--top", now=at(0),
+                             extra_env={**env, "PACE_CHECK_BIN": str(changed)})
+        self.assertIn("stopped during lookup", raced.stdout, raced.stderr)
+        self.assertFalse((self.dir / "received").exists())
         over_pace_bin = self.dir / "pace-check-over"
-        over_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":false,"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
+        over_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":false,"stopped_plans":[],"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
         over_pace_bin.chmod(0o755)
-        over_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "2", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
+        over_res = self.run_cli("--start", "JOB-1", str(brief), now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
         self.assertEqual(over_res.returncode, 0, over_res.stderr)
         self.assertIn("over pace per pace-check", over_res.stdout)
         self.assertFalse((self.dir/"received").exists())
         # --top still starts even while pace-check reports over_pace, and pace-check off also allows normal starts.
-        top_over_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "1", "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
+        top_over_res = self.run_cli("--start", "JOB-1", str(brief), "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
         self.assertIn("Started new", top_over_res.stdout, top_over_res.stderr)
         (meters/"dispatch.json").unlink()
         (self.dir/"received").unlink()
         off_pace_bin = self.dir / "pace-check-off"
-        off_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":true,"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
+        off_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":true,"stopped_plans":[],"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
         off_pace_bin.chmod(0o755)
-        off_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "2", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(off_pace_bin)})
+        off_res = self.run_cli("--start", "JOB-1", str(brief), now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(off_pace_bin)})
         self.assertIn("Started new", off_res.stdout, off_res.stderr)
         (meters/"dispatch.json").unlink()
         (self.dir/"received").unlink()
@@ -623,7 +693,7 @@ fi
         def scan(minutes=0):
             r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
                              input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
-                             env={**os.environ,**env,"RESET_BEACON_URL":"data:application/json,{}"},text=True,capture_output=True,check=True)
+                             env={**os.environ,**env,"RESET_BEACON_URL":"data:application/json,{}","CODEX_RESETS_URL":""},text=True,capture_output=True,check=True)
             return json.loads(r.stdout)["balance"]
         self.assertEqual(scan(), "Recorded job costs")
         # A settled lead has a paid source turn and a flat destination.
@@ -679,6 +749,53 @@ fi
         with self.subTest("expiry"):
             self.assertEqual([w["key"] for w in r["waiting"]], ["JOB-7","JOB-8"])
 
+    def test_empty_ready_list_reports_backlog_without_picking_it(self):
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            dict(driver="claudeAgent", key="kc", kind="weekly", state="ok", left=80, headroomPerHour=0.5)])
+        self.open_items_file.write_text(json.dumps([dict(kind="card", item="JOB-3")]))
+        items = [dict(key=f"JOB-{i}", group="backlog", state="Backlog") for i in range(1, 6)]
+        items[1]["handoff"] = "Waits for: delivery: drive, until 2027-01-01"
+        items[3]["start_date"] = "2027-01-01"
+        items[4]["handoff"] = "Given to: mcp:assigned"
+        self.plane_file.write_text(json.dumps(items))
+        report = json.loads(self.run_cli("--json").stdout)
+        self.assertIsNone(report["pick"])
+        self.assertEqual(report["waiting"], [])
+        self.assertIn("--include-backlog", self.plane_calls.read_text())
+        self.assertIn("Backlog: 5 items, 1 with no recorded block", report["summary"])
+        self.assertIn("Backlog: 5 items, 1 with no recorded block", self.run_cli().stdout)
+        self.assertEqual(len(json.loads(self.run_cli("--json", "--state", "Backlog").stdout)["waiting"]), 2)
+        items.append(dict(key="JOB-6", group="started", handoff="Waits for: a place, until JOB-5"))
+        self.plane_file.write_text(json.dumps(items))
+        resumed = json.loads(self.run_cli("--json").stdout)
+        self.assertEqual(resumed["wake"], "JOB-6")
+        self.assertIn("Resume JOB-6", resumed["summary"])
+        self.assertIn("Backlog: 5 items, 1 with no recorded block", resumed["summary"])
+
+    def test_running_plan_outside_rotation(self):
+        seats = json.loads(self.seat_models.read_text())
+        seats["lead_rotation"] = [m for m in seats["lead_rotation"] if m["instanceId"] != "codex"]
+        self.seat_models.write_text(json.dumps(seats))
+        self._add_thread("current", "codex", "2026-12-24T01:00:00Z", title="JOB-4")
+        self.plane_file.write_text(json.dumps([dict(key="JOB-4", group="started", handoff="Given to: current")]))
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            dict(driver="codex", key="kx", kind="weekly", state="ok", left=50, headroomPerHour=-0.5),
+            dict(driver="codex", key="ky", kind="weekly", state="ok", left=40, overPace=True)])
+        report = json.loads(self.run_cli("--json").stdout)
+        text = self.run_cli().stdout
+        self.assertEqual(report["running_plans"], {"JOB-4": "codex"})
+        self.assertNotIn("codex", [m["instanceId"] for m in report["models"]])
+        self.assertEqual(text.count("codex: over pace"), 1)
+        self.assertEqual(report["over_pace_plans"], ["codex"])
+        rows = self._log_rows()
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row["running_plans"], report["running_plans"])
+            self.assertEqual(row["over_pace_plans"], ["codex"])
+            self.assertNotIn("pause", row)
+        stale = json.loads(self.run_cli("--json", now="2026-12-25T10:00:00Z").stdout)
+        self.assertEqual(stale["over_pace_plans"], [])
+
     def test_wait_end_and_lead_replacement(self):
         self._add_thread("old", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")
         self._add_thread("new", "codex", "2026-12-24T01:00:00Z", title="JOB-4")
@@ -699,9 +816,18 @@ fi
         r = read()
         with self.subTest("stale assignment"):
             self.assertEqual(r["running"], ["JOB-4"])
-            self.assertEqual(r["pause"], "JOB-4")
+            text = self.run_cli().stdout
+            self.assertNotIn("pause", r)
+            for row in self._log_rows()[-2:]:
+                self.assertNotIn("pause", row)
+            self.assertEqual([line.strip() for line in text.splitlines() if "JOB-4" in line],
+                             ["JOB-4 running on codex"])
+            self.assertEqual(r["running_plans"], {"JOB-4": "codex"})
+            self.assertTrue(any(m["instanceId"] == "codex" and m["over_pace"] for m in r["models"]))
+            self.assertIn("codex: over pace", text)
+            self.assertIn("JOB-4 running on codex", text)
         with self.subTest("ended waits"):
-            self.assertEqual([j["key"] for j in r["waiting"]], ["JOB-5","JOB-6","JOB-7"])
+            self.assertEqual([j["key"] for j in r["waiting"]], ["JOB-5","JOB-6"])
         with self.subTest("settled account"):
             self.assertIsNone(r["wake_model"])
             self.assertIsNone(r["move_first"])
@@ -714,7 +840,7 @@ fi
         self.assertEqual(r["wake"], "JOB-11")
         self.assertEqual(r["wake_id"], "second")
         for end in ("2026-12-25", "2026-12-25T07:05Z", "2026-12-25T07:05:00Z",
-                    "2026-12-25T07:04:59.999Z", "JOB-1", "card " + "a"*32):
+                    "2026-12-25T07:04:59.999Z", "JOB-1"):
             with self.subTest(end=end):
                 queue[1].update(group="unstarted", lead="", handoff="Waits for: check, until "+end)
                 self.assertEqual(read()["pick"]["item"]["key"], "JOB-11")
@@ -905,6 +1031,55 @@ fi
         self.assertTrue(rows[0]["wait_reasons"])
         self.assertEqual(rows[1]["action_id"], "caller-corr-123")
         self.assertEqual(len({r["action_id"] for r in rows}), 3)
+
+    def test_check_launch_gate(self) -> None:
+        assert self._binary is not None
+        state = self.dir / "xdg-state"
+        env = {**os.environ, "HOME": str(self.dir), "XDG_STATE_HOME": str(state)}
+
+        def check(tool: str, args: dict) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [str(self._binary), "--check-launch", tool],
+                input=json.dumps(args),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=env,
+            )
+
+        # Lead launch via t3_thread_launch is redirected to lead-next --start
+        r = check("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lead-next --start JOB-3 BRIEF_FILE", r.stdout)
+
+        # delegate_task with Seat: Lead is exempt
+        r = check("delegate_task", {"task": "Seat: Lead — model\nBoard item: JOB-3"})
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+        # Player launches via delegate_task and create_threads are redirected to --player
+        r = check("delegate_task", {"task": "Seat: Fresh player — model\nJOB-9"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lead-next --player JOB-9 BRIEF_FILE", r.stdout)
+
+        r = check("create_threads", {"threads": [{"prompt": "Seat: Test player\nNo item key"}]})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lead-next --player ITEM BRIEF_FILE", r.stdout)
+
+        # Non-matching seats or seat lines not on line 1 pass
+        for text in ("Seat: Reviewer\nJOB-1", "Help me now\nSeat: Lead\nJOB-1", "Seat: Leader\nJOB-1"):
+            r = check("t3_thread_launch", {"message": text})
+            self.assertEqual((r.returncode, r.stdout), (0, ""), text)
+
+        # Manual allowance file bypasses the launch gate
+        manual = state / "steward-checks/allowances/manual"
+        manual.parent.mkdir(parents=True, exist_ok=True)
+        manual.write_text("", encoding="utf-8")
+        r = check("t3_thread_launch", {"message": "Seat: Lead — model\nJOB-3"})
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+        # Bad arg count exits 2
+        bad = subprocess.run([str(self._binary), "--check-launch"], capture_output=True, text=True, timeout=15, env=env)
+        self.assertEqual(bad.returncode, 2)
 
 
 if __name__ == "__main__":

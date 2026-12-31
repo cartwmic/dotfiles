@@ -1,12 +1,25 @@
 // The review record: who reviewed which head, what they found and what the lead did about it.
 // It is stored as entries, and `replay` adds them up. Pure. workflow_clients/land-io.ts stores them and CONTRACT.md describes them.
-import type { Intent } from "./intent.ts";
+import { isFiller, type Intent } from "./intent.ts";
 
 export type Marking = "fixed" | "declined" | "follow-up";
 // `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
-export type Mark = { mark: Marking; reason: string; at: string; round: number; card: string; withdrawn?: { card: string; reason: string } };
+export type Cut = { impact: "small" | "noticeable" | "safety" | "proof" | "cost"; loss: string; recommendation: string; list: string; comment: string; replaces?: string };
+export type Mark = {
+  proof?: string;
+  cut?: Cut;
+  mark: Marking;
+  reason: string;
+  at: string;
+  round: number;
+  card: string;
+  question?: string;
+  approveText?: string;
+  rejectText?: string;
+  withdrawn?: { card: string; reason: string };
+};
 export type Finding = {
-  id: string; round: number; reviewer: string; key: string; where: string; breaks: string; serious: boolean;
+  id: string; round: number; reviewer: string; approved?: boolean; key: string; where: string; breaks: string; serious: boolean;
   // What somebody does in normal use so that it occurs. Findings from before this field, and those the tool adds, have none.
   happens?: string;
   // The version before the change does just the same. It is reported, but it does not hold this change up.
@@ -20,19 +33,20 @@ export type Reviewed = {
   thread?: string;
   answerRun?: string;
 };
-export type Round = { head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first"; reviewers: Reviewed[] };
+export type Round = { report?: string; head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first"; reviewers: Reviewed[] };
 export type ReviewRecord = {
   repo: string; pr: number; rounds: Round[]; findings: Finding[]; marks: Record<string, Mark>;
   // The T3 run that last took the PR. A mark clears it, so a run that stood still while the lead marked starts again.
   lock?: string;
   // Every run that ever took it. A run that had the PR and lost it never gets it back.
   runs: string[];
+  lastCuts?: Record<string, Mark>;
 };
 export type Seat = { name: string; model: string };
 type Found = Omit<Finding, "id" | "round" | "reviewer">;
 export type Entry =
   | { type: "lock"; run: string }
-  | { type: "round"; head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first" }
+  | ({ type: "round" } & Omit<Round, "reviewers">)
   | { type: "answer"; round: number; reviewer: Reviewed; findings: Found[] }
   | { type: "mark"; id: string; mark: Omit<Mark, "round"> };
 
@@ -99,14 +113,14 @@ function fixesBetween(record: ReviewRecord, from: number, to: number): Finding[]
   });
 }
 
-function openRound(record: ReviewRecord, { head, fork, intent, run, required, look }: Omit<Round, "reviewers">): ReviewRecord {
-  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, ...(required?.length ? { required } : {}), ...(look ? { look } : {}), reviewers: [] }] };
+function openRound(record: ReviewRecord, { head, fork, intent, run, required, look, report }: Omit<Round, "reviewers">): ReviewRecord {
+  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, ...(report ? { report } : {}), ...(required?.length ? { required } : {}), ...(look ? { look } : {}), reviewers: [] }] };
 }
 
 // Stay in the last round when it is for this head and intent and no fix is waiting for a recheck.
 export function newRound(record: ReviewRecord, at: Omit<Round, "reviewers">): ReviewRecord {
   const last = record.rounds.at(-1);
-  if (last?.head === at.head && last.intent === at.intent && last.fork === at.fork && last.look === at.look && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
+  if (last?.head === at.head && last.intent === at.intent && last.fork === at.fork && last.look === at.look && last.report === at.report && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
   return openRound(record, at);
 }
 
@@ -152,7 +166,8 @@ export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; b
     .findLast(item => item.name === seat.name && item.model === seat.model);
   const fixed = fixesBetween(record, index + 1, count);
   const own = record.rounds[count - 1].look ? pendingRepairs(record).pending.findLast(item => item.reviewer === seat.name) : undefined;
-  return { since: record.rounds[index], before, raiser: own && raisedBy(record, own), fixed };
+  const since = record.rounds[index];
+  return { since: since?.report === record.rounds[count - 1].report ? since : undefined, before, raiser: own && raisedBy(record, own), fixed };
 }
 
 // A doubt is the finding the tool adds when a reviewer says that shared work does not fit what the owner approved.
@@ -170,7 +185,7 @@ function putDoubt(record: ReviewRecord, doubt: Finding): ReviewRecord {
 // A reviewer can answer a round more than once. New findings and a "does not fit" add up, and a later
 // answer never undoes a finished one. Once anyone called a finding serious, or the owner was asked about it, a repeat of it is serious too, and
 // so is a finding that names it, or a repeat of it, as not really fixed. A repeat that is newly serious is a finding of its own.
-// Only a plain `false` makes a finding small, because a small one stops nothing.
+
 export function addReview(record: ReviewRecord, number: number, result: Reviewed, found: Found[]): ReviewRecord {
   const round = record.rounds[number - 1];
   const before = round.reviewers.find(item => item.name === result.name);
@@ -189,6 +204,7 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
     rounds: record.rounds.with(number - 1, { ...round, reviewers: [...round.reviewers.filter(item => item !== before), entry] }),
     findings: [...record.findings, ...added.map((item, i) => ({
       id: [number, result.name, mine.length + i + 1].join("-"), round: number, reviewer: result.name, ...item,
+      ...(record.findings.some(old => old.id === item.key && approvedFinding(old)) ? { approved: true } : {}),
     }))],
   };
   // On personal work review.ts gives this finding itself, and it is not a doubt. Only the tool leaves out `happens`.
@@ -200,6 +216,8 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   const finding = record.findings.find(item => item.id === id);
   if (!finding) throw Error("No finding " + id);
   if (!["fixed", "declined", "follow-up"].includes(mark.mark)) throw Error("Mark " + id + " fixed, declined or follow-up");
+  const problem = answerProblem(finding, mark);
+  if (problem) throw Error(problem);
   const next = putMark(record, id, mark);
   if (next.marks[id].card && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
   // A follow-up leaves a real risk in place. Declined says the risk is not real, and the owner reads that after the merge.
@@ -214,15 +232,47 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
 
 // The mark belongs to the last round there is when it is stored, so a review that was already open never counts as its recheck.
 function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): ReviewRecord {
-  const previous = record.marks[id]?.card;
+  const previous = (record.marks[id] ?? record.lastCuts?.[id])?.card;
   const card = mark.card || (previous && previous !== mark.withdrawn?.card ? previous : "");
-  return { ...record, marks: { ...record.marks, [id]: { ...mark, card, round: record.rounds.length } } };
+  const saved = { ...mark, card, round: record.rounds.length };
+  return { ...record, marks: { ...record.marks, [id]: saved },
+    ...(mark.cut || mark.card ? { lastCuts: { ...record.lastCuts, [id]: saved } } : {}) };
 }
 
-// A small finding stops nothing, nor does a fault that was already there. One the owner was asked about does, and so does work
-// that does not fit the request: on personal work review.ts calls that not serious, but no reviewer said so.
-export function needsAnswer({ serious, key, already }: Finding, mark?: Mark): boolean {
-  return (serious && !already) || key === "fits" || !!mark?.card;
+type Comment = { id: string; text: string };
+export function activeComments(rows: Comment[]) {
+  const replaced = new Set(rows.flatMap(row => row.text.match(/^Replaces comment: (\S+)$/m)?.[1] ?? []));
+  return rows.filter(row => !replaced.has(row.id));
+}
+
+export function delayGroup(row: Comment) {
+  return row.text.match(/^Same delay as comment: (\S+)$/m)?.[1] ?? row.id;
+}
+
+export function checkDelay(unavailable: boolean, released: boolean, open: string[], waiting: string[], lost: string[]) {
+  return !unavailable && !released && !open.length && !waiting.length && !lost.length;
+}
+
+export function approvedFinding(item: Finding): boolean {
+  return !!item.approved || item.key === "fits" || /^(line|exclusion)-[1-9]\d*$/.test(item.key);
+}
+
+export function answerProblem(item: Finding, answer: Omit<Mark, "round">): string {
+  if (!approvedFinding(item)) return "";
+  if (!answer.reason.trim()) return "Give a reason for " + item.id;
+  if (answer.mark === "fixed") return "";
+  if (answer.mark === "declined") return answer.proof?.trim() ? "" : "Use wrong 'claim and rebuttal' 'evidence reference'";
+  const cut = answer.cut;
+  if (!cut || !["small", "noticeable", "safety", "proof", "cost"].includes(cut.impact) ||
+      !cut.loss.trim() || !cut.recommendation.trim() || !cut.list.trim() || !cut.comment.trim()) {
+    return "Use cut small|noticeable|safety|proof|cost 'loss' 'reason' 'recommendation' and record it on the shared list";
+  }
+  if ((cut.impact !== "small" || item.serious) && !answer.card) return "This cut needs owner approval";
+  return "";
+}
+
+export function needsAnswer(item: Finding, mark?: Mark): boolean {
+  return approvedFinding(item) || (item.serious && !item.already) || !!mark?.card;
 }
 
 function refersTo(item: Finding, earlier: Finding) {
@@ -241,7 +291,7 @@ export function repairList(record: ReviewRecord) {
       if (sameScope || refersTo(item, earlier)) include(earlier);
     }
   };
-  for (const item of record.findings) if (!record.marks[item.id] && needsAnswer(item)) include(item);
+  for (const item of record.findings) if (needsAnswer(item) && (!record.marks[item.id] || answerProblem(item, record.marks[item.id]))) include(item);
   const active = ordered.size;
   for (const item of record.findings) ordered.add(item);
   const ids = new Set(record.findings.map(item => item.id));
@@ -279,17 +329,75 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
   for (const finding of record.findings) {
     const { id, breaks } = finding, mark = record.marks[id];
     if (!needsAnswer(finding, mark)) continue;
-    if (!mark && isDoubt(finding)) reasons.push("one reviewer says #" + record.pr + " does not fit (" + breaks + "). Fix it, or run change settle " +
-      record.pr + " " + id + " declined \"<reason>\", then land " + record.pr);
+    if (!mark && isDoubt(finding)) reasons.push("one reviewer says #" + record.pr + " does not fit (" + breaks + "). Run change settle " +
+      record.pr + " " + id + " with fixed, wrong or cut");
     else if (!mark) reasons.push(id + " is not marked");
+    else if (mark.cut?.comment === "pending") reasons.push(id + ": repeat the cut answer to confirm the shared entry");
     else if (mark.mark !== "fixed" && !mark.reason.trim()) reasons.push(id + " is " + mark.mark + " without a reason");
+    else if (answerProblem(finding, mark)) reasons.push(id + ": " + answerProblem(finding, mark));
     else if (mark.mark === "fixed" && mark.round >= record.rounds.length) reasons.push(id + " is marked fixed but not rechecked");
   }
   return reasons;
 }
 
-function ownerQuestion(key: string, decision: string, recommendation: string) {
-  return { key, decision: decision.replace(/\s+/g, " "), recommendation, choices: ["approve", "reject"] };
+const REPO_OR_PR_RE = /(?:github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+|\bcartwmic\/[a-z0-9_.-]+|[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+|#\d+\b)/i;
+const THIRD_PERSON_OWNER_RE = /\b(?:the owner(?:'s)?|he asked|his priority|his changes|under his name)\b/i;
+
+export function ownerQuestionProblem(
+  questionText: string | undefined,
+  approveText: string | undefined,
+  rejectText: string | undefined,
+  story?: { what?: string; happened?: string; today?: string },
+): string | null {
+  const q = (questionText ?? "").replace(/\s+/g, " ").trim();
+  const a = (approveText ?? "").replace(/\s+/g, " ").trim();
+  const r = (rejectText ?? "").replace(/\s+/g, " ").trim();
+  if (!q || isFiller(q)) return "missing --question (a plain-English question addressed to 'you', with no repo name, PR number, or placeholder).";
+  if (REPO_OR_PR_RE.test(q)) return "--question must not contain a repository name or PR number (write plain words for you).";
+  if (THIRD_PERSON_OWNER_RE.test(q)) return "--question must address the owner as 'you', not 'the owner' or 'he'.";
+  if (!a || isFiller(a)) return "missing --approve (one plain sentence saying what approving does for you, not placeholder text).";
+  if (!r || isFiller(r)) return "missing --reject (one plain sentence saying what rejecting does for you, not placeholder text).";
+  if (THIRD_PERSON_OWNER_RE.test(a) || THIRD_PERSON_OWNER_RE.test(r)) {
+    return "--approve and --reject must address the owner as 'you', not 'the owner' or 'he'.";
+  }
+  for (const field of ["what", "happened", "today"] as const) {
+    const val = story?.[field] ?? "";
+    if (val && THIRD_PERSON_OWNER_RE.test(val)) {
+      return `story.${field} must address the owner as 'you', not 'the owner' or 'he'.`;
+    }
+  }
+  return null;
+}
+
+/** Pre-update decision wording accepted by land-ready.ts so cards already open before this change still merge when approved. */
+export function legacyMarkDecision(
+  record: ReviewRecord,
+  id: string,
+  mark: Pick<Mark, "mark" | "reason" | "at" | "cut">,
+): string {
+  const finding = record.findings.find(item => item.id === id)!;
+  const raw = mark.cut
+    ? ("Accept this " + mark.cut.impact + " cut in " + record.repo + "#" + record.pr + "? " + finding.breaks +
+      " You lose " + mark.cut.loss + ". Reason: " + mark.reason)
+    : ("Merge " + record.repo + "#" + record.pr + " with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
+      "? The reviewer says: " + finding.breaks + " The lead says: " + mark.reason);
+  return raw.replace(/\s+/g, " ");
+}
+
+function trimPeriod(text: string): string {
+  return text.replace(/\s+/g, " ").trim().replace(/\.+$/, "");
+}
+
+function ownerQuestion(key: string, decision: string, recommendation: string, approveText: string, rejectText: string) {
+  return {
+    key,
+    decision: decision.replace(/\s+/g, " ").trim(),
+    recommendation,
+    choices: [
+      { value: "approve", description: approveText.replace(/\s+/g, " ").trim() },
+      { value: "reject", description: rejectText.replace(/\s+/g, " ").trim() },
+    ],
+  };
 }
 
 // What the key of every question about this finding starts with, whenever the lead marked it. Without the time it finds the newest answer.
@@ -297,22 +405,36 @@ export function markKey(record: ReviewRecord, id: string): string {
   return ["land-finding", record.repo + "#" + record.pr, id, ""].join("-");
 }
 
-export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, "mark" | "reason" | "at">) {
+export function markQuestion(
+  record: ReviewRecord,
+  id: string,
+  mark: Pick<Mark, "mark" | "reason" | "at" | "cut" | "question" | "approveText" | "rejectText">,
+) {
   const finding = record.findings.find(item => item.id === id)!;
-  return ownerQuestion(markKey(record, id) + mark.at,
-    "Merge " + record.repo + "#" + record.pr + " with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
-      "? The reviewer says: " + finding.breaks + " The lead says: " + mark.reason,
-    "Approve only if you accept this risk.");
+  if (mark.cut) {
+    const decision = mark.question?.trim()
+      || ("Accept this " + mark.cut.impact + " cut? " + trimPeriod(finding.breaks) +
+        ". What you lose: " + trimPeriod(mark.cut.loss) + ". Why: " + trimPeriod(mark.reason) + ".");
+    const approveText = mark.approveText?.trim() || "Accept this cut and merge the change as it is";
+    const rejectText = mark.rejectText?.trim() || "Hold the merge and fix this gap first";
+    return ownerQuestion(markKey(record, id) + mark.at, decision, mark.cut.recommendation, approveText, rejectText);
+  }
+  const decision = mark.question?.trim()
+    || ("Go ahead with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
+      "? " + trimPeriod(finding.breaks) + ". Why: " + trimPeriod(mark.reason) + ".");
+  const approveText = mark.approveText?.trim() || "Accept this risk and merge the change";
+  const rejectText = mark.rejectText?.trim() || "Hold the merge until this is fixed";
+  return ownerQuestion(markKey(record, id) + mark.at, decision, "Approve only if you accept this risk.", approveText, rejectText);
 }
 
 // Every finding that repeats earlier ones with an owner card: its reviewer names the ID, for a misfit in the reason, or says the same again.
-export function askedBefore({ findings, marks }: ReviewRecord): { id: string; before: string[] }[] {
+export function askedBefore({ findings, marks, lastCuts }: ReviewRecord): { id: string; before: string[] }[] {
   const repeats = (item: Finding, old: Finding) => item.key === old.id || (item.key === "fits" && (" " + item.breaks).includes(" " + old.id + ":")) ||
     (item.key === old.key && item.where === old.where && item.breaks === old.breaks);
   return findings.flatMap((item, i) => {
     const same = [item];
     for (const old of findings.slice(0, i).toReversed()) if (same.some(later => repeats(later, old))) same.push(old);
-    const before = same.slice(1).map(({ id }) => id).filter(id => marks[id]?.card);
+    const before = same.slice(1).map(({ id }) => id).filter(id => (marks[id] ?? lastCuts?.[id])?.card);
     return before.length ? [{ id: item.id, before }] : [];
   });
 }
@@ -350,19 +472,24 @@ export function shownDoubts(record: ReviewRecord): Finding[] {
   return open.filter((item, i) => !open.slice(i + 1).some(({ reviewer }) => reviewer === item.reviewer));
 }
 
-// The owner is asked when a doubt is open and two reviewers raised one. The key names every doubt raised, not the head or
+// The owner is asked when a doubt is open and two reviewers (one on a small repair) raised one. The key names every doubt raised, not the head or
 // what is still open, so the answer holds until there is a new doubt. The advice is why the lead would merge all the same.
 // The question and the advice each start with one short sentence: the check-in shows only that (workflow_clients/plain_sentence.py).
-export function fitsQuestion(record: ReviewRecord) {
+export function fitsQuestion(record: ReviewRecord, small = false) {
   const { raised } = doubts(record), last = shownDoubts(record);
-  if (!last.length || new Set(raised.map(item => item.reviewer)).size < 2) return;
+  if (!last.length || new Set(raised.map(item => item.reviewer)).size < (small ? 1 : 2)) return;
   const others = raised.length - last.length;
-  return ownerQuestion(fitsKey(record) + raised.map(item => item.id).join("-"),
-    "Merge change " + record.pr + " although a reviewer says it does not fit what you approved? In " + record.repo + ", " +
-      last.map(item => "reviewer " + item.reviewer + " says: " + item.breaks).join(" And ") +
-      (others ? " Other doubts, solved, no longer raised or asked on their own card: " + others + "." : "") +
-      " A yes allows the merge as it is. A no stops it until this is solved.",
-    "The lead would merge it. The reason: " + last.map(item => record.marks[item.id]?.reason).join(" "));
+  return ownerQuestion(
+    fitsKey(record) + raised.map(item => item.id).join("-"),
+    (small
+      ? "Merge this repair although a reviewer objects? You were not asked before, because the lead called it a small repair. "
+      : "Merge this change although a reviewer says it does not fit what you approved? ") +
+      last.map(item => "Reviewer " + item.reviewer + " says: " + trimPeriod(item.breaks) + ".").join(" ") +
+      (others ? " Other doubts, solved, no longer raised or asked on their own card: " + others + "." : ""),
+    "The lead would merge it. The reason: " + last.map(item => record.marks[item.id]?.reason).join(" "),
+    "Allow this change to merge as it is",
+    "Hold the merge until the reviewer's objection is resolved",
+  );
 }
 
 // The findings the lead gave this mark, with the reason. Without a mark, the ones nobody marked.

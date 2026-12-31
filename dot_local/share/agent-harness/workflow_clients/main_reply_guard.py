@@ -1,0 +1,425 @@
+"""Plain-code (no-model) guard ensuring every Main reply that mentions an open decision/gate number includes its finished text.
+
+Personal profile only. Called from `agent-check stop` (shared by Claude Code, Antigravity, Codex, Cursor, and Pi)
+ONLY when the active thread is Main. Never calls an AI model. Logs every check as one JSON line to
+`<state>/agent-harness/main-reply-guard.jsonl`.
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+import uuid
+
+# Patterns that look like numbers in prose/markdown/links but are NOT open decision card numbers.
+_URL_OR_CODE_RE = re.compile(
+    r"```.*?```|`[^`\n]+`|(?:https?|t3-citation|t3-thread)://\S+",
+    re.S | re.I,
+)
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?\b")
+_TIME_RE = re.compile(
+    r"\b\d{1,2}(?::\d{2}(?::\d{2})?|\s*(?:[-–—]|to)\s*\d{1,2})\s*(?:am|pm|a\.m\.|p\.m\.|UTC|PT|PST|PDT|Z)\b"
+    r"|\b\d{1,2}:\d{2}(?::\d{2})?\b",
+    re.I,
+)
+_PCT_RE = re.compile(r"\b\d+(?:\.\d+)?%")
+_DECIMAL_RE = re.compile(r"\b\d+\.\d+\b")
+_CURRENCY_RE = re.compile(r"\$\d+(?:,\d{3})*(?:\.\d+)?\b")
+_TICKET_RE = re.compile(r"\b[A-Z]{2,}-\d+\b")
+_PR_OR_ISSUE_RE = re.compile(r"\b(?:PR|pull\s+request|issue|change|commit|run|job|port)\s*#?\d+\b", re.I)
+_RATIO_RE = re.compile(
+    r"\b\d+\s+(?:out\s+of|of)\s+(?:today'?s\s+|the\s+|your\s+|all\s+)?\d+\b",
+    re.I,
+)
+_MONTHS = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+_DATE_MD_RE = re.compile(rf"\b(?:{_MONTHS}\s+\d{{1,2}}(?:st|nd|rd|th)?|\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTHS})\b", re.I)
+_UNIT_RE = re.compile(
+    r"\b\d+(?:,\d{3})*(?:\s*(?:[-–—]|to)\s*\d+(?:,\d{3})*)?\s+"
+    r"(?:(?:open|real|clean|new|old|other|more|full|short|waiting|pending|active|completed|running|finished|remaining|extra|total|earlier|later|incomplete|wrongly)\s+)?"
+    r"(?:minutes?|mins?|hours?|hrs?|days?|seconds?|secs?|weeks?|months?|years?|"
+    r"points?|jobs?|chats?|tickets?|questions?|cards?|items?|lines?|files?|bytes?|chars?|characters?|"
+    r"KB|MB|GB|GiB|TB|ms|W|watts?|photos?|runs?|misses?|agents?|copies|replies|entries|messages?|"
+    r"notices?|results?|pages?|rounds?|findings?|checks?|tests?|slots?|employees?|groups?|limits?|"
+    r"versions?|parts?|steps?|words?|sentences?|blocks?|links?|records?|threads?|models?|servers?|"
+    r"drives?|disks?|bays?|ports?|cords?|outlets?|plugs?|batteries|sensors?|units?|times?|tries|turns?|ones?)\b",
+    re.I,
+)
+_RANGE_RE = re.compile(r"\b(\d+)\s*(?:[-–—]|to|through)\s*(\d+)\b", re.I)
+_INT_RE = re.compile(r"(?<![A-Za-z0-9_])#?(\d+)(?![A-Za-z0-9_]|\.\d)")
+
+# Leading writer-only metadata lines emitted by `fleet-view --card N` that Main may omit or replace with a heading.
+_WRITER_HEADER_RE = re.compile(r"^\*\*\d+\.\s+(?:Question|Request|Approval|Gate)\b.*\*\*\s*$")
+_WRITER_MARKER_RE = re.compile(r"^\[(?:VERBATIM|WRITE NEW)\b.*\]\s*$")
+
+# --- Temporary low-number (< 201) name matching; delete this entire block once legacy cards 1-21 are answered. ---
+# New questions start at 201+ (CARD_NUMBER_MIN = 201) and use bare-number matching unchanged.
+_LEGACY_MAX = 200
+_NUM_LIST = r"#?\d+(?:(?:\s*,\s*(?:and|or)\s*|\s*(?:,|[-–—])\s*|\s+(?:and|or|to|through)\s+)#?\d+)*"
+_LOW_LABEL_RE = re.compile(
+    rf"\b(?:question|card|item|number|approval|gate|request)s?\s*[:#]?\s*({_NUM_LIST})",
+    re.I,
+)
+_LOW_PHRASE_RE = re.compile(
+    rf"\b(?:yes\s+to|no\s+to|right\s+about|story\s+behind|except|answer(?:ing|ed)?(?:\s+to)?|advice\s+on|waiting\s+on|still\s+waiting\s*:|waiting\s+for\s+you\s+(?:is|are)|need|call\s+it)\s+({_NUM_LIST})",
+    re.I,
+)
+_LOW_HASH_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
+_LOW_SUBJECT_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])({_NUM_LIST})\s+(?:is|are|was|were)\s+(?:still\s+)?(?:waiting|open|pending|pressing|ready|missing|blocked|answered|closed|things?\s+only\s+you|a\s+(?:yes|no))\b",
+    re.I,
+)
+_LOW_IS_YES_RE = re.compile(r"\b(?:is|are)\s+#?(\d+)\s+a\s+(?:yes|no)\b", re.I)
+_LOW_QUOTED_CMD_RE = re.compile(
+    r"""["']([^"'\n]{1,200})["']""",
+)
+_LOW_CMD_PAIR_RE = re.compile(
+    r"\b(\d+)\s+(?:yes|no|block|approve|reject|done|cannot|skip|rule[- ]only|round[- ]two[- ]complete|only[- ]one|no[- ]change|repairs[- ]only|final[- ]read)\b",
+    re.I,
+)
+_LOW_HEADING_RE = re.compile(r"(?m)^(?:#{1,4}\s+(?:(?:Card|Question|Item|#)\s*)?(\d+)[.,):\s]|\s*[-*]\s+\*\*(\d+)[:.)])")
+_LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:\*\*)?(\d+)\.(?:\*\*)?\s+(.*)$")
+_EXPLICIT_CARD_LABEL_RE = re.compile(r"^(?:\*\*)?(?:Question|Card|Request|Approval|Gate)\b", re.I)
+_STOPWORDS = frozenset({
+    "about", "after", "again", "against", "already", "also", "always", "another", "answer", "answers",
+    "because", "been", "before", "being", "between", "both", "cannot", "check", "choice", "choices",
+    "could", "decision", "decisions", "does", "each", "every", "first", "found", "from", "going",
+    "happened", "have", "having", "instead", "into", "just", "keeps", "leave", "made", "make", "means",
+    "might", "more", "most", "needs", "never", "nothing", "only", "opened", "other", "owner", "please",
+    "question", "questions", "really", "reply", "should", "since", "some", "still", "story", "than",
+    "that", "their", "them", "then", "there", "these", "they", "thing", "things", "think", "this",
+    "those", "through", "today", "under", "until", "using", "waiting", "wants", "were", "what", "when",
+    "where", "whether", "which", "while", "will", "with", "without", "would", "write", "your",
+})
+# --- End temporary low-number (1-20) block ---
+
+
+def normalize_ws(text: str) -> str:
+    """Collapse all whitespace and line breaks to single spaces for word-for-word comparison."""
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def owner_facing_card_text(rendered_card: str) -> str:
+    """Strip writer-only header/marker lines from `fleet-view --card N` output, keeping title through Answers."""
+    lines = (rendered_card or "").splitlines()
+    out: list[str] = []
+    leading = True
+    for ln in lines:
+        stripped = ln.strip()
+        if leading:
+            if not stripped or _WRITER_HEADER_RE.match(stripped) or _WRITER_MARKER_RE.match(stripped):
+                continue
+            leading = False
+        out.append(ln)
+    return "\n".join(out).strip()
+
+
+def _content_words(text: str) -> set[str]:
+    return {w.lower() for w in re.findall(r"[A-Za-z]{4,}", text or "")} - _STOPWORDS
+
+
+def _expand_num_list(snippet: str, allowed: set[int]) -> set[int]:
+    out: set[int] = set()
+    for m in _RANGE_RE.finditer(snippet):
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if 0 < hi - lo <= 100:
+            for n in range(lo, hi + 1):
+                if n in allowed:
+                    out.add(n)
+    for m in _INT_RE.finditer(snippet):
+        n = int(m.group(1))
+        if n in allowed:
+            out.add(n)
+    return out
+
+
+def strip_non_card_numbers(text: str) -> str:
+    """Remove URLs, code spans, timestamps, dates, percentages, ratios, PR/ticket refs, and unit quantities."""
+    s = _URL_OR_CODE_RE.sub(" ", text)
+    for pat in (_ISO_DATE_RE, _TIME_RE, _PCT_RE, _DECIMAL_RE, _CURRENCY_RE, _TICKET_RE, _PR_OR_ISSUE_RE, _RATIO_RE, _DATE_MD_RE, _UNIT_RE):
+        s = pat.sub(" ", s)
+    return s
+
+
+def _extract_legacy_low_numbers(
+    cleaned: str,
+    low_open: set[int],
+    rendered_cards: dict[int, str] | None = None,
+) -> tuple[set[int], set[int]]:
+    """Temporary for legacy numbers < 201; delete once legacy cards 1-21 are answered.
+
+    Returns `(named_low, ambiguous_low)`:
+    - `named_low`: low numbers (< 201) used as a question's name (explicit label, `#N`, decision/waiting phrase,
+      heading, quoted answer command, or list step carrying the card's subject).
+    - `ambiguous_low`: bare low numbers (< 201) present in `cleaned` that were NOT used as a question name
+      (logged without blocking Main so counts like 'at most 3' never cause false alarms).
+    """
+    if not low_open:
+        return set(), set()
+    named: set[int] = set()
+    for pat in (_LOW_LABEL_RE, _LOW_PHRASE_RE, _LOW_SUBJECT_RE):
+        for m in pat.finditer(cleaned):
+            named |= _expand_num_list(m.group(1), low_open)
+    for m in _LOW_HASH_RE.finditer(cleaned):
+        n = int(m.group(1))
+        if n in low_open:
+            named.add(n)
+    for m in _LOW_IS_YES_RE.finditer(cleaned):
+        n = int(m.group(1))
+        if n in low_open:
+            named.add(n)
+    for m in _LOW_QUOTED_CMD_RE.finditer(cleaned):
+        for pm in _LOW_CMD_PAIR_RE.finditer(m.group(1)):
+            n = int(pm.group(1))
+            if n in low_open:
+                named.add(n)
+    for m in _LOW_HEADING_RE.finditer(cleaned):
+        n = int(m.group(1) or m.group(2))
+        if n in low_open:
+            named.add(n)
+    if rendered_cards:
+        for ln in cleaned.splitlines():
+            m = _LIST_ITEM_LINE_RE.match(ln)
+            if not m:
+                continue
+            n = int(m.group(1))
+            if n not in low_open or n not in rendered_cards:
+                continue
+            rest = m.group(2)
+            first_line = owner_facing_card_text(rendered_cards[n]).splitlines()[0] if owner_facing_card_text(rendered_cards[n]) else ""
+            if _EXPLICIT_CARD_LABEL_RE.search(rest) or (_content_words(first_line) & _content_words(rest)):
+                named.add(n)
+    all_low_seen = _expand_num_list(cleaned, low_open)
+    return named, all_low_seen - named
+
+
+def extract_referenced_open_numbers(
+    reply_text: str,
+    open_numbers: set[int],
+    rendered_cards: dict[int, str] | None = None,
+) -> list[int]:
+    """Return sorted open card numbers referenced in `reply_text` (narrow name rules for 1-20; bare numbers for 201+)."""
+    found, _ = extract_open_numbers_with_ambiguous(reply_text, open_numbers, rendered_cards=rendered_cards)
+    return found
+
+
+def extract_open_numbers_with_ambiguous(
+    reply_text: str,
+    open_numbers: set[int],
+    rendered_cards: dict[int, str] | None = None,
+) -> tuple[list[int], list[int]]:
+    """Return `(referenced, ambiguous_low)` open card numbers in `reply_text`."""
+    if not reply_text or not open_numbers:
+        return [], []
+    cleaned = strip_non_card_numbers(reply_text)
+    high_open = {n for n in open_numbers if n > _LEGACY_MAX}
+    low_open = {n for n in open_numbers if 1 <= n <= _LEGACY_MAX}
+    found: set[int] = set()
+    if high_open:
+        found |= _expand_num_list(cleaned, high_open)
+    named_low, ambiguous_low = _extract_legacy_low_numbers(cleaned, low_open, rendered_cards=rendered_cards)
+    found |= named_low
+    return sorted(found), sorted(ambiguous_low)
+
+
+def find_missing_cards(
+    reply_text: str,
+    rendered_cards: dict[int, str],
+) -> tuple[list[int], list[int], list[int]]:
+    """Return `(mentioned, missing, ambiguous_low)` for `reply_text` against `{num: rendered_card_text}`.
+
+    A referenced card passes iff its owner-facing text (title, story, advice, date, follow-up, answers)
+    appears word for word in `reply_text` ignoring whitespace/line breaks. Matched pasted card text is
+    removed before checking outside references.
+    """
+    open_numbers = set(rendered_cards.keys())
+    initial, ambiguous_low = extract_open_numbers_with_ambiguous(reply_text, open_numbers, rendered_cards=rendered_cards)
+    if not initial:
+        return [], [], ambiguous_low
+    norm_reply = normalize_ws(reply_text)
+    matched_raw: list[str] = []
+    present: set[int] = set()
+    for n in initial:
+        raw_owner = owner_facing_card_text(rendered_cards.get(n, ""))
+        expected = normalize_ws(raw_owner)
+        if expected and expected in norm_reply:
+            present.add(n)
+            matched_raw.append(raw_owner)
+    if not matched_raw:
+        return initial, initial, ambiguous_low
+    # Remove matched pasted card bodies directly from the multiline reply_text so any subsequent
+    # headings (`## 15.`), bullets (`- **15:**`), or list items (`1. Indoor freezer...`) keep their line starts.
+    remainder = reply_text
+    for raw_owner in matched_raw:
+        tokens = [re.escape(tok) for tok in raw_owner.split()]
+        if tokens:
+            remainder = re.sub(r"\s+".join(tokens), " ", remainder)
+    outside_refs, amb_after = extract_open_numbers_with_ambiguous(remainder, open_numbers, rendered_cards=rendered_cards)
+    mentioned = sorted(present | set(outside_refs))
+    missing = [n for n in mentioned if n not in present]
+    return mentioned, missing, sorted(set(amb_after) - present)
+
+
+def _state_dir() -> Path:
+    if os.environ.get("FLEET_VIEW_STATE"):
+        return Path(os.environ["FLEET_VIEW_STATE"])
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return root / "agent-ops"
+
+
+def main_thread_id(state_dir: Path | None = None) -> str:
+    st = state_dir or _state_dir()
+    p = st / "main-thread-id"
+    try:
+        tid = p.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+        if tid:
+            return tid
+    except (OSError, IndexError):
+        pass
+    return "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+
+
+def is_main_thread(thread_id: str | None = None, state_dir: Path | None = None) -> bool:
+    tid = (thread_id if thread_id is not None else os.environ.get("T3CODE_THREAD_ID") or "").strip()
+    return bool(tid) and tid == main_thread_id(state_dir)
+
+
+def load_rendered_cards() -> tuple[dict[int, str], str | None]:
+    """Load all currently numbered open cards/gates/folded/undelivered questions in one `fleet-view --cards-json` call."""
+    fv = os.environ.get("MAIN_REPLY_GUARD_FLEET_VIEW_BIN") or str(Path.home() / ".local/bin/fleet-view")
+    try:
+        res = subprocess.run(
+            [fv, "--cards-json"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
+        )
+        if res.returncode != 0:
+            return {}, f"fleet-view --cards-json exited {res.returncode}: {(res.stderr or res.stdout).strip()[:160]}"
+        payload = json.loads(res.stdout)
+        raw_cards = payload.get("cards") if isinstance(payload, dict) else None
+        if not isinstance(raw_cards, dict):
+            return {}, "fleet-view --cards-json missing cards map"
+        out: dict[int, str] = {}
+        for k, v in raw_cards.items():
+            if isinstance(v, str) and str(k).isdigit():
+                out[int(k)] = v
+        return out, None
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return {}, f"fleet-view --cards-json failed: {exc}"
+
+
+def log_guard_event(record: dict) -> None:
+    try:
+        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        path = Path(os.environ.get("MAIN_REPLY_GUARD_LOG") or root / "agent-harness/main-reply-guard.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        row = {
+            "id": uuid.uuid4().hex,
+            "action": "main-reply-guard",
+            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            **record,
+        }
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def check_main_reply(
+    reply_text: str,
+    *,
+    thread_id: str | None = None,
+    state_dir: Path | None = None,
+    session: str = "",
+    invocation_id: str = "",
+    turn_key: str = "",
+    is_retry: bool = False,
+) -> str | None:
+    """Check a Main reply against all currently numbered open questions in one batch call.
+
+    Returns a continuation instruction string (prefixed with `agent-check [main-reply-guard / playbook: AGENT-736]:`
+    and including the ready-to-paste finished card text) if any referenced open card is missing its finished text
+    on a first stop, or None when the reply passes, is a retry, or is not from Main.
+    """
+    started = time.monotonic()
+    if not is_main_thread(thread_id=thread_id, state_dir=state_dir):
+        return None
+    base_fields = {
+        "session": session,
+        "invocation_id": invocation_id,
+        "turn_key": turn_key,
+        "is_retry": is_retry,
+    }
+    rendered_cards, load_err = load_rendered_cards()
+    if load_err:
+        log_guard_event({
+            **base_fields,
+            "outcome": "error-open-items",
+            "error": load_err,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "reply_len": len(reply_text or ""),
+        })
+        return None
+    if not rendered_cards:
+        log_guard_event({
+            **base_fields,
+            "outcome": "skip-no-open-cards",
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "open_count": 0,
+            "reply_len": len(reply_text or ""),
+        })
+        return None
+    mentioned, missing, ambiguous_low = find_missing_cards(reply_text, rendered_cards)
+    if not missing:
+        log_guard_event({
+            **base_fields,
+            "outcome": "pass-retry" if is_retry else "pass",
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "open_count": len(rendered_cards),
+            "mentioned": mentioned,
+            "missing": [],
+            "ambiguous_low_numbers": ambiguous_low,
+            "reply_len": len(reply_text or ""),
+        })
+        return None
+    if is_retry:
+        log_guard_event({
+            **base_fields,
+            "outcome": "retry-still-missing",
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "open_count": len(rendered_cards),
+            "mentioned": mentioned,
+            "missing": missing,
+            "ambiguous_low_numbers": ambiguous_low,
+            "reply_len": len(reply_text or ""),
+        })
+        return None
+    blocks: list[str] = []
+    for n in missing:
+        paste = owner_facing_card_text(rendered_cards.get(n, ""))
+        if paste:
+            blocks.append(f"## {n}.\n{paste}")
+        else:
+            blocks.append(f"Card {n} could not be rendered automatically — run `fleet-view --card {n}` and paste its finished text.")
+    log_guard_event({
+        **base_fields,
+        "outcome": "continue",
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "open_count": len(rendered_cards),
+        "mentioned": mentioned,
+        "missing": missing,
+        "ambiguous_low_numbers": ambiguous_low,
+        "reply_len": len(reply_text or ""),
+    })
+    nums_str = ", ".join(str(n) for n in missing)
+    return (
+        f"agent-check [main-reply-guard / playbook: AGENT-736]: Your reply mentioned open question(s) {nums_str} "
+        f"without their finished text. Per the owner's standing rule, assume he has not read earlier messages and "
+        f"post the full text below word for word now:\n\n"
+        + "\n\n---\n\n".join(blocks)
+    )

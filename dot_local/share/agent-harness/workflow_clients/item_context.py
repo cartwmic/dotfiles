@@ -198,10 +198,6 @@ def _norm_full(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
 
 
-def _norm_q(text: str) -> str:
-    return _norm_full(text)[:120]
-
-
 def is_owner_question(text: str) -> bool:
     """True when the owner's own words ask a question (ignoring quoted assistant text and URL query strings)."""
     raw = flat(RE_QUOTE_STRIP.sub("", str(text or "")))
@@ -408,7 +404,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
     """Extract ordered owner ask blocks (`Said:` and `Michael, <date>...: "..."`) and `Elsewhere: ... => answered:` notes."""
     asks: list[dict] = []
     answered: list[dict] = []
-    seen_blocks: set[tuple[tuple[tuple[str, str], ...], str]] = set()
+    seen_blocks: set[tuple[tuple[tuple[str, str], ...], str, str, str]] = set()
     has_legacy_quotes = False
 
     def process_lines(lines: list[str], from_comment: bool = False) -> None:
@@ -430,7 +426,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                     m_u = UUID_RE.search(val)
                     if m_u:
                         ptrs = [("", m_u.group(1))]
-                cand_lines = [clean_owner_text(x) for x in pending if clean_owner_text(x)]
+                cand_lines = [line_text for x in pending if (line_text := clean_owner_text_full(x))]
                 if in_agent_section and len(cand_lines) > 1 and not any(x.startswith("[on:") for x in cand_lines):
                     excerpt = cand_lines[-1]
                 else:
@@ -439,7 +435,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 pending.clear()
                 in_agent_section = False
                 d_hint_s = fmt_date(val)
-                sig = (tuple(ptrs), d_hint_s if not ptrs else "", "", _norm_q(excerpt))
+                sig = (tuple(ptrs), d_hint_s if not ptrs else "", "", excerpt)
                 if sig in seen_blocks:
                     continue
                 seen_blocks.add(sig)
@@ -474,7 +470,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                     for p in sptrs:
                         if p in attached_ptrs:
                             continue
-                        sig = ((p,), "")
+                        sig = ((p,), "", "", "")
                         if sig not in seen_blocks and not any(p in blk["ptrs"] for blk in asks):
                             seen_blocks.add(sig)
                             asks.append({
@@ -494,7 +490,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 if segs:
                     for s_i, m_seg in enumerate(segs):
                         meta = m_seg.group(1).strip()
-                        quote = clean_owner_text(m_seg.group(2))
+                        quote = clean_owner_text_full(m_seg.group(2))
                         on_hint = flat(m_seg.group(3) or "")
                         ptrs = extract_t3_ptrs(meta)
                         if not ptrs:
@@ -502,7 +498,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                             if m_u:
                                 ptrs = [("", m_u.group(1))]
                         d_hint = fmt_date(meta)
-                        sig = (tuple(ptrs), d_hint if not ptrs else "", on_hint.lower() if not ptrs else "", _norm_q(quote))
+                        sig = (tuple(ptrs), d_hint if not ptrs else "", on_hint, quote)
                         if sig not in seen_blocks:
                             seen_blocks.add(sig)
                             has_legacy_quotes = True
@@ -521,11 +517,11 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                         next_start = segs[s_i + 1].start() if s_i + 1 < len(segs) else len(line)
                         between = line[m_seg.end() : next_start]
                         for m_and in SHARED_SRC_AND_QUOTE_RE.finditer(between):
-                            q_and = clean_owner_text(m_and.group(1))
+                            q_and = clean_owner_text_full(m_and.group(1))
                             h_and = flat(m_and.group(2) or "")
                             if not q_and:
                                 continue
-                            sig_a = (tuple(ptrs), d_hint if not ptrs else "", h_and.lower() if not ptrs else "", _norm_q(q_and))
+                            sig_a = (tuple(ptrs), d_hint if not ptrs else "", h_and, q_and)
                             if sig_a not in seen_blocks:
                                 seen_blocks.add(sig_a)
                                 asks.append({
@@ -545,7 +541,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
             m_legacy = LEGACY_OWNER_QUOTE_RE.match(line)
             if m_legacy and not from_comment:
                 meta = m_legacy.group(1).strip()
-                quote = clean_owner_text(m_legacy.group(2))
+                quote = clean_owner_text_full(m_legacy.group(2))
                 ptrs = extract_t3_ptrs(meta)
                 if not ptrs:
                     m_u = UUID_RE.search(meta)
@@ -555,7 +551,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 prev_year_m = re.search(r"\b(20\d{2})\b", meta)
                 prev_year = prev_year_m.group(1) if prev_year_m else ""
                 reply_hint1 = _extract_legacy_reply_hint(meta)
-                sig = (tuple(ptrs), meta.lower() if not ptrs else "", reply_hint1.lower(), _norm_q(quote))
+                sig = (tuple(ptrs), meta.lower() if not ptrs else "", reply_hint1.lower(), quote)
                 if sig not in seen_blocks:
                     seen_blocks.add(sig)
                     has_legacy_quotes = True
@@ -573,7 +569,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 # Also capture additional dated/timed quotes on the same line (e.g. `. 07:18Z, on ...: "..."`)
                 for m_tail in LEGACY_TAIL_QUOTE_RE.finditer(line[m_legacy.end():]):
                     meta2 = m_tail.group(1).strip()
-                    quote2 = clean_owner_text(m_tail.group(2))
+                    quote2 = clean_owner_text_full(m_tail.group(2))
                     if not quote2:
                         continue
                     has_time = bool(re.search(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*Z?\b", meta2, re.I))
@@ -598,7 +594,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                     if d_hint2:
                         prev_date_hint = d_hint2
                     reply_hint2 = _extract_legacy_reply_hint(meta2)
-                    sig2 = (tuple(ptrs2), eff_meta2.lower() if not ptrs2 else "", reply_hint2.lower(), _norm_q(quote2))
+                    sig2 = (tuple(ptrs2), eff_meta2.lower() if not ptrs2 else "", reply_hint2.lower(), quote2)
                     if sig2 not in seen_blocks:
                         seen_blocks.add(sig2)
                         asks.append({
@@ -777,14 +773,22 @@ def _extract_quote_before_excerpt(raw_t3_text: str, excerpt: str, board_title: s
         chosen = cites[0]
     qs = urllib.parse.parse_qs(chosen.group(3))
     qtxt = _strip_md_emphasis((qs.get("text") or [""])[0])
-    return clip(qtxt, 180) if qtxt else ""
+    return qtxt
+
+
+NUMBERED_ITEM = re.compile(r"^(?:#{1,4}[ \t]+)?(?:[-*][ \t]+)?(?:\*\*)?(\d+)\.(?:\*\*)?[ \t]+", re.M)
 
 
 def _extract_numbered_item_from_text(asst_text: str, num: int) -> str:
-    m = re.search(rf"(?:^|\n)(?:#{{1,4}}\s+|\*\*|[-*]\s+\*\*)?{num}\.\s+([^\n]+)", asst_text or "")
-    if not m:
-        return ""
-    return clip(_strip_md_emphasis(m.group(1)), 180)
+    for match in NUMBERED_ITEM.finditer(asst_text):
+        if int(match[1]) != num:
+            continue
+        body = asst_text[match.end():]
+        boundary = re.search(r"^#{1,4}[ \t]+", body, re.M)
+        following = NUMBERED_ITEM.search(body)
+        end = min((m.start() for m in (following, boundary) if m), default=len(body))
+        return _strip_md_emphasis(body[:end])
+    return ""
 
 
 def resolve_reply_target(
@@ -799,7 +803,7 @@ def resolve_reply_target(
         return ""
     hint = flat(ask_rec.get("reply_hint") or "")
     if hint:
-        return clip(hint, 180)
+        return hint
     mid = ask_rec.get("msg_id") or ""
     row = t3_messages.get(mid) if mid else None
     raw_t3 = str((row or {}).get("text") or "")
@@ -967,7 +971,7 @@ def build_board_context(
                 d_lbl = fmt_date(ts)
                 if d_lbl:
                     ptr_dates_ordered.append((ts, d_lbl))
-                rtxt = clean_owner_text(str(row.get("text") or ""))
+                rtxt = clean_owner_text_full(str(row.get("text") or ""))
                 if rtxt:
                     raw_t3_texts.append(rtxt)
                 if not best_ts or (ts and ts < best_ts):
@@ -1088,7 +1092,7 @@ def build_board_context(
             cands = linked_ur_by_mid.get(mid) or []
             if not cands:
                 continue
-            full_t3 = clean_owner_text(str((t3_messages.get(mid) or {}).get("text") or ""))
+            full_t3 = clean_owner_text_full(str((t3_messages.get(mid) or {}).get("text") or ""))
             is_partial_excerpt = _is_multi_part_excerpt(full_t3, ask_full)
             if asks_per_mid.get(mid, 0) > 1 or len(cands) > 1 or is_partial_excerpt:
                 for it in cands:
@@ -1128,7 +1132,7 @@ def build_board_context(
             cands = [it for it in (linked_ur_by_mid.get(mid) or []) if str(it.get("id") or "") not in seen_ur_ids]
             if not cands:
                 continue
-            full_t3 = clean_owner_text(str((t3_messages.get(mid) or {}).get("text") or ""))
+            full_t3 = clean_owner_text_full(str((t3_messages.get(mid) or {}).get("text") or ""))
             is_partial_excerpt = _is_multi_part_excerpt(full_t3, ask_full)
             # Only attach directly when this is the sole ask on this board for `mid`, there is a single tagged candidate, AND it is not a partial excerpt of a multi-question message
             if asks_per_mid.get(mid, 0) == 1 and len(cands) == 1 and not is_partial_excerpt:
@@ -1161,7 +1165,7 @@ def build_board_context(
         is_question = is_owner_question(ask["full_text"])
         ans_text, full_ans_text, is_open, open_ts = _find_linked_answer(a_idx, ask) if is_question else (None, None, False, None)
         if is_question:
-            q_key = (ask.get("msg_id") or "", _norm_q(ask["full_text"]))
+            q_key = (ask.get("msg_id") or "", ask["full_text"])
             if q_key not in seen_qa_keys:
                 seen_qa_keys.add(q_key)
                 mid_q = ask.get("msg_id") or ""
@@ -1200,16 +1204,15 @@ def build_board_context(
         res = flat(it.get("result"))
         lrec = links_map.get(uid) or {}
         is_open = is_unanswered_result(res, bool(lrec.get("open_question")))
-        if first_ask and am and am in (first_ask.get("ptrs") or []):
-            if (not is_open and first_ask.get("answer") == clip(res, 420)) or _norm_q(req) == _norm_q(first_ask["full_text"]):
-                continue
-        q_key = (am, _norm_q(req))
+        raw_q = req or flat(it.get("title"))
+        if first_ask and am and am in (first_ask.get("ptrs") or []) and raw_q == first_ask["full_text"]:
+            continue
+        q_key = (am, raw_q)
         if q_key in seen_qa_keys:
             continue
         seen_qa_keys.add(q_key)
         seen_ur_ids.add(uid)
         asked_at = str(it.get("asked_at") or "")
-        raw_q = req or flat(it.get("title"))
         q_txt = clip(raw_q, 600)
         open_ts = str(it.get("updated_at") or "") if is_open else None
         if is_open:
@@ -1285,15 +1288,14 @@ def build_direct_ptr_context(
 
 def _first_ask_status_suffix(first: dict, *, inline: bool = False) -> str:
     if first.get("answer"):
-        ans = clip(first["answer"], 300) if inline else first["answer"]
+        ans = first.get("full_answer") or first["answer"]
         return f" -> {ans}"
     if first.get("unlinked"):
         replies = first.get("next_replies") or []
         if replies:
-            if inline:
-                r_bits = "; ".join(f'({r["time"]}) "{clip(r.get("snippet", ""), 200)}"' for r in replies)
-                return f" [not linked, judge from these: {r_bits}]"
             r_bits = "; ".join(f'({r["time"]}) "{r["snippet"]}"' for r in replies)
+            if inline:
+                return f" [not linked, judge from these: {r_bits}]"
             return f" -> [not linked, judge from these] Main replied after: {r_bits}"
         return " [not linked, judge from these — no message ID looked up]"
     if first.get("open"):
@@ -1302,7 +1304,7 @@ def _first_ask_status_suffix(first: dict, *, inline: bool = False) -> str:
 
 
 def _is_duplicate_of_first(first: dict | None, upd: dict) -> bool:
-    if not first or upd["text"] != first["text"]:
+    if not first or (upd.get("full_text") or upd["text"]) != (first.get("full_text") or first["text"]):
         return False
     # Keep distinct-source, distinct-date, distinct-time, or distinct-choice approvals (including pointerless legacy approvals)
     if upd.get("msg_id") and first.get("msg_id") and upd["msg_id"] != first["msg_id"]:
@@ -1336,8 +1338,7 @@ def format_context_block(
         label = f"Owner context ({key}):" if key else "Owner context:"
         if seen_keys is not None and key:
             if key in seen_keys:
-                t_bit = f' ("{clip(ctx.get("title") or "", 80)}")' if ctx.get("title") else ""
-                lines.append(f"{label} same subject as above{t_bit}.")
+                lines.append(f"{label} same subject as above.")
                 continue
             seen_keys.add(key)
         if ctx.get("missing_plane"):
@@ -1365,34 +1366,34 @@ def format_context_block(
             if first.get("replied_to"):
                 lines.append(f'- In reply to: "{first["replied_to"]}"')
             if first.get("relayed"):
-                lines.append(f'- Relayed ask{d} (not his own typed words): {first["text"]}{ans_s}')
+                lines.append(f'- Relayed ask{d} (not his own typed words): {first.get("full_text") or first["text"]}{ans_s}')
             else:
-                lines.append(f'- First ask{d}: "{first["text"]}"{ans_s}')
+                lines.append(f'- First ask{d}: "{first.get("full_text") or first["text"]}"{ans_s}')
         for upd in updates:
             if _is_duplicate_of_first(first, upd):
                 continue
             d = f" ({upd['date']})" if upd.get("date") else ""
             if upd.get("replied_to"):
-                lines.append(f'- Updated ask{d} (in reply to "{clip(upd["replied_to"], 140)}"): "{upd["text"]}"')
+                lines.append(f'- Updated ask{d} (in reply to "{upd["replied_to"]}"): "{upd.get("full_text") or upd["text"]}"')
             else:
-                lines.append(f'- Updated ask{d}: "{upd["text"]}"')
+                lines.append(f'- Updated ask{d}: "{upd.get("full_text") or upd["text"]}"')
         open_qs = [q for q in qa if q.get("open") and not q.get("answer")]
         unlinked_qs = [q for q in qa if q.get("unlinked") and not q.get("answer")]
         ans_qs = [q for q in qa if q.get("answer")]
         for q in open_qs:
             d = f" {q['date']}" if q.get("date") else ""
-            lines.append(f'- [OPEN — no answer yet] Asked{d}: "{q["question"]}"')
+            lines.append(f'- [OPEN — no answer yet] Asked{d}: "{q.get("full_question") or q["question"]}"')
         for q in unlinked_qs:
             d = f" {q['date']}" if q.get("date") else ""
             replies = q.get("next_replies") or []
             if replies:
                 r_bits = "; ".join(f'({r["time"]}) "{r["snippet"]}"' for r in replies)
-                lines.append(f'- [not linked, judge from these] Asked{d}: "{q["question"]}" -> Main replied after: {r_bits}')
+                lines.append(f'- [not linked, judge from these] Asked{d}: "{q.get("full_question") or q["question"]}" -> Main replied after: {r_bits}')
             else:
-                lines.append(f'- [not linked, judge from these — no message ID looked up] Asked{d}: "{q["question"]}"')
+                lines.append(f'- [not linked, judge from these — no message ID looked up] Asked{d}: "{q.get("full_question") or q["question"]}"')
         for q in ans_qs:
             d = f" {q['date']}" if q.get("date") else ""
-            lines.append(f'- Asked{d}: "{q["question"]}" -> {q["answer"]}')
+            lines.append(f'- Asked{d}: "{q.get("full_question") or q["question"]}" -> {q.get("full_answer") or q["answer"]}')
     return lines
 
 
@@ -1411,8 +1412,7 @@ def format_context_inline(
         tag = f"({key})" if key else ""
         if seen_keys is not None and key:
             if key in seen_keys:
-                t_bit = f' ("{clip(ctx.get("title") or "", 80)}")' if ctx.get("title") else ""
-                parts.append(f"{tag} same subject as above{t_bit}.".strip())
+                parts.append(f"{tag} same subject as above.".strip())
                 continue
             seen_keys.add(key)
         if ctx.get("missing_plane"):
@@ -1436,18 +1436,18 @@ def format_context_inline(
             segs.append(f"State: {state_name}")
         if first:
             d = f" ({first['date']})" if first.get("date") else ""
-            rt = f' (in reply to "{clip(first["replied_to"], 140)}")' if first.get("replied_to") else ""
+            rt = f' (in reply to "{first["replied_to"]}")' if first.get("replied_to") else ""
             st_s = _first_ask_status_suffix(first, inline=True)
             if first.get("relayed"):
-                segs.append(f'Relayed ask{d}: {first["text"]}{st_s}')
+                segs.append(f'Relayed ask{d}: {first.get("full_text") or first["text"]}{st_s}')
             else:
-                segs.append(f'First ask{d}{rt}: "{first["text"]}"{st_s}')
+                segs.append(f'First ask{d}{rt}: "{first.get("full_text") or first["text"]}"{st_s}')
         for upd in updates:
             if _is_duplicate_of_first(first, upd):
                 continue
             d = f" ({upd['date']})" if upd.get("date") else ""
-            rt_u = f' (in reply to "{clip(upd["replied_to"], 140)}")' if upd.get("replied_to") else ""
-            segs.append(f'Updated{d}{rt_u}: "{upd["text"]}"')
+            rt_u = f' (in reply to "{upd["replied_to"]}")' if upd.get("replied_to") else ""
+            segs.append(f'Updated{d}{rt_u}: "{upd.get("full_text") or upd["text"]}"')
         if qa:
             open_qs = [q for q in qa if q.get("open") and not q.get("answer")]
             unlinked_qs = [q for q in qa if q.get("unlinked") and not q.get("answer")]
@@ -1456,19 +1456,19 @@ def format_context_inline(
             for q in open_qs + unlinked_qs + ans_qs:
                 d = f"{q['date']} " if q.get("date") else ""
                 if q.get("open") and not q.get("answer"):
-                    qa_bits.append(f'[OPEN {d}"{q["question"]}"]')
+                    qa_bits.append(f'[OPEN {d}"{q.get("full_question") or q["question"]}"]')
                 elif q.get("unlinked") and not q.get("answer"):
                     replies = q.get("next_replies") or []
                     if replies:
                         r_bits = "; ".join(
-                            f'({r["time"]}) "{clip(r.get("snippet", ""), 200)}"'
+                            f'({r["time"]}) "{r["snippet"]}"'
                             for r in replies
                         )
-                        qa_bits.append(f'[not linked, judge from these: {d}"{q["question"]}" -> {r_bits}]')
+                        qa_bits.append(f'[not linked, judge from these: {d}"{q.get("full_question") or q["question"]}" -> {r_bits}]')
                     else:
-                        qa_bits.append(f'[not linked, judge from these — no message ID looked up: {d}"{q["question"]}"]')
+                        qa_bits.append(f'[not linked, judge from these — no message ID looked up: {d}"{q.get("full_question") or q["question"]}"]')
                 else:
-                    qa_bits.append(f'[{d}"{q["question"]}" -> {clip(q["answer"], 300)}]')
+                    qa_bits.append(f'[{d}"{q.get("full_question") or q["question"]}" -> {q.get("full_answer") or q["answer"]}]')
             segs.append("Q&A: " + "; ".join(qa_bits))
         prefix = f"{tag} " if tag else ""
         parts.append(prefix + " | ".join(segs))
@@ -2931,28 +2931,20 @@ def _format_open_status_tag(
     if c_open:
         return f"{prefix}[OPEN — no answer yet]"
     if nxt:
-        r_bits = "; ".join(f'({r["time"]}) "{clip(r.get("snippet", ""), 180)}"' for r in nxt)
+        r_bits = "; ".join(f'({r["time"]}) "{r["snippet"]}"' for r in nxt)
         return f"{prefix}[not linked, judge from these: {r_bits}]"
     return f"{prefix}[not linked, judge from these — no message ID looked up]"
 
 
-def _format_unlinked_unread_context(
-    it: dict,
-    t3_messages: dict[str, dict],
-    is_open: bool,
-    *,
-    next_asst_by_msg: dict[str, list[dict]] | None = None,
-    looked_up_mids: set[str] | None = None,
-) -> str:
-    """Honest owner context for an unlinked unread item: short owner message, long-message note with opening words, or writer-only none on record."""
-    owner_txt, owner_date = _owner_ask_from_t3(it, t3_messages)
+def _format_unlinked_unread_context(it: dict, t3_messages: dict[str, dict]) -> str:
+    """Honest owner context for an unlinked unread item: short owner message, long message with a warning, or writer-only none on record."""
+    owner_txt, owner_date = _owner_ask_from_t3(it, t3_messages, full=True)
     if not owner_txt:
         return "Owner context (for writer only — none on record; explain in one sentence why he hears of this)"
     d_part = f" ({owner_date})" if owner_date else ""
-    open_s = _format_open_status_tag(it, next_asst_by_msg, looked_up_mids, prefix=" | Status: ") if is_open else ""
     if len(owner_txt) > 350:
-        return f'Owner context: Owner message{d_part} is long ({len(owner_txt)} chars); judge from chat — starts: "{clip(owner_txt, 140)}"{open_s}'
-    return f'Owner context: First ask{d_part}: "{owner_txt}"{open_s}'
+        return f'Owner context: Owner message{d_part} is long ({len(owner_txt)} chars); check which part applies: "{owner_txt}"'
+    return f'Owner context: First ask{d_part}: "{owner_txt}"'
 
 
 # ---- item-level catch-up memoization, one-entry-per-subject consolidation, and single-item chat lookup ----
@@ -3286,12 +3278,15 @@ def build_need_memo_key_and_hash(
         "type": str(need.get("kind") or ""),
         "question": str(need.get("question") or ""),
         "request": req_canon,
+        "background": need.get("background", []),
         "recommendation": str(need.get("recommendation") or need.get("rec") or ""),
         "missing": str(need.get("missing") or ""),
         "also": list(need.get("also") or []),
         "choices": need.get("choices") or [],
         "links": list(need.get("links") or []),
         "mover": str(need.get("mover") or ""),
+        "owner": str(need.get("owner") or ""),
+        "askedAt": str(need.get("askedAt") or "")[:10],
         "plane_error": scoped_plane_err,
         "related_state": related_state or {},
         "contexts": _canonical_context_facts(contexts),
@@ -3417,12 +3412,16 @@ def _saved_news_shared_prefixes(items: list[dict]) -> dict[str, str]:
     return assigned
 
 
-def _is_verbatim_news(it: dict) -> bool:
-    return (
-        str(it.get("kind") or "") == "news"
-        or str(it.get("subject") or "") == "Saved news"
-        or str(it.get("asked_message_id") or "").startswith("notice:")
-    )
+def _extra_links(item: dict, result: str) -> list[str]:
+    """Keep each link with its own result, including distinct case-sensitive paths."""
+    present = {url.rstrip(".,;)") for url in URL_RE.findall(result)}
+    return list(dict.fromkeys(str(url) for url in item.get("links") or [] if url and str(url) not in present))
+
+
+def _unread_result(item: dict) -> str:
+    result = flat(item.get("result"))
+    note = item.get("background")
+    return f"{note} {result}" if note and note not in result else result
 
 
 def consolidate_unread_lines(
@@ -3602,16 +3601,6 @@ def consolidate_unread_lines(
         newest_date = fmt_date(newest_ts)
         ctxs = contexts_for(g_board_keys) if (g_board_keys and contexts_for) else []
 
-        # Collect ALL distinct links across every item in this subject (never drop a shartifacts/PR/doc link!)
-        all_links: list[str] = []
-        seen_links: set[str] = set()
-        for it in kept_items:
-            for u in (it.get("links") or []):
-                nu = norm_url(u)
-                if nu and nu not in seen_links:
-                    seen_links.add(nu)
-                    all_links.append(str(u))
-
         # Build clear-command hint covering EVERY item in this subject
         all_group_ids = [str(it.get("id") or "") for it in gitems if it.get("id")]
         numbered_tokens = [str(num_by_id[uid]) for uid in all_group_ids if uid in num_by_id]
@@ -3625,9 +3614,8 @@ def consolidate_unread_lines(
 
         # Compute deterministic fingerprint over EVERY unclipped fact in this subject entry
         newest_open_flag = _is_open_item(newest)
-        unlinked_ctx_text = "" if ctxs else _format_unlinked_unread_context(
-            newest, t3_messages, newest_open_flag, next_asst_by_msg=next_asst_by_msg, looked_up_mids=looked_up_mids
-        )
+        # The result line already carries its status and any unlinked reply previews.
+        unlinked_ctx_text = "" if ctxs else _format_unlinked_unread_context(newest, t3_messages)
         memo_id = f"unread:{g_board_keys[0]}" if g_board_keys else gk
         scoped_plane_err = _scoped_plane_error(ctxs, ctx_bundle.get("plane_global_error"))
         rel_state = related_state_for_keys(ctx_bundle, g_board_keys)
@@ -3658,6 +3646,7 @@ def consolidate_unread_lines(
                 "title": flat(it.get("title")),
                 "request": flat(it.get("request")),
                 "result": flat(it.get("result")),
+                **({"background": it["background"]} if it.get("background") else {}),
                 "links": list(it.get("links") or []),
                 "owner_message_id": am,
                 "owner_message_date": owner_date_i,
@@ -3685,23 +3674,12 @@ def consolidate_unread_lines(
             memo_stats["hits"] += 1
             memo_stats["hit_ids"].append(memo_id)
             d_s = f"; newest {newest_date}" if newest_date else ""
-            out.append(f"### {grp['title']}{key_label} — [CACHED — unchanged, paste verbatim{d_s}; key={memo_id}@{fp_hash}]")
+            out.append(f"### {grp['title']}{key_label} — [CACHED — check against full item{d_s}; key={memo_id}@{fp_hash}]")
             out.append(str(cached["text"]).strip())
-            if newest_ending_display:
-                out.append(f"Ending: {newest_ending_display}")
-            for old_it in kept_items[1:]:
-                oid = str(old_it.get("id") or "")
-                old_end = item_endings.get(oid, ("", ""))[0]
-                if old_end:
-                    onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
-                    out.append(f"Ending ({onum}[{oid}]): {old_end}")
-            out.append(f"To clear ({len(gitems)} unread): {clear_hint}")
-            out.append("")
-            continue
-
-        memo_stats["misses"] += 1
-        d_s = f", newest {newest_date}" if newest_date else ""
-        out.append(f"### {grp['title']}{key_label} — {len(kept_items)} unread{d_s} [WRITE NEW — save as === {memo_id}@{fp_hash} ===]")
+        else:
+            memo_stats["misses"] += 1
+            d_s = f", newest {newest_date}" if newest_date else ""
+            out.append(f"### {grp['title']}{key_label} — {len(kept_items)} unread{d_s} [WRITE NEW — save as === {memo_id}@{fp_hash} ===]")
         if ctxs:
             out.extend(format_context_block(ctxs, plane_err, seen_keys=seen_keys))
         else:
@@ -3710,7 +3688,7 @@ def consolidate_unread_lines(
         newest_id = str(newest.get("id") or "")
         newest_num = f"#{num_by_id[newest_id]} " if newest_id in num_by_id else ""
         newest_title = flat(newest.get("title"))
-        newest_res = flat(newest.get("result")) if _is_verbatim_news(newest) else clip(flat(newest.get("result")), 1200)
+        newest_res = _unread_result(newest)
         newest_req = flat(newest.get("request"))
         newest_tag = _format_open_status_tag(newest, next_asst_by_msg, looked_up_mids, prefix=" ") if newest_open_flag else ""
         req_bit = (
@@ -3718,11 +3696,14 @@ def consolidate_unread_lines(
             if newest_req and not newest_req.lower().startswith("saved update from ") and newest_req.lower() != newest_title.lower()
             else ""
         )
-        out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {newest_title}{req_bit} — {newest_res}{newest_tag}")
+        # A saved notice often uses the opening words of its own body as the title.
+        prefix = "" if newest_res.startswith(newest_title) and not req_bit else f"{newest_title}{req_bit} — "
+        out.append(f"Newest state ({newest_num}[{newest_id}], {newest_date or 'recent'}): {prefix}{newest_res}{newest_tag}")
         if newest_ending_display:
             out.append(f"Ending: {newest_ending_display}")
-        if all_links:
-            out.append("Links: " + " | ".join(all_links))
+        links = _extra_links(newest, newest_res)
+        if links:
+            out.append("Links: " + " | ".join(links))
 
         if len(kept_items) > 1:
             newest_am = str(newest.get("asked_message_id") or "")
@@ -3732,23 +3713,23 @@ def consolidate_unread_lines(
                 onum = f"#{num_by_id[oid]} " if oid in num_by_id else ""
                 odate = fmt_date(_item_ts(old_it))
                 otitle = flat(old_it.get("title"))
-                ores = flat(old_it.get("result")) if _is_verbatim_news(old_it) else clip(flat(old_it.get("result")), 600)
+                ores = _unread_result(old_it)
                 oreq = flat(old_it.get("request"))
                 oopen = _is_open_item(old_it)
                 otag = _format_open_status_tag(old_it, next_asst_by_msg, looked_up_mids, prefix=" ") if oopen else ""
-                olinks = f" ({', '.join(old_it.get('links') or [])})" if old_it.get("links") else ""
+                links = _extra_links(old_it, ores)
+                olinks = f" ({', '.join(links)})" if links else ""
                 oreq_bit = ""
                 if oreq and not oreq.lower().startswith("saved update from ") and oreq.lower() != otitle.lower():
                     oreq_bit = f' [Asked: "{oreq}"]'
                 old_end_disp = item_endings.get(oid, ("", ""))[0]
                 end_bit = f" — Ending: {old_end_disp}" if old_end_disp else ""
-                out.append(f"- {onum}[{oid}] ({odate}) {otitle}{oreq_bit}: {ores}{olinks}{otag}{end_bit}")
+                prefix = "" if ores.startswith(otitle) and not oreq_bit else f"{otitle}{oreq_bit}: "
+                out.append(f"- {onum}[{oid}] ({odate}) {prefix}{ores}{olinks}{otag}{end_bit}")
                 if not ctxs:
                     old_am = str(old_it.get("asked_message_id") or "")
                     if old_am and old_am != newest_am:
-                        o_ctx = _format_unlinked_unread_context(
-                            old_it, t3_messages, oopen, next_asst_by_msg=next_asst_by_msg, looked_up_mids=looked_up_mids
-                        )
+                        o_ctx = _format_unlinked_unread_context(old_it, t3_messages)
                         if "none on record" not in o_ctx:
                             out.append(f"  {o_ctx}")
 

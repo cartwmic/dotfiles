@@ -6,8 +6,8 @@ import { appendAction } from "../../.local/share/agent-harness/change/actionlog.
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { leftOpen, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { actionLines, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, jobAt, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { actionLines, askedAt, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { about, landReady } from "../../.local/share/agent-harness/workflow_clients/land-ready.ts";
 import type { Combined, Left, Override, Protection, Question } from "../../.local/share/agent-harness/workflow_clients/land-ready.ts";
@@ -21,10 +21,10 @@ type Payload = {
   notifyThreadId?: string;
 };
 // What the steps after the merge need of a PR, as it was when the merge was sent.
-const noteOf = (repo: string, { pr, head, title, branch, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"),
+const noteOf = (repo: string, { pr, head, title, branch, body, repaired }: Pin) => ({ pr, head, title, ...(repaired ? { repaired } : {}), plane: field(body, "Plane"),
   left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "", caused: causedBy({ title, branch, body }, repo) });
 
-function clients(p: Payload) {
+export function clients(p: Payload) {
   const openCard = async (request: Question): Promise<string> => {
     // The answer goes to the thread that started land. Without one the Coordinator gets it.
     const starter = readThreadId(p.notifyThreadId);
@@ -37,8 +37,9 @@ function clients(p: Payload) {
   const io = landReady(p, p.ready ? undefined : openCard);
   const { home, harness, run, git, api, evidence, current, pin, comments, admit, checkLaterNo, protection } = io;
   const gh = (...args: string[]) => run("gh", [...args, "--repo", p.repo]).then(s => s.trim());
-  const remote = "https://github.com/" + p.repo + ".git";
+  const remoteFor = async () => (await io.forge()).forge === "gitea" ? "origin" : "https://github.com/" + p.repo + ".git";
   const cleanup = async (runId: string, tested?: string) => {
+    const remote = await remoteFor();
     const ref = "refs/heads/land/" + runId;
     const head = tested ?? (await git("ls-remote", remote, ref)).split("\t")[0];
     if (!head) return;
@@ -47,6 +48,8 @@ function clients(p: Payload) {
   };
   const integrate = async (combined: Combined, pins: Pin[], runId: string) => {
     if (pins.length === 1 && pins[0].head === combined.head) return pins[0];
+    const remote = await remoteFor();
+    const f = await io.forge();
     // No checkout or update to any builder branch. Only already-published PR
     // commits and main enter this temporary integration ref.
     const branch = "land/" + runId;
@@ -57,23 +60,37 @@ function clients(p: Payload) {
     } finally {
       await git("update-ref", "-d", privateRef, combined.head);
     }
+    const title = pins.length ? "Land " + pins.map(item => "#" + item.pr).join(", ") : "Test main alone";
     const body = pins.length ? pins.map(item => "Integrates #" + item.pr + " at " + item.head).join("\n") +
       "\n\n" + [...new Set(pins.map(item => "Plane: " + field(item.body, "Plane")))].join("\n") : "Runs the tests on main without any change. It is never merged.";
-    const url = await gh("pr", "create", "--base", "main", "--head", branch, "--title",
-      pins.length ? "Land " + pins.map(item => "#" + item.pr).join(", ") : "Test main alone", "--body", body);
-    const number = Number(url.match(/\/pull\/(\d+)$/)?.[1]);
+    let number: number;
+    if (f.forge === "gitea") {
+      const created = await io.giteaApi("pulls", { method: "POST", body: { base: "main", head: branch, title, body } });
+      number = Number(created?.number);
+    } else {
+      const url = await gh("pr", "create", "--base", "main", "--head", branch, "--title", title, "--body", body);
+      number = Number(url.match(/\/pull\/(\d+)$/)?.[1]);
+    }
     if (!number) throw Error("Could not identify integration PR");
     const target = await pin(number);
     if (target.head !== combined.head) throw Error("Integration head changed");
     return target;
   };
   const premerge = async (target: Pin, combined: Combined, pins: Pin[], override: Override, personal: boolean, required: Protection) => {
+    const f = await io.forge();
     const all = [...pins, ...(pins.some(item => item.pr === target.pr) ? [] : [target])];
     for (const { pr } of all) {
-      await about(pr, run(path.join(home, ".local/bin/public-text-check"), ["--repo", p.repo, "--pr", String(pr), "--caller", "land"]));
-      await about(pr, run("python3", ["-IB", path.join(harness, "hooks/pr_plane_key.py"), "gate", p.repo, String(pr)])
+      await about(pr, run(path.join(home, ".local/bin/public-text-check"), ["--repo", f.repoArg, "--pr", String(pr), "--caller", "land"]));
+      await about(pr, run("python3", ["-IB", path.join(harness, "hooks/pr_plane_key.py"), "gate", f.repoArg, String(pr)])
         .catch(() => { throw Error("Plane check failed for #" + pr + ". Check the work item and Plane access."); }));
+      if (f.forge === "gitea") {
+        await about(pr, run(path.join(home, ".local/bin/ci-main-status"), ["--threads", f.repoArg, String(pr)])
+          .catch(() => { throw Error("Unresolved review threads remain on #" + pr + "."); }));
+      }
     }
+    const checkParityBoard = run("python3", ["-IB", path.join(harness, "hooks/parity_table.py"), "--check-board-items", "--git-dir", p.projectPath, "--ref", combined.head])
+      .catch(() => { throw Error("Parity board-item check failed" + (pins.length === 1 ? " for #" + pins[0].pr : "") + ". Every gap in parity_table.py must name an open board item."); });
+    await (pins.length === 1 ? about(pins[0].pr, checkParityBoard) : checkParityBoard);
     const latest = await protection(personal);
     if (latest?.strict !== required?.strict || JSON.stringify(latest?.names) !== JSON.stringify(required?.names)) {
       throw Error("Main protection changed. Restart land to compose and test again.");
@@ -83,6 +100,9 @@ function clients(p: Payload) {
     for (const before of all) await about(before.pr, pin(before.pr).then(after => {
       if (before.head !== after.head || before.body !== after.body || before.title !== after.title) throw Error("PR changed. Restart land " + before.pr);
     }));
+    if (!required && all.length > pins.length && f.forge === "github") {
+      await io.ci(target, required, pins, 0);
+    }
   };
   const merge = async (target: Pin, combined: Combined, pins: Pin[], override: Override, personal: boolean, hold: (sending: object, beforeSend?: () => Promise<void>) => Promise<void>) => {
     if (override && (p.repo !== override.repo || target.pr !== override.pr || target.head !== override.head)) {
@@ -97,29 +117,56 @@ function clients(p: Payload) {
       override ? async () => { for (const item of pins) await checkLaterNo(item.pr, personal ? "personal" : "shared", override); } : undefined,
     );
     let failed: Error | undefined;
-    await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
-      pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });
-    // gh can fail after GitHub merged.
+    const f = await io.forge();
+    if (f.forge === "gitea") {
+      await io.giteaApi("pulls/" + target.pr + "/merge", {
+        method: "POST",
+        body: { Do: pins.length > 1 || target.pr !== pins[0].pr ? "merge" : "squash", head_commit_id: target.head, force_merge: Boolean(override) },
+      }).catch(error => { failed = error; });
+    } else {
+      await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
+        pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });
+    }
+    // gh or Gitea can fail after merging.
     return confirm(target, combined).catch(error => { throw failed ?? error; });
   };
   const confirm = async (target: { pr: number; head: string }, combined: Combined): Promise<string> => {
-    // GitHub can acknowledge the merge before the PR read model catches up.
+    const f = await io.forge();
+    // GitHub or Gitea can acknowledge the merge before the PR read model catches up.
     // Repeat only the read. Never retry the merge or accept a different head.
     const deadline = Date.now() + (Number(process.env.MERGE_GATE_READBACK_MS) || 25_000);
     const poll = Number(process.env.MERGE_GATE_MERGE_RETRY_MS ?? 1000);
     for (;;) {
       const merged = await api("pulls/" + target.pr).catch(() => null);
       if (merged && merged.head.sha !== target.head) throw Error("Pinned merge could not be verified");
-      const commit = merged?.merged === true && merged.merge_commit_sha && await api("commits/" + sha(merged.merge_commit_sha)).catch(() => null);
-      if (commit) {
-        if (commit.sha === merged.merge_commit_sha && commit.parents?.[0]?.sha === combined.base && commit.commit?.tree?.sha === combined.tree) return commit.sha;
-        const key = "land-fix-" + merged.merge_commit_sha;
-        const detail = p.repo + "@" + merged.merge_commit_sha + " expected parent " + combined.base +
-          " and tree " + combined.tree + ", read back " + commit.parents?.[0]?.sha + " and " + commit.commit?.tree?.sha;
-        if (p.ready) throw Error("Merge readback mismatch. Fix forward " + detail);
-        const decision = "Fix forward " + p.repo + "? The merged commit did not match what was tested.";
-        await openCard({ key, decision, recommendation: "Inspect the mismatch and fix forward immediately.", choices: ["fix-forward", "hold"], urgent: true } as Question);
-        throw Error("Merge readback mismatch (" + detail + "). Fix-forward card " + key);
+      if (merged?.merged === true && merged.merge_commit_sha) {
+        const mergeSha = sha(merged.merge_commit_sha);
+        let parentSha: string | undefined, treeSha: string | undefined;
+        if (f.forge === "gitea") {
+          const fetched = await git("fetch", "--no-tags", "origin", "refs/heads/main").then(() => true).catch(() => false);
+          if (fetched) {
+            parentSha = await git("rev-parse", mergeSha + "^1").catch(() => undefined);
+            treeSha = await git("rev-parse", mergeSha + "^{tree}").catch(() => undefined);
+          }
+        } else {
+          const commit = await api("commits/" + mergeSha).catch(() => null);
+          if (commit && commit.sha === mergeSha) {
+            parentSha = commit.parents?.[0]?.sha;
+            treeSha = commit.commit?.tree?.sha;
+          }
+        }
+        if (parentSha !== undefined && treeSha !== undefined) {
+          if (parentSha === combined.base && treeSha === combined.tree) return mergeSha;
+          const key = "land-fix-" + mergeSha;
+          const detail = p.repo + "@" + mergeSha + " expected parent " + combined.base +
+            " and tree " + combined.tree + ", read back " + parentSha + " and " + treeSha;
+          if (p.ready) throw Error("Merge readback mismatch. Fix forward " + detail);
+          const decision = "Fix forward " + p.repo + "? The merged commit did not match what was tested.";
+          const background = new Date().toISOString().slice(0, 10) + " The merge check for change " + target.pr +
+            " found a mismatch after the change went in. The match between the merged code and the tested version is not verified.";
+          await openCard({ key, decision, background, recommendation: "Inspect the mismatch and fix forward immediately.", choices: ["fix-forward", "hold"], urgent: true } as Question);
+          throw Error("Merge readback mismatch (" + detail + "). Fix-forward card " + key);
+        }
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw Error("Pinned merge could not be verified before timeout. It is not known whether it merged");
@@ -209,6 +256,7 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     run: p.change_id,
     threadId: notify.threadId,
     threadSource: notify.source,
+    job: jobAt(notify.threadId, askedAt(p.change_id)),
   }, { outcome, summary });
   const noticeRow = {
     ts: new Date().toISOString(),
@@ -290,7 +338,7 @@ workflow("land", {
       if (!sent) throw Error("No merge is on record");
       const merged = await io.confirm(sent, sent);
       if (!sent.pins) throw Error("It merged as " + merged + ", but the log does not say what was in it");
-      return { merged, pins: sent.pins, override: sent.override, start: Date.parse(sent.ts) };
+      return { merged, mergedPr: sent.pr, pins: sent.pins, override: sent.override, start: Date.parse(sent.ts) };
     } catch (error) { throw Error("Interrupted. " + (error as Error).message + ". Check GitHub, then run land again"); }
     finally { await cleanup(); }
   });
@@ -355,7 +403,11 @@ workflow("land", {
       // In order, so of two batches with the same PRs one gets them all.
       for (const pr of prs.toSorted((a, b) => a - b)) await about(pr, io.take(pr, run.id));
       let personal = true;
-      for (const item of pins) if ((await io.admit(item, base, override)).bar !== "personal") personal = false;
+      for (const item of pins) {
+        const { bar, intent } = await io.admit(item, base, override);
+        if (bar !== "personal") personal = false;
+        if (intent.small) item.repaired = intent.small.repaired;
+      }
       return { pins, override, personal, base };
     });
     const required = await check("protection", "compose", () => io.protection(personal));
@@ -366,9 +418,9 @@ workflow("land", {
       });
       await check("premerge", "merge", () => io.premerge(target, combined, pins, override, personal, required));
       const merged = await check("merge", "merge", () => io.merge(target, combined, pins, override, personal, hold));
-      return { merged, pins: pins.map(item => noteOf(p.repo, item)), override, start };
+      return { merged, mergedPr: target.pr, pins: pins.map(item => noteOf(p.repo, item)), override, start };
     }).catch(async error => {
-      if (!p.ready || !error.red) throw error;
+      if (!p.ready || !error.red || error.stage !== "compose") throw error;
       throw Object.assign(error, { pr: await culprit(pins, required), message: (pins.length > 1 ? "The tests fail when it is added to the others. " : "") + error.message });
     });
   };
@@ -396,16 +448,35 @@ workflow("land", {
   const body = Effect.gen(function* () {
     const landed = yield* attempt("land", "land", land);
     if (landed.reason) return { outcome: "refused", summary: landed.reason };
-    const { merged, pins, override, start }: Awaited<ReturnType<typeof land>> = landed.value;
+    const { merged, mergedPr, pins, override, start }: Awaited<ReturnType<typeof land>> = landed.value;
     prs = pins.map(item => item.pr);
     const left = leftOut();
     // The merge stands whatever happens here. Each step logs its own row.
-    const link = (item: { pr: number }) => "https://github.com/" + p.repo + "/pull/" + item.pr;
+    const f = yield* Effect.promise(() => io.forge());
+    const link = (item: { pr: number }) => f.prUrl(item.pr);
     const ownerRun = (bin: string, args: string[], opts: { timeout: number; input?: string }) => runCommand(bin, args, { ...opts, cwd: p.projectPath });
     // The log knows of a step that ended just before T3 stopped and could not save it.
     const once = (name: string, task: () => Promise<unknown>) => attempt(name, "after-merge", async () => {
       if (!rows().some(row => row.step === name && row.outcome === "ok")) await task();
     });
+    let closeNote = "";
+    if (f.forge === "gitea") {
+      const sources = pins.filter(item => item.pr !== mergedPr);
+      if (sources.length) {
+        const closed = yield* once("close-gitea-sources", async () => {
+          const failed: string[] = [];
+          for (const item of sources) {
+            try {
+              await io.giteaApi("pulls/" + item.pr, { method: "PATCH", body: { state: "closed" } });
+            } catch (err) {
+              failed.push("#" + item.pr + " (" + String((err as Error)?.message || err) + ")");
+            }
+          }
+          if (failed.length) throw Error("Could not close merged Gitea source PR(s): " + failed.join(", "));
+        });
+        if (closed.reason) closeNote = closed.reason;
+      }
+    }
     // One row for each serious finding the lead declined, for the digest.
     yield* once("serious-declined", async () => {
       for (const { pr, head } of pins) {
@@ -440,7 +511,7 @@ workflow("land", {
       // An override needs no review, but the message still says what a review found.
       const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
       const catchUp = noticeSetting() === "catch-up";
-      if (toOwner && !catchUp && !leftOpen(records, true).length) return;
+      if (toOwner && !catchUp && !leftOpen(records, true).length && !pins.some(item => item.repaired)) return;
       const usual = catchUp && toOwner ? "main" : await thread();
       const main = !toOwner ? await io.evidence("main").catch(() => "") : "";
       const groups = new Map<string, ReturnType<typeof noteOf>[]>();
@@ -478,23 +549,34 @@ workflow("land", {
       const failures: string[] = [];
       for (const [target, items] of groups) {
         const included = records.filter(r => items.some(item => item.pr === r.pr));
-        const message = [
+        const job = [...new Set(items.map(item => item.plane))].join(", ");
+        const repairs = toOwner ? items.filter(item => item.repaired).map(item => "Small repair: " + item.repaired) : [];
+        const open = leftOpen(included, toOwner);
+        const message = toOwner && !catchUp && !open.length ? repairs.join("\n") : [
           "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
           ...(left.length && !toOwner ? [said(left)] : []),
-          ...leftOpen(included, toOwner),
+          ...(closeNote && !toOwner ? [closeNote] : []),
+          ...repairs,
+          ...open,
         ].join("\n");
         const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
         if (catchUp && (toOwner || routineCoordinator)) {
           const chat = toOwner ? "main" : "coordinator";
-          if (!await collectUpdate(ownerRun, chat, message)) failures.push("Could not save the merge for " + chat);
+          if (!await collectUpdate(ownerRun, chat, message, undefined, job)) {
+            failures.push("Could not save the merge for " + chat);
+            if (repairs.length) {
+              const { ok, detail } = await sendToThread(ownerRun, await thread(), repairs.join("\n"), job);
+              if (!ok) failures.push(detail);
+            }
+          }
           continue;
         }
         let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
           ? { ok: false, detail: "lead chat closed before send" }
-          : await sendToThread(ownerRun, target, message);
+          : await sendToThread(ownerRun, target, message, job);
         if (target !== usual) {
           safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
-          if (!sent.ok) sent = await sendToThread(ownerRun, usual, message);
+          if (!sent.ok) sent = await sendToThread(ownerRun, usual, message, job);
         }
         if (!sent.ok) failures.push(sent.detail);
       }
@@ -510,7 +592,7 @@ workflow("land", {
         return merged;
       });
     }));
-    return { outcome: "merged", summary: merged + (left.length ? ". " + said(left) : "") };
+    return { outcome: "merged", summary: merged + (left.length ? ". " + said(left) : "") + (closeNote ? ". " + closeNote : "") };
   });
   const result = yield* body;
   if (result.outcome !== "merged") yield* Effect.promise(() => notifyNonMerge(p, run.id, result.outcome, result.summary));

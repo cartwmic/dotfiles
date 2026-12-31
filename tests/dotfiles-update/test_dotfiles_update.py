@@ -124,6 +124,136 @@ class DotfilesUpdate(unittest.TestCase):
         self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
         self.commit("source change")
 
+    def restore_release(self):
+        self.write("dot_a", "restored\n")
+        self.commit("intermediate release")
+        release = self.git_head()
+        (self.home / ".a").write_text("restored\n")
+        self.write("dot_a", "latest\n")
+        self.commit("new release")
+        return release
+
+    def test_restored_release_is_saved_and_logged(self):
+        release = self.restore_release()
+        preview = self.update("--dry-run")
+        self.assertIn(release, preview.stdout)
+        self.assertEqual(self.read(".a"), "restored\n")
+        self.assertFalse((self.home / ".local/state/dotfiles-update").exists())
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.read(".a"), "latest\n")
+        before, record = map(json.loads, self.read(".local/state/dotfiles-update/log.jsonl").splitlines())
+        self.assertEqual(before["run"], record["run"])
+        self.assertEqual(before["restored"], record["taken"])
+        self.assertGreaterEqual(record["seconds"], 0)
+        self.assertEqual(record["held"], [])
+        saved, = record["taken"]
+        self.assertEqual(saved["path"], "~/.a")
+        self.assertEqual(saved["release"][:12], release)
+        self.assertEqual(Path(saved["saved"]).read_text(), "restored\n")
+
+    def test_empty_source_cannot_remove_a_restored_file(self):
+        self.restore_release()
+        self.write("dot_a", "")
+        self.commit("remove by empty source")
+        result = self.update()
+        self.assertEqual(result.returncode, 3, result.stdout)
+        self.assertEqual(self.read(".a"), "restored\n")
+
+    def test_past_removal_is_not_a_release_of_an_empty_file(self):
+        self.write("dot_a", "")
+        self.commit("remove by empty source")
+        self.write("dot_a", "back\n")
+        self.commit("bring file back")
+        (self.home / ".a").write_bytes(b"")
+        result = self.update()
+        self.assertEqual(result.returncode, 3, result.stdout)
+        self.assertEqual(self.read(".a"), "")
+
+    def test_former_child_is_not_a_release_of_its_parent(self):
+        folder = self.src / "dot_dd"
+        folder.mkdir()
+        self.write("dot_dd/f", "child\n")
+        self.commit("directory")
+        shutil.rmtree(folder)
+        self.write("dot_dd", "parent\n")
+        self.commit("replace directory with file")
+        self.assertEqual(self.chezmoi("apply").returncode, 0)
+        (self.home / ".dd").write_text("child\n")
+        self.write("dot_dd", "new parent\n")
+        self.commit("update parent")
+        result = self.update()
+        self.assertEqual(result.returncode, 3, result.stdout)
+        self.assertEqual(self.read(".dd"), "child\n")
+
+    def test_match_before_deletion_and_reintroduction(self):
+        release = self.restore_release()
+        (self.src / "dot_a").unlink()
+        self.commit("remove")
+        self.write("dot_a", "back again\n")
+        self.commit("restore path")
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(release, result.stdout)
+        self.assertEqual(self.read(".a"), "back again\n")
+
+    def test_unwritable_log_stops_automatic_replacement(self):
+        self.restore_release()
+        (self.home / ".local/state/dotfiles-update/log.jsonl").mkdir(parents=True)
+        result = self.update()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.read(".a"), "restored\n")
+
+    def test_installed_updater_pulls_and_recognizes_a_release(self):
+        dest = self.src / "dot_local/bin/executable_dotfiles-update"
+        dest.parent.mkdir(parents=True)
+        shutil.copyfile(SCRIPT, dest)
+        self.commit("install updater")
+        self.assertEqual(self.chezmoi("apply").returncode, 0)
+        release = self.restore_release()
+        subprocess.run(["git", "-C", str(self.src), "reset", "--hard", "HEAD^"], check=True, capture_output=True)
+        result = subprocess.run([self.home / ".local/bin/dotfiles-update"], env=self.env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(self.git_head(), release)
+        self.assertEqual(self.read(".a"), "latest\n")
+        self.assertIn(release, result.stdout)
+
+    def test_keep_restored_release(self):
+        self.restore_release()
+        self.assertEqual(self.update("--keep-local", ".a").returncode, 0)
+        self.assertEqual(self.read(".a"), "restored\n")
+
+    def test_release_match_requires_same_path_bytes_and_permissions(self):
+        self.restore_release()
+        (self.home / ".b").write_text("restored\n")
+        (self.home / ".a").chmod(0o600)
+        result = self.update()
+        self.assertIn("HELD: 2", result.stdout)
+        self.assertEqual((self.home / ".a").stat().st_mode & 0o777, 0o600)
+        (self.home / ".a").chmod(0o644)
+        (self.home / ".a").write_text("restoreD\n")
+        self.assertIn("HELD: 2", self.update().stdout)
+        self.assertEqual(self.read(".a"), "restoreD\n")
+
+    def test_template_source_is_not_a_released_copy(self):
+        self.write("dot_template.tmpl", "initial\n")
+        self.commit("add template")
+        self.assertEqual(self.chezmoi("apply").returncode, 0)
+        self.write("dot_template.tmpl", "intermediate\n")
+        self.commit("template change")
+        (self.home / ".template").write_text("intermediate\n")
+        self.write("dot_template.tmpl", "latest\n")
+        self.commit("new template")
+        self.assertEqual(self.update().returncode, 3)
+        self.assertEqual(self.read(".template"), "intermediate\n")
+
+    def test_unpublished_history_is_not_a_release(self):
+        self.restore_release()
+        subprocess.run(["git", "-C", str(self.src), "update-ref", "refs/remotes/origin/main", "HEAD~2"], check=True)
+        self.assertEqual(self.update().returncode, 3)
+        self.assertEqual(self.read(".a"), "restored\n")
+
     def test_red_control_plain_chezmoi_apply_fails_with_no_tty_and_stops(self):
         self.conflict_state()
         r = subprocess.run(["chezmoi", *shlex.split(self.env["DOTFILES_UPDATE_CHEZMOI_ARGS"]), "apply"], stdin=subprocess.DEVNULL, capture_output=True,

@@ -1,0 +1,439 @@
+/// Reads T3's local per-call usage caches (Antigravity and Claude/Codex scan caches) using Blood's zero-copy JSON cursor.
+/// Matches each call to its provider thread and turn window, buckets on the call's UTC day, and deduplicates by call ID.
+namespace taskcost
+
+pub struct CachedCall {
+    pub ts_ms: i64,
+    pub day: str,
+    pub provider: str,
+    pub model: str,
+    pub session: str,
+    pub tokens: Vec<u64>,
+    pub keep_unmapped: bool,
+    pub is_subagent: bool = false,
+}
+
+pub struct TurnWindow {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub has_end: bool,
+    pub id: str,
+}
+
+pub struct MatchedTurn {
+    pub id: str,
+    pub nearest: bool,
+}
+
+pub const DAY_MS: i64 = 86_400_000
+
+/// Parse an ISO-8601 UTC timestamp (or YYYY-MM-DD date) to epoch milliseconds, or -1 if empty/invalid.
+pub fn parse_iso_ms(raw: str) -> i64 {
+    let s = raw.trim()
+    if s.is_empty() { return -1 }
+    let norm = if s.len() == 10u64 {
+        "${s}T00:00:00Z"
+    } else if s.ends_with("Z") || s.contains("+") {
+        s.clone()
+    } else {
+        "${s}Z"
+    }
+    try { std.time.parse_rfc3339(norm)?.ns / 1_000_000 } catch { _ => -1 }
+}
+
+/// Format epoch milliseconds as UTC YYYY-MM-DD.
+pub fn day_of_ms(ts_ms: i64) -> str {
+    let s = std.time.format_rfc3339(std.time.Timestamp { ns: ts_ms * 1_000_000 })
+    if s.len() >= 10u64 { s[0u64..10u64].clone() } else { s }
+}
+
+/// Match a call timestamp to a turn window on its provider thread.
+/// 1a. Exact unpadded finished window [start, end] (nearest = false).
+/// 1b. Exact unpadded open turn (no end time, start <= ts) (nearest = false).
+/// 1c. Padded finished window [start - 2s, end + 2s], picking closest boundary (nearest = false).
+/// 1d. Padded open turn (no end time, start - 2s <= ts) (nearest = false).
+/// 2. Nearest reply fallback on the same thread (nearest = true): smallest distance to any turn window.
+pub fn match_turn(windows: [TurnWindow], ts_ms: i64) -> Option<MatchedTurn> {
+    if windows.is_empty() { return .None }
+    for w in windows {
+        if w.has_end && w.start_ms >= 0 && w.end_ms >= 0 && w.start_ms <= ts_ms && ts_ms <= w.end_ms {
+            return .Some(MatchedTurn { id: w.id.clone(), nearest: false })
+        }
+    }
+    let open_idx = windows.len()
+    while open_idx > 0u64 {
+        open_idx = open_idx - 1u64
+        let w = windows[open_idx]
+        if !w.has_end && w.start_ms >= 0 && w.start_ms <= ts_ms {
+            return .Some(MatchedTurn { id: w.id.clone(), nearest: false })
+        }
+    }
+    let pad_best: Option<MatchedTurn> = .None
+    let pad_dist: i64 = 0
+    for w in windows {
+        if w.has_end && w.start_ms >= 0 && w.end_ms >= 0 && (w.start_ms - 2000) <= ts_ms && ts_ms <= (w.end_ms + 2000) {
+            let d = if ts_ms < w.start_ms { w.start_ms - ts_ms } else { ts_ms - w.end_ms }
+            if pad_best is .None || d < pad_dist {
+                pad_dist = d
+                pad_best = .Some(MatchedTurn { id: w.id.clone(), nearest: false })
+            }
+        }
+    }
+    if pad_best is .Some(m) { return .Some(m) }
+    let idx = windows.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let w = windows[idx]
+        if !w.has_end && w.start_ms >= 0 && (w.start_ms - 2000) <= ts_ms {
+            return .Some(MatchedTurn { id: w.id.clone(), nearest: false })
+        }
+    }
+    let best: Option<MatchedTurn> = .None
+    let best_dist: i64 = 0
+    for w in windows {
+        if w.start_ms < 0 { continue }
+        let d = if w.has_end && w.end_ms >= 0 {
+            if ts_ms < w.start_ms { w.start_ms - ts_ms } else if ts_ms > w.end_ms { ts_ms - w.end_ms } else { 0 }
+        } else {
+            if ts_ms < w.start_ms { w.start_ms - ts_ms } else { ts_ms - w.start_ms }
+        }
+        if best is .None || d < best_dist {
+            best_dist = d
+            best = .Some(MatchedTurn { id: w.id.clone(), nearest: true })
+        }
+    }
+    if best is .Some(m) { return .Some(m) }
+    let first = windows[0u64]
+    .Some(MatchedTurn { id: first.id.clone(), nearest: true })
+}
+
+priv fn read_str_array(cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let arr = cur
+    while true {
+        let .Some(el) = arr.next_elem()? else { break }
+        if el.kind()? == .Str {
+            out.push(el.as_str()?)
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+priv fn basename_no_db(path: str) -> str {
+    let slash = 0u64
+    let found = false
+    let i = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' {
+            slash = i
+            found = true
+        }
+        i = i + 1u64
+    }
+    let base = if found { path[(slash + 1u64)..path.len()].clone() } else { path.clone() }
+    std.text.strip_suffix(base, ".db") ?? base
+}
+
+priv struct AgEntry {
+    pub has_named: bool,
+    pub model: str,
+    pub ts_ms: i64,
+    pub conv_id: str,
+    pub tokens: Vec<u64>,
+}
+
+/// Load deduplicated T3-owned Antigravity calls in [t0_ms, t1_ms) from usage-antigravity-cache-v1.json.
+/// Returns .None if the cache file is absent or cannot be parsed.
+pub fn load_antigravity_cache(userdata: str, t0_ms: i64, t1_ms: i64) -> Option<Vec<CachedCall>> needs { std.sys.Fs } {
+    let path = std.path.join(userdata, "usage-antigravity-cache-v1.json")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    try { .Some(parse_antigravity_bytes(bytes.view_of(), t0_ms, t1_ms)?) } catch { _ => .None }
+}
+
+pub fn parse_antigravity_bytes(bytes: [u8], t0_ms: i64, t1_ms: i64) -> Vec<CachedCall> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let strings: Vec<str> = []
+    let dbs_cursor: Option<std.json.Cursor> = .None
+    while true {
+        let .Some(f) = root.next_field()? else { break }
+        let k = f.key_str()?
+        if k == "strings" {
+            strings = read_str_array(f.value)?
+        } else if k == "databases" {
+            dbs_cursor = .Some(f.value)
+        }
+    }
+    let by_rid: Map<str, AgEntry> = Map.new()
+    if dbs_cursor is .Some(dbs_val) {
+        let dbs = dbs_val
+        while true {
+            let .Some(dbf) = dbs.next_field()? else { break }
+            let db_path = dbf.key_str()?
+            if !db_path.contains("/providers/antigravity/") { continue }
+            let conv_id = basename_no_db(db_path)
+            let db_obj = dbf.value
+            if db_obj.kind()? != .Object { continue }
+            let default_model = ""
+            let c_cursor: Option<std.json.Cursor> = .None
+            while true {
+                let .Some(ef) = db_obj.next_field()? else { break }
+                let ek = ef.key_str()?
+                if ek == "m" && ef.value.kind()? == .Array {
+                    let marr = ef.value
+                    while true {
+                        let .Some(pair) = marr.next_elem()? else { break }
+                        if !default_model.is_empty() || pair.kind()? != .Array { continue }
+                        let _first = pair.next_elem()?
+                        if pair.next_elem()? is .Some(mi) {
+                            let idx = mi.as_u64()?
+                            if idx < strings.len() && !strings[idx].is_empty() {
+                                default_model = strings[idx].clone()
+                            }
+                        }
+                    }
+                } else if ek == "c" && ef.value.kind()? == .Array {
+                    c_cursor = .Some(ef.value)
+                }
+            }
+            if c_cursor is .Some(carr_val) {
+                let carr = carr_val
+                while true {
+                    let .Some(row) = carr.next_elem()? else { break }
+                    if row.kind()? != .Array { continue }
+                    let .Some(e0) = row.next_elem()? else { continue }
+                    if e0.kind()? != .Number { continue }
+                    let ts = e0.as_i64()?
+                    let .Some(e1) = row.next_elem()? else { continue }
+                    if e1.kind()? != .Number { continue }
+                    let midx = e1.as_u64()?
+                    let raw_m = if midx < strings.len() { strings[midx].clone() } else { "" }
+                    let model = if !raw_m.is_empty() { raw_m.clone() } else { default_model.clone() }
+                    if model.is_empty() { continue }
+                    let .Some(_e2) = row.next_elem()? else { continue }
+                    let .Some(e3) = row.next_elem()? else { continue }
+                    let .Some(e4) = row.next_elem()? else { continue }
+                    let .Some(e5) = row.next_elem()? else { continue }
+                    let .Some(e6) = row.next_elem()? else { continue }
+                    if e3.kind()? != .Number || e4.kind()? != .Number || e5.kind()? != .Number || e6.kind()? != .Number { continue }
+                    let unc = e3.as_u64()?
+                    let cac = e4.as_u64()?
+                    let cw = e5.as_u64()?
+                    let outp = e6.as_u64()?
+                    // Elements 7..11 skipped; element 12 may be [7, response_id]
+                    let rid = ""
+                    let pos = 7u64
+                    while pos <= 12u64 {
+                        let .Some(ex) = row.next_elem()? else { break }
+                        if pos == 12u64 && ex.kind()? == .Array {
+                            let _tag = ex.next_elem()?
+                            if ex.next_elem()? is .Some(rval) && rval.kind()? == .Str {
+                                rid = rval.as_str()?
+                            }
+                        }
+                        pos = pos + 1u64
+                    }
+                    let dkey = if !rid.is_empty() { rid } else { "${conv_id}\t${ts}\t${unc}\t${cac}\t${outp}" }
+                    let has_named = !raw_m.is_empty()
+                    match by_rid.lookup(dkey) {
+                        .None => {
+                            by_rid.insert(dkey, AgEntry { has_named: has_named, model: model, ts_ms: ts, conv_id: conv_id.clone(), tokens: [unc, cac, cw, outp] })
+                        }
+                        .Some(prev) => {
+                            let new_named = prev.has_named || has_named
+                            let new_model = if !prev.has_named && has_named { model } else { prev.model.clone() }
+                            let new_ts = if ts > prev.ts_ms { ts } else { prev.ts_ms }
+                            by_rid.insert(dkey, AgEntry { has_named: new_named, model: new_model, ts_ms: new_ts, conv_id: prev.conv_id.clone(), tokens: prev.tokens.clone() })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<CachedCall> = []
+    by_rid.for_each { _k, e =>
+        if e.ts_ms < t0_ms || e.ts_ms >= t1_ms { return }
+        out.push(CachedCall {
+            ts_ms: e.ts_ms,
+            day: day_of_ms(e.ts_ms),
+            provider: "antigravity",
+            model: e.model.clone(),
+            session: e.conv_id.clone(),
+            tokens: e.tokens.clone(),
+            keep_unmapped: true,
+        })
+    }
+    out
+}
+
+priv struct ScanFile {
+    pub provider: str,
+    pub is_subagent: bool,
+    pub calls: Vec<ScanRow>,
+}
+
+priv struct ScanRow {
+    pub ts_ms: i64,
+    pub model: str,
+    pub session: str,
+    pub tokens: Vec<u64>,
+    pub dedup: str,
+}
+
+priv fn parse_scan_into(bytes: [u8], mut merged: Map<str, ScanFile>) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let models: Vec<str> = []
+    let sessions: Vec<str> = []
+    let files_cursor: Option<std.json.Cursor> = .None
+    while true {
+        let .Some(f) = root.next_field()? else { break }
+        let k = f.key_str()?
+        if k == "models" {
+            models = read_str_array(f.value)?
+        } else if k == "sessions" {
+            sessions = read_str_array(f.value)?
+        } else if k == "files" {
+            files_cursor = .Some(f.value)
+        }
+    }
+    if files_cursor is .Some(files_val) {
+        let files = files_val
+        while true {
+            let .Some(ff) = files.next_field()? else { break }
+            let fpath = ff.key_str()?
+            let entry = ff.value
+            if entry.kind()? != .Object {
+                let _ = merged.remove(fpath)
+                continue
+            }
+            let prov = ""
+            let r_cursor: Option<std.json.Cursor> = .None
+            while true {
+                let .Some(ef) = entry.next_field()? else { break }
+                let ek = ef.key_str()?
+                if ek == "p" && ef.value.kind()? == .Str {
+                    prov = ef.value.as_str()?
+                } else if ek == "r" && ef.value.kind()? == .Array {
+                    r_cursor = .Some(ef.value)
+                }
+            }
+            if prov != "claude" && prov != "codex" { continue }
+            let is_subagent = prov == "claude" && fpath.contains("/subagents/")
+            let rows: Vec<ScanRow> = []
+            if r_cursor is .Some(rarr_val) {
+                let rarr = rarr_val
+                while true {
+                    let .Some(row) = rarr.next_elem()? else { break }
+                    if row.kind()? != .Array { continue }
+                    let .Some(e0) = row.next_elem()? else { continue }
+                    if e0.kind()? != .Number { continue }
+                    let ts = e0.as_i64()?
+                    let .Some(e1) = row.next_elem()? else { continue }
+                    let .Some(e2) = row.next_elem()? else { continue }
+                    if e1.kind()? != .Number || e2.kind()? != .Number { continue }
+                    let midx = e1.as_u64()?
+                    let sidx = e2.as_u64()?
+                    if midx >= models.len() || sidx >= sessions.len() { continue }
+                    let .Some(e3) = row.next_elem()? else { continue }
+                    let .Some(e4) = row.next_elem()? else { continue }
+                    let .Some(e5) = row.next_elem()? else { continue }
+                    let .Some(e6) = row.next_elem()? else { continue }
+                    if e3.kind()? != .Number || e4.kind()? != .Number || e5.kind()? != .Number || e6.kind()? != .Number { continue }
+                    let unc = e3.as_u64()?
+                    let cac = e4.as_u64()?
+                    let cw = e5.as_u64()?
+                    let outp = e6.as_u64()?
+                    let dedup = ""
+                    if row.next_elem()? is .Some(_e7) {
+                        if row.next_elem()? is .Some(e8) && e8.kind()? == .Str {
+                            dedup = e8.as_str()?
+                        }
+                    }
+                    rows.push(ScanRow {
+                        ts_ms: ts,
+                        model: models[midx].clone(),
+                        session: sessions[sidx].clone(),
+                        tokens: [unc, cac, cw, outp],
+                        dedup: dedup,
+                    })
+                }
+            }
+            merged.insert(fpath, ScanFile { provider: prov, is_subagent: is_subagent, calls: rows })
+        }
+    }
+}
+
+pub fn parse_scan_bytes(base_bytes: [u8], changes_bytes: [u8], t0_ms: i64, t1_ms: i64) -> Vec<CachedCall> fails { std.json.Bad } {
+    let merged: Map<str, ScanFile> = Map.new()
+    if !base_bytes.is_empty() { parse_scan_into(base_bytes, mut merged)? }
+    if !changes_bytes.is_empty() { parse_scan_into(changes_bytes, mut merged)? }
+    let by_key: Map<str, CachedCall> = Map.new()
+    merged.for_each { _p, sf =>
+        for r in sf.calls.view_of() {
+            let dkey = if !r.dedup.is_empty() {
+                "${sf.provider}\t${r.dedup}"
+            } else {
+                "${sf.provider}\t${r.session}\t${r.ts_ms}\t${r.tokens[0u64]}\t${r.tokens[1u64]}\t${r.tokens[2u64]}\t${r.tokens[3u64]}"
+            }
+            let keep = match by_key.lookup(dkey) {
+                .None => true
+                .Some(prev) => r.ts_ms < prev.ts_ms
+            }
+            if keep {
+                by_key.insert(dkey, CachedCall {
+                    ts_ms: r.ts_ms,
+                    day: "",
+                    provider: sf.provider.clone(),
+                    model: r.model.clone(),
+                    session: r.session.clone(),
+                    tokens: r.tokens.clone(),
+                    keep_unmapped: false,
+                    is_subagent: sf.is_subagent,
+                })
+            }
+        }
+    }
+    let out: Vec<CachedCall> = []
+    by_key.for_each { _k, c =>
+        if c.ts_ms < t0_ms || c.ts_ms >= t1_ms { return }
+        out.push(CachedCall {
+            ts_ms: c.ts_ms,
+            day: day_of_ms(c.ts_ms),
+            provider: c.provider.clone(),
+            model: c.model.clone(),
+            session: c.session.clone(),
+            tokens: c.tokens.clone(),
+            keep_unmapped: false,
+            is_subagent: c.is_subagent,
+        })
+    }
+    out
+}
+
+/// Load deduplicated Claude/Codex calls in [t0_ms, t1_ms) from usage-scan-cache-v23.json (+ .changes).
+/// Returns .None if neither cache file exists or parsing fails.
+pub fn load_scan_cache(userdata: str, t0_ms: i64, t1_ms: i64) -> Option<Vec<CachedCall>> needs { std.sys.Fs } {
+    let base = std.path.join(userdata, "usage-scan-cache-v23.json")
+    let changes = "${base}.changes"
+    let has_base = try { std.sys.Fs.exists(base)? } catch { _ => false }
+    let has_changes = try { std.sys.Fs.exists(changes)? } catch { _ => false }
+    if !has_base && !has_changes { return .None }
+    let read_base = if !has_base {
+        false
+    } else if !has_changes {
+        true
+    } else {
+        let base_ms = try { std.sys.Fs.stat(base)?.modified.ns / 1_000_000 } catch { _ => t0_ms }
+        base_ms >= t0_ms - DAY_MS
+    }
+    let base_buf: Vec<u8> = if read_base {
+        try { std.sys.Fs.read(base)? } catch { _ => return .None }
+    } else { [] }
+    let changes_buf: Vec<u8> = if has_changes {
+        try { std.sys.Fs.read(changes)? } catch { _ => return .None }
+    } else { [] }
+    try { .Some(parse_scan_bytes(base_buf.view_of(), changes_buf.view_of(), t0_ms, t1_ms)?) } catch { _ => .None }
+}

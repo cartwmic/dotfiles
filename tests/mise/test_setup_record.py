@@ -6,9 +6,7 @@ to MISE_LOG_FILE. Run: python3 -m unittest discover -s tests/mise
 """
 import json
 import os
-import platform
 import pty
-import re
 import select
 import shutil
 import subprocess
@@ -23,6 +21,7 @@ TOOLS = "sh bash env awk basename cat cut date dirname grep ls mkdir mkfifo mkte
 # Where the script looks for a mise that is not on PATH; a test must never start the machine's own.
 MACHINE_MISE = ("/opt/homebrew/bin/mise", "/usr/local/bin/mise")
 PROFILES = ("personal", "axon-work-computer")
+TEST_HOST = json.dumps({"chezmoi": {"hostname": "test-mac"}})
 
 FAKE_MISE = r"""#!/bin/sh
 task() {
@@ -42,14 +41,6 @@ esac
 """
 
 
-def spotify_steps(profile):
-    """The personal Mac mini runs one more task after bootstrap."""
-    host = re.search(r'\.chezmoi\.hostname "([^"]+)"', SCRIPT.read_text())
-    if profile == "personal" and platform.system() == "Darwin" and host and platform.node().split(".")[0] == host[1]:
-        return ["install-spotify"]
-    return []
-
-
 def link_tools(folder):
     """Only these tools, so that nothing else on the machine (its mise above all) can be found on PATH."""
     for name in TOOLS:
@@ -66,7 +57,7 @@ class SetupRecordTest(unittest.TestCase):
             cfg = root / "chezmoi.yaml"
             cfg.write_text("data:\n  profile: %s\n" % profile)
             rendered = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
-                                       "execute-template"], input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
+                                       "execute-template", "--override-data", TEST_HOST], input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
             script = root / "script.sh"
             for path in MACHINE_MISE:
                 self.assertIn(path, rendered)
@@ -90,10 +81,10 @@ class SetupRecordTest(unittest.TestCase):
                 r, records = self.run_script(profile)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual([(s["step"], s["result"]) for s in records],
-                                 [(n, "ok") for n in ("setup-ubuntu-essentials", "mise install", "install-uv", "install-rust", "bootstrap", *spotify_steps(profile))])
+                                 [(n, "ok") for n in ("setup-ubuntu-essentials", "mise install", "install-uv", "install-rust", "bootstrap")])
                 self.assertEqual(len({s["run"] for s in records}), 1)
                 self.assertNotIn("last_lines", self.text)
-                self.assertEqual(r.stdout.splitlines(), ["setup-ubuntu-essentials", "uv ready", "cleaned", "rust ready", "all done", *spotify_steps(profile)])
+                self.assertEqual(r.stdout.splitlines(), ["setup-ubuntu-essentials", "uv ready", "cleaned", "rust ready", "all done"])
                 self.assertEqual([l for l in r.stderr.splitlines() if " INFO: " not in l], [])
 
     def test_a_setup_that_stops_at_rust_names_the_step_and_the_reason(self):

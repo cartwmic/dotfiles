@@ -13,7 +13,8 @@ If the harness can start subagents, use them to work in parallel. Pick each
 {{ end }}
 - **Only you write in the climb tree.** `try` resets it, so a helper that
   edits it loses its work. A helper may read, or draft a fix in its own
-  worktree and return a patch. You apply the patch and run `try`.
+  worktree and return a proposal. Follow [Side by side](#side-by-side)
+  to score several proposals and combine the winners once.
 - **Run them in the background** while a check runs or setup installs. Don't
   wait on a helper when you have other work.
 - **Brief them tight:** the goal, the files, and the answer shape, like
@@ -35,3 +36,51 @@ Good moments for helpers:
 - **Before the report:** reviewer helpers review the whole branch diff, for
   example one for correctness and one for what the change could break (see
   "Keep everything working").
+
+## Side by side
+
+1. Start from the clean climb tree at the current best commit. One climb
+   belongs to one assignment: pass `--assignment <id>` at `init` (a second
+   assignment gets its own climb; when two climbs share a checkout, pass
+   `--name <name>` to `choose`, `try`, and `record-job`). Run `python3 "$CLIMB" choose` with the
+   measured check time and whole-round estimates (`--ideas`, `--independent`,
+   `--slots`, `--setup`, `--wait`, `--combine`, `--seq-cpu`, `--par-cpu`, and
+   `--seq-extra` when ordinary steps also need a final check), and record the
+   commit, required gain and estimates in `.hill-climb/<name>/notes.md`. Start
+   separate jobs yourself only when `choose` recommends `parallel`. Three
+   four-minute checks plus a required four-minute combination can take eight
+   minutes instead of sixteen with three free slots (`--seq-extra 240 --seq-cpu
+   960 --par-cpu 960`). If ordinary steps need only twelve minutes
+   (`--seq-extra 0`), even a little extra setup can erase the one-third saving.
+2. Give each idea a separate `git worktree add --detach <new-dir> <best>`
+   and a separate job. Keep builds, data and writable services private.
+   Start the jobs together. In each worktree, make one change and commit it
+   locally. Check the diff against the best, including new files. Reject
+   changes to locked inputs or files outside the assignment.
+3. Run the climb's exact score commands and guards there, with the same
+   inputs, repetitions, limits and counters. Treat the result as a proposal.
+   Reject failures, changed inputs and results below the required gain.
+   Verify the same required work ran, such as every test in the baseline.
+   If output counts vary, compare old and new on the same inputs and
+   report the variation. Keep every work counter and guard in force.
+   If reproducing the check would require sharing private state,
+   bypassing a paired comparison or exposing a holdout, use ordinary steps.
+4. Only the lead combines. Confirm the climb is still clean at the same best.
+   For each winner save `git diff --binary --default-prefix <best> <commit>`
+   outside the tree. Check all patches together with `git apply --check --index`
+   and the patch paths, then repeat without `--check`. Stop on conflicts or
+   a changed base. Run one ordinary `try` on the whole change. Only its
+   kept result counts. Verify each gain before claiming it. Report any
+   regression. If the group fails, try smaller groups or
+   individual ideas through the same checks.
+5. Track each job in the notes from launch to verdict and log its observed
+   start/end receipt with `python3 "$CLIMB" record-job [--name <name>] --job
+   <name> --started <ISO> --ended <ISO>` (kept separate from the `choose`
+   entry). Include scores, guards, elapsed and CPU time, overlap, waits and the
+   limiting resource. Report each idea and the combination together, and check
+   eligible assignments (`[{"id": "<id>"}]`) against job records
+   (`[{"assignment": "<id>", "started": "<ISO>", "ended": "<ISO>"}]`) with
+   `python3 "$CLIMB" report --assignments FILE [--jobs FILE]`. Only `try`
+   records a step. `status` also prints the last 40 lines of notes. Check the
+   job log for the current state. Remove temporary worktrees after saving the
+   evidence. Keep accumulating wins on the climb branch for one pull request.

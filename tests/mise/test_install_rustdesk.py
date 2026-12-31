@@ -1,4 +1,4 @@
-"""The install-rustdesk mise task, run as written in config.toml with a temporary application path and scripted chezmoi, uname, pacman, yay and brew on a PATH that has
+"""The install-rustdesk mise task, run as written in config.toml with scripted chezmoi, uname, pacman, yay and brew on a PATH that has
 nothing else (so a real apt-get or brew on the CI host is never reached). Personal Arch installs rustdesk-bin with yay; the work Mac
 installs the cask (client only); work on Linux and other profiles skip."""
 import json
@@ -34,11 +34,10 @@ class InstallRustdesk(unittest.TestCase):
             for name, body in scripts.items():
                 (bin_ / name).write_text(body)
                 (bin_ / name).chmod(0o755)
-            app = t / "RustDesk.app"
+            self.assertEqual(TASK.count('"/Applications/RustDesk.app"'), 1)
+            task = TASK.replace('"/Applications/RustDesk.app"', '"$T/RustDesk.app"')
             if app_present:
-                app.mkdir()
-            self.assertIn('"/Applications/RustDesk.app"', TASK)
-            task = TASK.replace('"/Applications/RustDesk.app"', '"$HOME/RustDesk.app"')
+                (t / "RustDesk.app").mkdir()
             done = subprocess.run([str(bin_ / "sh"), "-c", task], env={"PATH": str(bin_), "T": str(t), "HOME": str(t)},
                                   text=True, capture_output=True, timeout=30)
             calls = (t / "calls").read_text().splitlines() if (t / "calls").exists() else []

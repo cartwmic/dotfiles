@@ -18,6 +18,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
 import t3_store  # noqa: E402
+sys.path.insert(0, str(REPO / "tests/blood"))
+from blood_toolchain import compiler  # noqa: E402
 
 PY_SCRIPT = REPO / "dot_local/share/agent-harness/workflow_clients/unread_results.py"
 NOW = "2026-12-26T08:02:00Z"
@@ -64,6 +66,118 @@ def add_thread(t3_home: Path, tid: str, project_id: str, title: str, updated_at:
 
 
 class PureDomainTests(unittest.TestCase):
+    def test_background_never_assigned_to_multiple_answers_or_a_pending_question(self):
+        source = {"id": "source", "at": NOW, "speaker": "MAIN", "text": "Background: Pump failed.\nPump replaced. Valve inspected."}
+        for answers in (["Pump replaced.", "Valve inspected."], ["Waiting — no answer yet."]):
+            ops = [{"source_message_id": "source", "result": answer} for answer in answers]
+            added = UR.normalize_chunk_ops({"adds": ops}, {"source": source}, {}, [source])["adds"]
+            self.assertEqual([op["result"] for op in added], answers)
+            self.assertFalse(any(op.get("background") for op in added))
+
+    def test_background_survives_a_correction_and_a_saved_notice(self):
+        note = "Background: Two tests stopped. The cause is unknown."
+        store = UR.empty_store()
+        with tempfile.TemporaryDirectory() as directory:
+            db, sign_in = Path(directory) / "none.sqlite", Path(directory) / "si"
+            UR.apply_ops(store, {"adds": [{"request": "What happened?", "result": "First answer.",
+                                           "background": note, "source_message_id": "first"}]}, db, sign_in)
+            item = store["items"][0]
+            UR.apply_ops(store, {"updates": [{"id": item["id"], "result": "Correction.",
+                                               "source_message_id": "second"}]}, db, sign_in)
+            self.assertEqual(UR.display_result(item), note + " Correction.")
+            notices = Path(directory) / "notes.json"
+            notices.write_text(json.dumps([{"id": "notice", "text": note + "\nThey stopped again."}]))
+            UR.ingest_saved_notices_deterministic(store, notices, extra_terms=[])
+            notice = store["items"][-1]
+            self.assertEqual(notice["background"], note)
+            self.assertEqual(UR.display_result(notice), note + " They stopped again.")
+
+    def test_newer_background_replaces_old_on_update_and_replay(self):
+        old_bg = "Background: Two tests stopped. The cause is unknown."
+        new_bg = "Background: Root cause found in valve. Valve replaced."
+        replayed_bg = "Background: Replayed with updated diagnosis."
+        store = UR.empty_store()
+        with tempfile.TemporaryDirectory() as directory:
+            db, sign_in = Path(directory) / "none.sqlite", Path(directory) / "si"
+            UR.apply_ops(
+                store,
+                {
+                    "adds": [
+                        {
+                            "request": "What happened?",
+                            "result": "First answer.",
+                            "background": old_bg,
+                            "source_message_id": "first",
+                            "asked_at": "2026-12-28T10:00:00Z",
+                            "updated_at": "2026-12-28T10:00:00Z",
+                        }
+                    ]
+                },
+                db,
+                sign_in,
+            )
+            item = store["items"][0]
+            # Mark seen, then deliver a newer result with its own background
+            item["status"] = "seen"
+            item["seen_at"] = "2026-12-28T11:00:00Z"
+            item["seen_version_at"] = "2026-12-28T11:00:00Z"
+            UR.apply_ops(
+                store,
+                {
+                    "updates": [
+                        {
+                            "id": item["id"],
+                            "result": "Valve fixed.",
+                            "background": new_bg,
+                            "source_message_id": "second",
+                            "updated_at": "2026-12-28T12:00:00Z",
+                        }
+                    ]
+                },
+                db,
+                sign_in,
+            )
+            self.assertEqual(item["background"], new_bg)
+            self.assertEqual(UR.display_result(item), new_bg + " Valve fixed.")
+            self.assertNotIn(old_bg, UR.display_result(item))
+
+            # Replayed add with same source_message_id/request/result and newer background
+            UR.apply_ops(
+                store,
+                {
+                    "adds": [
+                        {
+                            "request": "What happened?",
+                            "result": "Valve fixed.",
+                            "background": replayed_bg,
+                            "source_message_id": "second",
+                            "asked_at": "2026-12-28T12:00:00Z",
+                            "updated_at": "2026-12-28T12:30:00Z",
+                        }
+                    ]
+                },
+                db,
+                sign_in,
+            )
+            self.assertEqual(item["background"], replayed_bg)
+            self.assertEqual(UR.display_result(item), replayed_bg + " Valve fixed.")
+
+    def test_result_keeps_its_authors_background(self):
+        note = "On 2 Dec the pump stopped. Two restarts failed. The cause is unknown."
+        source = {"id": "source", "at": NOW, "speaker": "MAIN", "text": "Background: " + note + "\nPump replaced."}
+        for kind in ("adds", "updates"):
+            op = {"source_message_id": "source", "result": "Pump replaced."}
+            def result():
+                return UR.display_result(UR.normalize_chunk_ops({kind: [op]}, {"source": source}, {}, [source])[kind][0])
+            self.assertEqual(result(), "Background: " + note + " Pump replaced.")
+            op["result"] = result()
+            self.assertEqual(result().count(note), 1)
+            op["result"] = "Pump replaced."
+            source["speaker"] = "OWNER"
+            self.assertEqual(result(), "Pump replaced.")
+            source["speaker"] = "MAIN"
+
+
     def test_scrub_removes_secrets_private_terms_and_voice_sign_in(self):
         raw = (
             "token ghp_1234567890abcdefghij1234 key sk-abc1234567890abcdef "
@@ -330,8 +444,8 @@ class JourneyAndParityTests(unittest.TestCase):
                 raise AssertionError(f"UNREAD_RESULTS_BIN is not executable: {prebuilt}")
             cls.blood_bin = p
             return
-        blood = os.environ.get("BLOOD_BIN") or shutil.which("blood") or str(Path.home() / ".local/bin/blood")
-        if Path(blood).is_file() and os.access(blood, os.X_OK):
+        blood = compiler()
+        if blood:
             bdir = Path(tempfile.mkdtemp(prefix="ur-blood-bin-"))
             out = bdir / "unread-results"
             done = subprocess.run(
@@ -798,6 +912,24 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         self.assertEqual(len(ov_calls.read_text(encoding="utf-8").splitlines()), 1, "overlapping sync must serialize and call model only once")
         ov_store = json.loads(st_ov.read_text(encoding="utf-8"))
         self.assertEqual(len(ov_store["items"]), 1, "overlapping sync must never duplicate unlinked answers")
+
+    def test_the_job_lines_of_a_collected_notice_and_of_a_card_never_reach_the_list(self):
+        """Programs end their messages with a Job and a Seat line, for the cost reports. The owner's list is the same with and without them."""
+        bundle = ("Earlier update (2026-12-26T07:05:00+00:00). Later corrections take precedence. Agent update from mcp:lead-1:\nThe backup of volume A failed.\n\n"
+                  "Earlier update (2026-12-26T07:06:00+00:00). Later corrections take precedence. Agent update from mcp:lead-2:\nThe certificate expires on Friday.")
+        card = "New decision: Replace the disk now? Recommendation: yes."
+        lines = "\nJob: as mcp:lead-1 at 2026-12-26T07:05:00.000Z\nSeat: as thread-jobs"
+        results = []
+        for name, end in (("without", ""), ("with", lines)):
+            thread = "thread-jobs-" + name
+            add_msg(self.t3_home, "bundle-" + name, thread, "user", "2026-12-26T07:10:00Z", bundle + end, "agent")
+            add_msg(self.t3_home, "card-" + name, thread, "user", "2026-12-26T07:11:00Z", card + end, "agent")
+            kept, _, bundles = UR.read_messages_range(self.db, thread, None, None, None, [])
+            results.append(([row["text"] for row in kept], [row["blocks"] for row in bundles]))
+        self.assertEqual(results[0], results[1])
+        self.assertIn("The certificate expires on Friday.", str(results[0]))
+        self.assertIn("Replace the disk now?", str(results[0]))
+        self.assertNotIn("Job:", str(results[1]))
 
     def test_flushed_chat_bundle_and_waiting_notices_ingest_verbatim_without_model_or_duplicates(self):
         filler = "Routine progress line for another module. " * 260

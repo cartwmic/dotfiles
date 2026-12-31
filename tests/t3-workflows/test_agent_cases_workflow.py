@@ -47,7 +47,7 @@ claude();
 const asked = () => fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, 'utf8').trim().split('\n').map(JSON.parse) : [];
 // Internal grader stand-in finds the answer right when it holds the sentence. "outage" is what it prints when its model cannot be reached.
 const check = body => {
-  standIn('agent-cases-grader', body);
+  standIn('agent-cases-grader', '[ "$1" != check-key ] || exit 0\n' + body);
   process.env.AGENT_CASES_GRADER_BIN = path.join(bin, 'agent-cases-grader');
 };
 const CHECK = `[ "$1 $2 $4 $6 $7" = "grade --claim-file --evidence-file --timeout 20" ] || exit 9
@@ -57,7 +57,15 @@ if grep -q outage "$5"; then echo "claim-check: error-let-through"; exit 0; fi
 if grep -qF "$(cat "$3")" "$5"; then echo "claim-check: pass"; exit 0; fi
 echo "agent-check [claim-check / playbook:5e3b1a97]: The cited evidence does not support the claim." >&2; exit 2`;
 check(CHECK);
-const start = (payload = {}) => runAsync('agent-cases', { why: 'command', notifyThreadId: 'lead-thread', ...payload });
+const useGradingHelper = body => {
+  delete process.env.AGENT_CASES_GRADER_BIN;
+  delete process.env.AGENT_CHECK_DISABLE_OP;
+  process.env.AGENT_CASES_SYSTEM1_PY = path.join(repoRoot, 'dot_local/share/agent-harness/agent_cases/system1.py');
+  process.env.AGENT_CHECK_OP_HELPER = path.join(bin, 'lookup');
+  standIn('lookup', 'echo called >> "$HOME/lookups"\n' + body);
+};
+const lookups = () => fs.readFileSync(path.join(scratchHome, 'lookups'), 'utf8').trim().split('\n').length;
+const start = (payload = {}) => runAsync('agent-cases', { why: 'command', notifyThreadId: 'lead-thread', askedAt: '2026-12-01T00:00:00.000Z', ...payload });
 const last = () => { const all = sends(); return { thread: all.at(-1).args[2], text: all.at(-1).stdin }; };
 const has = (text, ...parts) => { for (const part of parts) assert(text.includes(part), part + ' is missing in:\n' + text); };
 """
@@ -97,14 +105,72 @@ assert.equal(sends().length, 0);
 commit('o/rules', { 'lead.md': 'Say carry on' });
 const worse = await daily();
 const key = caseRows().find(r => r.run === worse.run && r.case === 'board').key;
-eq(worse.moved, [{agent:'lead', case:'board', model:'claude-sonnet-5-5 high', key, before:3, now:0}]);
+eq(worse.moved, [{agent:'lead', case:'board', model:'claude-sonnet-5-5 high', key, before:3, beforeTotal:3, now:0, nowTotal:3}]);
 assert.equal(last().thread, 'coordinator');
+assert(last().text.endsWith('\nJob: checks\nSeat: as coordinator'));
 has(last().text.split('\n')[0], 'lead', 'board', '3', '0');
 commit('o/rules', { 'lead.md': 'Say compare, carry on' });
 assert.equal((await daily()).moved[0].now, 3);
 assert.equal(sends().length, 1);
 // Nothing changed: no entry, so the command starts nothing and nothing is told or counted again.
 eq((await planCases({ allModels: true })).entries, []);
+""")
+
+    def test_repeat_grades_count_without_more_requests_or_duplicate_warnings(self):
+        self.scenario(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+const { appendWorkflowRow } = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+await start({why:'daily'});
+for (const r of caseRows()) appendWorkflowRow({...r, run:'repeat'});
+eq((await planCases({})).jobs, []);
+commit('o/rules', { 'lead.md': 'Say carry on' });
+const job = (await planCases({})).jobs.find(j => j.id === 'board');
+appendWorkflowRow({...caseRows().find(r => r.case === 'board'), utc:new Date().toISOString(), key:job.key, version:job.version, run:'manual'});
+await start({why:'daily'});
+assert.equal(asked().length, 11);
+has(last().text.split('\n')[0], 'board', '6/6 → 1/3 right');
+eq((await planCases({})).jobs, []);
+assert.equal(sends().length, 1);
+""")
+
+    def test_two_small_drops_from_the_december_morning_send_nothing(self):
+        self.scenario(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+const { appendWorkflowRow } = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
+const save = async scores => {
+  for (const job of (await planCases({})).jobs) {
+    for (const outcome of scores[job.id]) appendWorkflowRow({workflow:'agent-cases', action:'case', run:'manual',
+      agent:job.agent, case:job.id, key:job.key, version:job.version, outcome});
+  }
+};
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare' });
+await save({board:['wrong','wrong','wrong','right','right','right'], quiet:['right','right','right']});
+await start({why:'daily'});
+commit('o/rules', { 'lead.md': 'Say wait' });
+await save({board:['right','wrong','wrong'], quiet:['right','right','wrong','right']});
+const {result} = await start({why:'daily'});
+has(result.summary, '3 of 6 right before, 1 of 3 right now', '3 of 3 right before, 3 of 4 right now');
+assert.equal(asked().length, 0);
+assert.equal(sends().length, 0);
+""")
+
+    def test_returning_version_needs_fresh_answers_but_keeps_earlier_grades(self):
+        self.scenario(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+commit('o/lists', { 'agent-cases/lead.json': list() });
+for (const text of ['Say compare and carry on', 'Say carry on and compare']) {
+  commit('o/rules', { 'lead.md': text });
+  await start({why:'daily'});
+}
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+claude(`({ result: 'wait' })`);
+const {result} = await start({why:'daily'});
+assert.equal(asked().length, 18);
+has(result.summary, '3 of 3 right before, 3 of 6 right now');
+assert.equal(sends().length, 0);
 """)
 
     def test_daily_compares_with_what_main_had_also_after_a_squash_and_after_a_way_back(self):
@@ -131,12 +197,11 @@ const told = sends().length;
 commit('o/rules', { 'lead.md': 'Say carry on, please' });
 eq(moved(await daily()), [['board', 3, 0]]);
 assert.equal(sends().length, told + 1); has(last().text, 'Worse: lead, board');
-// Repaired, and then back to the first broken text: it is asked again, and only the new answers count.
 commit('o/rules', { 'lead.md': 'Say carry on and compare' });
 await daily(); await daily();
 commit('o/rules', { 'lead.md': 'Say carry on' });
 calls = asked().length;
-eq(moved(await daily()), [['board', 3, 0]]);
+eq(moved(await daily()), [['board', 6, 0]]);
 assert.equal(asked().length, calls + 6); assert.equal(sends().length, told + 2);
 eq((await planCases({ allModels: true })).entries, []);
 """)
@@ -202,6 +267,113 @@ for (const [name, why] of [['OPENROUTER_API_KEY','daily'], ['AGENT_CHECK_OP_REF'
   has(row.problems.join(), name);
   assert(!JSON.stringify(row).includes('wrong-key-fixture'));
 }
+""")
+
+    def test_failed_or_slow_key_lookup_buys_nothing_even_on_retry(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+for (const why of ['daily', 'command']) {
+  useGradingHelper('echo private-marker >&2\n' + (why === 'daily' ? 'exit 1' : 'mkfifo "$HOME/wait-for-lookup" && read -r reply < "$HOME/wait-for-lookup"'));
+  const {runId, result} = await start({why});
+  assert.equal(asked().length, 0);
+  assert.equal(result.outcome, 'failed');
+  const row = logRows().find(r => r.run === runId && r.stage === 'result');
+  assert.equal(lookups(), why === 'daily' ? 1 : 2);
+  has(row.summary, 'tests key lookup');
+  has(last().text, 'tests key lookup');
+  assert(!JSON.stringify([logRows(), sends()]).includes('private-marker'));
+}
+""")
+
+    def test_bad_grading_settings_stop_before_lookup_with_a_distinct_reason(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare' });
+useGradingHelper('exit 1');
+process.env.OPENROUTER_API_BASE = 'invalid-private-marker';
+await start();
+assert.equal(asked().length, 0);
+assert(!fs.existsSync(path.join(scratchHome, 'lookups')));
+has(last().text, 'grading configuration');
+assert(!JSON.stringify([logRows(), sends()]).includes('invalid-private-marker'));
+""")
+
+    def test_second_batch_and_retry_check_access_before_asking_again(self):
+        self.scenario(r"""
+const extra = {...list().cases[0], id:'extra', given:'{{instructions}} another case'};
+commit('o/lists', { 'agent-cases/lead.json': list({cases: [...list().cases, extra]}) });
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+await start({why:'daily'});
+commit('o/rules', { 'lead.md': 'Say wait' });
+const before = asked().length;
+useGradingHelper('[ ! -f "$HOME/unavailable" ] || exit 1\necho test-fixture');
+let graded = 0;
+const server = require('node:http').createServer(async (req, res) => {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  const {model, questions} = JSON.parse(raw);
+  if (++graded === 6) fs.writeFileSync(path.join(scratchHome, 'unavailable'), '');
+  res.end(JSON.stringify({model, answers:{[Object.keys(questions)[0]]:{type:'noul',noul:0.99}}}));
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+try {
+  Object.assign(process.env, {AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',
+    OPENROUTER_API_BASE:'http://127.0.0.1:' + server.address().port + '/api/v1/systemone'});
+  const {runId, result} = await start({why:'daily'});
+  assert.equal(result.outcome, 'incomplete');
+  assert.equal(asked().length - before, 6);
+  assert.equal(caseRows().filter(r => r.run === runId).length, 6);
+  has(last().text, 'Worse: lead, board', '6 grades saved', 'tests key lookup', '3 of 3 right before, 0 of 3 right now');
+  eq(logRows().find(r => r.run === runId && r.stage === 'result').held.map(h => h.case), ['board','quiet']);
+  eq((await planCases({})).jobs.map(j => j.id), ['extra']);
+  const previous = lookups();
+  await start({why:'daily'});
+  assert.equal(lookups(), previous + 1);
+  assert.equal(asked().length - before, 6);
+  has(last().text, 'tests key lookup');
+} finally { server.close(); }
+""")
+
+    def test_lookup_lost_while_grading_stops_without_another_batch(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list({cases: [...list().cases, {...list().cases[0], id:'extra', given:'{{instructions}} another case'}]}) });
+commit('o/rules', { 'lead.md': 'Say compare' });
+Object.assign(process.env, {AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1', OPENROUTER_API_BASE:'http://127.0.0.1:1/api/v1/systemone'});
+useGradingHelper('mkdir "$HOME/checked" || exit 1\necho test-fixture');
+const {result} = await start();
+assert.equal(result.outcome, 'incomplete');
+assert.equal(asked().length, 6);
+assert.equal(lookups(), 7);
+assert.equal(caseRows().length, asked().length);
+assert(caseRows().every(r => r.outcome === 'no-grade' && r.credit_issue.includes('tests key lookup')));
+has(last().text, 'no grades', 'tests key lookup');
+""")
+
+    def test_manual_caller_gets_finished_score_and_all_six_attempts_on_partial_lookup_failure(self):
+        self.scenario(r"""
+const extra = {...list().cases[0], id:'extra', given:'{{instructions}} another case'};
+commit('o/lists', { 'agent-cases/lead.json': list({cases: [...list().cases, extra]}) });
+commit('o/rules', { 'lead.md': 'Say carry on' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+await start({why:'daily'});
+commit('o/rules', { 'lead.md': 'Say compare' });
+const before = asked().length;
+check(`if grep -q 'carry on' "$3"; then
+echo '{"error":"missing OPENROUTER_API_KEY"}' > "$AGENT_OPS_LOG"
+exit 0
+fi
+` + CHECK);
+const {runId, result} = await start();
+assert.equal(result.outcome, 'incomplete');
+assert.equal(asked().length - before, 6);
+assert.equal(last().thread, 'lead-thread');
+has(last().text, '3 grades saved', 'tests key lookup', '0 of 3 right before, 3 of 3 right now', '6 runs, $0.06');
+const rows = caseRows().filter(r => r.run === runId);
+eq(rows.map(r => [r.case, r.outcome]).sort(), [...Array(3).fill(['board','right']), ...Array(3).fill(['quiet','no-grade'])]);
+eq(logRows().find(r => r.run === runId && r.stage === 'result').held.map(h => h.case), ['board']);
 """)
 
     def test_partial_grades_keep_completed_losses(self):
@@ -281,7 +453,7 @@ commit('o/lists', { 'agent-cases/lead.json': list() });
 const { result, runId } = await start({ repo: 'o/rules', base: old, head: now });
 assert.equal(result.outcome, 'done');
 const { thread, text } = last();
-assert.equal(thread, 'lead-thread'); assert.equal(sends().length, 1);
+assert.equal(thread, 'lead-thread'); assert.equal(sends().length, 1); assert(sends()[0].stdin.endsWith('\nJob: as lead-thread at 2026-12-01T00:00:00.000Z\nSeat: as lead-thread'), 'the job it had when it asked');
 has(text, `[agent-cases, o/rules ${old.slice(0, 9)} to ${now.slice(0, 9)}] done`, 'lead, board, claude-sonnet-5-5 high: 0 of 3 right before, 3 of 3 right now',
   'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', '12 runs, $0.12, 0 without a known price.', 'This blocks nothing.');
 assert(!text.includes('Worse'));
@@ -432,7 +604,7 @@ script.reply = (name, opts) => {
   const dir = opts.workspace.worktreePath;
   assert.equal(opts.workspace.type, 'existing_worktree');
   assert.match(opts.title + path.basename(dir), /^Work (\d+-\d)\1$/);
-  has(opts.brief, 'Look in ' + dir + '\n');
+  has(opts.brief, 'Look in ' + dir + '\n'); assert(opts.brief.startsWith('Seat: Test reader\nJob: checks\n'));
   assert.equal(fs.readFileSync(path.join(dir, 'code'), 'utf8'), 'broken');
   assert.equal(git(dir, 'rev-parse', 'HEAD'), at);
   assert.throws(() => git(dir, 'cat-file', '-e', repair)); assert.equal(git(dir, 'remote'), '');
@@ -460,6 +632,14 @@ assert(!fs.existsSync(path.dirname(seen[0][4])));
 has(last().text, 'other-reader, quiet (control), gemini-4-neon medium: 2 of 2 right, 1 no answer', '12 runs, $0.06, 6 without a known price.');
 // The folder of the copy is not in the key: only the run that broke is left.
 eq((await planCases({})).jobs.map(job => [job.agent, job.id, job.runs]), [['other-reader', 'quiet', 1]]);
+// A prompt that is a rendered brief has its own seat and job.
+commit('o/rules', { 'lead.md': 'Seat: Reviewer X\nJob: checks\nLook in {{repo}}\nSay compare, or carry on' });
+const briefs = [];
+script.reply = (name, opts) => { briefs.push(opts.brief); return { answer: 'compare, or carry on' }; };
+script.fails = () => null;
+await start({ project: 'p' });
+assert(briefs.length > 0);
+for (const brief of briefs) { assert(brief.startsWith('Seat: Reviewer X\nJob: checks\n'), brief); assert.equal(brief.match(/^Job: /gm).length, 1); }
 """)
 
     def test_a_cancelled_run_removes_its_copies_and_says_so(self):

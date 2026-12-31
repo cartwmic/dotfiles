@@ -72,7 +72,14 @@ CARD = {
         "links": [{"label": "PR", "url": "https://example.test/pr/12"}, {"url": "https://example.test/no-label"}],
     },
 }
-PAYLOAD = {"key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"], "replyThreadId": "reply-thread", "urgent": False}
+BACKGROUND = "2026-01-01 Order search took 3 minutes. The new index is untested."
+STORY = {
+    "what": "Order search indexes store receipts so queries finish in under a second.",
+    "happened": "2026-01-01 Order search took 3 minutes during peak load.",
+    "his_words": "he has not said anything on this, looked in Main chat and Plane",
+    "today": "The new index is built on the branch and untested in production.",
+}
+PAYLOAD = {"story": STORY, "key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"], "replyThreadId": "reply-thread", "urgent": False}
 
 
 class Base(unittest.TestCase):
@@ -123,8 +130,8 @@ class Base(unittest.TestCase):
 
 
 class Answer(Base):
-    def send(self, *extra, stdin="", env=None, real=False):
-        return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", "pick", *extra],
+    def send(self, *extra, choice="pick", stdin="", env=None, real=False):
+        return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", choice, *extra],
                             stdin=stdin, env=env, real=real)
 
     def test_list_prints_each_card_with_its_choices_descriptions_reasons_other_and_links(self):
@@ -219,8 +226,52 @@ class Answer(Base):
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][8]), {"choice": "pick"})
         self.assertFalse(self.last()["has_reason"])
 
+    def owner_message(self, mid, by="user", thread="main"):
+        self.env["HOME"] = str(self.tmp)
+        workflows = self.tmp / ".t3/workflows"
+        workflows.mkdir(parents=True, exist_ok=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "main"')
+        t3_store.add(self.tmp / ".t3", "orchestration_v2_projection_messages", message_id=mid, thread_id=thread,
+                     role="user", created_at="2026-01-01T00:00:00Z",
+                     payload_json=json.dumps({"createdBy": by, "creationSource": "web", "text": "Yes"}))
+
+    def test_approval_requires_its_message_before_sending(self):
+        for choice in ("approve", "override"):
+            r = self.send(choice=choice, env=self.replies("Delivered."), real=True)
+            self.assertIn("--owner-message", r.stderr)
+            self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.calls.exists())
+
+    def test_bad_owner_message_never_signals_and_corrected_id_works(self):
+        self.owner_message("m1")
+        self.owner_message("m2", thread="elsewhere")
+        for mid in ("m1 | 2026-12-26T03:07:53.707Z", "missing", "m2"):
+            r = self.send("--owner-message", mid, choice="approve", env=self.replies("Delivered."), real=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--owner-message", r.stderr)
+            self.assertFalse(self.calls.exists())
+            self.assertEqual(self.last()["outcome"], "input-refused")
+            self.assertIn("--owner-message", self.last()["error"])
+        self.assertEqual(self.send("--owner-message", "m1", choice="approve", env=self.replies("Delivered."), real=True).returncode, 0)
+        self.assertEqual(len(self.t3_calls()), 1)
+        signal = json.loads(self.t3_calls()[0]["argv"][-1])
+        home = self.tmp / ".t3"
+        question = dict(key="k", decision="Accept?", choices=["approve", "reject"])
+        t3_store.add(home, "workflow_runs", run_id="run-1", workflow="decision", status="completed",
+                     input_json=json.dumps(question), result_json=json.dumps(dict(key="k", choice="approve", outcome="answered")))
+        t3_store.add(home, "workflow_steps", run_id="run-1", name="decision", status="completed",
+                     result_json=json.dumps(dict(signal, answeredBy="Main", answeredAt="2026-01-02T00:00:00Z")))
+        script = REPO / "dot_local/share/agent-harness/workflow_clients/land-evidence.py"
+        result = subprocess.run([sys.executable, str(script), "card", "run-1"], env=self.env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout)["answeredBy"], "Main")
+
     def test_the_log_names_the_owners_assistant_and_t3_gets_the_full_message_id(self):
         spoken, typed = "message:mcp:client%3Amade-up-sign-in:thread-send:m1", "0f0f0f0f-0000-4000-8000-000000000001"
+        self.owner_message(spoken, "agent")
+        self.owner_message(typed)
+        config = self.tmp / ".config/agent-harness"
+        config.mkdir(parents=True)
+        (config / "owner-sign-in").write_text("made-up-sign-in")
         for sent, logged in ((spoken, "message:mcp:client%3Aowner's assistant:thread-send:m1"), (typed, typed)):
             self.assertEqual(self.send("--owner-message", sent, env=self.replies("Delivered.")).returncode, 0)
             self.assertEqual(self.last()["owner_message"], logged)
@@ -261,6 +312,53 @@ class Open(Base):
     def open(self, stdin=json.dumps(PAYLOAD), env=None, real=False):
         return self.run_cmd(OPEN, stdin=stdin, env=env, real=real)
 
+    def test_linked_question_is_the_result_and_never_opens_on_the_host(self):
+        home = self.tmp / ".t3"
+        for thread in ("local", "job", "other"):
+            source = {} if thread == "local" else {"delegatedFrom": {"environmentId": "desktop", "threadId": "parent"}}
+            t3_store.add(home, "orchestration_v2_projection_threads", thread_id=thread, payload_json=json.dumps(source))
+        (home / "userdata/environment-id").write_text("host")
+        env = dict(STEWARD_HOSTNAME="agent-host", ASK_OWNER_T3_DB=str(home / "userdata/statev2.sqlite"))
+        def ask(job):
+            return self.run_cmd(OPEN, ["--separate"], stdin=json.dumps(dict(PAYLOAD, mainThreadId="wrong")),
+                                env=dict(env, T3CODE_THREAD_ID=job), real=True)
+        first = ask("job")
+        self.assertEqual(first.returncode, 1)
+        self.assertIn("End your turn", first.stderr)
+        instruction, raw = first.stdout.splitlines()
+        data = json.loads(raw)
+        self.assertEqual(data, dict(PAYLOAD, replyThreadId="parent", key=data["key"]))
+        self.assertEqual(self.last()["key"], data["key"])
+        self.assertIn("decision-open --separate", instruction)
+        self.assertIn("environmentId host, threadId job, clientRequestId " + data["key"], instruction)
+        self.assertEqual(first.stdout, ask("job").stdout)
+        self.assertNotEqual(data["key"], json.loads(ask("other").stdout.splitlines()[-1])["key"])
+        self.assertFalse(self.t3_calls())
+        self.assertEqual(self.open(raw, self.replies(json.dumps({"id":"card", "status":"running"}))).returncode, 0)
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][-1]), data)
+        self.assertEqual(self.open(env=dict(env, T3CODE_THREAD_ID="local", FAKE_REPLY='{"id":"local","status":"running"}')).returncode, 0)
+
+    def test_unverified_parent_logs_job_and_cause_without_opening_a_card(self):
+        home = self.tmp / ".t3"
+        env = dict(STEWARD_HOSTNAME="agent-host", ASK_OWNER_T3_DB=str(home / "userdata/statev2.sqlite"),
+                   T3CODE_THREAD_ID="job")
+
+        def refused(cause):
+            result = self.open(env=env, real=True)
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            record = self.last()
+            self.assertEqual((record["job"], record["failure"], record["outcome"]), ("job", cause, "parent-unverified"))
+            self.assertFalse(self.t3_calls())
+
+        refused("database-unavailable")
+        t3_store.add(home, "orchestration_v2_projection_threads", thread_id="other", payload_json="{}")
+        refused("job-missing")
+        source = {"delegatedFrom": {"environmentId": "desktop", "threadId": "parent"}}
+        t3_store.add(home, "orchestration_v2_projection_threads", thread_id="job", payload_json=json.dumps(source))
+        refused("environment-unavailable")
+        (home / "userdata/environment-id").write_text("bad route")
+        refused("invalid-route")
+
     def test_missing_quote_does_not_prevent_opening_a_correction(self):
         card = dict(PAYLOAD, correction=True)
         result = self.open(stdin=json.dumps(card), env=self.replies(json.dumps({"id": "run-1", "status": "waiting"})))
@@ -290,6 +388,48 @@ class Open(Base):
         self.assertEqual((r.returncode, len(self.t3_calls()) - before, self.last()["outcome"], self.last()["exit"]), (64, 0, "refused-question", 64), r.stderr)
         self.assertIn("decision-open --help", r.stderr)
         return r
+
+    def test_missing_origin_preserves_the_draft_for_its_author(self):
+        bad = dict(PAYLOAD, story=dict(STORY, his_words="No link here."), choices=[{"label": "yes"}, "no"])
+        refused = self.refused_question(bad)
+        self.assertIn("his_words", refused.stderr)
+        saved = Path(refused.stderr.split("Draft saved at ")[1].splitlines()[0])
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(saved.read_text()), bad)
+        # Generic filler from #3388 must be refused
+        filler_3388 = "2026-12-30 The review of change 3388 in cartwmic/dotfiles left one issue unresolved. The lead needs your decision before the change can go ahead."
+        ref_filler = self.refused_question(dict(PAYLOAD, story=dict(STORY, happened=filler_3388)))
+        self.assertIn("generic filler", ref_filler.stderr)
+        # Valid citation link or top-level story fields open and propagate story in the workflow payload
+        cited = dict(STORY, his_words='He asked ["make it fast"](t3-citation://v1/env/t1/m1).')
+        top_level = {k: v for k, v in PAYLOAD.items() if k != "story"}
+        top_level.update(cited)
+        result = self.open(json.dumps(top_level), env=self.replies(json.dumps({"id": "r-story-1", "status": "waiting"})))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sent_argv = json.loads(self.calls.read_text(encoding="utf-8").splitlines()[-1])["argv"]
+        sent_payload = json.loads(sent_argv[sent_argv.index("--input") + 1])
+        self.assertEqual(sent_payload["story"], cited)
+
+    def test_requires_background(self):
+        for field in ("what", "happened", "his_words", "today"):
+            with self.subTest(missing=field):
+                bad_story = {k: v for k, v in STORY.items() if k != field}
+                err = self.refused_question(dict(PAYLOAD, story=bad_story)).stderr
+                self.assertIn(field, err)
+        # Import stories markdown into card-paragraphs.json + card-numbers.json
+        md_file = self.tmp / "stories.md"
+        md_file.write_text("### Pump check <!-- a1b2c3d4 -->\nWhat it is. Today it waits.\n\n**Yes** starts it. **No** skips it.\n", encoding="utf-8")
+        fake_q = json.dumps([{"runId": "a1b2c3d4deadbeef", "name": "decision"}])
+        r_imp = subprocess.run(
+            [sys.executable, str(REPO / "dot_local/bin/executable_decision-open"), "--import-stories", str(md_file)],
+            capture_output=True, text=True,
+            env={**self.env, "DECISION_T3_BIN": str(self.fake_t3(DISPATCH)), "FAKE_QUESTIONS": fake_q},
+        )
+        self.assertEqual(r_imp.returncode, 0, r_imp.stderr)
+        stored = json.loads((Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "card-paragraphs.json").read_text(encoding="utf-8"))
+        self.assertIn("Pump check", stored["a1b2c3d4deadbeef"])
+        nums = json.loads((Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "card-numbers.json").read_text(encoding="utf-8"))
+        self.assertEqual(nums["by_run"]["a1b2c3d4deadbeef"], 201)
 
     def test_a_card_with_no_recommendation_or_only_the_generic_one_is_refused_and_nothing_opens(self):
         without = {k: v for k, v in PAYLOAD.items() if k != "recommendation"}
@@ -335,10 +475,6 @@ class Open(Base):
         dup = next(row for row in rows if row["outcome"] == "dup-refused")
         self.assertEqual({k: dup[k] for k in ("workflow", "run", "stage", "item", "gate", "rule")},
                          {"workflow": "decision-open", "run": "run-g", "stage": "decision-open", "item": None, "gate": "run-g:approve-plan", "rule": "item"})
-        recommended = next(row for row in rows if row["outcome"] == "gate-recommended")
-        self.assertEqual({k: recommended[k] for k in ("workflow", "run", "stage", "gate", "text", "by", "source")},
-                         {"workflow": "gate-park", "run": "run-g", "stage": "gate-park", "gate": "run-g:approve-plan",
-                          "text": "merge", "by": "reply-thread", "source": "decision-refused"})
         self.assertTrue(all(row["utc"] and row["workflow"] and row["stage"] for row in rows))
 
     def test_a_card_whose_link_is_an_open_gate_link_is_refused_and_open_items_gets_the_links(self):
@@ -437,9 +573,17 @@ class Open(Base):
         self.assertEqual(len(self.t3_calls()), 1, "a refused card never reaches t3")
 
     def test_a_reply_thread_that_is_not_a_thread_id_is_refused_because_the_answer_would_be_lost(self):
-        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId="bad id")))
-        self.assertEqual((r.returncode, self.t3_calls()), (64, []))
-        self.assertIn("the answer would be lost", r.stderr)
+        for bad in ("bad id", "%", "thread:delegated-task:command%3", "x" * 201):
+            with self.subTest(bad=bad[:40]):
+                r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId=bad)))
+                self.assertEqual((r.returncode, self.t3_calls()), (64, []))
+                self.assertIn("the answer would be lost", r.stderr)
+
+    def test_the_chat_of_a_delegated_task_can_get_the_answer(self):
+        chat = "thread:delegated-task:command%3Amcp%3Aab-12%3Adelegate-task%3Acd-34"
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, replyThreadId=chat)), env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["replyThreadId"], chat)
 
     def test_the_log_line_has_the_key_and_status_but_no_card_text(self):
         self.open(env=self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}})))
@@ -594,6 +738,60 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(sent["recommendation"], self.PLAN["recommendation"])
         self.assertEqual(sent["missing"], "Drops the off switch.")
 
+    def test_failed_clean_start_then_retry_of_original_gap(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        self.assertEqual(self.open(card, real=True).returncode, 64)
+        self.env["FAKE_START_EXIT"] = "1"
+        repaired = {**card, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}]}
+        self.assertNotEqual(self.open(repaired, real=True).returncode, 0)
+        self.assertEqual(self.checks()[-1]["outcome"], "clean")
+        self.calls.unlink()
+        del self.env["FAKE_START_EXIT"]
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        retry = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+
+    def test_a_failed_card_start_does_not_resolve_the_gap(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        self.assertEqual(self.open(card, real=True).returncode, 64)
+        self.env["FAKE_START_EXIT"] = "1"
+        failed = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertNotEqual(failed.returncode, 0, failed.stderr)
+        self.assertEqual(self.checks()[-1]["outcome"], "sent_with_missing")
+        self.calls.unlink()
+        del self.env["FAKE_START_EXIT"]
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        retry = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+
+    def test_previously_refused_card_warns_if_the_reader_fails_on_retry(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        refused = self.open(card, real=True)
+        self.assertEqual((refused.returncode, self.t3_calls()), (64, []), refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        retry = self.open(card, args=["--send-with-missing"], real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+        self.assertEqual(self.sent()["recommendation"], self.PLAN["recommendation"])
+        self.assertEqual(self.last()["words_check"], "reader_error")
+
+    def test_warning_follows_the_card_key_when_pages_change_or_are_shared(self):
+        links = [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]
+        card = {**self.PLAN, "links": links}
+        refused = self.open(card, real=True)
+        self.assertEqual(refused.returncode, 64, refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        other = self.open(card, key="other-question", real=True)
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        links.append({"label": "Mockup", "url": f"{self.api_base}/view/mockup"})
+        retry = self.open(card, real=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
+
     def test_multi_shartifact_card_checks_pages_together_and_supports_send_with_missing(self):
         ok_card = {**self.PLAN, "links": [
             {"label": "Plan", "url": f"{self.api_base}/view/plan-ok"},
@@ -704,17 +902,17 @@ class WordsCheckOnTheCard(Base):
         r = self.open(card)
         self.assertEqual((r.returncode, self.t3_calls(), self.checks()), (3, [], []), r.stderr)
 
-    def request(self, design="design: skipped A revert undoes it.", cards=(), ask=True, send_with_missing=False, **fields):
+    def request(self, design="design: skipped A revert undoes it.", cards=(), ask=True, send_with_missing=False, filename="intent.json", **fields):
         """Run `change intent --ask` (or without --ask) on a request in its own folder, while `cards` are open."""
         self.fake_t3(DISPATCH)
-        path = self.tmp / "request" / "intent.json"
+        path = self.tmp / "request" / filename
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps({
             "repo": "octo/shop", "source": "message-1",
             "lines": ["1. Keep it small and add an off switch."], "exclusions": [],
             "plane": "Plane: SHOP-7", "design": design, "exceptions": [],
             "examples": ["You flip the off switch and the loop stops."],
-            "recommendation": self.ADVICE, **fields,
+            "recommendation": self.ADVICE, "story": STORY, **fields,
         }), encoding="utf-8")
         before = path.read_text(encoding="utf-8")
         env = {**self.env, "FAKE_START": json.dumps({"runId": "card-1"}), "FAKE_QUESTIONS": json.dumps(list(cards)), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
@@ -726,6 +924,28 @@ class WordsCheckOnTheCard(Base):
 
     def starts(self):
         return [call["argv"] for call in self.t3_calls() if call["argv"][1] == "start"]
+
+    def test_unknown_origin_requires_places_checked_and_keeps_the_request(self):
+        for bad_story in (
+            dict(STORY, his_words="No link at all"),
+            dict(STORY, happened="The review left one issue unresolved."),
+        ):
+            r, path, before = self.request(story=bad_story)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(path.read_text(), before)
+            self.assertFalse(self.starts())
+        r, _, _ = self.request(story=STORY)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        args = self.starts()[0]
+        sent = json.loads(args[args.index("--input") + 1])
+        self.assertIn("Order search indexes store receipts", sent["background"])
+        self.assertEqual(sent["story"]["his_words"], "he has not said anything on this, looked in Main chat and Plane")
+
+    def test_new_approval_needs_background(self):
+        r, _, _ = self.request(story={"what": "", "happened": "", "his_words": "", "today": ""})
+        for field in ("what", "happened", "his_words", "today"):
+            self.assertIn(field, r.stderr)
+        self.assertFalse(self.starts())
 
     def test_a_request_with_no_recommendation_opens_no_card_and_the_message_says_what_to_add(self):
         for given in (None, "", "  ", "Yes: it is small.\nOne revert undoes it.", 7):
@@ -764,9 +984,10 @@ class WordsCheckOnTheCard(Base):
         # Loss refuses on first run, opens no card, prints finding, keeps owner words out of actions.jsonl.
         self.calls.unlink()
         loss_lines = ["1. Keep it small."]
-        r1, _, before = self.request(lines=loss_lines, examples=["You open the shop page."])
+        r1, refused_file, before = self.request(lines=loss_lines, examples=["You open the shop page."])
         self.assertEqual((r1.returncode, self.starts()), (1, []), r1.stdout)
         self.assertIn("Drops the off switch.", r1.stderr)
+        retry_ref = json.loads(refused_file.read_text())["retryRef"]
         self.assertNotIn("add an off switch", (Path(self.env["XDG_STATE_HOME"]) / "coordinator/actions.jsonl").read_text(encoding="utf-8"))
 
         # Author repairs the refused file and re-runs without --send-with-missing -> opens 1 clean card with no missing field.
@@ -779,11 +1000,31 @@ class WordsCheckOnTheCard(Base):
 
         # Re-run with --send-with-missing after prior refusal opens card with one short Missing line.
         self.calls.unlink()
-        r2, _, _ = self.request(lines=loss_lines, examples=["You open the shop page."], send_with_missing=True)
+        r2, _, _ = self.request(lines=loss_lines, examples=["You open the shop page."], retryRef=retry_ref, send_with_missing=True)
         self.assertEqual(r2.returncode, 0, r2.stderr)
         sent2 = self.sent()
         self.assertEqual(sent2["recommendation"], self.ADVICE)
         self.assertEqual(sent2["missing"], "Drops the off switch.")
+
+    def test_same_item_separate_requests_keep_independent_retry_warnings(self):
+        refused, path, _ = self.request(lines=["1. Keep it small."], examples=["You open the shop page."])
+        retry_ref = json.loads(path.read_text())["retryRef"]
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.env["WORDS_CHECK_RUNNER"] = "/bin/false"
+        other, _, _ = self.request(filename="other.json")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        self.request(filename="intent.json", source="new-source")
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        rewritten, _, _ = self.request(lines=["1. Restore the off switch."])
+        self.assertEqual(rewritten.returncode, 0, rewritten.stderr)
+        self.assertNotIn("missing", self.sent())
+        self.calls.unlink()
+        retry, _, _ = self.request(lines=["1. Restore the off switch."], retryRef=retry_ref)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.sent()["missing"], "The earlier check found a gap. We couldn’t check this retry.")
 
     def test_change_intent_ask_skips_reader_for_off_t3_board_item(self):
         r, _, _ = self.request(plane="Plane: SHOP-8", lines=["1. External fix."], examples=["External fix works."])
@@ -830,7 +1071,7 @@ def watchdog_failure(outcome):
 
 
 def open_card_payload(key, item=None):
-    payload = {"key": key, "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"]}
+    payload = {"story": STORY, "key": key, "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"]}
     if item is not None:
         payload["item"] = item
     return payload
@@ -1018,6 +1259,30 @@ class Close(SupersedeBase):
         self.assertEqual(self.close(["pr-12"]).returncode, 64)
         self.assertEqual(self.argv_calls(), [])
         self.assertEqual([r["outcome"] for r in self.workflow_rows()], ["card-close-usage", "card-close-usage"])
+
+    def test_import_stories_preserves_existing_saved_stories_and_logs_counts_and_help_names_story_fields(self):
+        help_r = self.run_cmd(OPEN, ["--help"])
+        self.assertEqual(help_r.returncode, 0)
+        for field in ('"what"', '"happened"', '"his_words"', '"today"'):
+            self.assertIn(field, help_r.stdout)
+        stories_file = self.tmp / "state" / "agent-ops" / "card-paragraphs.json"
+        stories_file.parent.mkdir(parents=True, exist_ok=True)
+        stories_file.write_text(json.dumps({"bbbbbbbb11111111": "Existing saved story stays intact."}), encoding="utf-8")
+        md = self.tmp / "stories.md"
+        md.write_text("### New card <!-- aaaaaaaa -->\n\nImported story body.\n", encoding="utf-8")
+        qs = [
+            {"runId": "aaaaaaaa11111111", "title": "A", "request": {"data": {"decision": "Old A"}}},
+            {"runId": "bbbbbbbb11111111", "title": "B", "request": {"data": {"decision": "Old B"}}},
+        ]
+        r = self.run_cmd(OPEN, ["--import-stories", str(md)], env={"FAKE_QUESTIONS": json.dumps(qs)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        saved = json.loads(stories_file.read_text(encoding="utf-8"))
+        self.assertIn("Imported story body.", saved["aaaaaaaa11111111"])
+        self.assertEqual(saved["bbbbbbbb11111111"], "Existing saved story stays intact.")
+        rec = self.records()[-1]
+        self.assertEqual(rec["outcome"], "imported")
+        self.assertEqual(rec["imported_count"], 1)
+        self.assertEqual(rec["backfilled_count"], 0)
 
     def test_no_outcome_of_decision_close_is_one_the_watchdog_counts_as_a_failure(self):
         self.cards = [listed_card("a", item="pr-12")]

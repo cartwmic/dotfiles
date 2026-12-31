@@ -134,7 +134,7 @@ SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
 {{- if eq .profile "personal" }}
 # Personal profile only: hooks/t3_text_gate.py checks the public text in T3's own pull request and issue tools (.chezmoitemplates/t3_text_tools) before a call is sent.
 T3_TEXT_COMMAND={{ includeTemplate "shquote" (includeTemplate "t3_text_gate_command" (dict "harness" "claude")) }}
-PACE_CHECK_COMMAND='[ -f "$HOME/.config/agent-harness/pace-check.off" ] && exit 0; b="$HOME/.local/share/blood/bin/pace-check"; [ -x "$b" ] || exit 0; "$b" hook claude || exit 0'
+PACE_CHECK_COMMAND='b="$HOME/.local/share/blood/bin/pace-check"; [ -x "$b" ] || exit 0; "$b" hook claude || exit 0'
 {{- end }}
 
 # Personal only: which T3 thread calls and what it may use (hooks/caller_limits.py), and its role lines again after a shortened history.
@@ -298,11 +298,11 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
     strip("PreToolUse"; ours) | strip("UserPromptSubmit"; ours) | strip("SessionStart"; ours);
   def ensure_vouch:
     if $svwant then
-      check("mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page"; $svmcpcmd; 60) | check("Bash|Write|Edit|NotebookEdit"; $svbashcmd; 60)
+      check("mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page"; $svmcpcmd; 60) | check("Bash|Monitor|Write|Edit|NotebookEdit"; $svbashcmd; 60)
     else . end;
 {{- if eq .profile "personal" }}
   def ensure_t3_text:
-    check("^mcp__t3[-_]code__({{ includeTemplate "t3_text_tools" . }})$"; $t3textcmd; 60);
+    check("^(Agent|mcp__t3[-_]code__({{ includeTemplate "t3_text_tools" . }}))$"; $t3textcmd; 60);
   def ensure_pace:
     add("UserPromptSubmit"; {hooks: [{type: "command", command: $pacecmd, timeout: 15}]});
 {{- end }}

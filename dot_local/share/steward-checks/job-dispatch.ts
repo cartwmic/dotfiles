@@ -118,20 +118,33 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const measured = weekly
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
-      // Query pace-check once so the reviewer picker and turn-start hook share the exact same pace function.
-      const paceBinForRead = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
-      const overPacePlans = new Set<string>();
-      if (existsSync(paceBinForRead)) {
-        const listed = await runCommandResult(paceBinForRead, ["list", "--json"], { timeout: 10000 }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-        if (!listed.code && listed.stdout.trim()) {
-          try {
-            const parsed = JSON.parse(listed.stdout) as { off?: boolean; paces?: { plan?: string; over_pace?: boolean }[] };
-            if (!parsed.off) {
-              for (const p of parsed.paces ?? []) if (p.over_pace && p.plan) overPacePlans.add(p.plan);
-            }
-          } catch {}
-        }
+      const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
+      async function readStops() {
+        try {
+          const listed = await runCommandResult(paceBin, ["list", "--json"], { timeout: 10000 });
+          if (listed.code || listed.timedOut) return null;
+          const parsed = JSON.parse(listed.stdout);
+          if (!Array.isArray(parsed?.stopped_plans) || typeof parsed.off !== "boolean") return null;
+          const stopped = new Set<string>();
+          for (const stop of parsed.stopped_plans) {
+            if (typeof stop?.plan !== "string" || !stop.plan.trim()) return null;
+            stopped.add(stop.plan);
+          }
+          const over = new Set<string>();
+          if (!parsed.off) {
+            for (const p of parsed.paces) if (p.over_pace && p.plan) over.add(p.plan);
+          }
+          return { stopped, over };
+        } catch { return null; }
       }
+      function waitForStops(reason = "Wait. Cannot verify stops.") {
+        log(args[0] === "--review" ? "review-wait" : "wait", { kind, item: args[1], reason });
+        return args[0] === "--review" ? JSON.stringify({ reason }) : reason;
+      }
+      const status = await readStops();
+      if (!status && args.length) return waitForStops();
+      const stoppedPlans = status?.stopped ?? new Set(measured.map(m => m.key));
+      const overPacePlans = status?.over ?? new Set<string>();
       fillEstimates(measured);
       const accounts = measured.filter((a) => groups.has(a.key) && roster.some((r) => pool(r.instanceId, r.model) === a.key));
       const activity = [...groups].map(([key, turns]) => ({ key, turns }));
@@ -187,7 +200,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         CASE WHEN workflow='review' THEN json_extract(input_json,'$.notifyThreadId') END AS lead,
         json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
         FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?`).get(args[1]!);
-      const reviewers = measured.filter(m => seats.reviewers.some(r => r.instanceId === m.key));
+      const reviewers = measured.filter(m => !stoppedPlans.has(m.key) && seats.reviewers.some(r => r.instanceId === m.key));
       const panels = state.panels ??= {};
       const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?
         AND status NOT IN ('completed','failed','cancelled')`);
@@ -211,7 +224,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           AND json_extract(payload_json,'$.startedAt') IS NOT NULL ORDER BY requested_at DESC LIMIT 1`).get(lead, utc);
         const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
         const prior: string[] = [];
-        const excluded = new Set<string>();
+        const excluded = new Set(stoppedPlans);
         for (let i = 2; i < args.length; i++) {
           if (args[i] === "--exclude" && i + 1 < args.length) {
             excluded.add(args[++i]!);
@@ -231,6 +244,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             "Wait for " + (rule === "three" ? "three" : "two") + " funded reviewer families",
             budgets: reviewBudgets(eligibleReviewers, writer, { changesPerHour, overPacePlans }) }) };
         if (plan) {
+          const latest = await readStops();
+          if (!latest) return waitForStops();
+          if (plan.accounts.some(key => latest.stopped.has(key))) return waitForStops("Wait. A reviewer plan stopped during selection.");
           panels[args[1]!] = plan.accounts;
           if (launch) delete launch.reviews;
           save();
@@ -267,10 +283,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
       const isTopStart = args.includes("--top");
-      const ready = available.filter(a => (isTopStart || !overPacePlans.has(a.key)) && choose([a], kind, plans));
+      const canStart = (key: string) => !stoppedPlans.has(key) && (isTopStart || !overPacePlans.has(key));
+      const ready = available.filter(a => canStart(a.key) && choose([a], kind, plans));
       const launchable = usable.filter(a => {
         const quote = a.estimates[kind];
-        return (isTopStart || !overPacePlans.has(a.key)) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
+        return canStart(a.key) && quote != null && a.reviewBudget(quote.cost).spare >= 0 && (kind !== "lead" || plans.get(a) !== null);
       });
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
@@ -278,22 +295,14 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       }
       if (args.length) {
         const [, item, path, ...rest] = args;
-        let rank: number | null = null;
         let top = false;
         for (let i = 0; i < rest.length; i++) {
-          if (rest[i] === "--rank") {
-            const rawRank = rest[++i];
-            if (!rawRank || !/^[1-9][0-9]*$/.test(rawRank)) throw Error("Supply a positive integer after --rank");
-            rank = Number(rawRank);
-          } else if (rest[i] === "--top") {
+          if (rest[i] === "--top") {
             top = true;
           } else {
             throw Error("Unknown option: " + rest[i]);
           }
         }
-        if (rank == null) throw Error("Supply --rank N when starting a lead or player");
-        const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
-        if (!existsSync(paceBin)) throw Error("pace-check binary missing at " + paceBin);
         const brief = readFileSync(path!, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
@@ -302,6 +311,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             const key = pool(r.instanceId, r.model);
             const a = accounts.find((f) => f.key === key);
             const name = (roster.some(other => other !== r && other.name === r.name) ? r.name + " (" + r.model + ")" : r.name) + ": ";
+            if (stoppedPlans.has(key)) return name + "stopped";
             if (!a) return name + (weekly.some((w) => account(w) === key) ? "no usage history yet" : "weekly reading failed");
             if (!(a.expires > now)) return name + "waiting for a fresh reset time";
             if (!a.usable) return name + "allowance exhausted";
@@ -326,6 +336,15 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (board.code) throw Error("lead-next could not read the board");
         const report = JSON.parse(board.stdout);
         const next = report.pick?.item;
+        // The place in the order comes from the priority in Plane. `plane-order` keeps it current after the start.
+        const row = next?.key === item ? next : report.waiting?.find((w: { key?: string }) => w.key === item);
+        let priority = row?.priority;
+        if (kind === "player" && !row) {
+          // The job of a test player is usually under way, so it is not among the waiting ones.
+          const read = await runCommandResult(process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item"), ["priority", item!], { timeout: 30000 });
+          try { priority = JSON.parse(read.stdout).priority; } catch { log("rank-unknown", { item, kind, exit: read.code }); }
+        }
+        const rank = 10 * (["urgent", "high", "medium", "low"].indexOf(priority) + 1 || 5);
         if (kind === "lead" && report.wake) {
           log("wait", { item, kind, resume: report.wake, running: report.running, paused: report.paused, finished: report.finished });
           return report.summary;
@@ -405,7 +424,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           reviews: reviewAccounts,
           id: "",
         };
-        announce(start, selected.label, pick.quote.count, log);
         const modelArgs = [
           "--provider",
           selected.instanceId,
@@ -413,7 +431,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           selected.model,
           ...selected.options.flatMap((o) => ["--option", o.id + "=" + o.value]),
         ];
-        const body = brief.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b/i, "").trimStart();
+        const body = brief.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b/i, "").replace(/^Job: .*\n?/gm, "").trimStart();
         const text =
           "Seat: " +
           (kind === "lead" ? "Lead" : "Test Player") +
@@ -422,12 +440,19 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           "\nBoard item: " +
           item +
           (kind === "lead" && next.hard ? " (hard-build)" : "") +
+          "\nJob: " +
+          item +
           "\n" +
           body;
         // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and
         // a rank-save failure stops before launching any worker (nothing running is ever cut).
         const preMark = await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
         if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
+        const latest = await readStops();
+        if (!latest) return waitForStops();
+        if (latest.stopped.has(pick.key) || reviewAccounts?.some(key => latest.stopped.has(key)))
+          return waitForStops("Wait. A plan stopped during lookup.");
+        announce(start, selected.label, pick.quote.count, log);
         // Save before sending. A lost reply must not cause a duplicate start.
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);

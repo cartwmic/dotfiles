@@ -48,6 +48,11 @@ import time
 
 TEST_PROCESSES = 16
 
+nightly = os.environ.get("CI_NIGHTLY_EVENTS")
+if nightly:
+    import runpy
+    command = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "nightly_result.py"))["command"]
+
 
 def read(path):
     with open(path) as f:
@@ -310,18 +315,24 @@ def pipe_holders(inode):
     return sorted(set(found))
 
 
-def run(cmd, cwd):
+def run(cmd, cwd, job=None):
     """Run cmd and return (rc, output, secs). A job's output ends only when every process holding its pipe exits, so a test that
     leaves a background process behind holds the pass open with no CPU in use. When the pipe outlives the job by over 2 s, name the
     holders in HELD, so the stall is visible instead of silent."""
     start = time.monotonic()
+    if os.environ.get("CI_NIGHTLY_EVENTS") and cmd[1:3] == ["-m", "unittest"]:
+        cmd = [cmd[0], os.path.join(os.path.dirname(os.path.abspath(__file__)), "nightly_result.py"), *cmd[3:]]
     p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if nightly:
+        command(p.pid, job)
     inode = os.fstat(p.stdout.fileno()).st_ino
     chunks = []
     reader = threading.Thread(target=lambda: chunks.append(p.stdout.read()), daemon=True)
     reader.start()
     p.wait()
     exited = time.monotonic()
+    if nightly:
+        command(p.pid, job, p.returncode)
     reader.join(2)
     if reader.is_alive():
         holders = pipe_holders(inode)
@@ -422,7 +433,7 @@ WORKFLOW_BASE_LOADS = {1: 14.0, 2: 5.0, 3: 162.0, 4: 78.0}
 PACKAGE_LEG = 7   # the one leg where ci.yml installs zsh, lsof, rsync, sshd and bwrap. A call on another leg fails it (scripts/ci-package-stand-ins.sh)
 UNLOCK_SUITE = "tests/omarchy-remote-unlock"
 PACKAGE_SUITES = ("tests/agent-desktop", "tests/agent-browser", "tests/agent-docker", "tests/agent-host", "tests/agent-scratch", "tests/le-verify-clean",
-                  UNLOCK_SUITE, "tests/ssh-probe", "tests/worktree-reap", "tests/zshenv-op-token")
+                  UNLOCK_SUITE, "tests/ssh-probe", "tests/t3-nightly", "tests/worktree-reap", "tests/zshenv-op-token")
 # Tests that skip without mise; scripts/ci-linux.sh installs it on the leg that has them. The Mac job runs the rest of tests/mise.
 MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mise_copy.py", "tests/mise:test_setup_record_real_mise.py", "tests/agent-kit-switch", "tests/antigravity", "tests/container-mode")
 BROWSER_DIR = "tests/running-a-design-trial"
@@ -497,13 +508,10 @@ def linux_pools(specs, flagged=(), dedicated=DEDICATED, sharded=SHARDED, workflo
     pools = {n: list(dedicated.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
     pinned = {s for group in pools.values() for s in group}
     rest = [s for s in specs if s not in pinned and s != SHARD_DIR]
-    # Deal the heaviest 6 ordinary suites across 9/10/11 first, then share the rest across 9/10/11/6:
-    # with tests/plane-shared moved off leg 6 into POOLED_SHARDS, leg 6 has room to lighten legs 9/10/11.
-    order = (9, 10, 11)
+    first = (9, 10, 11, 9, 10, 4)
     shared = (9, 10, 11, 6)
-    heavy_first = 2 * len(order)
     for i, spec in enumerate(rest):
-        target = order[i % len(order)] if i < heavy_first else shared[(i - heavy_first) % len(shared)]
+        target = first[i] if i < len(first) else shared[(i - len(first)) % len(shared)]
         pools[target].append(spec)
     if sorted(s for group in pools.values() for s in group) != sorted(set(specs) - {SHARD_DIR}):
         raise ValueError("Linux pool assignment does not cover the suite list exactly once")
@@ -774,7 +782,28 @@ def flagged_suites(args):
     return [*args.per_test, *(spec for _, spec in args.split), *(d for _, d in args.shards)]
 
 
+def nightly_run(job, args):
+    if job == "tests/kgate":
+        commands = [([sys.executable, "-m", "unittest", "-v", tid], job) for tid in args]
+    elif args[0] == "node" and "--test" in args and "--test-isolation=none" not in args:
+        first = args.index("--test") + 1
+        commands = [(args[:first - 1] + ["--test-isolation=none", "--test", path], os.getcwd()) for path in args[first:]]
+    else:
+        commands = [(args, os.getcwd())]
+    with cf.ThreadPoolExecutor() as pool:
+        results = [pool.submit(run, cmd, cwd, job) for cmd, cwd in commands]
+        status = 0
+        for result in results:
+            code, output, _ = result.result()
+            sys.stdout.write(output)
+            if code:
+                status = code if code > 0 else 128 - code
+        return status
+
+
 def main():
+    if sys.argv[1:2] == ["--nightly-run"] and os.environ.get("CI_NIGHTLY_EVENTS"):
+        return nightly_run(sys.argv[2], sys.argv[3:])
     # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
     pool_shard = os.environ.pop("CI_POOL_SHARD", "")
     if any(a.startswith("--change-shard") for a in sys.argv[1:]):   # the two-pod change check: exactly one of two argument lists, and no shard environment
@@ -857,7 +886,7 @@ def main():
         print(f"Linux shard {pool_shard}: {args.suites}, split {args.split}", flush=True)
     wf_exc = None
     try:
-        pool_rc = _run_pool(args, change)
+        pool_rc = _run_pool(args, change, hosted=bool(pool_shard))
     finally:
         if wf_exec is not None:
             wf_exec.shutdown(wait=True)
@@ -874,7 +903,7 @@ def main():
 FOCUSED_SUITES = ("tests/git-credential", "tests/distilling-requirements", "tests/words-check", "tests/pr-open")
 
 
-def _run_pool(args, change):
+def _run_pool(args, change, hosted):
     start = time.monotonic()
     wide = os.environ.pop("KGATE_WIDE_POOL", "") == "1"
     unpack = args.folder or (wide and not change)
@@ -907,7 +936,7 @@ def _run_pool(args, change):
         full_idfiles[job_name] = path
         change_spec_ids[job_name] = job_ids
 
-    parallel_parity = wide and "tests/harness-parity" in args.suites
+    parallel_parity = (wide or hosted) and "tests/harness-parity" in args.suites
     if parallel_parity:
         os.environ["KGATE_PARITY_WORKERS"] = str(SUITE_PROCESSES)
 
@@ -984,7 +1013,7 @@ def _run_pool(args, change):
 
         def submit(name, cmd, cwd, kind, group):
             pool = tests_pool if kind == "fork" else suites_pool if kind == "suites" else suite_pool
-            fut = pool.submit(run, cmd, cwd or os.getcwd())
+            fut = pool.submit(run, cmd, cwd or os.getcwd(), name)
             pending[fut] = (name, group, kind)
             return fut
 
@@ -1171,6 +1200,10 @@ def _run_pool(args, change):
     totals = {}
     for _, _, output, _, group in results:
         r, k = counts(output)
+        if k and os.environ.get("CI_NIGHTLY_EVENTS"):
+            for line in output.splitlines():
+                if " ... skipped 'not run here," in line:
+                    print(line)
         t = totals.setdefault(group, [0, 0])
         t[0] += r
         t[1] += k

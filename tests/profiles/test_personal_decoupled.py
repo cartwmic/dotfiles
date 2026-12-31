@@ -44,8 +44,16 @@ ALLOWLIST = {
     "dot_local/bin/executable_workstream-rank": "work keeps its rank file under the coordinator folder; personal uses the state folder",
     "dot_local/bin/executable_dotfiles-apply": "same measures-path rule as main-batch-run",
     "dot_local/bin/executable_heavy-gate": "a comment only",
+    "dot_local/bin/executable_change": "review answers read the shared sitting item from the private handover (STATE.md), without using the coordinator checkout or ledger",
     "dot_local/share/agent-harness/hooks/caller_limits.py": "the reminder after a shortened history names the Coordinator's hand-over (STATE.md); runs no coordinator code",
     "dot_t3/workflows/watchdog.ts": "the personal watchdog reads the Coordinator hand-over (STATE.md) to suppress parked threads",
+    "dot_local/share/agent-harness/rules/seats/lead.md": "personal lead instructions consult the local answer record without copying it",
+    "dot_local/share/agent-harness/seats/lead.md": "rendered personal lead instructions consult the local answer record",
+    "dot_local/share/agent-harness/rules/seats/main.md": "personal main instructions keep sitting answers on the coordinator computer",
+    "dot_local/share/agent-harness/seats/main.md": "rendered personal main instructions keep sitting answers local",
+    "dot_local/share/agent-harness/rules/canonical/skills/main-inbox/SKILL.md": "personal Main inbox skill reads the local Standing Rules list in owner-calls.md read-only",
+    "dot_local/share/agent-harness/canonical/skills/main-inbox/SKILL.md": "rendered personal Main inbox skill reads the local Standing Rules list in owner-calls.md read-only",
+    "dot_t3/workflows/review.ts": "review prompt names the local answer record when available and forbids exporting it",
     "dot_local/share/agent-harness/rules/seats/coordinator.md": "source of the personal playbook that names its own hand-over note",
     "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
     "dot_t3/workflows/coordinator-clear.ts": "the personal Coordinator's scheduled context clear (S5); it runs on omarchy only and is kept off the work profile",
@@ -261,6 +269,17 @@ def render(template, profile, home, extra_data="", env=None):
 def render_to_file(path, template, profile):
     path.write_text(render(template, profile, path.parent / "render-home"))
     return path
+
+
+class ReviewerProfile(unittest.TestCase):
+    def test_personal_cut_instructions_stay_off_work(self):
+        template = "dot_local/share/agent-harness/reviewer-brief.md.tmpl"
+        with tempfile.TemporaryDirectory() as home:
+            personal = render(template, "personal", home)
+            work = render(template, "work", home)
+        for phrase in ("owner-calls.md", "Report every unexplained cut", "weaker safety or agreed proof"):
+            self.assertIn(phrase, personal)
+            self.assertFalse(phrase in work, phrase)
 
 
 class HookInstallers(unittest.TestCase):

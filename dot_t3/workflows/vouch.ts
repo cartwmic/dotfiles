@@ -7,7 +7,8 @@ import * as path from "node:path";
 import { harnessOfInstance, loadSeatModels, modelOf, selectedReviewers } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, settleReview, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { vouchVerify } from "../../.local/share/agent-harness/workflow_clients/vouch-sign-off.ts";
 
 const { workflow, step, agent } = T3;
@@ -63,10 +64,11 @@ export function cutShort(reply: any): boolean {
   return reply.outcome !== "done" && /^the agent(?: could not be started|'s turn was )/.test(reply.reason ?? "");
 }
 
-function brief(seat: Reviewer, p: Payload, file: string, receipt: Receipt): string {
+function brief(seat: Reviewer, p: Payload, file: string, receipt: Receipt, job: string): string {
   const pending = Object.keys(receipt.sections).filter((id) => !receipt.cached.includes(id));
   return [
     "Seat: Reviewer — " + seat.label,
+    "Job: " + job,
     "Bar: " + p.project + " = " + p.bar,
     "You are an independent, read-only reader of a final page. Write nothing and launch no helpers.",
     "Answer two questions. 1. Is anything false? Check every claim against the evidence: headlines, arithmetic, units, attribution, dates and selection. Separate inference from measurement.",
@@ -112,7 +114,7 @@ workflow("vouch", {
   const file = path.resolve(p.file);
   const bin = process.env.VOUCH_BIN || path.join(os.homedir(), ".local/bin/vouch");
   const thread = yield* resolveThread(p.notifyThreadId);
-  const owner = { run: p.name, threadId: thread.threadId, threadSource: thread.source };
+  const owner: OwnerCtx = { run: p.name, threadId: thread.threadId, threadSource: thread.source };
   const start = yield* step("check", {
     returns: Schema.Struct({ started: Schema.Number, receipt: Schema.String, seats: Schema.String, error: Schema.String }),
   }, Effect.gen(function* () {
@@ -154,7 +156,7 @@ workflow("vouch", {
         try {
           const seats = path.join(dir, "seats.json");
           fs.writeFileSync(seats, JSON.stringify({ reviewers }));
-          return await runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seats } });
+          return await runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seats, VOUCH_WORKFLOW_INTERNAL: "1" } });
         } finally {
           fs.rmSync(dir, { recursive: true, force: true });
         }
@@ -170,12 +172,15 @@ workflow("vouch", {
     }
   }));
 
+  const job = thread.threadId ? "as " + thread.threadId + " at " + new Date(start.started).toISOString() : "checks";
+  owner.job = job;
   const receipt: Receipt | null = start.receipt ? JSON.parse(start.receipt) : null;
   const findings: Finding[] = start.error ? [problem(start.error)] : [];
   for (const e of receipt?.errors ?? []) {
     findings.push({ kind: e.kind, section: "", line: e.line, column: e.column, detail: e.detail });
   }
   const seats: Reviewer[] = start.seats ? JSON.parse(start.seats) : [];
+  const warnings: string[] = [];
   let judged: Judged = { round: 0, findings: [], incomplete: [], retried: [] };
   let verifyExit = -1;
   let signed = false;
@@ -185,7 +190,7 @@ workflow("vouch", {
       const review = (name: string) => agent.try(name, {
         project: p.project, model: modelOf(seat), title: "Vouch " + seat.name + ": " + p.name,
         // In plan mode Claude asks a person before it uses a connected tool that is not marked read-only, and nobody answers. For Claude only the brief says to write nothing.
-        interactionMode: harnessOfInstance(seat.instanceId) === "claude" ? "default" : "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, useReceipt),
+        interactionMode: harnessOfInstance(seat.instanceId) === "claude" ? "default" : "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, useReceipt, job),
       });
       const first = yield* review(prefix + "-" + seat.name);
       // A prefix, not a suffix: reviewers named x and x-retry may both be configured.
@@ -239,7 +244,7 @@ workflow("vouch", {
           try {
             const seatsPath = path.join(dir, "seats.json");
             fs.writeFileSync(seatsPath, JSON.stringify({ reviewers: finalSeats }));
-            const res = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seatsPath } }));
+            const res = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seatsPath, VOUCH_WORKFLOW_INTERNAL: "1" } }));
             if (res.code !== 0 || !res.stdout.trim()) return "";
             const r2: Receipt = JSON.parse(res.stdout);
             const sameSources = JSON.stringify(r2.sources ?? {}) === JSON.stringify(receipt.sources ?? {});
@@ -258,7 +263,7 @@ workflow("vouch", {
       }
     }
     const result = yield* step("record", {
-      returns: Schema.Struct({ code: Schema.Number, judged: Schema.String, signed: Schema.Boolean, error: Schema.String }),
+      returns: Schema.Struct({ judged: Schema.String, error: Schema.String }),
     }, Effect.gen(function* () {
       const replies = Object.fromEntries(finalSent.map(({ seat, tries }) => [seat.name, { model: seat.model, tries: tries.map((t: any) => ({
         reader: t.thread?.threadId ?? "", ...(t.outcome === "done" ? { reply: t.value }
@@ -266,17 +271,31 @@ workflow("vouch", {
           : { failed: t.reason ?? "", refused: !cutShort(t) && !!t.thread }),
       })) }]));
       const saved = yield* Effect.promise(() => runCommand(bin, ["judge", file, "--submission", finalSubmission],
-        { timeout: 60_000, input: JSON.stringify(replies) }));
-      if (saved.code !== 0) return { code: -1, judged: saved.stdout, signed: false, error: saved.stderr || "Cannot record the reviews" };
-      const v = yield* Effect.promise(() => vouchVerify(runCommand, bin, file));
-      const ok = v.code === 0 && v.json?.file === file && v.json.sha256 === receipt.sha256 && v.json.sign_off === true;
-      const said: Judged = JSON.parse(saved.stdout);
-      const explained = said.incomplete.length > 0 || said.findings.some((f) => f.kind !== "note");
-      return { code: v.code ?? -1, judged: saved.stdout, signed: ok, error: ok || explained ? "" : v.detail || "Sign-off refused" };
+        { timeout: 60_000, input: JSON.stringify(replies), env: { ...process.env, VOUCH_WORKFLOW_INTERNAL: "1" } }));
+      return { judged: saved.stdout, error: saved.code === 0 ? "" : saved.stderr || "Cannot record the reviews" };
     }));
-    ({ code: verifyExit, signed } = result);
     if (result.judged) judged = JSON.parse(result.judged);
     if (result.error) findings.push(problem(result.error));
+    if (result.judged) for (const { seat, tries } of finalSent) {
+      const last = tries.at(-1);
+      if (seat.instanceId !== "antigravity" || last?.outcome !== "done" || judged.incomplete.some(t => t.reviewer === seat.name)) continue;
+      const warning = yield* step("settle-" + seat.name, { returns: Schema.String }, Effect.gen(function* () {
+        return yield* Effect.promise(() => settleReview(runCommand, last.thread.threadId));
+      }));
+      if (warning) warnings.push(warning);
+    }
+    if (!result.error) {
+      const verified = yield* step("verify", {
+        returns: Schema.Struct({ code: Schema.Number, signed: Schema.Boolean, error: Schema.String }),
+      }, Effect.gen(function* () {
+        const v = yield* Effect.promise(() => vouchVerify(runCommand, bin, file));
+        const ok = v.code === 0 && v.json?.file === file && v.json.sha256 === receipt.sha256 && v.json.sign_off === true;
+        const explained = judged.incomplete.length > 0 || judged.findings.some((f) => f.kind !== "note");
+        return { code: v.code ?? -1, signed: ok, error: ok || explained ? "" : v.detail || "Sign-off refused" };
+      }));
+      ({ code: verifyExit, signed } = verified);
+      if (verified.error) findings.push(problem(verified.error));
+    }
     // When judge refused them outright, what the reviewers said is still shown.
     const said = result.judged ? judged.findings : finalSent.flatMap(({ seat, tries }) => tries.flatMap((t: any) =>
       t.outcome === "done" ? t.value.findings.map((f: any) => ({ ...f, reviewer: seat.name })) : []));
@@ -323,7 +342,7 @@ workflow("vouch", {
     return last.length === 10 && sum > 30
       ? "The last ten signed-off pages took " + sum / 10 + " rounds on average, more than 3: tell the owner through the coordinator, with a proposal.\n" : "";
   }));
-  const summary = tooMany + report;
+  const summary = [...warnings, tooMany + report].join("\n");
   yield* notifyRunEnd(owner, { outcome, summary: summary.slice(0, 500) });
   return { name: p.name, file, outcome, passed, rounds, verifyExit, summary, findings, cached };
 }));

@@ -1,0 +1,12 @@
+# Starts plane-order.service every minute. Most runs are one small read of Plane: when did anything change last? The approval row is plane-order in schedule-approvals.yaml.
+# Stop it with `plane-order off`: the last order stays in force.
+[Unit]
+Description=plane-order every minute
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

@@ -293,6 +293,16 @@ def gate(harness, raw):
     return answer_gate(harness, refusal)
 
 
+def adopt_thread(raw):
+    """Names the chat as the writer of its page. When T3's record does not name it, the call goes on as written."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves it out
+        import caller_limits
+        caller_limits.adopt_antigravity_thread(raw)
+    except Exception as exc:
+        log_failure("antigravity", "could not look up the chat (%s)" % type(exc).__name__)
+
+
 def main(argv=None):
     import argparse
     parser = argparse.ArgumentParser(prog="vouch_adapter.py")
@@ -301,6 +311,8 @@ def main(argv=None):
     raw = ""
     try:
         raw = sys.stdin.read()
+        if args.harness == "antigravity":
+            adopt_thread(raw)
         text, code = gate(args.harness, raw)
     except Exception as exc:
         log_failure(args.harness, "adapter crashed (%s)" % type(exc).__name__)

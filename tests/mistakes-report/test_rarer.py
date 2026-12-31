@@ -23,6 +23,8 @@ sys.path.insert(0, str(REPORT))
 import mistakes_report as mr  # noqa: E402
 import process_week as pw  # noqa: E402
 import rarer  # noqa: E402
+sys.path.append(str(REPO / "tests/support"))
+import reviewer_stub  # noqa: E402
 
 NOW = datetime(2026, 11, 15, 8, 0, 0, tzinfo=timezone.utc)
 WINS = mr.windows(NOW)
@@ -355,6 +357,8 @@ class AgentsTest(unittest.TestCase):
         def daily(day, **extra):
             return dict(dict(utc=at(day), workflow="agent-cases", run=str(day), stage="result", why="daily",
                              agents=["lead"], moved=[loss], chance=1), **extra)
+        repeated = dict(loss, before=6, beforeTotal=6, now=1, nowTotal=3)
+        self.assertIn("Worse: lead, board (m) 6/6 → 1/3", page(None, "", agents([daily(2, moved=[repeated])])))
         # The run of day 5 was stopped: it has answers and no result.
         rows = [daily(10, moved=[gain]), daily(2), daily(1, moved=[gain], chance=0),
                 daily(3, why="command", repair=True, moved=[gain]), daily(4, why="command"),
@@ -362,11 +366,11 @@ class AgentsTest(unittest.TestCase):
         text = page(None, "", agents(rows))
         self.assertIn("This week: 1 changed agent tested, 2 right, 2 wrong, $1.00 without the grading", text)
         self.assertIn("Since the start: 1 changed agent tested, 3 right, 3 wrong, $1.50", text)
-        self.assertEqual(text.count("Worse: lead, board (m) 3 → 0"), 2)
+        self.assertEqual(text.count("Worse: lead, board (m) 3/3 → 0/3"), 2)
         # Each morning is a comparison of its own, also with the same text as an earlier one.
-        self.assertIn("Better: lead, quiet (m) 1 → 3, lead, quiet (m) 1 → 3.", text)
-        self.assertIn("2 differed by one answer, which can be chance", text)
-        self.assertIn("Repairs tried by hand: 1. Better: lead, quiet (m) 1 → 3", text)
+        self.assertIn("Better: lead, quiet (m) 1/3 → 3/3, lead, quiet (m) 1/3 → 3/3.", text)
+        self.assertIn("2 smaller differences could be chance", text)
+        self.assertIn("Repairs tried by hand: 1. Better: lead, quiet (m) 1/3 → 3/3", text)
         self.assertIn("Do the tests tell us anything useful? Not measured", page(None, "", agents(rows, [daily(5, moved=[{}])])))
         self.assertIn("No daily test has run yet", page(None, "", agents([dict(utc=at(1), workflow="agent-cases", stage="result", why="review", pr=7)])))
 
@@ -527,15 +531,13 @@ class CommandTest(unittest.TestCase):
             (self.bin / name).chmod(0o755)
         self.report = share / "mistakes-report"
         shutil.copytree(REPORT, self.report, ignore=shutil.ignore_patterns("__pycache__"))
-        reader = share / "agent-harness/workflow_clients/fleet_sources.py"
-        reader.parent.mkdir(parents=True)
-        shutil.copy(REPO / "dot_local/share/agent-harness/workflow_clients/fleet_sources.py", reader)
+        (share / "agent-harness").symlink_to(REPO / "dot_local/share/agent-harness")
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Plane)
         self.server.items, self.server.comments = [{"id": "i1", "sequence_id": 1, "name": "parent", "state": "todo", "parent": None}], {"i1": []}
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        self.env = {"HOME": str(self.home), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "STEWARD_HOSTNAME": "omarchy", "PLANE_API_KEY": "made-up", "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_port}
+        self.env = {"HOME": str(self.home), "PATH": "%s:%s" % (self.bin, reviewer_stub.Reviewers(self.home).env["PATH"]), "STEWARD_HOSTNAME": "omarchy", "PLANE_API_KEY": "made-up", "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_port}
 
     def ago(self, days):
         return (self.now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")

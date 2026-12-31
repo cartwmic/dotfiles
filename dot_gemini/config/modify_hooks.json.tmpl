@@ -13,7 +13,7 @@ exec jq -s {{ if eq .profile "personal" }}--arg t3text {{ includeTemplate "shquo
   else error("~/.gemini/config/hooks.json must be a JSON object") end
   | .["agent-harness-shell-guard"] = {
       enabled: true,
-      PreToolUse: [{matcher: "run_command", hooks: [
+      PreToolUse: [{matcher: "^(run_command|grep_search|find_by_name)$", hooks: [
         {type: "command", command: "{{ if eq .chezmoi.os "darwin" }}python3 -I{{ else }}/usr/bin/python3 -I -B{{ end }} \"$HOME/.local/share/agent-harness/hooks/antigravity_guard.py\"", timeout: 45}
       ]}
 {{- if eq .profile "personal" }}, {matcher: "*", hooks: [
@@ -29,7 +29,7 @@ exec jq -s {{ if eq .profile "personal" }}--arg t3text {{ includeTemplate "shquo
 {{- if eq .profile "personal" }}
   | .["pace-check"] = {
       enabled: true,
-      PreInvocation: [{type: "command", command: "[ -f \"$HOME/.config/agent-harness/pace-check.off\" ] && { printf '{}'; exit 0; }; b=\"$HOME/.local/share/blood/bin/pace-check\"; [ -x \"$b\" ] || { printf '{}'; exit 0; }; \"$b\" hook antigravity || printf '{}'", timeout: 15}]
+      PreInvocation: [{type: "command", command: "b=\"$HOME/.local/share/blood/bin/pace-check\"; [ -x \"$b\" ] || { printf '{}'; exit 0; }; \"$b\" hook antigravity || printf '{}'", timeout: 15}]
     }
 {{- end }}
 '

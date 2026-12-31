@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """agent-host-sync: keep the agent host (the T3 server in the cluster) the same as this computer. docs/agent-host-sync.md.
 
-    agent-host-sync follow          make the agent host take the commit this computer installed last. `dotfiles-apply` starts it; nothing waits for it.
+    agent-host-sync questions       tell the Coordinator about held chats with unanswered linked questions.
+    agent-host-sync reports         verify and recover relay messages on the desktop.
+    agent-host-sync pace JSON       deliver desktop holds and print the confirmed snapshot. Exit 1 if unconfirmed.
+    agent-host-sync follow          update the agent host and the personal Mac mini from the last successful install. `dotfiles-apply` starts it; nothing waits for it.
     agent-host-sync compare         read both and print one JSON line. Exit 0 equal, 1 different, 2 could not read. Changes nothing.
     agent-host-sync compare --tell  the same, and on 1 or 2 one message to the Coordinator thread. main-audit.service runs it once a night.
 
 Both send this file to the agent host and run it there (`there-apply`, `there-look`), so nothing has to be installed there first. Each run is one JSON line in
-~/.local/state/agent-ops/agent-host-sync.jsonl. The one switch is `agentHostSync.follow` in .chezmoidata.toml, rendered to ~/.config/agent-harness/agent-host-follow.
+~/.local/state/agent-ops/agent-host-sync.jsonl. The agent host switch is `agentHostSync.follow` in .chezmoidata.toml, rendered to ~/.config/agent-harness/agent-host-follow.
 """
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import fcntl
 import hashlib
@@ -18,6 +22,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -239,9 +244,82 @@ def seat_list():
         return None
 
 
+def latest_install():
+    receipts = rows(APPLY_LOG)
+    return next((len(receipts) - index, row["commit"]) for index, row in enumerate(receipts)
+                if row.get("exit") == 0 and not row.get("dry_run"))
+
+
+def mini_apply(commit):
+    lock = Path(HOME, ".mini-worker-lock")
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError:
+        return {"outcome": "busy", "reason": "the mini worker lock is busy"}
+    try:
+        before = len(rows(APPLY_LOG))
+        done = run("dotfiles-apply", "--contains", commit)
+        receipts = rows(APPLY_LOG)
+        if len(receipts) != before + 1 or receipts[0]["exit"] != done.returncode:
+            return {"outcome": "failed", "reason": "missing or ambiguous install receipt"}
+        receipt = receipts[0]
+        if receipt["asked"] != commit and not (done.returncode and receipt["asked"] is None):
+            return {"outcome": "failed", "reason": "unexpected install receipt"}
+        if done.returncode == 0:
+            return {"outcome": "applied", "installed": receipt["commit"], "receipt_line": len(receipts)}
+        if receipt["outcome"] == "held":
+            update = rows(os.path.join(HOME, ".local/state/dotfiles-update/log.jsonl"))[0]
+            return {"outcome": "held", "receipt_line": len(receipts), "paths": [entry["path"] for entry in update["held"]]}
+        return {"outcome": "failed", "receipt_line": len(receipts), "reason": receipt["outcome"]}
+    finally:
+        lock.rmdir()
+
+
+def follow_mini():
+    while True:
+        result = send_mini_update()
+        if "source_line" not in result or latest_install()[0] == result["source_line"]:
+            return int(result["outcome"] in ("failed", "held", "busy"))
+
+
+def send_mini_update():
+    began = time.time()
+    row = {"outcome": "failed"}
+    try:
+        switch = Path(HOME, ".config/agent-harness/mini-follow")
+        if not switch.exists():
+            return {"outcome": "disabled"}
+        os.makedirs(STATE, exist_ok=True)
+        with open(os.path.join(STATE, "mini-follow.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return log(began, "mini", outcome="coalesced")
+            if switch.read_text().strip() != "on":
+                return log(began, "mini", outcome="disabled")
+            row["source_line"], commit = latest_install()
+            row["commit"] = commit
+            command = shlex.join(["python3", "-I", "-", "mini-apply", commit])
+            done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "mac-mini", command],
+                                  input=Path(__file__).read_text(), capture_output=True, text=True, errors="replace")
+            if done.returncode:
+                row["reason"] = "connection failed" if done.returncode == 255 else "remote command failed"
+            else:
+                row.update(json.loads(done.stdout.splitlines()[-1]))
+    except Exception as error:
+        row["reason"] = type(error).__name__
+    if row["outcome"] != "applied":
+        why = "local edits held back setup scripts: " + ", ".join(row["paths"]) if row["outcome"] == "held" else row["reason"]
+        try:
+            row["not_told"] = notify("The Mac mini settings update did not finish (%s). The next install will try again." % why)
+        except Exception as error:
+            row["not_told"] = type(error).__name__
+    return log(began, "mini", **row)
+
+
 def to_send():
     """What a run makes the agent host equal to: the commit this computer installed last (its checkout can be ahead of that), whether to go on following, the chosen settings and the seat list."""
-    commit = next(row["commit"] for row in rows(APPLY_LOG) if row.get("exit") == 0 and not row.get("dry_run"))
+    _, commit = latest_install()
     with open(os.path.join(HOME, ".config/agent-harness/agent-host-follow"), encoding="utf-8") as handle:
         following = handle.read().strip() == "on"
     return [commit, following, {key: value for key, value in load(SETTINGS).items() if key in CHOSEN_HERE}, seat_list()]
@@ -298,13 +376,17 @@ def differences(here, there):
     return found
 
 
-def tell(row):
+def notify(message):
     """One message to the Coordinator thread. Returns why it could not be sent, or None."""
     spec = importlib.util.spec_from_file_location("tell_coordinator", os.path.join(HOME, ".local/share/agent-harness/tell_coordinator.py"))
     teller = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(teller)
+    return teller.send(Path(HOME), message)
+
+
+def tell(row):
     what = "could not compare them: %s" % row["error"] if row["equal"] is None else "these differ: %s" % ", ".join(row["different"])
-    return teller.send(Path(HOME), "The nightly comparison of %s and the agent host: %s. Look again with `agent-host-sync compare` (docs/agent-host-sync.md in the dotfiles)." % (os.uname().nodename, what))
+    return notify("The nightly comparison of %s and the agent host: %s. Look again with `agent-host-sync compare` (docs/agent-host-sync.md in the dotfiles)." % (os.uname().nodename, what))
 
 
 def compare(telling):
@@ -333,15 +415,319 @@ def compare(telling):
     return {True: 0, False: 1, None: 2}[row["equal"]]
 
 
+def linked_agent_host(*, for_reports=False):
+    if not for_reports and Path(HOME, ".config/agent-harness/agent-host-follow").read_text().strip() != "on":
+        raise NotNow("following is switched off")
+    links = json.loads(run("t3", "environment", "list", "--json", timeout=5, check=True).stdout)
+    target, = [row["environmentId"] for row in links if row["label"] == "agent-host"]
+    if not isinstance(target, str) or not target:
+        raise ValueError
+    return target
+
+
+def pace(raw):
+    began = time.time()
+    revision = None
+    try:
+        snapshot = json.loads(raw)
+        revision = snapshot["revision"]
+        if type(revision) is not int or revision < 1 or set(snapshot) - {"revision", "plans", "choice_revision"}:
+            raise ValueError
+        choice = snapshot.get("choice_revision", 0)
+        if type(choice) is not int or not 0 <= choice <= revision:
+            raise ValueError
+        if not isinstance(snapshot["plans"], list) or not all(isinstance(plan, str) for plan in snapshot["plans"]):
+            raise ValueError
+        target = linked_agent_host()
+        answer = on_agent_host(30, "there-pace", target, raw)
+        if answer["holds"] != snapshot or answer["environmentId"] != target:
+            raise ValueError
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, NotNow, subprocess.SubprocessError) as error:
+        log(began, "pace", outcome="unconfirmed", revision=revision if type(revision) is int else None, reason=type(error).__name__)
+        return 1
+    log(began, "pace", outcome="confirmed", revision=revision)
+    print(json.dumps(answer))
+    return 0
+
+
+REPORT_ERRORS = (AttributeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError, RuntimeError, NotNow)
+
+
+def there_reports(confirmed):
+    folder = Path(STATE, "relay-reports")
+    for nonce in confirmed:
+        if not re.fullmatch(r"[0-9a-f-]{36}", nonce):
+            raise ValueError("invalid receipt")
+        (folder / (nonce + ".json")).unlink(missing_ok=True)
+    if confirmed:
+        return []
+    reports = []
+    for path in sorted(folder.glob("*.json")):
+        try:
+            row = json.loads(path.read_text())
+            if not isinstance(row, dict) or path.stem != row["nonce"] or not re.fullmatch(r"[0-9a-f-]{36}", path.stem):
+                raise ValueError("wrong report")
+            sent = datetime.datetime.fromisoformat(row["sentAt"].replace("Z", "+00:00")).timestamp()
+            row["overdue"] = time.time() - sent >= 180
+            if row["state"] == "sending" and not row["overdue"]:
+                continue
+            with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+                status = db.execute("""SELECT r.status
+                    FROM orchestration_v2_projection_messages m LEFT JOIN orchestration_v2_projection_runs r
+                      ON r.thread_id=m.thread_id AND r.run_id=m.run_id
+                    WHERE m.thread_id=? AND m.role='user' AND instr(json_extract(m.payload_json,'$.text'),?)>0
+                    ORDER BY m.created_at DESC LIMIT 1""", (row["relay"], "\nNONCE: "+row["nonce"]+"\n")).fetchone()
+            row["active"] = bool(status and status[0] not in ("completed", "failed", "cancelled", "interrupted", "rolled_back"))
+            reports.append(row)
+        except REPORT_ERRORS as error:
+            reports.append({"nonce": path.stem, "error": type(error).__name__})
+    return reports
+
+
+def report_received(db, target, message, since=""):
+    bare = target.removeprefix("mcp:")
+    return db.execute("""SELECT 1 FROM orchestration_v2_projection_messages
+        WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
+        AND instr(json_extract(payload_json,'$.text'),?)>0 LIMIT 1""",
+        (bare, "mcp:"+bare, since, message)).fetchone()
+
+
+def send_report(db, began, target, message, nonce, since="", action="retry"):
+    bare = target.removeprefix("mcp:")
+    other = bare if target != bare else "mcp:" + bare
+    for address in (target, other):
+        suggested = False
+        try:
+            sent = subprocess.run(["t3", "thread", "send", address, "-"], input=message,
+                                  text=True, capture_output=True, errors="replace", timeout=15)
+            result = "exit %d" % sent.returncode
+            if sent.returncode:
+                hint = re.search(r"Did you mean `([\w:.-]+)`\?", sent.stderr or sent.stdout)
+                suggested = bool(hint and hint.group(1) == other)
+                if hint:
+                    result += " (thread id suggestion)" if suggested else " (different thread refused)"
+        except (OSError, subprocess.SubprocessError) as error:
+            result = type(error).__name__
+        received = bool(report_received(db, target, message, since))
+        log(began, "reports", nonce=nonce, outcome=action, target=address, result=result, received=received)
+        if received:
+            return "received"
+        if not suggested:
+            break
+    return "missing receipt after " + result
+
+
+def recover_report(began, row):
+    if "error" in row:
+        return row["error"]
+    target = Path(STATE, "coordinator-thread-id").read_text().strip()
+    environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
+    if (not environment or row["environment"] != environment or not target.removeprefix("mcp:")
+            or row["thread"].removeprefix("mcp:") != target.removeprefix("mcp:")):
+        return "destination changed"
+    text = row["text"]
+    if not text.strip() or not row["message"].startswith(text):
+        return "invalid report"
+    late = text + f"\n\nLate report written at {row['sentAt']}" + row["message"][len(text):]
+    with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+        if any(report_received(db, target, message, row["sentAt"]) for message in (row["message"], late)):
+            return "received"
+        if row["active"]:
+            return "overdue" if row["overdue"] else "queued"
+        return send_report(db, began, target, late, row["nonce"], row["sentAt"])
+
+
+def warn_missing(began, nonce, reason):
+    alarm = Path(STATE, "report-warned-" + nonce)
+    if alarm.exists():
+        return
+    target = Path(STATE, "coordinator-thread-id").read_text().strip()
+    if not target.removeprefix("mcp:"):
+        raise ValueError("missing Coordinator thread")
+    warning = (f"The desktop could not confirm agent-host report {nonce} ({reason}). The next watchdog scan retries."
+               f"\nJob: checks\nSeat: as {target}")
+    with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+        if report_received(db, target, warning) or send_report(db, began, target, warning, nonce, action="warning") == "received":
+            alarm.touch()
+
+
+def reports():
+    began = time.time()
+    with open(Path(STATE, "reports.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            host = linked_agent_host(for_reports=True)
+            batch = on_agent_host(15, "there-reports", host, "[]")["reports"]
+        except REPORT_ERRORS as error:
+            log(began, "reports", outcome="fetch failed", reason=type(error).__name__)
+            return 0
+        confirmed = []
+        waiting = {}
+        for row in batch:
+            nonce = row["nonce"]
+            try:
+                result = recover_report(began, row)
+                if result == "received":
+                    confirmed.append(nonce)
+                    Path(STATE, "report-warned-" + nonce).unlink(missing_ok=True)
+                elif result != "queued":
+                    waiting[nonce] = result
+            except REPORT_ERRORS as error:
+                waiting[nonce] = type(error).__name__
+        ack_failed = False
+        if confirmed:
+            try:
+                on_agent_host(15, "there-reports", host, json.dumps(confirmed))
+            except REPORT_ERRORS as error:
+                log(began, "reports", outcome="acknowledgement failed", reason=type(error).__name__, received=confirmed)
+                ack_failed = True
+        for nonce, reason in waiting.items():
+            try:
+                warn_missing(began, nonce, reason)
+            except REPORT_ERRORS as error:
+                log(began, "reports", nonce=nonce, outcome="warning", reason=reason, error=type(error).__name__)
+        log(began, "reports", outcome="checked", received=confirmed, waiting=waiting)
+        return int(ack_failed or bool(waiting))
+
+
+def held_questions(db, source, target):
+    questions = list(source.open_linked_questions(db, target))
+    if not questions:
+        return {}
+    pace, error = source.read_pace_check(str(Path(HOME, ".local/share/blood/bin/pace-check")))
+    if error:
+        raise NotNow(error.split(":", 1)[0])
+    held = set(pace["held_threads"] + pace["stopped_threads"])
+    held.update(row["thread"] for row in pace["held"])
+    held = {thread.removeprefix("mcp:") for thread in held}
+    pending = {}
+    for (environment, job), key, parent, when in questions:
+        if parent.removeprefix("mcp:") not in held:
+            continue
+        if not all(source.THREAD_ID.fullmatch(value) for value in (environment, job, parent)):
+            raise ValueError("invalid question route")
+        identity = hashlib.sha256(json.dumps([environment, job, key, parent]).encode()).hexdigest()
+        pending[identity] = environment, job, key, parent, when
+    return pending
+
+
+def deliver_question(db, source, target, folder, identity, question, began):
+    environment, job, key, parent, when = question
+    path = folder / (identity + ".json")
+    saved = json.loads(path.read_text()) if path.exists() else None
+    if saved:
+        if saved.get("received"):
+            return True
+        if saved["target"] != target:
+            raise NotNow("pinned Coordinator changed")
+        if report_received(db, target, saved["message"], saved["since"]):
+            replace(path, json.dumps(dict(received=True)))
+            return True
+    if not saved:
+        opened = datetime.datetime.fromisoformat(when.replace("Z", "+00:00"))
+        minutes = max(0, int((began - opened.timestamp()) // 60))
+        since = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        message = (f"A linked job has waited {minutes} minutes for an answer. Its starting chat is held.\n"
+                   f"Read the original result in {parent}. Use the existing card or open it once if needed. "
+                   "Keep the reply address unchanged. Read the answer in the desktop card run with "
+                   "t3 workflow show <run id> --json (the log-answered step), even while the starting chat is held. "
+                   f"Return the answer or withdrawal to job {job} on {environment} with the original request id {key}. "
+                   f"Check that job before retrying. Do not start another job.\n"
+                   f"Waiting since {when}. Hold observed at {since}.\nJob: checks\nSeat: as {target}")
+        saved = dict(target=target, message=message, since=since)
+        replace(path, json.dumps(saved))
+    if Path(STATE, "coordinator-thread-id").read_text().strip() != target:
+        raise NotNow("Coordinator changed during scan")
+    if identity not in held_questions(db, source, target):
+        return True
+    if send_report(db, began, target, saved["message"], identity, saved["since"], "held-question") != "received":
+        return False
+    replace(path, json.dumps(dict(received=True)))
+    return True
+
+
+def questions():
+    began = time.time()
+    folder = Path(STATE, "held-questions")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        spec = importlib.util.spec_from_file_location("fleet_sources", Path(HOME, ".local/share/agent-harness/workflow_clients/fleet_sources.py"))
+        source = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(source)
+        with (folder / "lock").open("a") as lock, source.connect_ro(source.DEFAULT_DB) as db:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            target = Path(STATE, "coordinator-thread-id").read_text().strip()
+            if not source.THREAD_ID.fullmatch(target):
+                raise NotNow("missing or invalid Coordinator thread")
+            pending = held_questions(db, source, target)
+            missing = 0
+            for identity, question in pending.items():
+                try:
+                    if not deliver_question(db, source, target, folder, identity, question, began):
+                        missing += 1
+                except REPORT_ERRORS as error:
+                    log(began, "questions", nonce=identity, outcome="failed", reason=str(error) if isinstance(error, NotNow) else type(error).__name__)
+                    missing += 1
+            log(began, "questions", outcome="checked", waiting=len(pending), unconfirmed=missing)
+            return int(bool(missing))
+    except REPORT_ERRORS + (ImportError,) as error:
+        log(began, "questions", outcome="failed", reason=str(error) if isinstance(error, NotNow) else type(error).__name__)
+        return 1
+
+
 def main(argv):
+    if argv == ["questions"]:
+        return questions()
+    if argv == ["reports"]:
+        return reports()
     if argv[:1] == ["follow"]:   # the dotfiles-apply that installs this version still adds the commit
-        return follow()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            mini = pool.submit(follow_mini)
+            return follow() | mini.result()
+    if len(argv) == 2 and argv[0] == "mini-apply" and re.fullmatch("[0-9a-f]{40}", argv[1]):
+        print(json.dumps(mini_apply(argv[1])))
+        return 0
     if argv in (["compare"], ["compare", "--tell"]):
         return compare("--tell" in argv)
-    if argv and argv[0] in ("there-apply", "there-look"):
+    if len(argv) == 2 and argv[0] == "pace":
+        return pace(argv[1])
+    if len(argv) == 3 and argv[0] == "choose-release":
+        began = time.time()
+        revision = None
+        try:
+            offer = json.loads(argv[2])
+            revision = offer["revision"]
+            if type(revision) is not int or revision < 1 or linked_agent_host() != argv[1]:
+                raise ValueError
+            answer = on_agent_host(30, "there-choose-release", *argv[1:])
+            choice = answer["choice"]
+            if answer["environmentId"] != argv[1] or choice["offer"] != offer or choice["confirmed"] is not True:
+                raise ValueError
+            log(began, "choose-release", outcome="confirmed", revision=revision, thread=choice["remote"])
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, NotNow, subprocess.SubprocessError) as error:
+            log(began, "choose-release", outcome="unconfirmed", revision=revision if type(revision) is int else None,
+                reason=type(error).__name__)
+            return 1
+        print(json.dumps(answer))
+        return 0
+    if argv and argv[0] in ("there-apply", "there-look", "there-reports", "there-pace", "there-choose-release"):
         print("started", flush=True)
         try:
-            answer = there_apply(*json.loads(argv[1])) if argv[0] == "there-apply" else there_look()
+            if argv[0] in ("there-pace", "there-choose-release", "there-reports"):
+                binary = os.path.join(HOME, ".local/share/blood/bin/pace-check")
+                environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
+                if not environment or environment != argv[1]:
+                    raise ValueError
+                if argv[0] == "there-reports":
+                    answer = {"environmentId": environment, "reports": there_reports(json.loads(argv[2]))}
+                elif argv[0] == "there-choose-release":
+                    answer = {"environmentId": environment, "choice": json.loads(run(binary, "choose-release", argv[2], check=True).stdout)}
+                else:
+                    answer = {"environmentId": environment, "holds": json.loads(run(binary, "receive-holds", argv[2], check=True).stdout)}
+            elif argv[0] == "there-apply":
+                answer = there_apply(*json.loads(argv[1]))
+            else:
+                answer = there_look()
         except Exception as error:   # its kind only: its text can quote a file
             answer = {"error": type(error).__name__}
         print(json.dumps(answer))

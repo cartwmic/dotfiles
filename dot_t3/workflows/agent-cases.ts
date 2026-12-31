@@ -6,13 +6,13 @@ import * as path from "node:path";
 import { changes, complete, current, fill, heldNow, report, shown, tally } from "../../.local/share/agent-harness/agent_cases/cases.ts";
 import type { Answer } from "../../.local/share/agent-harness/agent_cases/cases.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { askClaude, byClaude, caseRows, gradeAndLog, makeCopy, planCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
+import { askClaude, byClaude, caseRows, checkGradingKey, gradeAndLog, makeCopy, planCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import type { Job, Plan } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
-import { endNoticeOnce, readThreadId, safeWorkflowRow } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { endNoticeOnce, jobAt, readThreadId, safeWorkflowRow } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 
 const { workflow, agent } = T3;
-type Payload = { why: string; repo?: string; base?: string; head?: string; agent?: string; allModels?: boolean; project?: string; notifyThreadId?: string };
+type Payload = { why: string; repo?: string; base?: string; head?: string; agent?: string; allModels?: boolean; project?: string; notifyThreadId?: string; askedAt?: string };
 
 // The copies of one run. The name does not say what they are for, because the agent sees it.
 const copies = (runId: string) => path.join(os.tmpdir(), "work-" + runId.replace(/[^\w-]/g, "-"));
@@ -23,7 +23,7 @@ async function finish(p: Payload, runId: string, outcome: string, text: string, 
   if (daily && outcome === "done" && !alert) return;
   const { threadId, source } = readThreadId(daily ? undefined : p.notifyThreadId);
   const about = p.base ? p.repo + " " + p.base.slice(0, 9) + " to " + p.head!.slice(0, 9) : "main";
-  await endNoticeOnce(runCommand, "agent-cases", runId, { run: runId, threadId, threadSource: source },
+  await endNoticeOnce(runCommand, "agent-cases", runId, { run: runId, threadId, threadSource: source, job: daily ? "checks" : jobAt(threadId, p.askedAt) },
     { outcome, message: alert + "[agent-cases, " + about + "] " + outcome + "\n" + text });
 }
 
@@ -32,7 +32,7 @@ workflow("agent-cases", {
   payload: Schema.Struct({
     why: Schema.String, repo: Schema.optionalKey(Schema.String), base: Schema.optionalKey(Schema.String), head: Schema.optionalKey(Schema.String),
     agent: Schema.optionalKey(Schema.String), allModels: Schema.optionalKey(Schema.Boolean),
-    project: Schema.optionalKey(Schema.String), notifyThreadId: Schema.optionalKey(Schema.String),
+    project: Schema.optionalKey(Schema.String), notifyThreadId: Schema.optionalKey(Schema.String), askedAt: Schema.optionalKey(Schema.String),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
   onEnd: Effect.fn(function* (p: Payload, end: { id?: string; outcome?: string; reason?: string }) {
@@ -73,7 +73,7 @@ workflow("agent-cases", {
     // The agent starts in the copy, not in the project's folder, where the later repair could be read.
     const tried = copied.reason ? null : yield* agent.try(name, { project: p.project, workspace: { type: "existing_worktree", worktreePath: folder },
       interactionMode: "plan", model: job.model, title: "Work " + place,
-      brief: fill(job.prompt, "repo", folder), returns: Schema.Struct({ answer: Schema.String }), timeout: "20 minutes" });
+      brief: (/^Job: /m.test(job.prompt) ? "" : "Seat: Test reader\nJob: checks\n") + fill(job.prompt, "repo", folder), returns: Schema.Struct({ answer: Schema.String }), timeout: "20 minutes" });
     return yield* attempt("grade-" + name, "case", async () => {
       fs.rmSync(folder, { recursive: true, force: true });
       return gradeAndLog(job, from, copied.value ?? Date.now(), { answer: tried?.outcome === "done" ? tried.value.answer : "", cost: null, steps: null });
@@ -86,7 +86,13 @@ workflow("agent-cases", {
     return byClaude(job) ? claude(job, name, place) : throughT3(job, name, place);
   }));
   const concurrency = 6;
+  let stopped: string | undefined;
   for (let i = 0; i < attempts.length; i += concurrency) {
+    const check = yield* attempt("check-key-" + i, "check-key", checkGradingKey);
+    if (check.reason) {
+      stopped = check.reason;
+      break;
+    }
     const batch = yield* Effect.all(attempts.slice(i, i + concurrency), { concurrency });
     if (batch.some(({ value }) => value === true)) break;
   }
@@ -94,8 +100,8 @@ workflow("agent-cases", {
   const ended = yield* attempt("finish", "finish", async () => {
     const rows = caseRows();
     const mine = rows.filter(row => row.run === run.id);
-    const credit = mine.find(row => row.credit_issue)?.credit_issue;
-    const outcome = planned.reason || (problems.length && !jobs.length) ? "failed" : problems.length || credit ? "incomplete" : "done";
+    const credit = stopped ?? mine.find(row => row.credit_issue)?.credit_issue;
+    const outcome = planned.reason || (stopped && !mine.length) || (problems.length && !jobs.length) ? "failed" : problems.length || credit ? "incomplete" : "done";
     const graded = mine.filter(row => row.outcome === "right" || row.outcome === "wrong").length;
     const notice = credit ? (graded ? graded + " grades saved" : "no grades") + ", " + credit : "";
     const compared = credit ? entries.filter(entry => complete(entry, rows)) : entries;
@@ -104,8 +110,8 @@ workflow("agent-cases", {
     log("result", outcome, Date.now(), { problems, ...(notice && { summary: notice }), ...result, ...(p.base ? { repair: true } : { held: heldNow(entries, rows) }) });
     let alert = "";
     if (p.why === "daily") {
-      for (const move of result.moved) if (move.now < move.before) {
-        alert += `Worse: ${move.agent}, ${move.case}, ${move.model}: ${move.before} → ${move.now} right out of 3.\n`;
+      for (const move of result.moved) if (move.now * move.beforeTotal < move.before * move.nowTotal) {
+        alert += `Worse: ${move.agent}, ${move.case}, ${move.model}: ${move.before}/${move.beforeTotal} → ${move.now}/${move.nowTotal} right.\n`;
       }
       for (const entry of entries) {
         if (!credit && !complete(entry, rows)) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}: ${shown(tally(current(entry, rows), entry.now))}. The next morning asks again.\n`;

@@ -82,6 +82,7 @@ priv fn select_subfile(loaded: LoadedArtifact, subfile: str) -> LoadedArtifact f
                     kind: sk,
                     version: loaded.meta.version,
                     writer_thread: loaded.meta.writer_thread.clone(),
+                    written_at: loaded.meta.written_at.clone(),
                     subfile: .Some(subfile.clone()),
                 },
                 raw_bytes: ef.content.len(),
@@ -153,7 +154,7 @@ priv fn run_share(args: Vec<str>, mut record: LogRecord) -> str needs { std.sys.
         record.outcome = "ok"
         return format_print_output(loaded.meta, req.base, extracted)
     }
-    let messages = build_chat_messages(loaded.meta, extracted, req.max_message_units)
+    let messages = build_chat_messages(loaded.meta, extracted, req.max_message_units, req.seat)
     record.messages = .Some(0u64)
     let model_spec = resolve_model_spec(req)
     if model_spec is .Some(ms) {

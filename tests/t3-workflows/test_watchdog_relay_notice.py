@@ -19,7 +19,7 @@ const events = () => wdRows().filter(r => r.action === 'watchdog-delivery');
 const commands = path.join(tmpRoot, 'thread-commands');
 const sentText = path.join(tmpRoot, 'sent-text');
 // The marker is random, so it is read from the text that was sent.
-const sentMarker = () => /\[(wd-[^\]]+)\]\s*$/.exec(fs.readFileSync(sentText, 'utf8'))?.[1] ?? fail('the sent text does not end with a marker');
+const sentMarker = () => /\[(wd-[^\]]+)\]\s*Job: .*\nSeat: .*$/.exec(fs.readFileSync(sentText, 'utf8'))?.[1] ?? fail('the sent text does not end with a marker');
 const {deliverNotice} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 process.env.WATCHDOG_T3_BIN = process.env.ASK_OWNER_T3_BIN = fakeBin('t3', `
 [ "$1" = thread ] || exit 1
@@ -77,6 +77,7 @@ same(events().map(r => [r.outcome, r.route, r.state, r.notifyFailures, r.marker,
 
     def test_a_relay_that_gives_no_answer_is_not_success(self):
         scenario("relay-no-answer", r"""
+process.env.STEWARD_HOSTNAME = 'omarchy';
 fs.writeFileSync(relay, config);
 fs.writeFileSync(t3ListFile, 'f0e1d2c3b4a5  failed  change  change x\n');
 process.env.RELAY_FAIL = '1';
@@ -89,6 +90,20 @@ const marker = sentMarker();
 process.env.RELAY_FAIL = '0';
 same((await runAsync(WD, {})).result.outcome, 'told', 'the next scan');
 same([sentMarker(), untold().stuck, asks.length], [marker, [], 0], 'the same message under the same marker, and no card');
+""")
+
+    def test_only_the_desktop_retries_a_saved_watchdog_report(self):
+        scenario("saved-relay", r"""
+process.env.STEWARD_HOSTNAME = 'agent-host';
+fs.writeFileSync(relay, config);
+fs.writeFileSync(t3ListFile, 'f0e1d2c3b4a5  failed  change  change x\n');
+process.env.RELAY_FAIL = '1';
+same((await runAsync(WD, {})).result.outcome, 'notice-unsent', 'exit 130');
+const pending = path.join(opsDir,'relay-reports',events()[0].recovery+'.json');
+const saved = JSON.parse(fs.readFileSync(pending, 'utf8'));
+if (!saved.message.includes('run change f0e1d2c3 is failed') || !saved.message.includes(sentMarker())) fail('lost notice or marker');
+await runAsync(WD, {});
+same(calls(commands), ['send --wait'], 'no competing send on the broken relay');
 """)
 
     def test_notice_to_another_thread_goes_direct_while_the_relay_is_configured(self):

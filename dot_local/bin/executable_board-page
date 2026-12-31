@@ -579,18 +579,20 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
             "expected_state": expected_state, "expected_priority": expected_prio,
             "expected_content_sha": expected_sha,
             "patch": patch, "new_group": new_group, "new_priority": new_prio,
-            "comment": _choice_comment(choice, date_label),
+            "comment": _choice_comment(choice, date_label, new_prio if choice != "drop" else None),
             "mirrored": base.get("project") in ("GH", "TT"), "comment_only": False,
         })
     return {"sent_at": sent_at, "actions": actions, "readonly": readonly, "skipped": skipped, "ignored": ignored}
 
 
-def _choice_comment(choice, date_label):
+def _choice_comment(choice, date_label, priority=None):
+    """With `priority`, the note also says that this priority is the owner's: plane-item reads that sentence (its OWNER_PRIORITY)."""
+    word = " Priority for the owner: %s." % priority if priority else ""
     if choice == "drop":
-        return "Dropped by the owner, %s, on the board page." % date_label
+        return "Dropped by the owner, %s, on the board page." % date_label + word
     if choice == "later":
-        return "Later: owner's choice, %s, on the board page." % date_label
-    return "Now: owner's choice, %s, on the board page. That is a priority, not a start." % date_label
+        return "Later: owner's choice, %s, on the board page." % date_label + word
+    return "Now: owner's choice, %s, on the board page. That is a priority, not a start." % date_label + word
 
 
 # ---- adapters & environment helpers ----
@@ -754,6 +756,9 @@ class PlaneClient:
 
     def add_comment(self, pid, uid, text_html):
         return self.call("POST", self._p(pid, "issues/%s/comments/" % urllib.parse.quote(uid, safe="")), {"comment_html": text_html})
+
+    def delete_comment(self, pid, uid, comment_id):
+        return self.call("DELETE", self._p(pid, "issues/%s/comments/%s/" % (urllib.parse.quote(uid, safe=""), urllib.parse.quote(str(comment_id), safe=""))))
 
 
 def fetch_plane():
@@ -1302,14 +1307,28 @@ def cmd_apply(args, progress):
                     "comment": act["comment"],
                 }
                 try:
+                    note = None
+                    if "priority" in patch_body and not patched_done:
+                        # First the note that this is the owner's choice: `plane-order` puts a priority back that seems to come from an agent.
+                        note = pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
                     if patch_body and not patched_done:
-                        pl.patch_issue(pid, act["uuid"], patch_body)
+                        try:
+                            pl.patch_issue(pid, act["uuid"], patch_body)
+                        except Failure as exc:
+                            # After a lost answer Plane is asked what it saved. Only a change that was not saved loses its note.
+                            refused = exc.status and 400 <= exc.status < 500
+                            saved = {} if refused else pl.get_issue(pid, act["uuid"])
+                            if any(saved.get(field) != value for field, value in patch_body.items()):
+                                if note:
+                                    pl.delete_comment(pid, act["uuid"], note["id"])
+                                raise
                         patched_done = True
                         exp_state, exp_prio = new_state_name, act["new_priority"]
                         progress["applied"] += 1
                         progress["pending_comments"] += 1
                         _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": False}) + "\n", append=True)
-                    pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
+                    if not note:
+                        pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
                 except Failure as exc:
                     if exc.status == 429 and attempt == 0:
                         time.sleep(exc.retry_after)

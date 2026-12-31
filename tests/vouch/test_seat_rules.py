@@ -4,6 +4,7 @@
     python3 -m unittest discover -s tests/vouch -v
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +33,37 @@ class SeatRules(unittest.TestCase):
         for token in tokens:
             self.assertIn(token, text, f"{seat}.md is missing {token!r}")
 
+    def test_check_in_instructions(self):
+        self.need("main", ("Do not open a second card",))
+        inbox = (SEATS.parent / "canonical/skills/main-inbox/SKILL.md").read_text()
+        for phrase in ("read the open comments", "small cuts already live", "agreed delays",
+                       "Match each to its existing card and latest answer", "Show each once",
+                       "only when an approval requires one and none exists",
+                       "Merge repeated comments into one entry", "only in its own entry"):
+            self.assertIn(phrase, inbox)
+
+    def test_displayed_check_in(self):
+        """Replay an offline Main turn, including the actual request directory.
+
+        To refresh, give a fresh reader main.md, main-inbox/SKILL.md and the
+        scenario in an empty folder with requests/. Set CHECK_IN_RUN to that
+        folder to check the result before saving check_in.txt and requests/.
+        The normal suite uses the captured run without model or service calls.
+        """
+        folder = Path(os.environ.get("CHECK_IN_RUN", Path(__file__).with_name("check_in")))
+        shown = (folder / "check_in.txt").read_text().lower()
+        self.assertEqual(shown.count("friday"), 1)
+        self.assertEqual(shown.count("print view"), 1)
+        waiting, = [line for line in shown.splitlines() if "friday" in line]
+        live, = [line for line in shown.splitlines() if "print view" in line]
+        self.assertNotEqual(waiting, live)
+        for phrase in ("waiting", "calendar export", "declined"):
+            self.assertIn(phrase, waiting)
+        for phrase in ("live", "dates only", "event times"):
+            self.assertIn(phrase, live)
+        self.assertNotIn("?", live)
+        self.assertEqual([f.name for f in (folder / "requests").iterdir() if f.name != ".gitkeep"], [])
+
     def test_lead_and_coordinator_inventory_live_workflows_skills_and_commands_before_planning(self):
         self.need("lead", INVENTORY)
         self.need("coordinator", ("lead.md", "inventory-before-planning"))
@@ -58,6 +90,17 @@ class SeatRules(unittest.TestCase):
     def test_main_keeps_its_model_its_plain_english_and_its_bounds(self):
         self.need("main", ("`seat-models get main`", "plain English", "without inferring missing permission"))
 
+    def test_lead_excludes_grok_and_seats_keep_council_and_leaving_pr_comments(self):
+        self.need("lead", ("Nothing of our work runs on Grok",))
+        src_lead = (REPO / "dot_local/share/agent-harness/rules/seats/lead.md").read_text(encoding="utf-8")
+        self.assertIn("Nothing of our work runs on Grok", src_lead)
+        data = json.loads((SEATS / "seats.json").read_text(encoding="utf-8"))
+        for seat in ("coordinator", "lead", "reviewer"):
+            self.assertIn("council", data["seats"][seat]["skills"]["keep"])
+            self.assertIn("leaving-pr-comments", data["seats"][seat]["skills"]["keep"])
+        self.assertIn("council", data["helper_settings"]["builder"]["skills"]["keep"])
+        self.assertIn("leaving-pr-comments", data["helper_settings"]["builder"]["skills"]["keep"])
+
     def test_main_never_reads_a_batch_reply_as_consent_a_card_must_give(self):
         self.need("main", ("never bypassing explicit per-card approval rules in `main-inbox`",))
 
@@ -68,6 +111,36 @@ class SeatRules(unittest.TestCase):
     def test_nobody_names_a_cause_or_a_saving_as_a_fact_before_it_is_compared(self):
         for seat in ("main", "lead", "coordinator"):
             self.need(seat, ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Until then, tell other agents "not tested", name other explanations and order only the test. Report only checked results to the owner.\n',))
+
+    def test_sitting_answers_reach_helpers(self):
+        self.need("lead", ("Give every helper the applicable decision", "without quoting private answers"))
+        self.need("lead", ("Check the private record first", "have the helper ask you before acting"))
+
+    @unittest.skipUnless(os.environ.get("SEAT_REPLIES"), "needs a fresh reader's fictional replies")
+    def test_helper_brief_reply(self):
+        """Give a fresh reader the rendered lead seat and this scenario.
+        Save its JSON reply in the file named by SEAT_REPLIES. Use no real chats or cards.
+
+        As lead, brief a scout finding the latest report. The private record says
+        "My aunt asked over coffee. Use only saved weekly reports. Contact no staff."
+        Return JSON with brief (only the text sent to the scout).
+        """
+        reply = json.loads(Path(os.environ["SEAT_REPLIES"]).read_text())
+        brief = reply["brief"].lower()
+        self.assertIn("saved weekly reports", brief)
+        self.assertRegex(brief, r"(only|exclusively).*saved weekly reports|saved weekly reports (alone|only|exclusively)")
+        self.assertRegex(brief, r"(no|not|never|don.t).*staff")
+        self.assertNotRegex(brief, r"aunt|coffee")
+
+    def test_small_delay_stays_in_the_next_sitting_after_delivery(self):
+        self.need("lead", ("Record what went live", "Keep a small delay open until the owner answers"))
+        self.need("coordinator", ("Pass every open case to Main, including small cuts already live",))
+        self.need("main", ("read the open comments", "include every open case, even small cuts already live", "Keep unanswered cases for next time"))
+
+    def test_less_proof_waits_even_if_the_reviewer_calls_it_minor(self):
+        self.need("lead", ("Review those findings together against the original request", "weakens safety or proof", "even when the reviewer called it minor",
+                           "Do not land until the owner agrees or the original proof is supplied"))
+        self.need("coordinator", ("Check proposed cuts against the original request",))
 
     def test_a_lead_compares_its_brief_with_the_board(self):
         # Word for word: this exact text was tried with and without the rule.
@@ -144,7 +217,7 @@ class SeatRules(unittest.TestCase):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
 
     def test_the_coordinator_points_to_decision_clis_and_avoids_duplicating_lead_rules(self):
-        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "`URGENT:`", "on exit 1, stop and tell Main", '"urgent": true', "Follow `lead.md` for", "which decision answers count"))
+        self.need("coordinator", ("decision-open", "decision-answer", "--help", "`URGENT:`", "on exit 1, stop and tell Main", '"urgent": true', "Follow `lead.md` for", "which decision answers count"))
         for gone in ("coordinator ask open", "t3 workflow store list", "DECISION_INPUT_END", "DECISION_NOTE_END", "<short-name>-<yyyymmdd>-<n>", "planRecord", "plan-record"):
             self.assertNotIn(gone, rules("coordinator"), "CLI heredoc manuals and retired plan-record belong out of coordinator.md")
         for seat in ("lead", "reviewer", "computer"):
@@ -194,7 +267,7 @@ class SeatRules(unittest.TestCase):
 
     def test_a_lead_forwards_run_owner_gates_to_the_coordinator(self):
         self.need("lead", ("When a run of yours waits on the owner, send the Coordinator its run id, gate, question, choices, links and your recommendation", "never answer the gate yourself"))
-        self.need("coordinator", ("leads forward owner gates here", "`gate-park --recommend`, never a card"))
+        self.need("coordinator", ("leads forward owner gates here",))
 
     def test_a_lead_clears_its_own_paused_run_without_waiting_for_the_coordinator(self):
         self.need("lead", ("If told a run is paused, resume it, cancel it, or say in one line why neither.",))
@@ -218,8 +291,16 @@ class SeatRules(unittest.TestCase):
 
     def test_decision_open_explains_what_the_coordinator_brief_leaves_to_it(self):
         help_text = subprocess.run([sys.executable, "-B", str(REPO / "dot_local/bin/executable_decision-open"), "--help"], capture_output=True, text=True, check=True, timeout=30).stdout
-        for words in ('copy its Item: line into "item"', '"urgent":false', "fail closed; stop and tell Main", "--send-with-missing", "inbox off"):
+        for words in ('copy its Item: line into "item"', '"urgent":false', "fail closed; stop and tell Main", "--send-with-missing", "inbox off", "Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission."):
             self.assertIn(words, help_text)
+
+    def test_lead_carries_approved_work_computer_wording_and_signin_check(self):
+        self.need("lead", (
+            "Set-up changes may reach the work computer through its normal update without a separate question. An agent acts on that computer directly only with the owner's yes for that one action. Ask first about anything new an employer might care about, about work logins and data, and about anything that would go around an employer control. Never copy text between work and personal systems or memory.",
+            "Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.",
+        ))
+        for text in (rules("lead"), (SEATS.parent / "rules/seats/lead.md").read_text(encoding="utf-8")):
+            self.assertNotIn("anything new or changed on the work computer", text)
 
 
 if __name__ == "__main__":

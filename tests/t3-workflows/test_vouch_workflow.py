@@ -91,6 +91,34 @@ same(unreadable.calls.map(c => c.name), ['review-neon', 'review-astra'], 'unread
 same([unreadable.result.passed, verify().sign_off], [false, false], 'unreadable reply blocks sign-off');
 """)
 
+    def test_google_cleanup_after_a_saved_document_review(self):
+        self.replay(r"""
+const settled=()=>t3Calls().filter(c=>c.args[1]==='settle').map(c=>c.args[2]);
+script.reply=name=>name==='review-neon'?{...pass(),unread:['missing section']}:pass();
+same((await submit()).result.outcome,'reviewer-failed','unfinished answer');
+same(settled(),[],'leave unfinished review open');
+script.reply=()=>pass();
+script.fails=name=>name==='review-neon'?'the agent could not be started: no such model':null;
+setSendMode('fail');
+const retry=await submit();
+same([retry.result.passed,verify().sign_off,settled().length],[true,true,1],'only the completed retry settles');
+if(!retry.result.summary.includes('Retry with t3 thread settle '+settled()[0])) fail(retry.result.summary);
+""")
+
+    def test_google_replacement_settles_after_a_blocking_verdict(self):
+        self.replay(r"""
+fs.writeFileSync(meter, `
+const replacement = process.argv.includes('--exclude');
+console.log(JSON.stringify({accounts:['codex',replacement?'antigravity':'claudeAgent']}));`);
+script.fails=name=>name.includes('opus')?'the agent could not be started: no such model':null;
+script.reply=name=>name==='fallback-neon'?pass(risk):pass();
+const {result,calls}=await submit();
+same(calls.at(-1).name,'fallback-neon','Google stepped in');
+same(result.outcome,'blocked','the finding still blocks');
+same(stepNames.filter(s=>['record','settle-neon','verify'].includes(s)),['record','settle-neon','verify'],'release before sign-off');
+same(t3Calls().filter(c=>c.args[1]==='settle').length,1,'settled the replacement');
+""")
+
     def test_no_pair_stops_before_review(self):
         self.replay(r"""
 const signed = await submit();
@@ -125,6 +153,7 @@ const r = await submit();
 same(r.calls.map(c => c.opts.brief.split('\n').filter(line => line.startsWith('Report everything you can find in this one reading')).length), [1,1,1], 'asked');
 const plan = /plan or a design, ask these first, in this order: Does it give the owner what the request asks for[?] Is there a simpler way to the same result[?] What in it could lose data or break something[?]/;
 same(r.calls.map(c => plan.test(c.opts.brief)), [true,true,true], 'the questions for a plan');
+for (const c of r.calls) if (!/^Job: (as \S+ at \d{4}-\d\d-\d\dT[\d:.]+Z|checks)$/.test(c.opts.brief.split('\n')[1])) fail('no job line: ' + c.opts.brief.split('\n')[1]);
 """)
 
     def test_only_the_claude_reviewer_leaves_plan_mode(self):

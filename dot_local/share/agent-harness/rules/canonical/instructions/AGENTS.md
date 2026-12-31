@@ -33,7 +33,7 @@ Subagents. Prefer to use subagents. In a session I open myself that is not a sea
 Reading files. Leads and the coordinator delegate wide searches and long reads because they fill their context: in Claude Code they ask the `reader` helper; in another harness they use its cheapest read-only helper, or read directly if it has none. They read small known files themselves. Builders read the files they edit and reviewers the diffs they judge.
 
 <!-- rule global-advisor tier=4 -->
-Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own advice to call it again before declaring done. Call it a second time only when you are stuck or changing approach. A helper (a sub-agent started with the Agent tool) never calls it.
+Advisor tool. If you have it, call it only when you are stuck. This replaces the tool's own advice to call it before you start and before declaring done. A helper (a sub-agent started with the Agent tool) never calls it.
 
 <!-- rule global-waiting tier=4 target=3 -->
 Waiting. Wait for a pull request's checks with T3's pull request watch. For a GitHub run without a pull request, or as a helper, use `run-and-wake -- gh run watch <id> --exit-status`. Wait for long jobs with `run-and-wake`. To wait for something else, use a loop with `sleep`, in the background if your program can.
@@ -56,14 +56,15 @@ Once I open a one-way door, it stays open for that work, including for any subag
 ## Enforcement: the inverted pyramid (stopgap)
 
 <!-- rule global-pyramid tier=4 -->
-Use this when you choose how to enforce a rule, or how to stop a repeated mistake. Pick the cheapest, highest layer that works, top first:
+Shift left when enforcing a rule or preventing a repeat mistake. Start at the top and use the cheapest layer that works. Move down only when you can show why the higher layer falls short. If a fault surfaces late, move its fix up the pyramid.
 
 <!-- rule global-codebase tier=4 -->
 1. Codebase: API design, architecture, refactoring.
 <!-- rule global-static tier=4 -->
 2. Static analysis: lints, types, compilers, tests, CI.
 <!-- rule global-verification tier=4 -->
-3. Verification: runtime, formal.
+3. Verification: runtime and formal checks. Show the real action and result (§12).
+   **Next tier, decision-model flags.** A model may flag missing proof for review. A flag alone cannot stop work.
 <!-- rule global-prose tier=4 -->
 4. Prose: rules, skills, AGENTS.md.
 <!-- rule global-human tier=4 -->
@@ -78,7 +79,7 @@ This is a stopgap until I decide what to do with pstack as a whole.
 ## The bar
 
 <!-- rule global-bars tier=4 -->
-Every repo is held to one of two bars. `personal`: my own project; good enough is the standard and design-principles.md §10 applies; the lead approves a Loop Engine run's intent itself and starts the run, without my sign-off. `shared`: work I share with other people and want to be proud of; §10 does not apply; I sign off a Loop Engine run's intent before it starts. The plan follows from the bar.
+Every repo is held to one of two bars. `personal`: my own project; good enough is the standard and design-principles.md §10 applies; the lead approves the intent unless the change needs my sign-off under the escalation rules or touches a protected path. `shared`: work I share with other people and want to be proud of; §10 does not apply; I sign off the intent before work starts. The plan follows from the bar.
 
 <!-- rule global-lookup tier=4 -->
 Before you plan, change or review anything in a repo, find its bar:

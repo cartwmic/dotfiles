@@ -25,6 +25,7 @@ from agy_apply import HARNESS, HOOKS_TMPL, access  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shartifact-vouch"))
 import support  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import t3_store  # noqa: E402
 import hooks_render  # noqa: E402
 
 ADAPTER = HARNESS / "hooks/executable_vouch_adapter.py"
@@ -69,7 +70,7 @@ class AntigravityVouchHooks(unittest.TestCase):
 
     def test_personal_runs_the_adapter_on_every_tool_with_the_exact_command(self):
         groups = self.personal[NAME]["PreToolUse"]
-        self.assertEqual([group["matcher"] for group in groups[:2]], ["run_command", "*"])
+        self.assertEqual([group["matcher"] for group in groups[:2]], ["^(run_command|grep_search|find_by_name)$", "*"])
         self.assertEqual([h for h in groups[1]["hooks"] if "vouch_adapter.py" in h["command"]], [{"type": "command", "command": COMMAND, "timeout": 90}])
         self.assertEqual(adapter_commands(self.personal), [COMMAND])
 
@@ -244,8 +245,8 @@ class AntigravityVouchCalls(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
-    def call(self, name, args, env=None):
-        return self.answer(json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}, "cwd": "/tmp"}), env=env)
+    def call(self, name, args, env=None, **more):
+        return self.answer(json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}, "cwd": "/tmp", **more}), env=env)
 
     def test_an_unvouched_publish_is_refused_in_both_forms_of_an_mcp_call(self):
         for content, refused in (("not checked", True), ("<!-- vouched-file: %s -->\nchecked page" % self.page, False)):
@@ -288,6 +289,12 @@ class AntigravityVouchCalls(unittest.TestCase):
                 self.assertEqual(out, {})
                 self.assertEqual(outgoing, vouched)
                 self.assertEqual(outcomes, ["absent"])
+
+        # T3's shared process names no thread: the page's writer comes from T3's record.
+        t3_store.add(self.home / "t3", "orchestration_v2_projection_provider_threads", thread_id=thread, driver="antigravity", provider_instance_id="antigravity", updated_at="1",
+                     payload_json=json.dumps({"nativeThreadRef": {"nativeId": "chat-1"}}))
+        out = self.call("mcp_shartifacts_create_artifact", vouched, env=dict(self.env, T3CODE_HOME=str(self.home / "t3"), GEMINI_HOME="/x/userdata/providers/antigravity/a"), rootConversationId="chat-1")
+        self.assertEqual(out, {"overwrite": {"writer_thread": thread}})
 
         unvouched = {"title": "Page", "kind": "markdown", "content": "not checked"}
         out = self.call("call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": unvouched},

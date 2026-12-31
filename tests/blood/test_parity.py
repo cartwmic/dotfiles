@@ -30,6 +30,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from blood_toolchain import BLOOD_CLI, require_compiler
+
 REPO = Path(__file__).resolve().parents[2]
 BLOOD_EXEC = REPO / "dot_local/bin/executable_blood-exec"
 MAIN_THREAD = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
@@ -43,18 +45,7 @@ def _load_module(name: str, path: Path):
     return mod
 
 
-BLOOD_CLI = _load_module("blood_cli_parity", REPO / "scripts/blood.py")
 BLOOD_CHANGED = _load_module("blood_changed_parity", REPO / "scripts/blood-changed.py")
-
-
-def _find_blood() -> str | None:
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin and os.access(env_bin, os.X_OK):
-        return env_bin
-    cand = Path.home() / ".local/bin/blood"
-    if cand.is_file() and os.access(cand, os.X_OK):
-        return str(cand)
-    return shutil.which("blood")
 
 
 def _make_probe(path: Path, tag: str) -> None:
@@ -127,12 +118,7 @@ class BloodPythonParityTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        blood_bin = _find_blood()
-        cc_ok, _, cc_detail = BLOOD_CLI.check_clang()
-        if not blood_bin or not cc_ok:
-            if os.environ.get("BLOOD_BIN"):
-                raise RuntimeError(f"BLOOD_BIN is set but blood or clang 16+ is unusable ({blood_bin=}, {cc_detail})")
-            raise unittest.SkipTest(f"blood toolchain or clang 16+ unavailable ({blood_bin=}, {cc_detail})")
+        blood_bin = require_compiler()
 
         cls._build_dir = tempfile.TemporaryDirectory(prefix="blood-parity-bins-")
         root = Path(cls._build_dir.name)

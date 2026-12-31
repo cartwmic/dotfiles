@@ -15,8 +15,8 @@ Environment=GIT_TERMINAL_PROMPT=0
 # Same PATH as plane-sync: a user service has no shell PATH.
 Environment=PATH={{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/op-shim:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
 {{- if .agentHostSync.follow }}
-# Then repo-settings and the comparison with the agent host (docs/agent-host-sync.md), also after a drift. A failure of any step fails the unit.
-ExecStart=/bin/sh -c 'result=0; /usr/bin/python3 -I "$HOME/.local/share/chezmoi/scripts/main-audit.py" live-hash || result=$?; /usr/bin/python3 -I "$HOME/.local/share/chezmoi/scripts/main-audit.py" repo-settings || result=$?; "$HOME/.local/bin/agent-host-sync" compare --tell || result=$?; exit $result'
+# Then the comparison with the agent host and repo-settings (docs/agent-host-sync.md), also after a drift. A failure of any step fails the unit.
+ExecStart=/bin/sh -c 'result=0; /usr/bin/python3 -I "$HOME/.local/share/chezmoi/scripts/main-audit.py" live-hash || result=$?; "$HOME/.local/bin/agent-host-sync" compare --tell || result=$?; /usr/bin/python3 -I "$HOME/.local/share/chezmoi/scripts/main-audit.py" repo-settings || { code=$?; [ "$result" != 0 ] || result=$code; }; exit $result'
 {{- else }}
 ExecStart=/bin/sh -c 'result=0; /usr/bin/python3 -I "$HOME/.local/share/chezmoi/scripts/main-audit.py" live-hash || result=$?; /usr/bin/python3 -I "$HOME/.local/share/chezmoi/scripts/main-audit.py" repo-settings || result=$?; exit $result'
 {{- end }}

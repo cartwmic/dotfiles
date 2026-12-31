@@ -119,7 +119,7 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                 key = args[args.index("--key") + 1]
                 for prefix, card in (("land-intent-reserved-", "reserved"), ("land-finding-", "risk")):
                     if key.startswith(prefix):
-                        emit({"runId": card})
+                        emit({"runId": (cwd / "risk-id").read_text() if card == "risk" and (cwd / "risk-id").exists() else card})
                 # Each distinct intent opens its own card, even for a batch answer, and so does each distinct question about the fit.
                 ids = cwd / "decision-ids"
                 cards = json.loads(ids.read_text()) if ids.exists() else {}
@@ -132,7 +132,13 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
             if args[:2] == ["repo", "view"]:
                 out_buf.write("cartwmic/dotfiles\n")
                 raise _Done(0)
-            if prog_name == "plane-item" and args[:1] == ["show"]:
+            if prog_name == "plane-item" and args[:1] == ["show"] and args[1] != "TASK-8":
+                snap = json.loads((cwd / "snapshot").read_text()) if (cwd / "snapshot").exists() else {}
+                item_cfg = (snap.get("plane_items") or {}).get(args[1])
+                if isinstance(item_cfg, dict):
+                    if item_cfg.get("exit"):
+                        raise _Done(int(item_cfg["exit"]))
+                    emit({"key": args[1], "title": args[1], "group": item_cfg.get("group", "started"), "messages": [], "off_t3": True, "comments": []})
                 emit({"key": args[1], "title": args[1], "messages": [], "off_t3": True, "comments": []})
             data = json.loads((cwd / "snapshot").read_text())
             if prog_name == "gh":
@@ -141,6 +147,19 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                 if data["fault"] == "down" or asked == data.get("failRead"):
                     raise _Done(1)
             if prog_name == "plane-item":
+                if args[1] == "TASK-8":
+                    shared = cwd / "shared-list"
+                    rows = json.loads(shared.read_text()) if shared.exists() else []
+                    if args[0] == "show":
+                        emit({"key": args[1], "group": "started", "comments": rows})
+                    assert args[0] == "comment"
+                    rows.append({"id": str(len(rows) + 1), "text": stdin_text})
+                    shared.write_text(json.dumps(rows))
+                    lost = cwd / "lose-confirmation"
+                    if lost.exists():
+                        lost.unlink()
+                        raise _Done(1)
+                    raise _Done(0)
                 if args == ["exists", "AGENT-467"]:
                     raise _Done(1 if data["fault"] == "plane" else 0)
                 assert args[1] == "AGENT-467" and args[0] in ("comment", "transition")
@@ -226,8 +245,13 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                         err_buf.write("gh: Not Found (HTTP 404)\n")
                         raise _Done(1)
                     pages = [{"workflows": [{"state": "disabled_manually"}]}]
-                    if data["fault"] == "unprotected-registering":
+                    if data["fault"] in ("unprotected-registering", "unprotected-active"):
                         pages.append({"workflows": [{"state": "active"}]})
+                    if data["fault"] == "unprotected-none":
+                        pages = [{"workflows": []}]
+                    total = sum(len(page["workflows"]) for page in pages)
+                    for page in pages:
+                        page["total_count"] = total + int(data["fault"] == "unprotected-incomplete")
                     emit(pages if "--paginate" in args and "--slurp" in args else pages[0])
                 if route.startswith("pulls?state=open&"):
                     assert "--paginate" in args and "--slurp" in args
@@ -254,7 +278,32 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                     emit({})
                 if route.startswith("commits/"):
                     head = route.split("/")[1]
-                    if data["fault"] in ("unprotected-empty", "unprotected-404", "unprotected-registering"):
+                    if data["fault"] == "unprotected-third-failure":
+                        if "/statuses?" in route:
+                            if head == data["9"]["head"]["sha"]:
+                                data["polls"] = data.get("polls", 0) + 1
+                                save(data)
+                                if data["polls"] >= 3:
+                                    emit([[{"context": "external", "state": "failure"}]])
+                            emit([[]])
+                        if "check-runs" in route:
+                            emit([{"check_runs": []}])
+                    if data["fault"] == "unprotected-late-source":
+                        if "/statuses?" in route:
+                            if data.get("reviewed") and head == data["8"]["head"]["sha"]:
+                                emit([[{"context": "source-only", "state": "success"}]])
+                            emit([[]])
+                        if "check-runs" in route:
+                            emit([{"check_runs": []}])
+                    if data["fault"] in ("unprotected-late-failure", "unprotected-late-pending"):
+                        if "/statuses?" in route:
+                            if head == data.get("reviewed"):
+                                emit([[{"context": "external", "state": data["fault"].split("-")[-1]}]])
+                            emit([[]])
+                        if "check-runs" in route:
+                            emit([{"check_runs": []}])
+                    if data["fault"] in ("unprotected-empty", "unprotected-404", "unprotected-registering",
+                                         "unprotected-none", "unprotected-active", "unprotected-incomplete"):
                         if "/statuses?" in route:
                             emit([[]])
                         if "check-runs" in route and data["fault"] != "unprotected-registering":
@@ -352,11 +401,16 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
     return 0, out_buf.getvalue(), err_buf.getvalue()
 
 
+def reply(stdout, stderr, rc):
+    def escape(text):
+        return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\0", "\\0000")
+
+    return f"{escape(stdout)}\n{escape(stderr)}\n{rc}\n"
+
+
 def _handle_request(sock_dir, req_id, server_ppid):
     q_path = sock_dir / ("q." + req_id)
     r_path = sock_dir / ("r." + req_id)
-    o_path = sock_dir / ("o." + req_id)
-    e_path = sock_dir / ("e." + req_id)
     rc, stdout, stderr = 1, "", ""
     try:
         raw = q_path.read_bytes()
@@ -376,12 +430,10 @@ def _handle_request(sock_dir, req_id, server_ppid):
         stderr = f"{type(exc).__name__}: {exc}\n"
         rc = 1
     try:
-        if stdout:
-            o_path.write_text(stdout, encoding="utf-8")
-        if stderr:
-            e_path.write_text(stderr, encoding="utf-8")
         with open(r_path, "w", encoding="utf-8") as rf:
-            rf.write(f"{rc}\n")
+            q_path.unlink()
+            r_path.unlink()
+            rf.write(reply(stdout, stderr, rc))
     except OSError:
         pass
 

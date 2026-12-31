@@ -28,13 +28,45 @@ os.environ["TZ"] = "UTC"   # the day changes at midnight on the clock of the com
 PROBE = ("a live read", "2030-01-04T00:00:00Z")
 
 
+def isolated(script, *args, **options):
+    cmd = [sys.executable, "-I"]
+    prefix = sys.pycache_prefix
+    if prefix and Path(prefix).parent == Path(tempfile.gettempdir()) and Path(prefix).name.startswith("ci-linux-stdlib-pycache."):
+        cmd.extend(["-B", "-X", f"pycache_prefix={prefix}"])
+    return subprocess.run([*cmd, str(script), *map(str, args)], capture_output=True, **options)
+
+
+class Interpreter(unittest.TestCase):
+    def test_fresh_starts_use_the_job_cache_and_read_changed_source(self):
+        self.addCleanup(setattr, sys, "pycache_prefix", sys.pycache_prefix)
+        with tempfile.TemporaryDirectory(prefix="ci-linux-stdlib-pycache.") as cache:
+            for prefix, expected in [(None, None), (support.SCRATCH, None), (cache, cache)]:
+                with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as source:
+                    sys.pycache_prefix = prefix
+                    invocation = stand("--help")
+                    invocation.check_returncode()
+                    flags = ["-B", "-X", f"pycache_prefix={cache}"] if expected else []
+                    self.assertEqual(invocation.args, [sys.executable, "-I", *flags, str(SCRIPT), "--help"])
+                    probe = Path(source) / "probe.py"
+                    probe.write_text(
+                        "import sys\n"
+                        "sys.path.insert(0, sys.argv[1])\n"
+                        "import fixture\n"
+                        "print(sys.flags.isolated, sys.pycache_prefix, fixture.value)\n"
+                    )
+                    for value in ("first", "other" if expected else "changed"):
+                        (Path(source) / "fixture.py").write_text(f"value = {value!r}\n")
+                        result = isolated(probe, source, text=True, check=True)
+                        self.assertEqual(result.stdout.strip(), f"1 {expected} {value}")
+
+
 def iso(dt, ms="000"):
     return dt.strftime("%Y-%m-%dT%H:%M:%S") + f".{ms}Z"
 
 
 def stand(*args, env=None):
     e = {**os.environ, **(env or {})}
-    return subprocess.run([sys.executable, "-I", str(SCRIPT), *map(str, args)], capture_output=True, text=True, env=e, stdin=subprocess.DEVNULL)
+    return isolated(SCRIPT, *args, text=True, env=e, stdin=subprocess.DEVNULL)
 
 
 def tsv_rows(path):
@@ -93,7 +125,7 @@ class World:
         if r.returncode != 0:
             raise AssertionError(f"exit {r.returncode}: {r.stderr}")
 
-    def cycle(self, k, new=(), verdicts=None, now=None, settle_args=(), merge_carry=True, chat=True, ack=True):
+    def cycle(self, k, new=(), verdicts=None, now=None, settle_args=(), merge_carry=True, chat=True, ack=True, ack_now=None):
         """One whole run: inputs, carry, a register of the carried rows plus `new` (target, source[, words[, time]]) rows, a verdict by time, words or target, settle. Returns (out, settle result, NEW rows)."""
         if chat:
             self.chat(k)
@@ -106,14 +138,15 @@ class World:
         rows = [["", src or f"{out}/threads/t-lead.json", "L1", said[1] if said[1:] else "2030-01-01T05:00:00Z", "ask", "explicit", said[0] if said else f"Do: {t}", t, "read the live state"] for t, src, *said in new]
         extract.write_text("\t".join(obligations.COLUMNS) + "\n" + "".join("\t".join(r_) + "\n" for r_ in rows))
         files = ([str(Path(out) / "carry.tsv")] if merge_carry else []) + [str(extract)]
-        m = subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), *files, "--out", str(Path(out) / "OBLIGATIONS.tsv")], capture_output=True, text=True)
+        m = isolated(support.SCRIPTS / "merge_obligations.py", *files, "--out", str(Path(out) / "OBLIGATIONS.tsv"), text=True)
         if m.returncode != 0:
             return out, m, []
         self.verdicts(out, verdicts or {})
-        s = stand("settle", "--out", out, "--now", self.day(k) if now is None else now, *settle_args)
+        settle_now = self.day(k) if now is None else now
+        s = stand("settle", "--out", out, "--now", settle_now, *settle_args)
         new_rows = tsv_rows(Path(out) / "NEW.tsv") if (Path(out) / "NEW.tsv").exists() and s.returncode == 0 else []
         if ack and s.returncode == 0 and new_rows:
-            self.assertion_ok(stand("ack", "--run-id", json.loads((Path(out) / "standing-window.json").read_text())["run_id"]))
+            self.assertion_ok(stand("ack", "--run-id", json.loads((Path(out) / "standing-window.json").read_text())["run_id"], "--now", settle_now if ack_now is None else ack_now))
         return out, s, new_rows
 
     def verdicts(self, out, by_target, default="DROPPED"):
@@ -168,7 +201,7 @@ class T(unittest.TestCase):
         self.assertEqual((win["start"], win["end"]), (iso(w.window(0)[0]), iso(w.window(0)[1])))
         stand("carry", "--out", info["out"])
         Path(info["out"], "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(["", "s", "L1", "no time", "ask", "explicit", "w", "t", "c"]) + "\n")
-        subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(info["out"]) / "extract.tsv"), "--out", str(Path(info["out"]) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
+        isolated(support.SCRIPTS / "merge_obligations.py", str(Path(info["out"]) / "extract.tsv"), "--out", str(Path(info["out"]) / "OBLIGATIONS.tsv"), check=True)
         (Path(info["out"]) / "VERDICTS.tsv").write_text("\t".join(obligations.VERDICT_COLUMNS) + "\n")   # no verdict for O1
         bad = stand("settle", "--out", info["out"], "--now", w.day(0))
         self.assertEqual(bad.returncode, 1)
@@ -330,6 +363,29 @@ class T(unittest.TestCase):
         w.msg(iso(N0 + datetime.timedelta(hours=5, minutes=30)))
         self.assertEqual([r["reason"] for r in w.cycle(6 / 24, chat=False)[2]], ["changed"], "a run for his message judges it too")
 
+    def test_a_finding_told_shortly_before_midnight_is_not_repeated_an_hour_later(self):
+        w, late = self.w, -30 / 1440
+        _, s, new = w.cycle(late - 10 / 1440, new=[("late finding", None)], now=w.day(late - 1 / 1440), ack_now=w.day(late))
+        self.assertEqual((s.returncode, [r["reason"] for r in new]), (0, ["new"]))
+        self.assertFalse(w.inputs(late + 1 / 24)["wake"], "00:30 next day must not repeat a finding told an hour earlier")
+        self.assertFalse(w.inputs(late + 7 / 24 + 59 / 1440)["wake"], "07:29 next day is 7h59m after delivery even though 8h after settlement")
+        self.assertTrue(w.inputs(late + 8 / 24)["wake"], "07:30 next day is due again 8 hours after delivery")
+        _, s2, new2 = w.cycle(late + 8 / 24, chat=False)
+        self.assertEqual((s2.returncode, [r["reason"] for r in new2]), (0, ["standing"]))
+        self.assertFalse(w.inputs(late + 9 / 24)["wake"], "08:30 same day must not repeat again")
+        w2 = World()
+        _, s3, new3 = w2.cycle(-5 / 1440, new=[("midnight crossing", None)], now=w2.day(-2 / 86400), ack_now=w2.day(2 / 86400))
+        self.assertEqual((s3.returncode, [r["reason"] for r in new3]), (0, ["new"]))
+        self.assertFalse(w2.inputs(8 / 24 + 1 / 1440)["wake"], "settled at 23:59:58 and delivered at 00:00:02 must not repeat on the delivery day")
+        midnight = N0.astimezone().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(datetime.timezone.utc)
+        sent_late = midnight - datetime.timedelta(minutes=30)
+        self.assertFalse(standing.is_due({"state": "open", "last_sent": iso(sent_late)}, sent_late + datetime.timedelta(hours=7, minutes=59, seconds=59)))
+        self.assertTrue(standing.is_due({"state": "open", "last_sent": iso(sent_late)}, sent_late + datetime.timedelta(hours=8)))
+        sent_early = midnight + datetime.timedelta(hours=1)
+        self.assertFalse(standing.is_due({"state": "open", "last_sent": iso(sent_early)}, sent_early + datetime.timedelta(hours=9)))
+        self.assertTrue(standing.is_due({"state": "open", "last_sent": standing.day_of(midnight - datetime.timedelta(days=1))}, midnight))
+        self.assertFalse(standing.is_due({"state": "open", "last_sent": standing.day_of(midnight)}, midnight))
+
     def test_two_silent_days_get_one_look_each_also_when_the_last_run_ended_after_midnight(self):
         w, late = self.w, -6 / 1440   # 23:54, as on 24 December; it ended at 00:05
         w.cycle(late, new=[("in work", None)], verdicts={"in work": "GATED"}, now=w.day(late + 15 / 1440))
@@ -467,7 +523,7 @@ class T(unittest.TestCase):
         for out in (a, b_info["out"]):
             stand("carry", "--out", out)
             Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(["", "s", "L1", "no time", "ask", "explicit", "w", "t", "c"]) + "\n")
-            subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
+            isolated(support.SCRIPTS / "merge_obligations.py", str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv"), check=True)
             w.verdicts(out, {})
         self.assertEqual(stand("settle", "--out", b_info["out"], "--now", w.day(1)).returncode, 0)
         before = (STATE / "standing" / "open.tsv").read_bytes()
@@ -487,7 +543,7 @@ class T(unittest.TestCase):
         stand("carry", "--out", out)
         self.assertEqual(stand("close", "F20300103-1", "--why", "declined", "--false").returncode, 0)
         Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n")
-        subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "carry.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
+        isolated(support.SCRIPTS / "merge_obligations.py", str(Path(out) / "carry.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv"), check=True)
         w.verdicts(out, {})
         s = stand("settle", "--out", out, "--now", w.day(1))
         self.assertEqual(s.returncode, 0, s.stderr)
@@ -529,7 +585,7 @@ class T(unittest.TestCase):
         w.chat(0)
         w.chat(0, "t-chat")
         out = w.inputs(0)["out"]
-        a = subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "adapt_inputs.py"), out, *shlex.split((Path(out) / "ADAPT-ARGS.txt").read_text())], capture_output=True, text=True)
+        a = isolated(support.SCRIPTS / "adapt_inputs.py", out, *shlex.split((Path(out) / "ADAPT-ARGS.txt").read_text()), text=True)
         self.assertEqual(a.returncode, 0, a.stderr)
         src = tsv_rows(Path(out) / "SOURCES.tsv")
         threads = {r["thread_id"]: r for r in tsv_rows(Path(out) / "THREADS.tsv")}
@@ -550,7 +606,7 @@ class T(unittest.TestCase):
         # an origin written by a worker (not the sources/ file) maps to its thread too; a page has none
         row = ["", chat_file["origin"], "L1", "2030-01-01T05:00:00Z", "ask", "explicit", "w", "t", "c"]
         Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row) + "\n" + "\t".join(["", "https://shartifacts.internal.cartwmic.com/view/abc", "c1", "no time", "ask", "explicit", "w2", "t2", "c"]) + "\n")
-        subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
+        isolated(support.SCRIPTS / "merge_obligations.py", str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv"), check=True)
         w.verdicts(out, {})
         self.assertEqual(stand("settle", "--out", out, "--now", w.day(0)).returncode, 0)
         self.assertEqual([r["target"] for r in tsv_rows(Path(out) / "NEW.tsv")], ["t", "t2"])

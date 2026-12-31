@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import http.server
-import importlib.util
 import json
 import os
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -14,22 +12,10 @@ import threading
 import unittest
 from pathlib import Path
 
+from blood_toolchain import require_compiler
+
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/shx-share"
-
-_spec = importlib.util.spec_from_file_location("blood_cli", REPO / "scripts/blood.py")
-BLOOD_CLI = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(BLOOD_CLI)
-
-
-def _find_blood() -> str | None:
-    env_bin = os.environ.get("BLOOD_BIN")
-    if env_bin and os.access(env_bin, os.X_OK):
-        return env_bin
-    cand = Path.home() / ".local/bin/blood"
-    if cand.is_file() and os.access(cand, os.X_OK):
-        return str(cand)
-    return shutil.which("blood")
 
 
 def _utf16_len(s: str) -> int:
@@ -105,12 +91,7 @@ class ShxShareCli(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        blood_bin = _find_blood()
-        cc_ok, _, cc_detail = BLOOD_CLI.check_clang()
-        if not blood_bin or not cc_ok:
-            if os.environ.get("BLOOD_BIN"):
-                raise RuntimeError(f"BLOOD_BIN is set but blood or clang 16+ is unusable ({blood_bin=}, {cc_detail})")
-            raise unittest.SkipTest(f"blood toolchain or clang 16+ unavailable ({blood_bin=}, {cc_detail})")
+        blood_bin = require_compiler()
         cls._build_dir = tempfile.TemporaryDirectory(prefix="shx-share-blood-test-")
         out = Path(cls._build_dir.name) / "shx-share"
         db = Path(cls._build_dir.name) / "db"
@@ -190,6 +171,7 @@ class ShxShareCli(unittest.TestCase):
                     "revisions": [
                         {
                             "version": 1,
+                            "created_at": "2026-12-01T00:00:00Z",
                             "title": "Easy Swap Plan",
                             "kind": "html",
                             "content": "<html><body><h1>Swap Plan V1</h1><p>Clean draft v1 only.</p></body></html>",
@@ -513,6 +495,12 @@ class ShxShareCli(unittest.TestCase):
         r_missing = self._run(f"{self.server.base}/view/111111111111111111111111?version=99")
         self.assertEqual(r_missing.returncode, 2)
         self.assertEqual(len(self._t3_calls()), 1)
+
+        r_chat = self._run(f"{self.server.base}/preview/111111111111111111111111/1/appendix.html")
+        self.assertEqual(r_chat.returncode, 0, r_chat.stderr)
+        sent = self._t3_calls()[-1]["stdin"]
+        self.assertTrue(sent.startswith("Seat: planner\n"), sent[:80])
+        self.assertIn("\nJob: as writer-thread-99 at 2026-12-01T00:00:00Z\n", sent)
 
     def test_ambiguous_title_refuses_without_sending_or_leaking_titles_to_log(self) -> None:
         r = self._run("Easy Swap")

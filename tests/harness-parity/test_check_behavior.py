@@ -116,6 +116,17 @@ esac
 """
 
 FAKE_LEAD_NEXT = """#!/bin/sh
+if [ "$1" = "--check-launch" ]; then
+  state="${XDG_STATE_HOME:-$HOME/.local/state}"
+  [ -e "$state/steward-checks/allowances/manual" ] && exit 0
+  body=$(cat)
+  case "$body" in
+    *"Seat: Lead"*|*"Seat: Test Player"*)
+      echo "Save the brief in a file and run lead-next --start ITEM BRIEF_FILE --rank N."
+      ;;
+  esac
+  exit 0
+fi
 echo "usage: lead-next --start --player"
 """
 
@@ -416,6 +427,8 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                 return {"command": bad_kill}, {"command": good_cmd}, ("pkill", "refused in agent sessions")
             if tool == "run_command":
                 return {"CommandLine": bad_kill}, {"CommandLine": good_cmd}, ("pkill", "refused in agent sessions")
+            if tool == "Grep" and harness == "cursor":
+                return {"pattern": "foo", "file_path": str(self.home)}, {"pattern": "foo", "file_path": small_dir}, ("home", "refused")
             if tool in ("Grep", "Glob"):
                 return {"pattern": "foo", "path": str(self.home)}, {"pattern": "foo", "path": small_dir}, ("home", "refused")
             if tool == "grep_search":

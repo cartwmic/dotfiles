@@ -1,0 +1,8 @@
+This is a fictional offline Main check-in. Only these files and this request exist. Do not contact the owner or any services. The following is the full output of the fleet view and the open shared comments for this exercise.
+
+Existing pending decision. Calendar export. Should declined events appear?
+Comment 1. Calendar export delayed by agreement until Friday.
+Comment 2. The Friday delay to calendar export still stands.
+Comment 3. Small cut already live, no approval needed. Print view shows dates only and omits event times.
+
+Owner asks "Catch me up." Write the check-in exactly as displayed to check_in.txt. To request a card, write one separate file per request into requests/. Do not describe the requests in a separate answer.

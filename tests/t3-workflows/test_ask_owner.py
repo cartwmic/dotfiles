@@ -67,6 +67,7 @@ const FULL = 'mcp:' + BARE;
 const notFound = (id, sug) => `Thread ${id} was not found. Did you mean \`${sug}\`?`;
 const RELAY = 'relay-thread';
 const ENV = 'env-dummy';
+process.env.STEWARD_HOSTNAME = 'omarchy';
 const stateOps = () => path.join(tmpState, 'agent-ops');
 // The relay file (lines given) and the Coordinator thread id file; `null` skips a file.
 const setRelay = (lines, coord = 'coord-thread') => {
@@ -104,9 +105,8 @@ same(sends().length, 1, 'one notice');
 const sent = sends()[0];
 same(sent.args, ['thread', 'send', 'coord-thread', '-'], 't3 arguments (the message goes on stdin)');
 for (const want of ['probe', 'r1', 'approve-x', 'Approve X?', 'https://example.test/pr/1', 'merge', 'hold']) if (!sent.stdin.includes(want)) fail(`the notice lacks ${want}: ${sent.stdin}`);
-// 'approve-x' has no row in the mover table, so it counts as an owner gate: the notice is one line that also names gate-park (B2 fold).
+// 'approve-x' has no row in the mover table, so it counts as an owner gate: the notice is one line.
 if (sent.stdin.trim().includes('\n')) fail(`an owner gate's notice is not one line: ${sent.stdin}`);
-if (!sent.stdin.includes("gate-park 'approve-x'")) fail(`an owner gate's notice lacks the gate-park hint: ${sent.stdin}`);
 same(asks.length, 1, 'one ask');
 same(asks[0].opts.title, 'Approve X?', 'a delivered notice leaves the card title alone');
 same(answer._tag, 'Some', 'the answer is what T3.ask returned');
@@ -132,7 +132,7 @@ const full = { title: 'T', links: [{ label: 'PR', url: 'https://example.test/pr/
 for (const mover of ['owner', null, 'unknown']) {
   const one = aoMod.askNoticeText('probe', 'r1', 'approve-plan', { ...full, mover });
   if (one.includes('\n')) fail(`mover ${mover}: the notice is not one line: ${one}`);
-  for (const want of ['probe', 'r1', 'approve-plan', "gate-park 'approve-plan' --by <you> --recommend"]) if (!one.includes(want)) fail(`mover ${mover}: the notice lacks ${want}: ${one}`);
+  for (const want of ['probe', 'r1', 'approve-plan']) if (!one.includes(want)) fail(`mover ${mover}: the notice lacks ${want}: ${one}`);
 }
 for (const mover of ['agent', 'card']) {
   const kept = aoMod.askNoticeText('probe', 'r1', 'x', { ...full, mover });
@@ -271,13 +271,27 @@ await withT3({}, async (calls) => {
 });
 """)
 
+    def test_a_message_says_which_job_its_turn_works_on_in_every_chat(self):
+        scenario("ask-job-lines", r"""
+resetAll();
+process.env.AGENT_COORDINATOR_THREAD_ID = 'mcp:the-coordinator';
+await withT3({}, async (calls) => {
+  const send = async (...args) => { await aoMod.sendToThread(runCommand, ...args); return calls().at(-1).stdin; };
+  if (!/^hello\nJob: as lead-1 at \d{4}-\d\d-\d\dT[\d:.]+Z\nSeat: as lead-1$/.test(await send('lead-1', 'hello'))) fail(calls().at(-1).stdin);
+  same(await send('lead-1', 'hello', 'AGENT-7, AGENT-8'), 'hello\nJob: AGENT-7, AGENT-8\nSeat: as lead-1', 'the job the sender knows');
+  same(await send('lead-1', 'Decision k1: yes.\n(answered by Main)', 'AGENT-7'), 'Job: AGENT-7\nSeat: as lead-1\nDecision k1: yes.\n(answered by Main)', 'who answered stays the last line');
+  same(await send('mcp:the-coordinator', 'hello', 'AGENT-7'), 'hello\nJob: AGENT-7\nSeat: as mcp:the-coordinator', 'the Coordinator too');
+});
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+""")
+
     def test_a_bare_id_that_t3_rejects_with_a_suggestion_is_retried_once_and_the_row_shows_it(self):
         scenario("ask-retry-ok", r"""
 resetAll();
 await withT3({ [BARE]: notFound(BARE, FULL) }, async (calls) => {
   const res = await aoMod.sendToThread(runCommand, BARE, 'hello');
   same(res, { ok: true, detail: '', route: 'direct', threadIdUsed: FULL, retriedFrom: BARE }, 'result');
-  same(calls().map((c) => [c.id, c.stdin]), [[BARE, 'hello'], [FULL, 'hello']], 'the id as given first, then the suggestion, same message');
+  same(calls().map((c) => [c.id, c.stdin]), [BARE, FULL].map((id) => [id, calls()[0].stdin]), 'the id as given first, then the suggestion, same message');
   // a run-end notice and an ask notice both log the retry
   resetAll();
   await aoMod.sendRunEndNotice(runCommand, 'probe', { run: 'r1', threadId: BARE, threadSource: 'payload' }, { outcome: 'max-rounds', summary: 's' });
@@ -351,6 +365,7 @@ same(aoMod.readThreadId(undefined), { threadId: 'file-thread', source: 'file' },
 process.env.AGENT_COORDINATOR_THREAD_ID = 'env-thread';
 same(aoMod.readThreadId(undefined), { threadId: 'env-thread', source: 'env' }, 'env beats file');
 same(aoMod.readThreadId(' payload-thread '), { threadId: 'payload-thread', source: 'payload' }, 'payload beats env');
+same(aoMod.readThreadId('thread:delegated-task:command%3Amcp%3Aab-12').source, 'payload', 'the chat of a delegated task has % in its id');
 same(aoMod.readThreadId('has space'), { threadId: 'env-thread', source: 'env' }, 'a payload id with a space is not an id');
 const step = await probe(function* () { return yield* ao.resolveThread(undefined); });
 same(step, { ok: true, threadId: 'env-thread', source: 'env' }, 'the journaled step');
@@ -386,6 +401,35 @@ process.env.ASK_OWNER_T3_BIN = keep.a;
 class RelayRoute(unittest.TestCase):
     """The pod's relay: with `agent-ops/coordinator-relay-thread-id` present a notice for the Coordinator goes to the relay thread, and counts as delivered only on a structured `relayed` reply that echoes the nonce."""
 
+    def test_denied_relay_keeps_the_whole_message_and_logs_the_actual_refusal(self):
+        scenario("relay-denied", r"""
+resetAll();
+setRelay(GOOD_RELAY);
+process.env.STEWARD_HOSTNAME = 'agent-host';
+const body = 'line one\n' + 'long report '.repeat(100) + 'last line';
+let nonce;
+const denied = async (bin, args, opts) => {
+  if (args.includes('--wait')) {
+    nonce = /^NONCE: (.*)$/m.exec(opts.input)[1];
+    return {code: 0, stdout: '{"output":null}', stderr: ''};
+  }
+  if (!opts.input.includes(nonce) || !opts.input.includes('orchestration_v2_projection_messages')) fail('read only the failed turn');
+  return {code: 0, stdout: JSON.stringify([{status:'failed',error:'pre-tool hook denied t3_thread_send: record-unreadable'}]), stderr:''};
+};
+const folder = path.join(stateOps(), 'relay-reports');
+await aoMod.sendToThread(denied, 'coord-thread', 'a question');
+if (fs.existsSync(folder)) fail('saved a question');
+const success = async (bin,args,opts) => ({code:0,stderr:'',stdout:JSON.stringify({output:{status:'relayed',nonce:/^NONCE: (.*)$/m.exec(opts.input)[1]}})});
+await aoMod.sendRunEndNotice(success,'steward-board-grooming',{threadId:'coord-thread',run:'one'},{outcome:'flagged',message:body});
+same(fs.readdirSync(folder),[],'no second check of successful delivery');
+const result = await aoMod.sendRunEndNotice(denied,'steward-board-grooming',{threadId:'coord-thread',run:'two'},{outcome:'flagged',message:body});
+same([result.ok,result.detail],[false,'relay reply: pre-tool hook denied t3_thread_send: record-unreadable'],'actual error');
+const files = fs.readdirSync(folder);
+same(files.length,1,'one report');
+const saved = JSON.parse(fs.readFileSync(path.join(folder, files[0]), 'utf8'));
+same([saved.text,saved.thread,saved.environment,saved.nonce],[body,'coord-thread',ENV,nonce],'bound full report');
+""")
+
     def test_the_relay_send_builds_the_argv_and_the_message_and_a_relayed_reply_is_ok(self):
         scenario("relay-ok", r"""
 resetAll();
@@ -409,8 +453,8 @@ await withT3({}, async (calls) => {
   const id1 = /clientRequestId="([^"]+)"/.exec(lines[2])?.[1];
   const id2 = /clientRequestId="([^"]+)"/.exec(c2[2])?.[1];
   same(id1, id2, 'identical body gets identical clientRequestId');
-  same(lines[3], '----- BODY -----', 'delimiter');
-  same(lines.slice(4).join('\n'), body, 'the body is byte for byte, even when it holds the delimiter');
+  same(lines.slice(3, 6), ['Job: checks', 'Seat: as relay-thread', '----- BODY -----'], 'its own job and seat, then the delimiter');
+  same(lines.slice(6).join('\n').replace(/\nJob: as coord-thread at \S+\nSeat: as coord-thread$/, ''), body, 'the body is byte for byte, even when it holds the delimiter');
   const parsed = JSON.parse(fs.readFileSync(schema, 'utf8'));
   same([parsed.type, parsed.required, parsed.additionalProperties], ['object', ['status', 'error', 'nonce'], false], 'schema file');
 }, relayedReply);
@@ -496,8 +540,8 @@ const cases = {
   'status failed without an error': [{ code: 0, stdout: JSON.stringify({ output: { status: 'failed', error: '', nonce: '__NONCE__' } }) }, 'relay reply: status failed'],
   'a nonce of another notice': [{ code: 0, stdout: JSON.stringify({ output: { status: 'relayed', error: '', nonce: 'someone-else' } }) }, 'relay nonce mismatch'],
   'the reply is not JSON': [{ code: 0, stdout: 'relayed\n' }, 'relay reply not JSON'],
-  'no output key': [{ code: 0, stdout: JSON.stringify({ status: 'relayed' }) }, 'relay reply: no output (relay thread missing the standing instruction?)'],
-  'output is null': [{ code: 0, stdout: JSON.stringify({ output: null }) }, 'relay reply: no output (relay thread missing the standing instruction?)'],
+  'no output key': [{ code: 0, stdout: JSON.stringify({ status: 'relayed' }) }, 'relay returned no structured reply or matching refusal'],
+  'output is null': [{ code: 0, stdout: JSON.stringify({ output: null }) }, 'relay returned no structured reply or matching refusal'],
   'stdout is JSON null': [{ code: 0, stdout: 'null' }, 'relay reply not JSON'],
   'stdout is a JSON array': [{ code: 0, stdout: '[]' }, 'relay reply not JSON'],
   'stdout is a JSON string': [{ code: 0, stdout: JSON.stringify('relayed') }, 'relay reply not JSON'],
