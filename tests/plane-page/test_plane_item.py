@@ -288,18 +288,15 @@ class PlaneItemTests(unittest.TestCase):
         (root / "run-and-wake/log.jsonl").write_text(json.dumps(
             dict(event="start", ts="02", job="install", thread="shared", cmd=["dotfiles-apply"])))
         adapter = runpy.run_path(str(SCRIPT))
-        with closing(sqlite3.connect(":memory:")) as db:
-            db.executescript("""
-                CREATE TABLE orchestration_v2_projection_runs(thread_id, requested_at, completed_at, status, payload_json);
-                CREATE TABLE orchestration_v2_projection_messages(thread_id, message_id, search_text);
-                CREATE TABLE orchestration_v2_projection_subagents(thread_id, child_thread_id, status);
-                CREATE TABLE workflow_runs(run_id, workflow, input_json, ended_at, status);
-                INSERT INTO orchestration_v2_projection_runs VALUES
-                    ('shared','01','03','completed','{"userMessageId":"a"}'),
-                    ('second','04',NULL,'running','{"userMessageId":"b"}');
-                INSERT INTO orchestration_v2_projection_messages VALUES
-                    ('shared','a','Job: AGENT-1'),('second','b','Board item: AGENT-2');
-            """)
+        runs = "orchestration_v2_projection_runs"
+        for thread, start, end, mid, message in (("shared", "01", "03", "a", "Job: AGENT-1"),
+                                                  ("second", "04", None, "b", "Board item: AGENT-2")):
+            t3_store.add(root, runs, thread_id=thread, requested_at=start, completed_at=end,
+                         status="completed" if end else "running", payload_json=json.dumps({"userMessageId": mid}))
+            t3_store.add(root, "orchestration_v2_projection_messages", thread_id=thread, message_id=mid, search_text=message)
+        t3_store.add(root, "orchestration_v2_projection_subagents", thread_id="old", child_thread_id="second", status="completed")
+        t3_store.add(root, "workflow_runs", run_id="done", workflow="review", input_json="{}", ended_at="01", status="completed")
+        with closing(sqlite3.connect((root / "userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             inputs = adapter["progress_inputs"](root, db)
             stamp = adapter["progress_stamp"](root, inputs)
             rows = [dict(key=k, group="started", lead="shared") for k in ("AGENT-1", "AGENT-2")]
@@ -307,7 +304,7 @@ class PlaneItemTests(unittest.TestCase):
             self.assertEqual(rows[0]["work"], {"installing": True})
             self.assertEqual(rows[1]["work"], {"turn": True})
             self.assertEqual(rows[1]["chats"], ["second"])
-            db.execute("UPDATE orchestration_v2_projection_runs SET status='completed'")
+            t3_store.update(root, runs, "thread_id", "second", status="completed", completed_at="05")
             self.assertNotEqual(stamp, adapter["progress_stamp"](root, adapter["progress_inputs"](root, db)))
 
     def test_the_history_says_whose_priority_it_is(self):
