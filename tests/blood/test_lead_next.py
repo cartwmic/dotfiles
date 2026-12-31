@@ -418,6 +418,59 @@ if [ "$1" = list ]; then echo '{"off":false,"paces":[],"stopped_plans":[]}'; exi
         self.assertFalse((self.dir / "received").exists())
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
+        # The caller can lose the result of a native delegation. Repeating
+        # --start must only inspect that parent's receipt on the chosen host.
+        sync = _write_fake_bin(self.dir / ".local/bin/agent-host-sync", """
+if test "$1" = lead-rank; then
+  test ! -e "$HOME/rank-error" || exit 1
+  echo "$*" > "$HOME/linked-rank"
+  exit 0
+fi
+test "$1" = placement || exit 1
+echo "$2" >> "$HOME/probes"
+cat "$HOME/route"
+""")
+        saved_pace = fake_pace.read_text()
+        fake_pace.write_text(saved_pace.replace('"off":false', '"off":false,"agent_host":"confirmed","revision":3,"confirmed_revision":3'))
+        route = self.dir / "route"
+        route.write_text(json.dumps(dict(wait="host memory")))
+        self.assertIn("Wait. host memory", start().stdout)
+        route.write_text(json.dumps(dict(destination="agent-host", environmentId="other", projectId="there")))
+        (meters / "local-only").touch()
+        self.assertIn("Wait.", start().stdout)
+        (meters / "local-only").unlink()
+        self.assertFalse((self.dir / "received").exists())
+        (self.dir / "rank-error").touch()
+        failed = start()
+        self.assertIn("Failed to record pre-launch rank", failed.stderr)
+        self.assertNotIn("delegate_task", failed.stdout)
+        (self.dir / "rank-error").unlink()
+        offered = start()
+        self.assertIn("delegate_task", offered.stdout, offered.stderr)
+        call = json.loads(offered.stdout.splitlines()[-1])
+        self.assertEqual((self.dir / "linked-rank").read_text().strip(), "lead-rank other JOB-1 10 false")
+        self.assertEqual(call["target"]["environmentId"], "other")
+        self.assertEqual(call["target"]["projectId"], "there")
+        self.assertEqual(call["target"]["model"], "gpt-6.3-astra")
+        self.assertIn("Job: JOB-1", call["task"])
+        reservation = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
+        self.assertEqual(reservation["run"], call["clientRequestId"])
+        self.assertEqual(reservation["link"]["environmentId"], "other")
+        route.write_text(json.dumps(dict(destination="local")))
+        for parent, host in [("wrong", "other"), ("parent", "wrong"), ("parent", "other")]:
+            t3_store.add(self.t3_home, "orchestration_v2_projection_subagents", thread_id=parent, origin="app_owned",
+                         payload_json=json.dumps(dict(prompt=call["task"], status="running",
+                                                     remoteChild=dict(environmentId=host, threadId="linked", runId="accepted"))))
+            receipt = start()
+            self.assertIn("Already started" if (parent, host) == ("parent", "other") else "Unconfirmed start",
+                          receipt.stdout, receipt.stderr)
+            self.assertNotIn("delegate_task", receipt.stdout)
+        self.assertEqual(len((self.dir / "probes").read_text().splitlines()), 4)
+        self.assertFalse((self.dir / "received").exists())
+        self.assertEqual(json.loads((meters / "dispatch.json").read_text())["starts"][-1]["id"], "linked")
+        (meters / "dispatch.json").unlink()
+        fake_pace.write_text(saved_pace)
+        sync.unlink()
         # The simulated thread service runs the lead request only once it has received
         # the real picker's brief. Pass the helper call through the installed hook.
         request = self.dir / "request-helper"

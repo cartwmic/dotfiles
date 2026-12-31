@@ -26,6 +26,18 @@ A file edited by hand on the agent host is never overwritten by a run: the apply
 
 While it follows, a `dotfiles-apply` without `--kept-commit` and a `dotfiles-update` typed on the agent host are refused: only this computer changes the dotfiles there.
 
+## Where a new lead starts
+
+On the desktop, `lead-next --start` checks room under the same lock that reserves spending. Players and reviews keep their existing route. A new lead stays here if full memory pressure over the last minute is below 5 percent and current use plus reservations stays below both memory limits. An unreadable limit means wait. The desktop ceiling stays at 14 GiB.
+
+The desktop sample was 9.13 GiB for 18 jobs and the host sample was 5.52 GiB for two. Each unconfirmed start and the proposed start reserve one average share on their own computer. These figures include shared processes and cache. Overestimating delays work. Underestimating can slow a machine or kill a job.
+
+Only when memory blocks the desktop does the starter check the linked agent host. It checks the stop receipt, project, installed settings, programs, model, access and free memory on the node and in the pod. The pinned Coordinator uses the host’s coordinator workspace. A repository workspace must also match the clean checkout and commit. If no destination qualifies the item waits.
+
+The starting chat makes the native delegation using the exact call returned by the starter. The starter saves its request and destination in the existing dispatch record before returning that call. Repeating the starter checks the receipt on that host. An unconfirmed start remains reserved. Check the requesting chat and the host before clearing a reservation. A linked question keeps its reservation through the reply and the next spending reading.
+
+Look for `placement` and `lead-rank` in the host sync log and `reserved`, `started` and `finished` in the job log. To keep new leads here, run `touch ~/.local/state/steward-checks/allowances/local-only`. Remove that file to allow placement again. Neither action moves an existing job or overrides a memory limit.
+
 ## Questions for held chats
 
 When a linked job returns a question and its starting chat is held or stopped, the desktop tells the Coordinator. A hold alone is enough, even before a turn queues. The notice gives the chat, job, destination, request id, age and how to answer. Read the original result and check for an existing card before opening one. Never redirect an answer or start a replacement job.

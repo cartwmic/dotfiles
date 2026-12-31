@@ -613,6 +613,86 @@ print(s.set_chosen({"sidebarAutoSettleAfterDays": 5}))"""
         self.assertEqual((self.head(self.there), self.rules_there()), (mine, "one\n"))
 
 
+
+class Placement(unittest.TestCase):
+    def setUp(self):
+        import runpy
+        self.sync = runpy.run_path(str(SYNC))
+
+    def test_memory_limits_include_the_next_start_and_pending_reservations(self):
+        fits = self.sync["fits"]
+        self.assertTrue(fits("full avg10=0 avg60=4.99 avg300=0", 12, 13, 14, 0))
+        self.assertFalse(fits("full avg60=5.00", 1, 13, 14, 1))
+        self.assertFalse(fits("full avg60=0", 11, 13, 14, 2))
+        self.assertFalse(fits("full avg60=0", 11, 14, 12, 1))
+        for psi in ("", "some avg60=0", "full avg60=nan", "full avg60=-1"):
+            with self.assertRaises(ValueError):
+                fits(psi, 1, 13, 14, 1)
+
+
+    def test_missing_readings_or_no_room_never_fall_back_to_a_local_start(self):
+        from unittest.mock import Mock
+        place = self.sync["placement"]
+        target = Mock()
+        place.__globals__.update(linked_agent_host=target, memory_room=Mock(side_effect=[True, False, OSError()]))
+        request = dict(localOnly=True, local=2)
+        self.assertEqual(place(request), {"destination": "local"})
+        self.assertEqual(place(request), {"wait": "local memory"})
+        with self.assertRaises(OSError):
+            place(request)
+        target.assert_not_called()
+
+    def test_the_selected_host_must_match_the_saved_stop_and_the_installed_programs(self):
+        import sqlite3
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / ".t3/userdata").mkdir(parents=True)
+            (home / "coordinator-thread-id").write_text("parent")
+            db = sqlite3.connect(home / ".t3/userdata/statev2.sqlite")
+            db.execute("CREATE TABLE projection_projects(project_id,workspace_root,archived_at,deleted_at)")
+            db.execute("INSERT INTO projection_projects VALUES('desk','/example/coordinator-workspace',null,null)")
+            db.commit()
+            db.close()
+            here = dict(things={"commit": "base", "agent program a": True}, versions=dict(t3="one"))
+            there = dict(here, wrong=[], waits=None)
+            queue = dict(confirmed_environment="host", revision=2, confirmed_revision=1, stopped_plans=[])
+            answer = dict(environmentId="host", projectId="other", comparison=there)
+            remote = Mock(return_value=answer)
+            place = self.sync["placement"]
+            place.__globals__.update(HOME=folder, STATE=folder, load=lambda _: queue, look=lambda: here,
+                                     linked_agent_host=lambda **kw: "host", to_send=lambda: ["base"],
+                                     memory_room=lambda *a, **kw: False, on_agent_host=remote)
+            request = dict(localOnly=False, local=0, remote=0, provider="a", model="model",
+                           caller="parent", projectId="desk", revision=2)
+            self.assertEqual(place(request)["wait"], "stop receipt")
+            remote.assert_not_called()
+            queue["confirmed_revision"] = 2
+            self.assertEqual(place(dict(request, caller="another"))["wait"], "no matching project")
+            self.assertEqual(place(request)["destination"], "agent-host")
+            for change in (dict(versions=dict(t3="older")), dict(waits="update"), dict(wrong=["settings"]),
+                           dict(things=dict(commit="different"))):
+                answer["comparison"] = dict(there, **change)
+                self.assertEqual(place(request)["wait"], "host out of step")
+            answer["environmentId"] = "wrong"
+            self.assertEqual(place(request)["wait"], "link changed")
+
+    def test_host_rejects_a_stale_checkout_missing_model_stop_or_full_pod(self):
+        check = self.sync["lead_target"]
+        queue = dict(desktop_revision=2, desktop_draining=[], desktop_stops=[], stopped_plans=[])
+        cache = dict(enabled=True, status="ready", auth=dict(status="authenticated"), models=[dict(slug="model")])
+        request = dict(project="dotfiles", commit="new", provider="a", model="model", revision=2, pending=0)
+        check.__globals__.update(load=lambda p: cache if p.name=="a.json" else queue, head=lambda p: "old",
+                                 memory_room=lambda *a: True)
+        self.assertEqual(check(request)["wait"], "project revision")
+        self.assertEqual(check(dict(request, model="missing"))["wait"], "host model")
+        cache["auth"]["status"] = "unauthenticated"
+        self.assertEqual(check(request)["wait"], "host model")
+        self.assertEqual(check(dict(request, revision=1))["wait"], "host stops")
+        check.__globals__["memory_room"] = lambda *a: False
+        self.assertEqual(check(request)["wait"], "host memory")
+
+
 class RelayReports(World):
     def setUp(self):
         super().setUp()

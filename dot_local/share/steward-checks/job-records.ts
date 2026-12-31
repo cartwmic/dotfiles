@@ -72,3 +72,23 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
   }
   return groups;
 }
+
+// A question ends a delegated turn, not the job. Follow the same remote
+// thread through the answer and keep the reservation until its last result.
+export function linkedReceipt(db: DatabaseSync, parent: string, environment: string, request: string) {
+  const rows = db.prepare(`SELECT json_extract(payload_json,'$.remoteChild.threadId') AS child,
+    instr(json_extract(payload_json,'$.prompt'),?) AS matched,
+    json_extract(payload_json,'$.status') AS status, json_extract(payload_json,'$.completedAt') AS completed,
+    json_extract(payload_json,'$.remoteChild.stoppedThere') AS stopped,
+    instr(char(10) || json_extract(payload_json,'$.result'),char(10) || 'Linked question ') AS question
+    FROM orchestration_v2_projection_subagents WHERE thread_id=? AND origin='app_owned'
+    AND json_extract(payload_json,'$.remoteChild.environmentId')=?
+    AND json_extract(payload_json,'$.remoteChild.runId') IS NOT NULL
+    ORDER BY json_extract(payload_json,'$.startedAt'),rowid`).all("\nLaunch request: " + request + "\n", parent, environment);
+  const matches = rows.filter(row => row.matched);
+  if (matches.length !== 1 || typeof matches[0]!.child !== "string" || !matches[0]!.child) return;
+  const child = matches[0]!.child;
+  const last = rows.findLast(row => row.child === child)!;
+  const ended = (last.status === "completed" && !last.question) || (last.status === "cancelled" && last.stopped === 1);
+  return { child, finishedAt: ended && typeof last.completed === "string" ? Date.parse(last.completed) : Infinity };
+}

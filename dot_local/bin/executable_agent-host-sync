@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """agent-host-sync: keep the agent host (the T3 server in the cluster) the same as this computer. docs/agent-host-sync.md.
 
+    agent-host-sync lead-rank ENV ITEM RANK TOP  save the pending priority on the selected host.
+    agent-host-sync placement JSON  check room here and, only if full, the linked agent host.
     agent-host-sync questions       tell the Coordinator about held chats with unanswered linked questions.
     agent-host-sync reports         verify and recover relay messages on the desktop.
     agent-host-sync pace JSON       deliver desktop holds and print the confirmed snapshot. Exit 1 if unconfirmed.
@@ -12,6 +14,7 @@ Both send this file to the agent host and run it there (`there-apply`, `there-lo
 ~/.local/state/agent-ops/agent-host-sync.jsonl. The agent host switch is `agentHostSync.follow` in .chezmoidata.toml, rendered to ~/.config/agent-harness/agent-host-follow.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import datetime
 import fcntl
 import hashlib
@@ -415,14 +418,116 @@ def compare(telling):
     return {True: 0, False: 1, None: 2}[row["equal"]]
 
 
-def linked_agent_host(*, for_reports=False):
+def linked_agent_host(*, for_reports=False, for_lead=False):
     if not for_reports and Path(HOME, ".config/agent-harness/agent-host-follow").read_text().strip() != "on":
         raise NotNow("following is switched off")
     links = json.loads(run("t3", "environment", "list", "--json", timeout=5, check=True).stdout)
     target, = [row["environmentId"] for row in links if row["label"] == "agent-host"]
+    if for_lead and not any(row["environmentId"] == target and row["status"] == "reachable" and row["access"] == "full-access" for row in links):
+        raise NotNow("host unavailable")
     if not isinstance(target, str) or not target:
         raise ValueError
     return target
+
+
+# Charged memory including shared processes, divided across the live jobs in
+# the desktop and pod samples. These are reservations, not concurrency caps.
+DESKTOP_BYTES = round(9.13 * 2**30 / 18)
+HOST_BYTES = round(5.52 * 2**30 / 2)
+
+
+def fits(pressure, current, high, maximum, reserve):
+    match = re.search(r"^full .*?\bavg60=(\d+(?:\.\d+)?)\b", pressure, re.M)
+    if not match or current < 0 or reserve < 0 or min(high, maximum) <= 0:
+        raise ValueError("missing memory reading")
+    return float(match[1]) < 5 and current + reserve < min(high, maximum)
+
+
+def memory_room(group, reserve, desktop=False):
+    current = int((group / "memory.current").read_text())
+    maximum = int((group / "memory.max").read_text())
+    high = (group / "memory.high").read_text().strip()
+    if desktop:
+        return fits(Path("/proc/pressure/memory").read_text(), current, int(high), min(maximum, 14 * 2**30), reserve)
+    node = re.search(r"^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text(), re.M)
+    if not node:
+        raise ValueError("missing node memory")
+    available = int(node[1]) * 1024
+    return (fits((group / "memory.pressure").read_text(), current, maximum if high == "max" else int(high), maximum, reserve)
+            and fits(Path("/proc/pressure/memory").read_text(), 0, available, available, reserve))
+
+
+def lead_target(request):
+    """Read the actual project and model on the host before offering a delegation."""
+    home = Path(HOME)
+    queue = load(home / ".local/state/pace-check/queue.json")
+    if (queue["desktop_revision"] != request["revision"] or queue["desktop_draining"]
+            or queue["desktop_stops"] or queue["stopped_plans"]):
+        return {"wait": "host stops"}
+    if not memory_room(Path("/sys/fs/cgroup"), HOST_BYTES * (1 + request["pending"])):
+        return {"wait": "host memory"}
+    provider = request["provider"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", provider):
+        return {"wait": "provider"}
+    cache = load(home / ".t3/caches" / (provider + ".json"))
+    # The configured Codex proxy reports unknown even on successful turns.
+    authorized = cache["auth"]["status"] == "authenticated" or (provider == "codex" and cache["auth"]["status"] == "unknown")
+    if (not cache["enabled"] or cache["status"] != "ready" or not authorized or
+            not any(m["slug"] == request["model"] for m in cache["models"])):
+        return {"wait": "host model"}
+    name = request["project"]
+    root = home / "coordinator-seat"
+    if name in SHARED_PROJECTS:
+        root = home / "git" / name
+        if head(root) != request["commit"] or run("git", "-C", root, "status", "--porcelain", check=True).stdout:
+            return {"wait": "project revision"}
+    elif name != "coordinator-seat":
+        return {"wait": "project"}
+    if not root.is_dir():
+        return {"wait": "project missing"}
+    with closing(sqlite3.connect((home / ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        (project,), = db.execute("SELECT project_id FROM projection_projects WHERE workspace_root=? AND deleted_at IS NULL AND archived_at IS NULL AND NOT auto_pull", (str(root),))
+    return {"projectId": project, "comparison": there_look()}
+
+
+def placement(request):
+    uid = os.getuid()
+    group = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-t3code.slice")
+    if memory_room(group, DESKTOP_BYTES * (1 + request["local"]), desktop=True):
+        return {"destination": "local"}
+    if request["localOnly"]:
+        return {"wait": "local memory"}
+    home = Path(HOME)
+    target = linked_agent_host(for_lead=True)
+    queue = load(home / ".local/state/pace-check/queue.json")
+    if (queue["confirmed_environment"] != target or queue["revision"] != queue["confirmed_revision"]
+            or not queue["revision"] or queue["revision"] != request["revision"] or queue["stopped_plans"]):
+        return {"wait": "stop receipt"}
+    with closing(sqlite3.connect((home / ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        (root,), = db.execute("SELECT workspace_root FROM projection_projects WHERE project_id=? AND archived_at IS NULL AND deleted_at IS NULL", (request["projectId"],))
+    path = Path(root)
+    if path.name == "coordinator-workspace" and Path(STATE, "coordinator-thread-id").read_text().strip() == request["caller"]:
+        name, revision = "coordinator-seat", None
+    elif path.name in SHARED_PROJECTS and path == home / "git" / path.name and not run("git", "-C", root, "status", "--porcelain", check=True).stdout:
+        name, revision = path.name, head(root)
+    else:
+        return {"wait": "no matching project"}
+    probe = dict(project=name, commit=revision, provider=request["provider"], model=request["model"],
+                 revision=queue["revision"], pending=request["remote"])
+    answer = on_agent_host(45, "there-lead", target, json.dumps(probe))
+    if answer["environmentId"] != target:
+        return {"wait": "link changed"}
+    if "wait" in answer:
+        return {"wait": answer["wait"]}
+    here, there = look(), answer["comparison"]
+    here["things"]["commit"] = to_send()[0]
+    if name in SHARED_PROJECTS and not here["things"].get("project " + name):
+        return {"wait": "unknown project origin"}
+    if (not answer["projectId"] or there["waits"] or differences(here, there) or here["versions"] != there["versions"]
+            or not here["things"].get("agent program " + request["provider"])
+            or not all(here["versions"].values()) or not all(value for key, value in here["things"].items() if key.startswith("login "))):
+        return {"wait": "host out of step"}
+    return {"destination": "agent-host", "environmentId": target, "projectId": answer["projectId"]}
 
 
 def pace(raw):
@@ -676,6 +781,31 @@ def questions():
 
 
 def main(argv):
+    if len(argv) == 5 and argv[0] == "lead-rank":
+        began = time.time()
+        try:
+            _, target, item, rank, top = argv
+            if (not re.fullmatch(r"[A-Z][A-Z0-9]*-[0-9]+", item) or rank not in ("10", "20", "30", "40", "50")
+                    or top not in ("true", "false") or linked_agent_host(for_lead=True) != target):
+                raise ValueError
+            answer = on_agent_host(15, "there-lead-rank", target, item, rank, top)
+            if answer != {"environmentId": target, "item": item}:
+                raise ValueError
+        except REPORT_ERRORS as error:
+            log(began, "lead-rank", outcome="failed", reason=type(error).__name__)
+            return 1
+        log(began, "lead-rank", outcome="marked", item=item, rank=rank, top=top)
+        return 0
+    if len(argv) == 2 and argv[0] == "placement":
+        began = time.time()
+        try:
+            request = json.loads(argv[1])
+            answer = placement(request)
+        except REPORT_ERRORS as error:
+            answer = {"wait": str(error) if isinstance(error, NotNow) else type(error).__name__}
+        log(began, "placement", **answer)
+        print(json.dumps(answer))
+        return 0
     if argv == ["questions"]:
         return questions()
     if argv == ["reports"]:
@@ -710,15 +840,20 @@ def main(argv):
             return 1
         print(json.dumps(answer))
         return 0
-    if argv and argv[0] in ("there-apply", "there-look", "there-reports", "there-pace", "there-choose-release"):
+    if argv and argv[0] in ("there-lead-rank", "there-lead", "there-apply", "there-look", "there-reports", "there-pace", "there-choose-release"):
         print("started", flush=True)
         try:
-            if argv[0] in ("there-pace", "there-choose-release", "there-reports"):
+            if argv[0] in ("there-lead-rank", "there-lead", "there-pace", "there-choose-release", "there-reports"):
                 binary = os.path.join(HOME, ".local/share/blood/bin/pace-check")
                 environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
                 if not environment or environment != argv[1]:
                     raise ValueError
-                if argv[0] == "there-reports":
+                if argv[0] == "there-lead-rank":
+                    run(binary, "mark", "item:" + argv[2], "--rank", argv[3], *(["--top"] if argv[4] == "true" else []), check=True)
+                    answer = {"environmentId": environment, "item": argv[2]}
+                elif argv[0] == "there-lead":
+                    answer = {"environmentId": environment, **lead_target(json.loads(argv[2]))}
+                elif argv[0] == "there-reports":
                     answer = {"environmentId": environment, "reports": there_reports(json.loads(argv[2]))}
                 elif argv[0] == "there-choose-release":
                     answer = {"environmentId": environment, "choice": json.loads(run(binary, "choose-release", argv[2], check=True).stdout)}

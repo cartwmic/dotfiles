@@ -8,12 +8,13 @@ import { loadSeatModels, reviewRule } from "../agent-harness/seats/load-seat-mod
 import { appendWorkflowRow, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
 import { reviewBudgets, reviewPlan, reserveReviews, type Commitment, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
-import { recentTurns } from "./job-records.ts";
+import { linkedReceipt, recentTurns } from "./job-records.ts";
 import type { Judged } from "./allowances.ts";
 import type { HistoryLine } from "./burn-rate.ts";
 
 type Start = Commitment & {
   reviews?: string[];
+  link?: { parent: string; environmentId: string; projectId: string; assigned?: boolean };
   pending?: boolean;
   run: string;
   kind: string;
@@ -118,6 +119,42 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const measured = weekly
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
+      const sync = join(home, ".local/bin/agent-host-sync");
+      const boardBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
+      async function assign(item: string, id: string) {
+        const moved = await runCommandResult(boardBin, ["transition", item, "--state", "In Progress", "--group", "started"], { timeout: 30000 });
+        const noted = await runCommandResult(boardBin, ["comment", item, "--text", "Given to: " + id], { timeout: 30000 });
+        const errors = [];
+        if (moved.code) errors.push("transition failed (exit " + moved.code + "): " + (moved.stderr || moved.stdout).trim());
+        if (noted.code) errors.push("comment failed (exit " + noted.code + "): " + (noted.stderr || noted.stdout).trim());
+        return errors.join("; ") || undefined;
+      }
+      // A linked job has no local thread row. Only the requesting chat's
+      // delegation receipt can turn its reservation into a confirmed start.
+      for (const s of state.starts) {
+        if (!s.link || s.reported || (args.length && (args[0] !== "--start" || args[1] !== s.item))) continue;
+        const link = s.link;
+        const receipt = linkedReceipt(db, link.parent, link.environmentId, s.run);
+        if (receipt && (!s.id || s.id === receipt.child)) {
+          if (!s.id) {
+            s.id = receipt.child;
+            save();
+            log("started", { item: s.item, id: s.id, startRun: s.run, environmentId: link.environmentId, account: s.key });
+          }
+          if (!link.assigned) {
+            const error = await assign(s.item, s.id);
+            if (error) log("assignment-failed", { item: s.item, startRun: s.run, error });
+            else { link.assigned = true; save(); }
+          }
+          if (!args.length && link.assigned && measured.some(a => a.key === s.key && a.reflectedAt >= receipt.finishedAt)) {
+            s.reported = true;
+            save();
+            log("finished", { item: s.item, startRun: s.run, id: s.id, estimate: s.cost, partial: true });
+          }
+        }
+        if (args[0] === "--start" && args[1] === s.item)
+          return s.id ? "Already started on agent-host. Check " + s.id : "Unconfirmed start on agent-host. Check request " + s.run + ". Do not start another copy.";
+      }
       const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
       async function readStops() {
         try {
@@ -134,7 +171,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           if (!parsed.off) {
             for (const p of parsed.paces) if (p.over_pace && p.plan) over.add(p.plan);
           }
-          return { stopped, over };
+          return { stopped, over, revision: parsed.revision, confirmed: parsed.agent_host === "confirmed" && parsed.revision === parsed.confirmed_revision };
         } catch { return null; }
       }
       function waitForStops(reason = "Wait. Cannot verify stops.") {
@@ -151,7 +188,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       // A launch sees a temporary reading. Only the scan that keeps that
       // reading can advance the account totals and settle a job.
       for (const s of args.length ? [] : state.starts) {
-        if (s.reported || !s.id) continue;
+        if (s.reported || !s.id || s.link) continue;
         // Save each observed charge once, before its reading ages out.
         const totals = (s.totals ??= {});
         const used = activity.filter((a) => a.turns.some((t) => t.id === s.id));
@@ -213,6 +250,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       reserveReviews(measured, holds, id => db.prepare(`SELECT DISTINCT turn_id FROM workflow_steps
         WHERE run_id=? AND kind='agent' AND (name LIKE 'review-%' OR name LIKE 'retry-%') AND turn_id IS NOT NULL`)
         .all(id).map(row => String(row.turn_id)));
+      for (const s of state.starts) {
+        if (!s.link || s.reported) continue;
+        const meter = measured.find(a => a.key === s.key);
+        if (meter) meter.setReviewHold(meter.reviewHold + s.cost);
+      }
       if (!args.length) save();
       if (args[0] === "--review") {
         if (!request) throw Error("No review workflow for this request");
@@ -391,7 +433,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
         const prior = state.starts.find(
-          (s) => s.item === item && s.kind === kind && (!s.id ||
+          (s) => s.item === item && s.kind === kind && !s.link && (!s.id ||
             (!ended.get(s.id) && ![...groups.values()].some((ts) => ts.some((t) => t.id === s.id && t.finished)))),
         );
         if (prior) {
@@ -413,17 +455,37 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { kind, item, reason: "renewal during lookup" });
           return "Wait for a fresh reading after renewal";
         }
-        const start = {
+        const start: Start = {
           run,
           key: pick.key,
           resetsAt: chosen.resetsAt,
           kind,
           at: new Date().toISOString(),
-          item,
+          item: item!,
           cost: pick.quote.cost,
           reviews: reviewAccounts,
           id: "",
         };
+        const localOnly = join(dir, "local-only");
+        if (kind === "lead" && (existsSync(sync) || existsSync(join(home, ".config/agent-harness/agent-host-follow")))) {
+          const pending = state.starts.filter(s => !s.reported);
+          const request = {
+            caller, projectId: project, provider: selected.instanceId, model: selected.model, revision: status?.revision,
+            localOnly: existsSync(localOnly),
+            local: pending.filter(s => !s.link && (!s.id || ![...groups.values()].some(ts => ts.some(t => t.id === s.id)))).length,
+            remote: pending.filter(s => s.link && !s.id).length,
+          };
+          const probe = await runCommandResult(sync, ["placement", JSON.stringify(request)], { timeout: 60000 });
+          if (probe.code || probe.timedOut) return waitForStops("Wait. Cannot check memory.");
+          const route = JSON.parse(probe.stdout);
+          log("placement", { item, local: request.local, remote: request.remote, localOnly: request.localOnly, ...route });
+          if (route.destination === "agent-host" && !request.localOnly
+              && typeof route.environmentId === "string" && route.environmentId
+              && typeof route.projectId === "string" && route.projectId
+              && status?.confirmed && Number.isSafeInteger(status.revision)) {
+            start.link = { parent: caller, environmentId: route.environmentId, projectId: route.projectId };
+          } else if (route.destination !== "local") return waitForStops("Wait. " + (route.wait || "No confirmed destination."));
+        }
         const modelArgs = [
           "--provider",
           selected.instanceId,
@@ -446,17 +508,31 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           body;
         // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and
         // a rank-save failure stops before launching any worker (nothing running is ever cut).
-        const preMark = await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
+        const preMark = start.link
+          ? await runCommandResult(sync, ["lead-rank", start.link.environmentId, item!, String(rank), String(top)], { timeout: 30000 })
+          : await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
         if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
         const latest = await readStops();
         if (!latest) return waitForStops();
         if (latest.stopped.has(pick.key) || reviewAccounts?.some(key => latest.stopped.has(key)))
           return waitForStops("Wait. A plan stopped during lookup.");
+        if (start.link && ((!top && latest.over.has(pick.key)) || !latest.confirmed || latest.revision !== status?.revision || existsSync(localOnly)
+            || Date.now() >= chosen.expires || measured.some(m => reviewAccounts?.includes(m.key) && Date.now() >= m.expires)))
+          return waitForStops("Wait. Admission changed during host lookup.");
         announce(start, selected.label, pick.quote.count, log);
         // Save before sending. A lost reply must not cause a duplicate start.
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);
         save();
+        if (start.link) {
+          const target = { environmentId: start.link.environmentId, projectId: start.link.projectId,
+            providerInstanceId: selected.instanceId, model: selected.model,
+            options: Object.fromEntries(selected.options.map(o => [o.id, o.value])) };
+          const task = text.replace("\nJob: " + item + "\n", "\nJob: " + item + "\nLaunch request: " + run + "\n");
+          const call = { clientRequestId: run, target, task, mode: "async" };
+          log("reserved", { item, environmentId: target.environmentId, projectId: target.projectId });
+          return "Call delegate_task once now with this exact JSON. Repeat the same lead-next command to check receipt, even if the reply was lost. Do not send a second request or start locally.\n" + JSON.stringify(call);
+        }
         const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });
         if (result.code) {
           // An accepted start can outlive the CLI. Check what T3 recorded
@@ -486,16 +562,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item!];
         const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
         if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
-        let planeWarning: string | undefined;
-        if (kind === "lead") {
-          const planeBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
-          const moved = await runCommandResult(planeBin, ["transition", item!, "--state", "In Progress", "--group", "started"], { timeout: 30000 });
-          const noted = await runCommandResult(planeBin, ["comment", item!, "--text", `Given to: ${start.id}`], { timeout: 30000 });
-          const planeErrors: string[] = [];
-          if (moved.code) planeErrors.push(`transition failed (exit ${moved.code}): ${(moved.stderr || moved.stdout).trim()}`);
-          if (noted.code) planeErrors.push(`comment failed (exit ${noted.code}): ${(noted.stderr || noted.stdout).trim()}`);
-          if (planeErrors.length) planeWarning = planeErrors.join("; ");
-        }
+        const planeWarning = kind === "lead" ? await assign(item!, start.id) : undefined;
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen), rank, top, ...(rankWarning ? { rankWarning } : {}), ...(planeWarning ? { planeWarning } : {}) });
         if (rankWarning || planeWarning) {
           const details = [rankWarning && `rank: ${rankWarning}`, planeWarning && `plane: ${planeWarning}`].filter(Boolean).join("; ");
