@@ -71,7 +71,7 @@ import argparse
 import fcntl
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import html
 import http.client
 import json
@@ -1377,14 +1377,14 @@ def agents_ids(plane, project_id):
     return agents
 
 
-def priority_events(plane, project_id, item, agents):
+def priority_events(plane, project_id, item, agents, comments=None):
     """The item's priority and who set each earlier one, oldest first. `by` is "agents" only for the agents' own account; what that account sets on the owner's word counts as the owner's."""
     changes = sorted((e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"), key=lambda e: str(e.get("created_at")))
     now = item.get("priority") or "none"
     first = (changes[0].get("old_value") or "none") if changes else now
     events = [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
     events += [{"at": str(e.get("created_at")), "to": e.get("new_value") or "none", "by": "agents" if e.get("actor") in agents else "owner"} for e in changes]
-    for note in plane.comments(project_id, item["id"]):
+    for note in comments if comments is not None else plane.comments(project_id, item["id"]):
         word = OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", note.get("comment_html") or "")))
         if word:
             events.append({"at": str(note.get("created_at") or ""), "to": word[1] or word[2], "by": "owner"})
@@ -1396,7 +1396,50 @@ def priority_history(plane, item_ref):
     return {"key": canonical(item_ref), **priority_events(plane, project_id, item, agents_ids(plane, project_id))}
 
 
-def add_priority_histories(plane, project_id, rows, by_key, since):
+def history_folder():
+    return log_path().parent / "plane-priority-history"
+
+
+def clear_history_retry():
+    with suppress(OSError):
+        for path in history_folder().iterdir():
+            if re.fullmatch(r"[a-f0-9]{64}(?:\.[a-f0-9]{32})?", path.name):
+                with suppress(OSError):
+                    path.unlink()
+
+
+def ticket_history(plane, project_id, item, agents, row, handoffs):
+    folder = history_folder()
+    path = folder / hashlib.sha256(item["id"].encode()).hexdigest()
+    identity = [plane.base, plane.workspace, project_id, item["id"], row["updated_at"], row["priority"], sorted(agents), AGENTS_SINCE]
+    version = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    stable = row["updated_at"] and row["updated_at"] < (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    if stable:
+        try:
+            saved = json.loads(path.read_text())
+            if saved["version"] == version:
+                return {"priority": row["priority"], "events": saved["events"]}, True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    comments = plane.comments(project_id, item["id"])
+    handoffs[row["key"]] = dict(handoff_fields(item.get("description_html"), comments), key=row["key"],
+                                reader=HANDOFF_READER, created_at=row["created_at"], updated_at=row["updated_at"])
+    history = priority_events(plane, project_id, item, agents, comments)
+    events = history["events"]
+    if stable and (not events or events[-1]["to"] == history["priority"]):
+        temp = path.with_suffix("." + uuid.uuid4().hex)
+        try:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            temp.touch(mode=0o600, exist_ok=False)
+            temp.write_text(json.dumps(dict(version=version, events=events)))
+            os.replace(temp, path)
+        except OSError:
+            with suppress(OSError):
+                temp.unlink(missing_ok=True)
+    return history, False
+
+
+def add_priority_histories(plane, project_id, rows, by_key, since, handoffs=None, progress=None):
     """Gives each open row changed at or after `since` its `priority_history`, or `history_failed` when it cannot be read."""
     changed = [row for row in rows if row["group"] not in ("completed", "cancelled") and row["updated_at"] >= since]
     try:
@@ -1404,14 +1447,28 @@ def add_priority_histories(plane, project_id, rows, by_key, since):
     except Failure:
         agents = set()
 
+    if progress is not None:
+        progress.update(histories=len(changed), reused=0)
+
     def read(row):
+        if not agents:
+            row["history_failed"] = True
+            return False
+        key = row["key"]
         try:
-            row.update({"priority_history": priority_events(plane, project_id, by_key[row["key"]], agents)} if agents else {"history_failed": True})
+            if progress is None:
+                row["priority_history"] = priority_events(plane, project_id, by_key[key], agents)
+            else:
+                row["priority_history"], reused = ticket_history(plane, project_id, by_key[key], agents, row, handoffs)
+                return reused
         except Failure:
             row["history_failed"] = True
+        return False
 
     with ThreadPoolExecutor(5) as pool:
-        list(pool.map(read, changed))
+        reused = sum(pool.map(read, changed))
+    if progress is not None:
+        progress["reused"] = reused
 
 
 def sets_priority(given, item_ref, item_id, priority):
@@ -1484,7 +1541,7 @@ def put_back(plane, item_ref, priority, wrong):
     return who_set_priority(item_ref, item["id"], wrong, at) if at else []
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, activity=False):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, activity=False, progress=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -1537,6 +1594,9 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
         except (OSError, ValueError):
             cached = {}
         active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
+        if priorities_since and progress is not None:
+            add_priority_histories(plane, project_id, rows, by_key, priorities_since, cached, progress)
+            priorities_since = None
         external = {}
         for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key, activity), strict=True):
             if activity:
@@ -1847,11 +1907,16 @@ def main(argv=None):
                 return 0
             if args.snapshot or args.comments_since:
                 args.json = True
+            progress = {} if args.reader_run and (args.leads or args.activity) else None
             with ThreadPoolExecutor(1) as pool:
                 work = pool.submit(running_work) if args.activity else None
-                rows = list_items(plane, args.item, args.state, prior, leads=args.leads or args.activity, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, activity=args.activity)
+                rows = list_items(plane, args.item, args.state, prior, leads=args.leads or args.activity, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, activity=args.activity, progress=progress)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
+            if progress:
+                extra.update(progress)
+                if not any(row.get("history_failed") for row in rows):
+                    clear_history_retry()
             if args.activity and not any(row.get("history_failed") for row in rows):
                 active_jobs(rows, work.result(), extra, args.reader_run)
             extra["released"] = [row["key"] for row in rows if row.get("released")]

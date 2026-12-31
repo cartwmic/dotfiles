@@ -56,6 +56,8 @@ class PlaneOrder(unittest.TestCase):
         (self.dir / "board").write_text(json.dumps(self.jobs))
         env = dict(PATH=os.environ["PATH"], HOME=str(self.dir), XDG_STATE_HOME=str(self.dir / "state"), XDG_CONFIG_HOME=str(self.dir / "config"),
                    PLANE_ORDER_PLANE_ITEM=board or str(self.dir / "plane-item"), PACE_CHECK_BIN=str(self.dir / "pace-check"), T3_BIN=str(self.dir / "t3"))
+        if hasattr(self, "activity"):
+            env["PLANE_ORDER_ACTIVITY"] = "1" if self.activity else "0"
         return subprocess.run([str(self.binary), *(args or ("run",))], env=env, capture_output=True, text=True, timeout=30)
 
     def history(self, priority, *events):
@@ -68,7 +70,73 @@ class PlaneOrder(unittest.TestCase):
         path = self.dir / "sent"
         return path.read_text() if path.exists() else ""
 
+    def test_scheduled_history_failure_keeps_ranks_and_retries_the_changed_board(self):
+        import runpy
+        import threading
+        from http.server import ThreadingHTTPServer
+        board = runpy.run_path(str(PKG_DIR.parents[1] / "tests/plane-page/test_plane_item.py"))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), board["FakePlane"])
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        jobs = board["items"](201)
+        server.state = dict(identifier="AGENT", items=jobs, comments={}, requests=[], page_size=100)
+        for job in jobs:
+            job.update(priority="low", updated_at="2026-12-30T18:00:00Z")
+        jobs[0]["description_html"] = "Given to: mcp:reader"
+        self.script("adapter", f'export PLANE_BASE_URL=http://127.0.0.1:{server.server_port} PLANE_API_KEY={board["KEY"]} PLANE_ITEM_LOG="$D/log.jsonl"\nexec "{board["SCRIPT"]}" "$@"')
+        def tick(code, outcome):
+            result = self.run_it(board=str(self.dir / "adapter"))
+            self.assertEqual(result.returncode, code, result.stderr)
+            row = json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(row["outcome"], outcome)
+            self.assertEqual(row["activity_scan"], "skipped")
+            return row
+        def rank():
+            return next(e["rank"] for e in json.loads(self.ranks.read_text())["entries"] if e["thread"] == "mcp:reader")
+        tick(0, "written")
+        self.assertEqual(rank(), 40)
+        previous = self.ranks.read_bytes()
+        for job in jobs:
+            job["updated_at"] = "2026-12-30T18:05:00Z"
+        server.state["fail_history"] = "item-150"
+        failed = tick(1, "kept")
+        self.assertIn("AGENT-150", failed["error"])
+        self.assertIn("history AGENT-150", failed["failed"])
+        self.assertEqual(self.ranks.read_bytes(), previous)
+        del server.state["fail_history"]
+        jobs[0].update(priority="high", updated_at="2026-12-30T18:06:00Z")
+        server.state["requests"].clear()
+        self.assertFalse(tick(0, "written")["failed"])
+        self.assertEqual(rank(), 20)
+        self.assertCountEqual([path.split("/")[-3] for _, path in server.state["requests"]
+                               if path.endswith("/activities/")], ["item-1", "item-150"])
+
+    def test_unchanged_tick_distinguishes_skipped_and_empty_scans(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        for self.activity, expected in [(False, "skipped"), (True, "completed")]:
+            self.assertEqual(self.run_it().returncode, 0)
+            row = json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(row["activity"], [])
+            self.assertEqual(row["activity_scan"], expected)
+            self.assertIn("--newest --reader-run " + row["action_id"], (self.dir / "calls").read_text())
+
+    def test_priority_only_timer_skips_activity_and_rejects_unverified_new_jobs(self):
+        self.jobs[0].update(working=True)
+        self.assertEqual(self.run_it().returncode, 0)
+        before = self.ranks.read_bytes()
+        self.assertEqual(self.run_it().returncode, 0)
+        self.jobs.append(dict(key="JOB-5", group="started", lead="mcp:new", priority="urgent", history_failed=True))
+        self.newest = "2026-12-30T10:06:00Z"
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertEqual(self.ranks.read_bytes(), before)
+        calls = (self.dir / "calls").read_text()
+        self.assertNotIn("activity", calls)
+        self.assertEqual(calls.count("--leads"), 2)
+        self.assertEqual(calls.count("--priorities-since"), 2)
+
     def test_live_activity_is_independent_of_the_priority_refresh(self):
+        self.activity = True
         self.script("plane-item", 'case "$1" in activity) cat > "$D/changes"; test ! -f "$D/deny";; list) case "$*" in *--newest*) cat "$D/newest";; *) cat "$D/board";; esac;; esac')
         self.jobs[0].update(waiting=True, working=True)
         self.jobs[1].update(group="backlog", lead="")
@@ -142,6 +210,7 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.sent().count("JOB-1 changed in Plane from low to urgent"), 1)
 
     def test_one_unreadable_history_holds_the_whole_snapshot_until_recovery(self):
+        self.activity = True
         self.assertEqual(self.run_it().returncode, 0)
         before = self.ranks.read_bytes()
         self.jobs[2].update(priority="low", history_failed=True)
@@ -154,6 +223,8 @@ class PlaneOrder(unittest.TestCase):
         self.assertNotIn("activity AGENT", (self.dir / "calls").read_text())
         self.assertEqual(failed.returncode, 1)
         self.assertIn("JOB-3", failed.stderr)
+        row = json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(row["activity_scan"], "attempted")
         self.jobs[2]["history_failed"] = False
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.order()[0], "mcp:a")
@@ -241,6 +312,7 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.ranks.read_text(), before)
 
     def test_the_coordinator_is_told_once_when_plane_was_away_for_half_an_hour(self):
+        self.activity = True
         self.run_it()
         order = self.ranks.read_text()
         notice = self.dir / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
