@@ -79,7 +79,9 @@ STORY = {
     "his_words": "he has not said anything on this, looked in Main chat and Plane",
     "today": "The new index is built on the branch and untested in production.",
 }
-PAYLOAD = {"story": STORY, "key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"], "replyThreadId": "reply-thread", "urgent": False}
+DIGEST = {"context": "Search took three minutes and needs a faster index."}
+OPTIONS = [{"value": "yes", "description": "Install the index"}, {"value": "no", "description": "Keep the slow search"}]
+PAYLOAD = { "story": STORY, "key": "k1", "decision": "Merge PR 12?", "recommendation": "merge", "digest": DIGEST, "choices": OPTIONS, "replyThreadId": "reply-thread", "urgent": False}
 
 
 class Base(unittest.TestCase):
@@ -98,6 +100,15 @@ class Base(unittest.TestCase):
         self.open_items.write_text(f"#!{sys.executable}\n" + 'import sys\nsys.stdout.write("{}\\n")\n', encoding="utf-8")
         self.open_items.chmod(0o755)
         self.env["OPEN_ITEMS_BIN"] = str(self.open_items)
+
+        self.publisher()
+        self.env["SEAT_MODELS_BIN"] = "/bin/false"
+
+    def publisher(self):
+        publish = self.tmp / "shartifact-publish"
+        publish.write_text("#!/bin/sh\ncat > \"$XDG_STATE_HOME/published-record\"\necho https://shartifacts.example.org/view/record\n")
+        publish.chmod(0o755)
+        self.env["PATH"] = str(self.tmp) + os.pathsep + os.environ["PATH"]
 
     def fake_t3(self, body, name="t3", prefix=""):
         path = self.tmp / name
@@ -312,11 +323,20 @@ class Open(Base):
     def open(self, stdin=json.dumps(PAYLOAD), env=None, real=False):
         return self.run_cmd(OPEN, stdin=stdin, env=env, real=real)
 
+    def test_new_question_needs_context_and_consequences(self):
+        for broken in [dict(PAYLOAD, digest=None), dict(PAYLOAD, choices=["yes", "no"]),
+                       dict(PAYLOAD, digest={"question":"Different?", **DIGEST})]:
+            r = self.open(json.dumps(broken))
+            self.assertEqual(r.returncode, 64, r.stderr)
+        self.assertEqual(self.t3_calls(), [])
+
     def test_missing_quote_does_not_prevent_opening_a_correction(self):
         card = dict(PAYLOAD, correction=True)
         result = self.open(stdin=json.dumps(card), env=self.replies(json.dumps({"id": "run-1", "status": "waiting"})))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7]), card)
+        sent = json.loads(self.t3_calls()[0]["argv"][7])
+        self.assertIn("**Merge PR 12?**", sent.pop("readerText"))
+        self.assertEqual(sent, {k:v for k,v in card.items() if k != "digest"})
 
     def test_the_envelope_and_the_flat_run_both_open_and_the_start_is_the_documented_command(self):
         envelope = json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}, "steps": []})
@@ -324,7 +344,9 @@ class Open(Base):
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "Card open: run run-1."))
         argv = self.t3_calls()[0]["argv"]
         self.assertEqual(argv[:6], ["workflow", "start", "decision", "--key", "k1", "--json"])
-        self.assertEqual(json.loads(argv[7]), PAYLOAD)
+        sent = json.loads(argv[7])
+        self.assertIn("**Merge PR 12?**", sent.pop("readerText"))
+        self.assertEqual(sent, {k:v for k,v in PAYLOAD.items() if k != "digest"})
         r = self.open(env=self.replies(json.dumps({"id": "run-2", "status": "running", "endedAt": None})), real=True)
         self.assertEqual((r.returncode, self.last()["outcome"]), (0, "ok"))
 
@@ -517,9 +539,9 @@ class Open(Base):
 
     def test_the_command_starts_the_card_with_fixed_choices_and_refuses_one_with_no_value(self):
         ok = self.replies(json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}}))
-        r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=[{"label": "approve"}, "no"])), env=ok)
+        r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=[{"label": "approve", "description":"Install it"}, OPTIONS[1]])), env=ok)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["choices"], [{"value": "approve"}, "no"])
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7])["choices"], [{"value": "approve", "description":"Install it"}, OPTIONS[1]])
         r = self.open(stdin=json.dumps(dict(PAYLOAD, choices=["yes", {"description": "go"}])), env=ok)
         self.assertEqual(r.returncode, 64)
         self.assertIn("choice 2 has no value", r.stderr)
@@ -556,7 +578,7 @@ def decision_open():
 
 class WordsCheckOnTheCard(Base):
     """`decision-open` (for Plane items with shartifacts links) and `change intent --ask` run the fresh reader (`words_check.py`) against the board item's T3 owner messages."""
-    PLAN = {**PAYLOAD, "item": "SHOP-7", "decision": "Approve the plan?", "recommendation": "Yes: keeps it small.", "choices": ["approve", "reject"]}
+    PLAN = {**PAYLOAD, "item": "SHOP-7", "decision": "Approve the plan?", "recommendation": "Yes: keeps it small.", "choices": OPTIONS}
 
     @classmethod
     def setUpClass(cls):
@@ -631,6 +653,7 @@ class WordsCheckOnTheCard(Base):
             "#!/usr/bin/env python3\n"
             "import json, sys\n"
             "prompt = sys.stdin.read()\n"
+            "if '<text>' not in prompt: sys.stdout.write(json.dumps({'hint': 'What is the effect?'})); sys.exit(0)\n"
             "text_part = prompt.split('<text>', 1)[1].split('</text>', 1)[0]\n"
             "ok = 'off switch' in text_part.lower()\n"
             "verdict = {'loss': False, 'words': '', 'how': ''} if ok else {'loss': True, 'words': 'add an off switch', 'how': 'Drops the off switch.'}\n"
@@ -667,12 +690,38 @@ class WordsCheckOnTheCard(Base):
         path = Path(self.env["XDG_STATE_HOME"]) / "agent-ops/words-check.jsonl"
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
+    def test_readable_question_keeps_the_record_and_one_nonblocking_hint(self):
+        reader = self.tmp / "fake-reader.py"
+        reader.write_text(reader.read_text().replace("ok = ", "assert 'Will this help?' in prompt\nok = ").replace("print(json.dumps", "verdict['hint'] = 'Which test?'\nprint(json.dumps"))
+        r = self.open(self.PLAN, decision="Will this help?", digest={"context": "One test failed."},
+                      choices=[{"value": "yes", "description": "Retry"}, {"value": "no", "description": "Wait"}],
+                      links=[{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Which test?", r.stderr)
+        self.assertEqual(len(self.checks()), 1)
+        raw = self.sent()
+        self.assertIn("**Will this help?**\n\nOne test failed.\n\n- **Yes:** Retry", raw["readerText"])
+        self.assertNotIn(raw["story"]["happened"], raw["readerText"])
+        self.assertIn(raw["story"]["happened"], (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text())
+
+    def test_intent_shows_digest_and_preserves_the_approved_terms(self):
+        r, path, _ = self.request(digest={"question": "Install a switch?", "context": "Your loop needs a stop."},
+                                  approve="Install the switch", reject="Keep the loop running")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        raw = self.sent()
+        self.assertIn("**Install a switch?**", raw["readerText"])
+        self.assertIn("- **No:** Keep the loop running", raw["readerText"])
+        self.assertNotIn("Repository:", raw["readerText"])
+        self.assertIn("off switch", raw["decision"])
+        self.assertEqual(len(self.checks()), 1)
+
     def test_shartifact_card_clean_opens_with_nothing_added(self):
         card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}]}
         r = self.open(card, real=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         sent = self.sent()
-        self.assertEqual(sent, card, "clean card carries nothing extra")
+        self.assertIn("**Approve the plan?**", sent.pop("readerText"))
+        self.assertEqual(sent, {k:v for k,v in card.items() if k != "digest"})
         self.assertNotIn("missing", sent)
         row, = self.checks()
         self.assertEqual((row["outcome"], row["caller"]), ("clean", "decision-open:" + self.last()["id"]))
@@ -827,15 +876,15 @@ class WordsCheckOnTheCard(Base):
         self.assertIn("   Missing: Drops the off switch.", r.stdout)
         self.assertEqual(r.stdout.count("Missing:"), 1)
 
-    def test_retired_plan_record_field_is_refused_and_non_shartifact_cards_skip_reader(self):
+    def test_retired_plan_record_field_is_refused_and_plain_cards_get_only_a_hint(self):
         bad = self.open(self.PLAN, planRecord="record.json")
         self.assertEqual((bad.returncode, self.t3_calls()), (64, []))
         self.assertIn("planRecord is retired", bad.stderr)
-        plain = {**PAYLOAD, "item": "SHOP-7", "decision": "Buy the disk?", "recommendation": "Yes: needed for storage.", "choices": ["approve", "reject"],
+        plain = {**PAYLOAD, "item": "SHOP-7", "decision": "Buy the disk?", "recommendation": "Yes: needed for storage.", "choices": OPTIONS,
                  "links": [{"label": "PR", "url": "https://github.com/octo/shop/pull/1"}]}
         ok = self.open(plain)
         self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertEqual(self.checks(), [], "non-shartifact cards skip the fresh reader")
+        self.assertEqual([row["outcome"] for row in self.checks()], ["hint-check"])
 
     def test_a_checker_that_never_answers_opens_no_card(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -865,6 +914,7 @@ class WordsCheckOnTheCard(Base):
             "lines": ["1. Keep it small and add an off switch."], "exclusions": [],
             "plane": "Plane: SHOP-7", "design": design, "exceptions": [],
             "examples": ["You flip the off switch and the loop stops."],
+            "digest": {"question": "Add the switch?", **DIGEST}, "approve": "Add a switch", "reject": "Keep it running",
             "recommendation": self.ADVICE, "story": STORY, **fields,
         }), encoding="utf-8")
         before = path.read_text(encoding="utf-8")
@@ -913,7 +963,7 @@ class WordsCheckOnTheCard(Base):
             with self.subTest(length=length):
                 self.calls.unlink(missing_ok=True)
                 sentence = "Keep " + "x" * (length - 6) + "."
-                r, _, _ = self.request(lines=["1. " + sentence + " Keep the off switch.", "2. " + "y" * 300])
+                r, _, _ = self.request(digest={"question":sentence, **DIGEST}, lines=["1. " + sentence + " Keep the off switch.", "2. " + "y" * 300])
                 self.assertEqual((r.returncode, len(self.starts())), (code, started), r.stderr)
         self.assertIn("The first sentence of line 1 is 121 characters and the limit is 120.", r.stderr)
 
@@ -1024,7 +1074,7 @@ def watchdog_failure(outcome):
 
 
 def open_card_payload(key, item=None):
-    payload = {"story": STORY, "key": key, "decision": "Merge PR 12?", "recommendation": "merge", "choices": ["yes", "no"]}
+    payload = {"story": STORY, "key": key, "decision": "Merge PR 12?", "recommendation": "merge", "digest": DIGEST, "choices": OPTIONS}
     if item is not None:
         payload["item"] = item
     return payload

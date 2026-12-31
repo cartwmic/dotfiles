@@ -2001,7 +2001,16 @@ class InFlightCLI(FleetCase):
         (corrupt_st / "card-numbers.json").write_text("", encoding="utf-8")
         with self.assertRaises(ValueError):
             cs.assign_card_numbers(corrupt_st, ["run-x"])
-        # Structured story on a card and gate keep live question visible, mark [VERBATIM], and suppress WRITE NEW
+        visible = "**Enable backups?**\n\nOne copy exists.\n\n- **Yes:** Copy\n- **No:** Wait\n- **Advice:** Copy\n\n[Full record](https://example.org/view/x)"
+        for supplied, stored in [(visible, {}), (None, {"run-b": visible})]:
+            card = dict(kind="card", runId="run-b", name="decision", askedAt="2026-12-25T10:00:00Z",
+                        question="old question", background="private story", recommendation="old advice",
+                        readerText=supplied, choices=[], links=[])
+            entry = fleet_view.need_of(card, paragraphs=stored)
+            entry["n"] = 209
+            lines = fleet_view.need_lines(entry, datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc))
+            self.assertEqual("\n".join(lines[1:]), visible)
+        # Structured story on a card and gate keep live question visible, omit the old copy instruction, and suppress WRITE NEW
         story_text = "Nightly backup\n\nNightly backup copies app data to S3. 2026-12-30 Collided with tests. he has not said anything on this. Still finishes late."
         cs.save_card_story(tmp_st, "run-b", story_text)
         gate_row = {
@@ -2014,7 +2023,7 @@ class InFlightCLI(FleetCase):
         need["n"] = 2
         need["memo_tag"] = "key@hash"
         lines = "\n".join(fleet_view.need_lines(need, datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)))
-        self.assertIn("[VERBATIM — copy word for word]", lines)
+        self.assertNotIn("[VERBATIM — copy word for word]", lines)
         self.assertNotIn("[WRITE NEW", lines)
         self.assertIn("Approve live gate rollout?", lines)
         self.assertIn("Nightly backup copies app data to S3.", lines)
@@ -2052,7 +2061,7 @@ class InFlightCLI(FleetCase):
         r_ok = self.run_view("--card", "202", **extra_env)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertIn("**202. Question", r_ok.stdout)
-        self.assertIn("[VERBATIM — copy word for word]", r_ok.stdout)
+        self.assertNotIn("[VERBATIM — copy word for word]", r_ok.stdout)
         self.assertIn("After your answer: Pump repair lead (AGENT-801)", r_ok.stdout)
         self.assertIn("Missing: Need cost note", r_ok.stdout)
         self.assertIn("Also: Also check logs", r_ok.stdout)

@@ -122,10 +122,11 @@ for (const name of ['decision-answer', 'decision-open']) fs.symlinkSync(path.joi
 const strays = () => fs.readdirSync('/tmp').filter((f) => f.startsWith('decision-note.') || f.startsWith('decision-input.')).sort();
 // Runs a command text exactly as a shell would run it from a rule, with the recording t3 first on PATH. Returns the argv t3 got; fails if the command left its temp file behind.
 // With `refuse` set the recording t3 exits 1 (T3 refusing); the command's own exit status must then be non-zero too (the rules end `; rc=$?; rm -f "$F"; (exit "$rc")`, a subshell exit so a harness that keeps one shell open between commands is not closed), and the temp file must still be gone. The command is followed by `echo STILL-OPEN:$?` in the same shell: it must run (the shell was not closed) and show the command's status.
+fs.writeFileSync(path.join(rdir, 'shartifact-publish'), '#!/bin/sh\ncat >/dev/null\necho https://shartifacts.example.org/view/record\n', {mode:0o755});
 const runRuleCommandStatus = (command, refuse = false) => {
   fs.writeFileSync(rlog, '');
   const before = strays();
-  const env = { ...process.env, PATH: `${rdir}:${process.env.PATH}`, RULE_T3_EXIT: refuse ? '1' : '0', DECISION_T3_BIN: path.join(rdir, 't3'), OPEN_ITEMS_BIN: openItemsStub, DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
+  const env = { ...process.env, PATH: `${rdir}:${process.env.PATH}`, SEAT_MODELS_BIN: '/bin/false', RULE_T3_EXIT: refuse ? '1' : '0', DECISION_T3_BIN: path.join(rdir, 't3'), OPEN_ITEMS_BIN: openItemsStub, DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
   delete env.T3CODE_CLI_PATH;
   const res = require('node:child_process').spawnSync('bash', ['-c', `${command}\necho "STILL-OPEN:$?"`], { encoding: 'utf8', env });
   const after = strays();
@@ -693,7 +694,7 @@ same(rows.find((x) => x.outcome === 'answered').hasReason, true, 'hasReason');
 // a start input written the Coordinator's way: the command of `decision-open --help` (quoted heredoc, validated and compacted by jq, then `t3 workflow start`), read out of that text and run
 fresh();
 const c = RULES.c16;
-const body = '{"key":"k2","story":{"what":"Order search keeps receipts fast.","happened":"2026-01-01 A large list delayed 3 searches.","his_words":"he has not said anything on this, looked in Main chat and Plane","today":"No fix is proved yet."},"decision":"Don\'t merge \\"it\\"?","recommendation":"hold","choices":["yes","no"],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
+const body = '{"key":"k2","story":{"what":"Order search keeps receipts fast.","happened":"2026-01-01 A large list delayed 3 searches.","his_words":"he has not said anything on this, looked in Main chat and Plane","today":"No fix is proved yet."},"decision":"Don\'t merge \\"it\\"?","recommendation":"hold","digest":{"context":"The index is still untested."},"choices":[{"value":"yes","description":"Wait"},{"value":"no","description":"Merge it"}],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
 const argv = runRuleCommand(`${c.open}\n${body}\n${c.close}`);
 same(argv.slice(0, 4), ['workflow', 'start', 'decision', '--key'], 'the start command');
 same(argv[argv.indexOf('--key') + 1], 'k2', 'the key');
@@ -1035,6 +1036,13 @@ const q2 = sim.questions('decision')[0];
 if ('missing' in q2.request.data) fail('clean card must not carry missing');
 if (q2.request.title.includes('Missing:')) fail(`clean title had Missing: ${q2.request.title}`);
 if (newCards('coord-thread')[0].stdin.includes('Missing:')) fail(`clean newCardText had Missing: ${newCards('coord-thread')[0].stdin}`);
+fresh();
+const readerText = "**Install the switch?**\n\nThe loop ran twice.\n\n- **Yes:** Install it.\n- **No:** Wait.\n- **Advice:** Wait.\n\n[Full record](https://example.org/view/a)";
+await sim.start('formatted', base({key:'formatted', decision:'full terms', readerText}));
+const formatted = sim.questions('decision')[0].request;
+same(formatted.title, readerText, 'workflow keeps ready text');
+same(formatted.data.decision, 'full terms', 'machine evidence retained');
+same(formatted.data.readerText, readerText, 'same text for catch-up');
 // structured intent card keeps readable plain title and carries intent in request.data
 fresh();
 const sampleIntent = { repo: 'example/repo', lines: ['1. First line.', '2. Second line.'], exclusions: ['No extra hooks'], examples: ['First example.', 'Second example.'], exceptions: [] };

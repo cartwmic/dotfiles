@@ -272,6 +272,7 @@ def entry(question, table):
         **({"card_key": card_key_text} if card_key_text else {}),
         **({"replyThreadId": data["replyThreadId"].strip()} if isinstance(data.get("replyThreadId"), str) and data["replyThreadId"].strip() else {}),
         **({"background": data["background"]} if isinstance(data.get("background"), str) else {}),
+        **({"readerText": question_text} if kind == "card" and data.get("readerText") and question_text else {}),
         **({"story": data["story"]} if isinstance(data.get("story"), dict) else {}),
         **({"intent": intent_data} if intent_data else {}),
         **({"missing": missing_text} if missing_text else {}),

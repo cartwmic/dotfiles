@@ -95,6 +95,9 @@ exec < "$r" || exit 1
 ` + """ + json.dumps(READ_REPLY) + r""";
 const writeClient = to => { fs.mkdirSync(path.dirname(to), {recursive:true}); fs.writeFileSync(to, backendClient); fs.chmodSync(to, 0o755); };
 writeClient(path.join(ghDirForLand,'gh'));
+fs.mkdirSync(bin,{recursive:true});
+fs.writeFileSync(path.join(bin,'shartifact-publish'),'#!/bin/sh\ncat >/dev/null\necho https://shartifacts.example.org/view/record\n',{mode:0o755});
+process.env.SEAT_MODELS_BIN='/bin/false';
 for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
@@ -102,7 +105,7 @@ for (const name of ['hooks/pr_plane_key.py','hooks/parity_table.py','hooks/shart
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
-for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
+for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py','card_story.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
 Object.assign(process.env,{PATH:bin+':'+ghDirForLand+':'+process.env.PATH,
   MERGE_GATE_WAIT_MS:'5000',AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',OPENROUTER_API_KEY:'test-land',AGENT_CHECK_DISABLE_OP:'1'});
 const server = require('node:http').createServer((req,res)=>{
@@ -1236,6 +1239,8 @@ process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
 for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
  await reject('',/Await owner decision/,[7],'',{notifyThreadId});
  assert.match(asked().decision,/spend/);
+ assert.match(asked().readerText,/\*\*Allow spend for this change\?\*\*/);
+ assert.match(asked().readerText,/\[Full record\]/);
 assert.match(asked().background,/PR #7 .*separate approval/); assert.doesNotMatch(asked().background,/protected-paths/); assert.equal(asked().replyThreadId,notifyThreadId);
 }
 for(const extra of [{},{notifyThreadId:'not a thread'}]){

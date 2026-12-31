@@ -28,8 +28,21 @@ export function clients(p: Payload) {
   const openCard = async (request: Question): Promise<string> => {
     // The answer goes to the thread that started land. Without one the Coordinator gets it.
     const starter = readThreadId(p.notifyThreadId);
+    const { digest, ...data } = request;
+    let readerText: string | undefined;
+    if (digest) {
+      const prepared = await runCommand("python3",
+        ["-IB", path.join(io.harness, "workflow_clients/words_check.py"), "--prepare-card"],
+        { input: JSON.stringify(request), timeout: 180000, cwd: p.projectPath });
+      if (prepared.code !== 0 || !prepared.stdout.trim()) throw Error("Could not prepare the decision and its full record");
+      readerText = prepared.stdout.trim();
+      const hint = prepared.stderr.split("\n").find(line => line.startsWith("Reader suggestion: "));
+      if (hint && starter.source === "payload") {
+        await sendToThread(runCommand, starter.threadId, hint).catch(() => {});
+      }
+    }
     const started = JSON.parse(await io.run("t3", ["workflow", "start", "decision", "--key", request.key,
-      "--json", "--input", JSON.stringify({ ...request, ...(starter.source === "payload" ? { replyThreadId: starter.threadId } : {}) })]));
+      "--json", "--input", JSON.stringify({ ...data, readerText, ...(starter.source === "payload" ? { replyThreadId: starter.threadId } : {}) })]));
     const id = started.runId ?? started.id ?? started.run?.runId;
     if (!id) throw Error("Could not open the owner decision " + request.key);
     return id;
@@ -161,7 +174,10 @@ export function clients(p: Payload) {
           const decision = "Fix forward " + p.repo + "? The merged commit did not match what was tested.";
           const background = new Date().toISOString().slice(0, 10) + " The merge check for change " + target.pr +
             " found a mismatch after the change went in. The match between the merged code and the tested version is not verified.";
-          await openCard({ key, decision, background, recommendation: "Inspect the mismatch and fix forward immediately.", choices: ["fix-forward", "hold"], urgent: true } as Question);
+          await openCard({ key, decision, background,
+            digest: { question: "Repair the unexpected merge now?", context: "The merged change differs from the tested version. Its behavior is unverified." },
+            recommendation: "Inspect the mismatch and repair it now to avoid building on untested changes.",
+            choices: [{ value: "fix-forward", description: "Repair the mismatch now" }, { value: "hold", description: "Wait before repairing it" }], urgent: true } as Question);
           throw Error("Merge readback mismatch (" + detail + "). Fix-forward card " + key);
         }
       }

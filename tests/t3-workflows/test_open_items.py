@@ -279,6 +279,14 @@ class Movers(OpenItems):
         row = self.log_rows()[-1]
         self.assertEqual((row["outcome"], row["exit"]), ("table-missing", 2))
 
+    def test_reader_text_survives_the_open_question_list(self):
+        c = card("one", "The complete request", run_id="run-c")
+        title = "**Install?**\n\nTests passed.\n\n- **Yes:** Install\n- **No:** Wait\n- **Advice:** Wait"
+        c["request"]["title"] = c["request"]["data"]["readerText"] = title
+        self.fixture_with(all_items=[c])
+        result = self.run_open_items(args=["--json"])
+        self.assertEqual(json.loads(result.stdout)[0]["readerText"], title)
+
     def test_json_lists_every_open_question_once_with_its_item_mover_and_complete_flag(self):
         c = card("k-one", "A decision?", run_id="run-c")
         c["request"]["data"]["item"] = "run-p:approve-plan"

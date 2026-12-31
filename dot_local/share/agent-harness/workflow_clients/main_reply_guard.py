@@ -182,6 +182,13 @@ def _extract_legacy_low_numbers(
     for m in _LOW_HEADING_RE.finditer(cleaned):
         n = int(m.group(1) or m.group(2))
         if n in low_open:
+            # A numbered section ("## 1. Decisions") can contain named questions.
+            line = cleaned[m.start():].splitlines()[0].strip()
+            section = re.fullmatch(r"#{1,4}\s+\d+[.):]\s+(.+)", line)
+            if section and rendered_cards and n in rendered_cards:
+                title = owner_facing_card_text(rendered_cards[n]).partition("\n")[0]
+                if not (_EXPLICIT_CARD_LABEL_RE.match(section[1]) or _content_words(title) & _content_words(section[1])):
+                    continue
             named.add(n)
     if rendered_cards:
         for ln in cleaned.splitlines():
@@ -240,6 +247,12 @@ def find_missing_cards(
     """
     open_numbers = set(rendered_cards.keys())
     initial, ambiguous_low = extract_open_numbers_with_ambiguous(reply_text, open_numbers, rendered_cards=rendered_cards)
+    # A named question may have no number. Check its choices and advice too.
+    for number, rendered in rendered_cards.items():
+        body = owner_facing_card_text(rendered)
+        title = body.partition("\n")[0]
+        if title.startswith("**") and "- **Advice:**" in body and title in reply_text and number not in initial:
+            initial.append(number)
     if not initial:
         return [], [], ambiguous_low
     norm_reply = normalize_ws(reply_text)
@@ -405,7 +418,7 @@ def check_main_reply(
         if paste:
             blocks.append(f"## {n}.\n{paste}")
         else:
-            blocks.append(f"Card {n} could not be rendered automatically — run `fleet-view --card {n}` and paste its finished text.")
+            blocks.append(f"Card {n} could not be rendered automatically — run `fleet-view --card {n}` to get the question.")
     log_guard_event({
         **base_fields,
         "outcome": "continue",
@@ -420,6 +433,6 @@ def check_main_reply(
     return (
         f"agent-check [main-reply-guard / playbook: AGENT-736]: Your reply mentioned open question(s) {nums_str} "
         f"without their finished text. Per the owner's standing rule, assume he has not read earlier messages and "
-        f"post the full text below word for word now:\n\n"
+        f"use the decision below, including the choices, advice and record link:\n\n"
         + "\n\n---\n\n".join(blocks)
     )

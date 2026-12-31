@@ -382,6 +382,7 @@ def need_of(row, paragraphs=None):
         "also": also,
         "item": item_key,
         "background": stories,
+        "readerText": row.get("readerText") or next((s for s in stories if s.startswith("**") and "\n- **Advice:**" in s and "[Full record](" in s), None),
         "has_story": has_story,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
@@ -398,7 +399,7 @@ def undelivered_row(decision):
     asked = decision["asked"]
     return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
             "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
-            "background": asked.get("background"), "item": flat(asked.get("item") or ""),
+            "readerText": asked.get("readerText"), "background": asked.get("background"), "item": flat(asked.get("item") or ""),
             "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or "",
             **({"story": asked["story"]} if isinstance(asked.get("story"), dict) else {}),
             **({"card_key": decision["key"]} if decision.get("key") else {}),
@@ -609,10 +610,15 @@ def need_lines(need, now, *, expand_cached=False):
     saved = None if (expand_cached or has_story) else need.get("cached_text")
     suffix = " [WRITE NEW — save as === %s ===]" % tag if tag and not saved else ""
     out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), age, suffix)]
+    if need.get("readerText") and not need.get("is_gate") and not need.get("folds"):
+        # No cache hints or author notes belong in the saved question.
+        body = need["readerText"]
+        if need.get("missing") and need["missing"] not in body:
+            body += "\n\nMissing: " + need["missing"]
+        return [out[0].removesuffix(suffix)] + body.splitlines()
     if saved:
         out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
-    if has_story:
-        out.append("[VERBATIM — copy word for word]")
+
     if need["request"]:
         out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
         if has_story:

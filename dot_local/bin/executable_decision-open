@@ -5,6 +5,10 @@
     {"key":"<short-name>-<yyyymmdd>-<n>","decision":"...","recommendation":"...","choices":["yes","no"], ...}
     DECISION_INPUT_END
 
+For a new question put the question alone in decision. Add "digest":{"context":"Why this matters, what exists and evidence for the effect."}.
+Use one or two plain sentences. Include each choice's consequence in description. For other choices use digest.labels keyed by value.
+The four story fields go into the linked internal record. Keep secrets out. The reader's wording suggestions never block delivery.
+
 stdin is one JSON object with a non-empty string key; the rest is passed on unchanged. It runs
 `t3 workflow start decision --key KEY --json --input JSON` and reads the run from its reply.
 
@@ -253,7 +257,7 @@ def question_problem(payload):
     return card_story.story_problem(payload, require_choices=True)
 
 
-def check_words(call, item, urls, send_with_missing, key):
+def check_words(call, item, urls, send_with_missing, key, visible=""):
     """Run `words_check.py` once across all shartifacts links on a Plane item card.
     Returns (missing_line, exit_code, outcome, err_text). `exit_code` is None when the card may open."""
     script = os.environ.get("WORDS_CHECK_SCRIPT") or str(WORKFLOW_CLIENTS / "words_check.py")
@@ -262,7 +266,7 @@ def check_words(call, item, urls, send_with_missing, key):
         argv += ["--shartifact-url", url]
     if send_with_missing:
         argv.append("--send-with-missing")
-    code, out, err = run_bin(argv, "", CHECK_SECONDS, env={**os.environ, "WORDS_CHECK_REQUEST": key})
+    code, out, err = run_bin(argv, "", CHECK_SECONDS, env={**os.environ, "WORDS_CHECK_REQUEST": key, "WORDS_CHECK_VISIBLE": visible})
     if code == 0:
         parsed = parse_object(out)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("missing"), str):
@@ -271,7 +275,7 @@ def check_words(call, item, urls, send_with_missing, key):
         missing = parsed["missing"].strip()
         status = parsed.get("status") if isinstance(parsed.get("status"), str) and parsed.get("status") else ("sent_with_missing" if missing else "clean")
         call.rec["words_check"] = status
-        if status == "reader_error" and err.strip():
+        if (status == "reader_error" or visible) and err.strip():
             print("%s: %s" % (PROG, words_check.mask_sign_in(err.strip())), file=sys.stderr)
         return (words_check.format_missing_line(missing) if missing else ""), None, None, None
     if code == 1:
@@ -380,8 +384,17 @@ def do_open(call, separate=False, send_with_missing=False):
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     plane_item = normalize_plane_item(item)
     urls = shartifact_urls(payload)
+    payload.pop("readerText", None)
+    if not isinstance(payload.get("digest"), dict):
+        return usage(call, "Give digest.context for someone who remembers nothing")
+    if "question" in payload["digest"]:
+        return usage(call, "Give the question once, in decision. Put the background in digest.context.")
+    try:
+        visible = card_story.reader_text(payload, "")
+    except (TypeError, KeyError, ValueError, AttributeError) as exc:
+        return usage(call, str(exc))
     if plane_item and urls:
-        missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing, key)
+        missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing, key, visible)
         if fail_code is not None:
             print("%s: %s" % (PROG, fail_msg), file=sys.stderr)
             return call.finish(fail_code, fail_outcome)
@@ -389,6 +402,12 @@ def do_open(call, separate=False, send_with_missing=False):
             payload["missing"] = missing
         else:
             payload.pop("missing", None)
+    try:
+        payload["readerText"] = words_check.prepare_card(payload, checked=bool(plane_item and urls))
+    except (ValueError, IndexError, OSError, subprocess.SubprocessError) as exc:
+        print("Cannot open without the full record: " + type(exc).__name__, file=sys.stderr)
+        return call.finish(EXIT_ERROR, "cli-error")
+    del payload["digest"]
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code
@@ -424,17 +443,17 @@ def do_open(call, separate=False, send_with_missing=False):
 HELP_EPILOG = """\
 stdin JSON (quoted heredoc):
   decision-open <<'DECISION_INPUT_END'
-  {"key":"<short-name>-<yyyymmdd>-<n>","what":"<what it is and does for the owner>","happened":"YYYY-MM-DD <what happened and when>","his_words":"<his words with t3-citation:// or t3-thread:// link, or 'he has not said anything on this, looked in Main chat and Plane'>","today":"<what is true today>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
+  {"key":"<short-name>-<yyyymmdd>-<n>","what":"<what it is and does for the owner>","happened":"YYYY-MM-DD <what happened and when>","his_words":"<his words with t3-citation:// or t3-thread:// link, or 'he has not said anything on this, looked in Main chat and Plane'>","today":"<what is true today>","decision":"<question>","digest":{"context":"<why, what exists, evidence>"},"recommendation":"<advice and why>","choices":[{"value":"yes","description":"<what changes>"},{"value":"no","description":"<what stays>"}],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
   DECISION_INPUT_END
 
 Notes:
   - key is unique forever (<short-name>-<yyyymmdd>-<n>, n starts at 1).
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
   - Before opening a card for a sign-in or manual step, first check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
-  - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
+  - Supply each choice as {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
   - Required story fields (either top-level or under "story"): "what" (what it is and does), "happened" (what happened and when, with real YYYY-MM-DD dates), "his_words" (his words with a t3-citation:// or t3-thread:// link, or "he has not said anything on this, looked in <places>" / "Origin not found in the records, looked in <places>"), and "today" (what is true today); plus top-level "choices". Generic filler is refused.
   - Required: "decision" (first sentence at most 120 characters) and "recommendation" (advice and why).
-  - Both appear as written. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
+  - Required: put the short background in digest.context for the visible card. Leave codes, commands and sources in the linked story. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
   - Use "urgent":false only for routine cards. For a correction set "correction":true and include the earlier text in "original".
   - Links need a non-blank label and an http or https url.
   - When "item" names a Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card. If the reader fails or takes over 60 seconds, the card opens and the log records it.

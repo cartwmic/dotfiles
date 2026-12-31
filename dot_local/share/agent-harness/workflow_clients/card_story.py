@@ -308,3 +308,42 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
             return active
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def reader_text(payload: dict, record_url: str) -> str:
+    """Build the visible decision once. The original decision and choice keys stay intact."""
+    digest = payload["digest"]
+    if not isinstance(digest, dict):
+        raise ValueError("digest needs a question and context")
+
+    def sentence(value, field):
+        if not isinstance(value, str) or not value.strip() or is_filler(value):
+            raise ValueError(f"Give a plain {field} for the reader")
+        return " ".join(value.split())
+
+    question = sentence(digest.get("question", payload.get("decision")), "question")
+    context = sentence(digest.get("context"), "background with the current situation and evidence")
+    labels = {"approve": "Yes", "yes": "Yes", "reject": "No", "no": "No"}
+    custom = digest.get("labels", {})
+    if not isinstance(custom, dict) or custom.keys() & labels.keys():
+        raise ValueError("Use custom labels only for choices other than yes and no")
+    options = []
+    for choice in payload["choices"]:
+        if isinstance(choice, str):
+            choice = {"value": choice}
+        value = choice["value"]
+        if value in ("dismissed", "other"):
+            continue
+        label = sentence(custom.get(value) or labels.get(value) or value.replace("-", " ").capitalize(), "choice label")
+        meaning = sentence(choice.get("description"), f"consequence for {label}")
+        if choice.get("requireReason"):
+            meaning += " Give a reason."
+        options.append((label, meaning))
+    if not options or len({label.casefold() for label, _ in options}) != len(options):
+        raise ValueError("Give each choice a different label")
+    if {label for label, _ in options} == {"Yes", "No"}:
+        options.sort(reverse=True)
+    options.append(("Advice", sentence(payload.get("recommendation"), "recommendation and reason")))
+    bullets = "\n".join(f"- **{label}:** {meaning}" for label, meaning in options)
+    body = f"**{question}**\n\n{context}\n\n{bullets}"
+    return body + (f"\n\n[Full record]({record_url})" if record_url else "")

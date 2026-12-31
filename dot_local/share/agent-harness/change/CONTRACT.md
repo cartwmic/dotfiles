@@ -26,6 +26,7 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
+| `digest` | For an owner question, the question and context with approve, reject and recommendation. Older requests without it keep their original hash. |
 | `small` | Only for a small repair of our own tests or agent set-up, or an update of an outside library that closes known security flaws, that the owner would not notice and that one step undoes: `{"reason": "why the owner would not notice it", "repaired": "what was repaired, in one plain sentence"}`. Leave it out otherwise |
 
 A request with `small` needs no card, also in a shared repository, because the
@@ -420,10 +421,21 @@ one, use `change settle 42 <finding-id>` with one answer.
   these references. The comment links the change and its approval if needed.
   Check the linked release and keep small delays on the list until answered.
 
+For owner questions include `digest: {question, context}` in the request,
+with `approve`, `reject` and `recommendation` describing consequences and advice.
+Write a question the owner can answer by name, then one or two sentences
+about what already exists, why it matters and the measured effect or unknowns.
+The same text goes to the decision, catch-up and Main. Keep the four story
+fields for the internal linked record. Never include secrets. The existing
+reader suggests clearer wording separately from checking missing owner requests.
+To update an already open question, keep its run and number. Import the lead's
+finished Markdown including the full record link with `decision-open --import-stories`.
+This changes the catch-up only. The original workflow title is fixed.
+
 Only small cuts may land without approval. Serious risks, weaker proof or
 safety, noticeable losses and added costs always need approval. When a `cut`
 or `--owner` settlement opens an owner card, pass a plain-English question and
-both answer meanings (`--question "..."`, `--approve "..."`, `--reject "..."`,
+a short `--context` (why, current situation and evidence) and both answer meanings (`--question "..."`, `--approve "..."`, `--reject "..."`,
 addressed to "you" with no repo names or PR numbers) alongside the story fields
 `--happened "YYYY-MM-DD ..."` and `--today "..."` (plus optional `--what`,
 `--his-words`, or `--story-file FILE`; `what` and `his_words` default from the

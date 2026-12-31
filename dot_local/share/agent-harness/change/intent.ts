@@ -124,6 +124,7 @@ export type Intent = {
   examples?: string[];
   small?: { reason: string; repaired: string };
   /** What the owner's card advises. It is not hashed, and only `change intent --ask` needs it. */
+  digest?: { question: string; context: string };
   recommendation?: string;
   /** Writer context, outside the approved terms. Historical records may omit it. */
   background?: string;
@@ -194,7 +195,10 @@ export function intentBody(input: Intent): string {
     if (exceptions.length) throw Error("A request with exceptions is not small. Take out small and run change intent <file> --ask");
   }
   // JSON.stringify drops an undefined field, so an intent without examples keeps its hash.
-  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples, small: small && { reason: small.reason, repaired: small.repaired } });
+  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples,
+    ...(input.digest ? { digest: { question: input.digest.question, context: input.digest.context,
+      approve: input.approve, reject: input.reject, recommendation: input.recommendation } } : {}),
+    small: small && { reason: small.reason, repaired: small.repaired } });
 }
 
 export function hashIntent(input: Intent): string {
@@ -225,7 +229,13 @@ export function checkAsk(intent: Intent): void {
     throw Error("Add a recommendation: one plain sentence, on one line, that tells the owner what you advise and why. Sample:\n" +
       '  "recommendation": "Yes: the page gets shorter and one revert undoes it."');
   }
-  const length = [...firstSentence(lines[0])].length;
+  if (intent.digest) {
+    requireText(intent.digest.question, "digest.question: what should the owner decide?");
+    requireText(intent.digest.context, "digest.context: why, what exists and evidence of the effect");
+    requireText(intent.approve, "what yes does");
+    requireText(intent.reject, "what no does");
+  }
+  const length = [...firstSentence(intent.digest?.question ?? lines[0])].length;
   if (length > LONGEST) {
     throw Error("The first sentence of line 1 is " + length + " characters and the limit is " + LONGEST + ". Put a short sentence in front of it that says what " +
       'is asked and ends with a full stop, and start the next sentence with a capital letter. Sample:\n  "lines": ["1. Make the shop page fit one screen. It now takes three."]');

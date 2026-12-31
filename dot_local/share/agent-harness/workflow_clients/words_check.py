@@ -159,7 +159,7 @@ def reader_result(stdout):
         raise ReaderError("fresh reader output is not a JSON object", code="invalid-verdict")
     raw_cost = outer.get("total_cost_usd")
     cost = round(float(raw_cost), 6) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
-    if "loss" in outer:
+    if "loss" in outer or "hint" in outer:
         verdict = outer
     elif isinstance(outer.get("result"), str):
         match = re.search(r"\{.*\}", outer["result"], re.S)
@@ -521,7 +521,12 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         rec["model"] = model
         rec["effort"] = effort
         prompt = build_prompt(format_owner_messages(fetched), candidate, item.get("title") or "")
+        visible = os.environ.get("WORDS_CHECK_VISIBLE")
+        if visible:
+            prompt = readability(visible) + prompt
         stdout, reader_s = invoke_reader(model, effort, prompt)
+        if visible:
+            author_hint(stdout)
         loss, words, how, cost = parse_runner_output(stdout)
         if not loss:
             return finish(
@@ -550,7 +555,61 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
         return finish(2, "error", error=exc.code)
 
 
+def readability(text):
+    return ("Read the following question as someone who remembers nothing. Independently of loss, "
+            "include one short suggestion in the JSON field hint about the choice, alternatives, effect, "
+            "evidence or unfamiliar words, or an empty string if clear. Never count a readability "
+            "concern alone as loss.\n<question>\n" + text + "\n</question>\n")
+
+
+def author_hint(stdout):
+    hint = reader_result(stdout)[0].get("hint")
+    if isinstance(hint, str) and hint.strip():
+        print("Reader suggestion: " + flat(hint), file=sys.stderr)
+
+
+def prepare_card(payload, *, checked=False, preview=False):
+    """Use the same form from ordinary decisions, changes and landing questions."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import card_story
+    body = card_story.reader_text(payload, "")
+    if preview:
+        return body
+    if not checked:
+        try:
+            model, effort = load_reader_setting()
+            stdout, seconds = invoke_reader(model, effort, readability(body) + 'Reply with {"hint": "..."}')
+            author_hint(stdout)
+            append_log(dict(ts=datetime.datetime.now(datetime.timezone.utc).isoformat(), caller="card",
+                            outcome="hint-check", seconds=seconds, cost_usd=reader_result(stdout)[1], model=model))
+        except ReaderError as exc:
+            append_log(dict(ts=datetime.datetime.now(datetime.timezone.utc).isoformat(), caller="card",
+                            outcome="reader-error", error=exc.code))
+            print("Reader unavailable: " + exc.code, file=sys.stderr)
+    # Publish only the decision record, never routing, thread metadata or environment.
+    fields = [body, "## Decision as recorded", payload["decision"], card_story.format_story(card_story.extract_story(payload)),
+              payload.get("background") if not payload.get("story") else "", payload["recommendation"]]
+    fields.extend(str(c.get("value")) + " — " + str(c.get("description", "")) for c in payload["choices"] if isinstance(c, dict))
+    fields.extend(str(link["label"]) + " — " + str(link["url"]) for link in payload.get("links", [])
+                  if isinstance(link, dict) and link.get("label") and link.get("url"))
+    record = "\n\n".join(filter(None, fields))
+    result = subprocess.run(["shartifact-publish", "--title", "Decision record", "--draft", "-"],
+                            input=record, capture_output=True, text=True, timeout=40, check=True)
+    url = result.stdout.strip().splitlines()[-1]
+    if not extract_shartifact_id(url, os.environ.get("SHARTIFACT_API_URL")):
+        raise ValueError("No decision record link")
+    return card_story.reader_text(payload, url)
+
+
 def main(argv=None):
+    if sys.argv[1:] == ["--prepare-card"]:
+        try:
+            data = json.load(sys.stdin)
+            print(prepare_card(data, checked=data.get("checked"), preview=data.get("preview")))
+        except (ValueError, TypeError, KeyError, IndexError, OSError, subprocess.SubprocessError) as exc:
+            print("Could not prepare the question: " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__), file=sys.stderr)
+            return 2
+        return 0
     parser = argparse.ArgumentParser(prog="words_check", description="Compare a request or shartifacts page(s) against the board item's T3 owner messages.")
     parser.add_argument("--item", required=True)
     parser.add_argument("--caller", default="shell")
