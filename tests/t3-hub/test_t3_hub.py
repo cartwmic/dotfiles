@@ -1506,8 +1506,15 @@ class SeatFilesRefreshTest(unittest.TestCase):
                 os.makedirs(d, exist_ok=True)
             apply = lambda *extra: chez("apply", "--no-tty", "--include", "files,externals,scripts", *extra)
 
+            def check_link(name):
+                link = env.home / ".claude/skills" / name
+                source = env.home / ".local/share/agent-harness/external-skills/axon-agents-playbook/skills" / name
+                self.assertTrue(link.is_symlink(), name)
+                self.assertEqual(link.resolve(strict=True), source.resolve(strict=True))
+                self.assertEqual((link / "SKILL.md").read_text(), f"---\nname: {name}\n---\n")
+
             def skill_everywhere(name):
-                self.assertTrue((env.home / ".claude/skills" / name).is_symlink(), name)
+                check_link(name)
                 for seat in seats:
                     self.assertEqual(json.loads(seat.read_text())["skillOverrides"].get(name), "off", (name, seat.name))
                 self.assertEqual(chez("status", "--include=files", *map(str, seats)), "", name)
@@ -1517,11 +1524,13 @@ class SeatFilesRefreshTest(unittest.TestCase):
             add_skill("playbook-two")
             git("push", "-q", str(bare), "HEAD", cwd=upstream)
             out = apply("--refresh-externals=always")
-            self.assertTrue((env.home / ".local/share/agent-harness/external-skills/axon-agents-playbook/skills/playbook-two/SKILL.md").is_file())  # the pull happened
+            check_link("playbook-one")
             skill_everywhere("playbook-two")  # in the same apply, and script 20 (not in this copy) did not run
             self.assertIn("[refresh_seat_files] Updated", out)
             before = [s.read_bytes() for s in seats]
             quiet = apply("--refresh-externals=always")
+            check_link("playbook-one")
+            check_link("playbook-two")
             self.assertEqual([s.read_bytes() for s in seats], before)
             self.assertNotIn("[refresh_seat_files]", quiet)
             self.assertNotIn("Linked skill", quiet)
