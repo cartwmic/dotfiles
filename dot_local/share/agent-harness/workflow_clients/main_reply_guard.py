@@ -121,16 +121,19 @@ def owner_facing_card_text(rendered_card: str) -> str:
     return "\n".join(out).strip()
 
 
-def _subject_phrases(text: str) -> set[tuple[str, str]]:
-    words = (w for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in _STOPWORDS)
-    return set(pairwise(words))
+def _subject_words(text: str) -> list[str]:
+    return [w for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in _STOPWORDS]
 
 
 def _names_card(subject: str, rendered: str) -> bool:
+    if _EXPLICIT_CARD_LABEL_RE.match(subject):
+        return True
     title = owner_facing_card_text(rendered).partition("\n")[0]
-    label = re.split(r"[.!?:;—–]|\s+-\s+", subject, maxsplit=1)[0].strip(" *")
-    return bool(_EXPLICIT_CARD_LABEL_RE.match(subject) or (label and label.casefold() == title.casefold())
-                or _subject_phrases(label) & _subject_phrases(title))
+    words = _subject_words(title)
+    summary = _subject_words(subject)
+    if len(summary) == 1:
+        return summary[0] in words
+    return bool(set(pairwise(words)).intersection(pairwise(summary)))
 
 
 def _expand_num_list(snippet: str, allowed: set[int]) -> set[int]:
@@ -241,8 +244,10 @@ def extract_open_numbers_with_ambiguous(
 
 
 _NUMBERED_BODY = re.compile(
-    r"^[ \t]*(?:#{1,4}[ \t]+)?(?:\*\*)?(?:(?:Question|Card|Request|Approval|Gate)[ \t]+)?"
-    r"(\d+)[.:)](?:[ \t]+(?:Question|Card|Request|Approval|Gate)\b[^\n]*?\*\*|\*\*)?\s+",
+    r"^[ \t]*(?:#{1,4}[ \t]+|[-*][ \t]+)?(?:\*\*)?"
+    r"(?:(?:Question|Card|Request|Approval|Gate)[ \t]+)?#?(\d+)"
+    r"(?:[.:)](?:[ \t]+(?:Question|Card|Request|Approval|Gate)\b[^\n]*?\*\*)?)?"
+    r"(?:\*\*)?\s+",
     re.M | re.I,
 )
 
@@ -252,11 +257,12 @@ def _misnumbered_cards(reply: str, cards: dict[int, str]) -> set[int]:
     wrong = set()
     for marker in _NUMBERED_BODY.finditer(reply):
         n = int(marker[1])
-        if n not in bodies:
+        following = normalize_ws(owner_facing_card_text(reply[marker.end():]))
+        if bodies.get(n) and following.startswith(bodies[n]):
             continue
-        following = normalize_ws(reply[marker.end():])
-        if not following.startswith(bodies[n]) and any(body and following.startswith(body) for body in bodies.values()):
-            wrong.add(n)
+        for actual, body in bodies.items():
+            if body and following.startswith(body):
+                wrong.add(n if n in cards else actual)
     return wrong
 
 

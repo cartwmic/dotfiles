@@ -130,6 +130,31 @@ class MainReplyGuardPureTests(unittest.TestCase):
         self.assertEqual(g.find_missing_cards(swapped, cards)[1], [2, 7])
         self.assertEqual(g.find_missing_cards("\n\n".join(cards.values()), cards)[1], [])
 
+    def test_swapped_rendered_questions_with_writer_notes_and_plain_headings(self) -> None:
+        cards = {201: CARD_201_RENDERED, 202: CARD_202_RENDERED}
+        for header in ("**{}. Question, 2 days old**", "Question {}", "## Question {}", "- **{}:**"):
+            for marker in ("[VERBATIM — copy word for word]\n", "[WRITE NEW]\n", ""):
+                with self.subTest(header=header, marker=marker):
+                    def pair(a, b):
+                        return "\n\n".join(header.format(n) + "\n" + marker + g.owner_facing_card_text(cards[k])
+                                            for n, k in ((201, a), (202, b)))
+                    self.assertEqual(g.find_missing_cards(pair(202, 201), cards)[1], [201, 202])
+                    self.assertEqual(g.find_missing_cards(pair(201, 202), cards)[1], [])
+
+    def test_closed_number_must_not_label_an_open_question(self) -> None:
+        cards = {7: "**7. Question**\nSend the report?\nSend or wait"}
+        body = g.owner_facing_card_text(cards[7])
+        for label in ("## 8.", "- **8:**", "Question 8", "**8. Question**"):
+            with self.subTest(label=label):
+                self.assertEqual(g.find_missing_cards(label + "\n" + body, cards)[1], [7])
+
+    def test_short_subjects_and_subjects_after_punctuation(self) -> None:
+        cards = {1: CARD_1_RENDERED, 11: "**11. Question**\nShould we keep the nightly job?\nDetails"}
+        for prefix in ("", "## "):
+            for n, subject in ((11, "Nightly?"), (11, "Keep it — nightly job"), (1, "Still open: indoor freezer")):
+                with self.subTest(prefix=prefix, subject=subject):
+                    self.assertEqual(g.find_missing_cards(f"{prefix}{n}. {subject}", cards)[1], [n])
+
     def test_extract_numbers_lists_ranges_legacy_and_201_plus(self) -> None:
         rendered = {
             1: CARD_1_RENDERED,
