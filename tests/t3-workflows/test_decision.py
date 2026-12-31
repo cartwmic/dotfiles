@@ -701,6 +701,9 @@ same(saved.message, 'Job: job\nSeat: as remote\n' + answer, 'line ends, quotes a
                          origin="app_owned", child_thread_id=None, started_at="2020-01-01T00:00:00Z", payload_json=json.dumps({"remoteChild": address}))
         t3_store.add(home, "orchestration_v2_projection_runs", thread_id="other", completed_at=None, status="running")
         t3_store.add(home, "orchestration_v2_projection_messages", thread_id="other", role="user", payload_json="{}")
+        busy = home / "busy"
+        shutil.copytree(home / "userdata", busy / "userdata")
+        t3_store.add(busy, "orchestration_v2_projection_runs", thread_id="mcp:launch:parent", completed_at=None, status="queued")
         received = home / "received"
         shutil.copytree(home / "userdata", received / "userdata")
         message = "Job: TEST-1\nSeat: as mcp:launch:remote\nDecision k1: pick.\n(answered by Decision inbox: test)"
@@ -721,12 +724,23 @@ T3.sleep = (name, duration) => mkYieldable(() => {
     delete process.env.TEST_LINK;
   } else if(name === 'linked-reconnect-1') {
     same(toThread(parent).length,1,'queued is still pending');
+    process.env.ASK_OWNER_T3_DB = path.resolve(linkedDb,'../../busy/userdata/statev2.sqlite');
+  } else if(name === 'linked-reconnect-2') {
+    same(toThread(parent).length,1,'busy parent has no second request');
+    process.env.ASK_OWNER_T3_DB = linkedDb;
+    process.env.TEST_LINK = 'offline';
+  } else if(name === 'linked-reconnect-3') {
+    same(toThread(parent).length,1,'disconnected after queueing');
+    delete process.env.TEST_LINK;
+  } else if(name === 'linked-reconnect-4') {
+    const requests = toThread(parent).map(c => JSON.parse(c.stdin.split('\n').at(-1)));
+    same(requests,[requests[0],requests[0]],'missing receipt retries the identical linked request');
     process.env.ASK_OWNER_T3_DB = path.resolve(linkedDb,'../../received/userdata/statev2.sqlite');
   } else fail(name);
 });
 await sim.signal(started.runId,q.name,'one',JSON.stringify({choice:'pick'}));
 await sim.signal(started.runId,q.name,'one',JSON.stringify({choice:'pick'}));
-same([toThread(parent).length,toThread(child).length,besides('coord-thread').length,toThread(MAIN).length],[1,0,0,0],'only original parent receives a forwarding request');
+same([toThread(parent).length,toThread(child).length,besides('coord-thread').length,toThread(MAIN).length],[2,0,0,0],'only original parent receives the request and retry');
 const args = JSON.parse(toThread(parent)[0].stdin.split('\n').at(-1));
 same([args.environmentId,args.threadId,args.clientRequestId],['other-home',child,'decision-'+started.runId],'stable linked address and request');
 if(!args.message.endsWith("Decision k1: pick."+BY)) fail(args.message);
