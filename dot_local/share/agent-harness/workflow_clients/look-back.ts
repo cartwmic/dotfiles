@@ -1,6 +1,25 @@
 // How the look-back jobs of stewards.ts read the other linked computers: the list, what the helper on each one is asked, whether its numbers are used, and what a report says about it. No T3 calls here.
 import { createHash } from "node:crypto";
 
+// The matcher selects text, never a replacement. Resolve all spans against the original before removing any.
+export function removeAnswered(report: string, matches: readonly { answer: number; remove: string }[], answers: number): string | null {
+  const spans = [];
+  for (const { answer, remove } of matches) {
+    if (!Number.isInteger(answer) || answer < 1 || answer > answers || !remove.trim() || /[\r\n]/.test(remove)) return null;
+    const start = report.indexOf(remove);
+    if (start < 0 || start !== report.lastIndexOf(remove)) return null;
+    spans.push({ start, end: start + remove.length });
+  }
+  let cursor = 0;
+  let result = "";
+  for (const { start, end } of spans.sort((a, b) => a.start - b.start)) {
+    if (start < cursor) return null;
+    result += report.slice(cursor, start);
+    cursor = end;
+  }
+  return result + report.slice(cursor);
+}
+
 // One computer of `look_back_computers` in schedule-approvals.yaml. `id`: its T3 environment id (`t3 environment list`). `folder`: where the helper's thread opens there.
 // `model`: for a computer without the app of this machine's model row for scheduled reads (`scout` in seat-models.json).
 export interface LinkedComputer {

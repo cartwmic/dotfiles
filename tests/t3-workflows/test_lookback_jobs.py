@@ -207,7 +207,16 @@ console.log(JSON.stringify({ ok: true }));
 # The list of other computers, from the text of the approvals file.
 LIST = r"""
 runScenario(async () => {
-const { linkedComputers } = lookBack;
+const { linkedComputers, removeAnswered } = lookBack;
+const draft = 'Saw 94 failures.\nFix: keep logs, and retire backups.\nFix: retire backups, then retry.';
+const cuts = [{ answer: 1, remove: ', and retire backups' }, { answer: 1, remove: 'retire backups, then ' }];
+same(removeAnswered(draft, cuts, 1), 'Saw 94 failures.\nFix: keep logs.\nFix: retry.', 'only the exact proposals disappear');
+for (const remove of ['retire backups', 'missing', 'failures.\nFix:', '', 'keep logs.']) {
+  same(removeAnswered(draft, [...cuts, {answer: 1, remove}], 1), null, 'reject ambiguous, multiline or invented selections atomically');
+}
+same(removeAnswered(draft, [cuts[0], cuts[0]], 1), null, 'overlap');
+same(removeAnswered(draft, [{...cuts[0], answer: 2}], 1), null, 'unknown decision');
+same(removeAnswered(draft, [], 1), draft, 'no proposed changes');
 const row = (name, more = {}) => JSON.stringify({ id: `id-${name}`, name, folder: '/f', ...more });
 const read = (text) => { try { return linkedComputers(text).map((c) => c.name); } catch (err) { return err.message; } };
 const list = (...rows) => `version: 1\nlook_back_computers:\n${rows.map((r) => `  - ${r}\n`).join('')}schedules:\n  a:\n    enabled: true\n`;
@@ -415,6 +424,21 @@ const partialRun = await report(true);
 if (!sends().at(-1).stdin.includes("restore build")) fail("incomplete summary lost remote repair");
 answer({});
 same([partialRun.outcome, partialRun.messages, partialRun.summary.includes('repair W-4'), partialRun.summary.includes('local logs locked')], ['flagged', 1, true, true], 'could-not-finish preserves its explanation alongside pending news');
+const record = path.join(os.homedir(), '.local/share/coordinator-workspace/owner-calls.md');
+fs.mkdirSync(path.dirname(record), {recursive:true});
+fs.writeFileSync(record, 'unrelated private entry\n  Daily decision 2026-01-02 Keep backups.\n');
+const text = 'Three faults.\nFix: retry, and retire backups.';
+script.reply = name => name === 'match-proposals' ? { matches: [{ answer: 1, remove: ', and retire backups' }] } : { status: 'finding', text };
+const filtered = await report(true);
+same(script.journal['log-flagged'].matched, [{proposal: ', and retire backups', decision: '2026-01-02 Keep backups.'}], 'dated mark stays in the private run');
+const matcher = filtered.calls.find(c => c.name === 'match-proposals');
+if (!matcher || matcher.opts.environment || !matcher.opts.brief.includes(text) || !matcher.opts.brief.includes('2026-01-02 Keep backups.')) fail('match the finished report locally with dated decisions');
+if (filtered.calls.some(c => c.opts.brief.includes('unrelated private entry') || (c !== matcher && c.opts.brief.includes('Keep backups.')))) fail('private record leaked');
+if (!sends().at(-1).stdin.includes('Three faults.\nFix: retry.') || sends().at(-1).stdin.includes('retire backups')) fail('wrong proposal delivered');
+script.fails = name => name === 'match-proposals' ? 'offline' : null;
+const offline = await report(true);
+if (!offline.summary.includes(text) || !offline.rows.some(x => x.outcome === 'flagged' && x.proposals_unchecked)) fail('matching failure must be visible and preserve the original');
+script.fails = () => null;
 script.reply = () => allClear();
 console.log(JSON.stringify({ ok: true }));
 });
