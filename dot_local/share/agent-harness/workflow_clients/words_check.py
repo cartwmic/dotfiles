@@ -627,7 +627,7 @@ def main(argv=None):
     if sys.argv[1:] == ["--prepare-card"]:
         try:
             data = json.load(sys.stdin)
-            print(prepare_card(data, checked=bool(data.get("reviewRequest")), preview=data.get("preview")))
+            print(prepare_card(data, checked=bool(data.get("reviewRequest")), preview=data.get("preview"), body=data.get("reviewedBody")))
         except (ValueError, TypeError, KeyError, IndexError, OSError, subprocess.SubprocessError) as exc:
             print("Could not prepare the question: " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__), file=sys.stderr)
             return 2

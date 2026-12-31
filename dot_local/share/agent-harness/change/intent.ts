@@ -237,8 +237,7 @@ export function checkAsk(intent: Intent): void {
   const length = [...firstSentence(intent.digest?.question ?? lines[0])].length;
   if (length > LONGEST) {
     if (intent.digest) throw Error("The first sentence of digest.question is " + length + " characters and the limit is " + LONGEST + ". Shorten digest.question and put the background in digest.context.");
-    throw Error("The first sentence of line 1 is " + length + " characters and the limit is " + LONGEST + ". Put a short sentence in front of it that says what " +
-      'is asked and ends with a full stop, and start the next sentence with a capital letter. Sample:\n  "lines": ["1. Make the shop page fit one screen. It now takes three."]');
+    throw Error("The first sentence of line 1 is " + length + " characters and the limit is " + LONGEST + ". Keep the original words. Add a short digest.question and put the background in digest.context.");
   }
   const problem = storyProblem(intent as Record<string, unknown>, false);
   if (problem) throw Error(problem);

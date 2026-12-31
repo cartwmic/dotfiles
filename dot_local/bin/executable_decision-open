@@ -254,7 +254,7 @@ def question_problem(payload):
     length = len(first_sentence(payload.get("decision")))
     if length > LONGEST:
         return ('the first sentence of "decision" is %d characters; the limit is %d. Ask the question in a short first sentence that ends with "?" or "." '
-                'and start the next one with a capital letter, for example "decision": "Merge PR 12 into main? It adds the search page."' % (length, LONGEST))
+                'and put background in digest.context. For example, "decision": "Add the search page?", "digest": {"context": "You currently have to scroll through the whole list."}' % (length, LONGEST))
     return card_story.story_problem(payload, require_choices=True)
 
 

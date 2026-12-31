@@ -26,7 +26,7 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
-| `digest` | For an owner question, the question and context with approve, reject and recommendation. Older requests without it keep their original hash. |
+| `digest` | For an owner question, put `question` and `context` inside `digest`. Put `approve`, `reject` and `recommendation` alongside it. Older requests without a digest keep their original hash. |
 | `small` | Only for a small repair of our own tests or agent set-up, or an update of an outside library that closes known security flaws, that the owner would not notice and that one step undoes: `{"reason": "why the owner would not notice it", "repaired": "what was repaired, in one plain sentence"}`. Leave it out otherwise |
 
 A request with `small` needs no card, also in a shared repository, because the
@@ -58,13 +58,15 @@ does for the owner; `happened` says what happened and when (with real
 `YYYY-MM-DD` dates); `his_words` quotes the owner with a `t3-citation://` or
 `t3-thread://` message link, or says `"he has not said anything on this, looked in …"` (or
 `"Origin not found in the records, looked in …"`) after checking; `today` says
-what is true today. The owner's check-in shows a request as the first sentence
-of line 1, this assembled story and this recommendation, so `--ask` also
-refuses a line 1 whose first sentence is over 120 characters. When the owner's
-own words start with a longer one, put a short sentence in front of them. None
-of these fields are hashed, so they change no intent that is already approved,
-and only `--ask` reads them. A card that is already open for the same request
-text stays as it is, with or without the fields.
+what is true today. Keep the owner's words in `lines` verbatim, even when
+they start with a long sentence. Write the short question in `digest.question`.
+Its first sentence can have up to 120 characters. Put the background in
+`digest.context`.
+
+For a formatted request, changing the question, context, either consequence
+or the recommendation changes the approval key. Run `change intent <file> --ask`
+again for the revised request. Editing only the four story fields leaves
+the key unchanged. Reusing a key leaves the existing card as it was.
 
 Before opening a new card, `change intent <file> --ask` runs a fresh reader
 (`workflow_clients/words_check.py`) that reads the board item's `Said:` T3
@@ -77,7 +79,8 @@ the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
 (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and `links`
 contains one or more shartifacts page URLs. The reader's model comes from
 `seat-models get lead --json` (never hardcoded in code); explicit `off-t3:`
-items skip the reader. If the reader fails or takes over 60 seconds, the card
+items skip the comparison with owner messages. The reader still checks
+the visible wording and can suggest improvements without blocking the card. If the reader fails or takes over 60 seconds, the card
 still opens and the log records `outcome: "reader-error"`. The first failure
 adds nothing. A refused request keeps a random `retryRef` in its file until it opens.
 Preserve it when editing the request. Cards with linked pages use their unique
@@ -109,8 +112,8 @@ costs cents and seconds, so no average of them is a reason on its own. Way back
 is `git revert`.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
-rewrites the owner's words. The card shows the exact record, and the
-answer goes to the thread that ran `--ask`. The owner can
+rewrites the owner's words. The card shows the short question, context,
+choices and advice. Full record opens the underlying request. The answer goes to the thread that ran `--ask`. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
 `decision-answer send --owner-message <id>` using a nonblank user message
 sent in Main from mobile or web, or by the outside sign-in whose id is in

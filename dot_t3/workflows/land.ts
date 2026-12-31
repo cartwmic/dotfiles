@@ -188,8 +188,10 @@ export function clients(p: Payload) {
           const decision = "Fix forward " + p.repo + "? The merged commit did not match what was tested.";
           const background = new Date().toISOString().slice(0, 10) + " The merge check for change " + target.pr +
             " found a mismatch after the change went in. The match between the merged code and the tested version is not verified.";
+          const project = p.repo.split("/").at(-1)!.replace(/[-_]+/g, " ");
+          const change = merged.title?.trim() ? "The change “" + merged.title.trim() + "”" : "The merged change";
           await openCard({ key, decision, background,
-            digest: { question: "Repair the unexpected merge now?", context: "The merged change differs from the tested version. Its behavior is unverified." },
+            digest: { question: "Repair the unexpected merge in " + project + " now?", context: change + " differs from the tested version. Its behavior is unverified." },
             recommendation: "Inspect the mismatch and repair it now to avoid building on untested changes.",
             choices: [{ value: "fix-forward", description: "Repair the mismatch now" }, { value: "hold", description: "Wait before repairing it" }], urgent: true } as Question);
           throw Error("Merge readback mismatch (" + detail + "). Fix-forward card " + key);

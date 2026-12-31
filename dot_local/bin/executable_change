@@ -154,21 +154,21 @@ function intentText(record) {
 }
 /** Compare the request against the board item's T3 owner messages using a fresh reader.
  * Refuses (throws) when missing content is found for the first time or on unreadable item/pointers; never puts owner words in the action log. */
-function checkWords(record, sendWithMissing, file) {
+function checkWords(record, ask, sendWithMissing, file) {
   const itemKey = String(record.plane || "").replace(/^Plane:\s*/i, "").trim();
   const script = process.env.WORDS_CHECK_SCRIPT || path.join(root, "workflow_clients/words_check.py");
   const args = ["-IB", script, "--item", itemKey, "--caller", "change-intent:" + change_id, "--text-stdin"];
   if (sendWithMissing) args.push("--send-with-missing");
   const request = record.retryRef || randomUUID();
   const env = { ...process.env, WORDS_CHECK_REQUEST: request };
-  if (record.digest) env.WORDS_CHECK_VISIBLE = renderQuestion({ ...question(record), digest: record.digest }, true);
+  env.WORDS_CHECK_VISIBLE = renderQuestion({ ...ask, digest: record.digest }, true);
   const { status, stdout, stderr, error } = spawnSync("python3", args, { env, input: intentText(record), encoding: "utf8", timeout: 180_000 });
   if (status === 0) {
     let parsed;
     try { parsed = JSON.parse(String(stdout || "")); } catch { parsed = null; }
     if (parsed && typeof parsed.missing === "string") {
       if ((record.digest || parsed.status === "reader_error") && String(stderr || "").trim()) console.error(String(stderr).trim());
-      return { missing: parsed.missing.trim(), request };
+      return { missing: parsed.missing.trim(), reviewRequest: request, reviewedBody: env.WORDS_CHECK_VISIBLE };
     }
     throw Error("Fresh reader returned an unreadable result, so no card opens.");
   }
@@ -188,12 +188,12 @@ function renderQuestion(ask, preview = false) {
     input: JSON.stringify({ ...ask, preview }), encoding: "utf8", stdio: ["pipe", "pipe", "inherit"],
   }).trim();
 }
-function askCard(ask, digest, reviewRequest) {
-  if (!reviewRequest) {
+function askCard(ask, digest, review) {
+  if (!review) {
     const existing = evidence("decision-key", ask.key);
     if (existing) return existing.runId;
   }
-  ask.readerText = renderQuestion({ ...ask, digest, reviewRequest });
+  ask.readerText = renderQuestion({ ...ask, digest, ...review });
   return workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
 }
 /** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is.
@@ -207,10 +207,10 @@ function askOwner(record, sendWithMissing, file) {
   if (existing) return existing.runId;
   checkAsk(record);
   if (!record.digest) throw Error("Give digest.question and digest.context for a new question, plus approve and reject.");
-  const { missing, request } = checkWords(record, sendWithMissing, file);
+  const { missing, ...review } = checkWords(record, ask, sendWithMissing, file);
   delete record.retryRef;
   const advice = record.recommendation.trim();
-  return askCard({ ...ask, urgent: record.urgent === true, recommendation: advice, ...(missing ? { missing } : {}) }, record.digest, request);
+  return askCard({ ...ask, urgent: record.urgent === true, recommendation: advice, ...(missing ? { missing } : {}) }, record.digest, review);
 }
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
