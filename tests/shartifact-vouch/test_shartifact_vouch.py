@@ -464,7 +464,9 @@ class Publisher(Base):
         self.assertEqual(self.server.posts, [])
 
     def test_draft_adds_the_tag_once(self):
-        r = self.run_publish("--title", "Intent review: x", "--draft", str(self.doc))
+        r = self.run_publish("--title", "Intent review: x", "--draft", str(self.doc), QUESTION_SHA256="a" * 64, REQUEST_SHA256="b" * 64)
+        self.assertEqual(self.publish_rows()[-1]["request_sha256"], "b" * 64)
+        self.assertEqual(self.publish_rows()[-1]["question_sha256"], "a" * 64)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.server.posts[0]["title"], "[UNVOUCHED] Intent review: x")
         self.run_publish("--title", "[UNVOUCHED] Plan", "--draft", str(self.doc))

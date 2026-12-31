@@ -1,7 +1,7 @@
 // The pure checks in change/intent.ts: the examples an intent carries, the closeout form, and what a closeout refuses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, planeLine, question, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, planeLine, question, questionUrgency, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
 import { overrideTarget } from "../../dot_local/share/agent-harness/change/override.ts";
 import { addReview, fitsQuestion, markQuestion, newRound, ownerQuestionProblem } from "../../dot_local/share/agent-harness/change/review.ts";
 import type { Card, Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
@@ -13,6 +13,16 @@ const INTENT: Intent = {
 };
 const RECORD: RecordFile = { ...INTENT, sha256: hashIntent(INTENT), card: "" };
 const version = "1".repeat(40);
+
+test("related questions inherit priority unless the writer explicitly changes it", () => {
+  assert.equal(questionUrgency(INTENT), false);
+  for (const urgent of [true, false]) {
+    const request = { ...INTENT, urgent };
+    assert.equal(questionUrgency(request), urgent);
+    assert.equal(questionUrgency(request, !urgent), !urgent);
+    assert.equal(hashIntent(request), hashIntent(INTENT));
+  }
+});
 
 function filled(): Closeout {
   const out = closeoutTemplate(RECORD);
@@ -102,7 +112,7 @@ test("a Plane item is its key, its line or its link, and anything else is left f
   for (const given of ["", "Plane: ", "Plane: none", "AGENT-0", "AGENT", "AGENT-1, AGENT-2", "see AGENT-1", undefined]) assert.equal(planeLine(given), given);
 });
 
-test("a recommendation is on the card and changes neither the hash nor the text the owner approves", () => {
+test("a legacy request without a digest keeps its original hash when advice changes", () => {
   const asked = { ...INTENT, recommendation: "Yes: one revert undoes it." };
   const background = "2026-01-01 A large list delayed 3 searches. No fix proved.";
   assert.deepEqual(question({ ...asked, background }), { ...question(asked), background });
@@ -172,8 +182,15 @@ test("a request to the owner needs a recommendation and a first sentence of at m
     today: "No fix proved yet.",
   };
   const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, ...story, recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
-  for (const missing of [undefined, null, "", "  ", "two\nlines", 7]) assert.throws(ask(missing), /^Error: Add a recommendation: one plain sentence/, String(missing));
+  for (const missing of [undefined, null, "", "  ", "two\nlines", 7]) assert.throws(ask(missing), /^Error: Add a recommendation: plain advice on one line/, String(missing));
   const sentence = (length: number) => "1. " + "x".repeat(length - 1) + ". " + "Then more. ".repeat(30);
+  const formatted = { ...INTENT, ...story, lines: [sentence(121)], recommendation: "Yes, to save time.",
+    approve: "Allow refunds by text.", reject: "Keep refunds by mail.",
+    digest: {question: "Allow refunds by text?", context: "Today you have to send a letter."} };
+  checkAsk(formatted);
+  assert.equal(question(formatted).intent.lines[0], sentence(121));
+  assert.notEqual(hashIntent(formatted), hashIntent({...formatted, recommendation: "No, keep the paper trail."}));
+  assert.throws(() => checkAsk({...formatted, digest: {...formatted.digest, question: sentence(121)}}), /Shorten digest.question/);
   ask(" Yes. ", sentence(120))();
   assert.throws(ask("Yes.", sentence(121)), /The first sentence of line 1 is 121 characters and the limit is 120\./);
   // Date-only, dated-TBD, bare link, TBD beside link, bare silence without search, and literal ellipsis origin are refused

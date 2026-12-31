@@ -123,7 +123,8 @@ export type Intent = {
   /** What the owner will be able to do. Absent only on intents approved before the field existed. */
   examples?: string[];
   small?: { reason: string; repaired: string };
-  /** What the owner's card advises. It is not hashed, and only `change intent --ask` needs it. */
+  urgent?: boolean;
+  digest?: { question: string; context: string };
   recommendation?: string;
   /** Writer context, outside the approved terms. Historical records may omit it. */
   background?: string;
@@ -194,7 +195,10 @@ export function intentBody(input: Intent): string {
     if (exceptions.length) throw Error("A request with exceptions is not small. Take out small and run change intent <file> --ask");
   }
   // JSON.stringify drops an undefined field, so an intent without examples keeps its hash.
-  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples, small: small && { reason: small.reason, repaired: small.repaired } });
+  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples,
+    ...(input.digest ? { digest: { question: input.digest.question, context: input.digest.context,
+      approve: input.approve, reject: input.reject, recommendation: input.recommendation } } : {}),
+    small: small && { reason: small.reason, repaired: small.repaired } });
 }
 
 export function hashIntent(input: Intent): string {
@@ -218,17 +222,22 @@ export function firstSentence(text: string): string {
   return flat.split(/(?<=[.!?])\s+(?=[A-Z"'`(])/)[0];
 }
 
-/** The owner's check-in shows a request as the first sentence of line 1 and the recommendation. This refuses a request that has no such pair. */
 export function checkAsk(intent: Intent): void {
   const { recommendation, lines } = intent;
   if (typeof recommendation !== "string" || !recommendation.trim() || /[\r\n]/.test(recommendation.trim())) {
-    throw Error("Add a recommendation: one plain sentence, on one line, that tells the owner what you advise and why. Sample:\n" +
+    throw Error("Add a recommendation: plain advice on one line with the reason. Sample:\n" +
       '  "recommendation": "Yes: the page gets shorter and one revert undoes it."');
   }
-  const length = [...firstSentence(lines[0])].length;
+  if (intent.digest) {
+    requireText(intent.digest.question, "digest.question: what should the owner decide?");
+    requireText(intent.digest.context, "digest.context: why, what exists and evidence of the effect");
+    requireText(intent.approve, "what yes does");
+    requireText(intent.reject, "what no does");
+  }
+  const length = [...firstSentence(intent.digest?.question ?? lines[0])].length;
   if (length > LONGEST) {
-    throw Error("The first sentence of line 1 is " + length + " characters and the limit is " + LONGEST + ". Put a short sentence in front of it that says what " +
-      'is asked and ends with a full stop, and start the next sentence with a capital letter. Sample:\n  "lines": ["1. Make the shop page fit one screen. It now takes three."]');
+    if (intent.digest) throw Error("The first sentence of digest.question is " + length + " characters and the limit is " + LONGEST + ". Shorten digest.question and put the background in digest.context.");
+    throw Error("The first sentence of line 1 is " + length + " characters and the limit is " + LONGEST + ". Keep the original words. Add a short digest.question and put the background in digest.context.");
   }
   const problem = storyProblem(intent as Record<string, unknown>, false);
   if (problem) throw Error(problem);
@@ -244,6 +253,10 @@ function intentSummary(intent: Intent): string {
     ...(intent.exceptions.length ? ["Needs your yes for: " + intent.exceptions.join(", ")] : []),
     "Repository: " + intent.repo + " (" + intent.plane + ").",
   ].join("\n");
+}
+
+export function questionUrgency(intent: Intent, override?: boolean): boolean {
+  return override ?? (intent.urgent === true);
 }
 
 export function question(intent: Intent) {

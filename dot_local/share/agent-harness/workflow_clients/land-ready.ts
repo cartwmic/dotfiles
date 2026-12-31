@@ -7,7 +7,7 @@ import { appendAction } from "../change/actionlog.ts";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import * as timers from "node:timers/promises";
-import { answered, extractStory, formatStory, legacyReservedDecision, legacyShortReservedDecision, reservedQuestion, storyProblem } from "../change/intent.ts";
+import { answered, extractStory, formatStory, legacyReservedDecision, legacyShortReservedDecision, questionUrgency, reservedQuestion, storyProblem } from "../change/intent.ts";
 import type { CardStory } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
 import { fitsKey, fitsQuestion, legacyMarkDecision, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
@@ -17,7 +17,10 @@ import type { Loaded, Pin } from "./land-io.ts";
 
 export type Protection = { names: string[]; strict: boolean } | null;
 export type Combined = { base: string; head: string; tree: string };
-export type Question = { key: string; decision: string; background?: string; story?: CardStory };
+export type Question = {
+  key: string; decision: string; recommendation: string; choices: { value: string; description: string }[];
+  background?: string; story?: CardStory; digest?: { question: string; context: string };
+};
 export type Override = ReturnType<typeof overrideTarget> | null;
 /** A PR that `land` leaves out, and why. */
 export type Left = { pr: number; reason: string };
@@ -41,11 +44,11 @@ async function miniStatuses(api: ReturnType<typeof landIo>["api"], merge: string
   return rows;
 }
 
-export function landReady(p: { repo: string; projectPath: string }, openCard?: (request: Question) => Promise<string>) {
+export function landReady(p: { repo: string; projectPath: string; objectionUrgent?: boolean }, openCard?: (request: Question & { urgent: boolean }) => Promise<string>) {
   const io = landIo(p);
   const { home, run, git, api, evidence, current } = io;
   // The card with this question. Without a way to open one, only a card that has its answer counts.
-  const asked = async (item: Loaded, request: Question, happenedDetail: string, todayDetail: string): Promise<string> => {
+  const asked = async (item: Loaded, request: Question, happenedDetail: string, todayDetail: string, kind: "release" | "objection"): Promise<string> => {
     const { pr } = item;
     if (!openCard) {
       const id = (await evidence("answer", request.key))?.id;
@@ -70,7 +73,11 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       throw Error("Cannot open owner card for #" + pr + ": " + problem + " Add story fields (what, happened, his_words, today) on the intent first.");
     }
     const background = formatStory(story);
-    return await openCard({ ...request, story, background });
+    const urgent = questionUrgency(item.intent, kind === "objection" ? p.objectionUrgent : undefined);
+    if (kind === "release") return await openCard({ ...request, story, background, urgent });
+    const [question, ...detail] = request.decision.split(/(?<=\?)\s+/);
+    const context = [...new Set([story.what, item.intent.small?.repaired, item.intent.digest?.context && "About the build: " + item.intent.digest.context, "The release is paused until you settle the objection.", ...detail].filter(Boolean))].join(" ");
+    return await openCard({ ...request, story, background, urgent, digest: { question, context } });
   };
   // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.
   const approved = async (id: string, request: Question, read?: string[], altDecisions?: Array<string | undefined>) => {
@@ -133,7 +140,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         ? "a reviewer objected to landing this as a small repair without asking you."
         : "reviewers questioned whether this change delivers what you approved (" + (doubts.join("; ") || "fit disputed") + ").";
       const todayDetail = "PR #" + item.pr + " is paused waiting for your yes or no on whether it fits.";
-      await (override ? laterNo(fitsKey(record), override) : asked(item, request, happenedDetail, todayDetail).then(id => approved(id, request, doubts))).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
+      await (override ? laterNo(fitsKey(record), override) : asked(item, request, happenedDetail, todayDetail, "objection").then(id => approved(id, request, doubts))).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
     }
     return reasons;
   };
@@ -146,7 +153,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     const waiting: string[] = [];
     const request = reservedQuestion(loaded.intent, pr, head);
     const reservedActions = loaded.intent.exceptions.filter(a => a !== "work-machine" && a !== "protected-paths");
-    if (request) await asked(loaded, request, "the approved request includes reserved action(s) (" + reservedActions.join(", ") + ") that require separate approval before merging.", "PR #" + pr + " is paused until you approve or reject those reserved action(s).").then(id => approved(id, request, undefined, [legacyReservedDecision(loaded.intent, pr, head), legacyShortReservedDecision(loaded.intent, pr, head)])).catch(error => {
+    if (request) await asked(loaded, request, "the approved request includes reserved action(s) (" + reservedActions.join(", ") + ") that require separate approval before merging.", "PR #" + pr + " is paused until you approve or reject those reserved action(s).", "release").then(id => approved(id, request, undefined, [legacyReservedDecision(loaded.intent, pr, head), legacyShortReservedDecision(loaded.intent, pr, head)])).catch(error => {
       if (!unanswered(error.message)) throw error;
       waiting.push("#" + pr + ": " + error.message + ".");
     });
