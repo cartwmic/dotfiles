@@ -92,6 +92,23 @@ def _write_exe(path: Path, body: str) -> Path:
 
 
 class MainReplyGuardPureTests(unittest.TestCase):
+    def test_step_numbers_do_not_name_questions_by_a_shared_word(self) -> None:
+        cards = {
+            2: "**2. Question**\nGet a phone notice when a question is waiting\nMore details",
+            7: "**7. Question**\nDid you send the report about work getting stuck?\nMore details",
+        }
+        for reply in (
+            "1. Your Android version\n2. **Locking the phone:** allow notifications.\n3. A long one",
+            "7. **You approved the revised plan:** the claims check stayed after the send-backs.",
+            "  2. Locking the phone",
+            "7. Review the report before you send it.",
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(g.find_missing_cards(reply, cards)[1], [])
+        for reply in ("Question 2 is open.", "7. Read question 2.", "2. Phone notice — still waiting.", "2. **Question**"):
+            with self.subTest(reply=reply):
+                self.assertEqual(g.find_missing_cards(reply, cards)[1], [2])
+
     def test_extract_numbers_lists_ranges_legacy_and_201_plus(self) -> None:
         rendered = {
             1: CARD_1_RENDERED,

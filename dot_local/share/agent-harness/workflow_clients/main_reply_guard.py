@@ -198,8 +198,11 @@ def _extract_legacy_low_numbers(
             if n not in low_open or n not in rendered_cards:
                 continue
             rest = m.group(2)
-            first_line = owner_facing_card_text(rendered_cards[n]).splitlines()[0] if owner_facing_card_text(rendered_cards[n]) else ""
-            if _EXPLICIT_CARD_LABEL_RE.search(rest) or (_content_words(first_line) & _content_words(rest)):
+            title = owner_facing_card_text(rendered_cards[n]).partition("\n")[0]
+            subject = re.split(r"[.!?:;—–]|\s+-\s+", rest, maxsplit=1)[0].strip(" *")
+            if _EXPLICIT_CARD_LABEL_RE.match(rest) or (
+                _content_words(subject) and re.search(r"(?<!\w)" + re.escape(subject) + r"(?!\w)", title, re.I)
+            ):
                 named.add(n)
     all_low_seen = _expand_num_list(cleaned, low_open)
     return named, all_low_seen - named
