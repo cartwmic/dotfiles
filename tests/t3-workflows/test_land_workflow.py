@@ -2453,7 +2453,7 @@ fs.writeFileSync(meter,'console.log(JSON.stringify('+JSON.stringify({rule:'any-t
 const three=await review(); prove(three);
 same(three.agents.map(c=>c.name),['review-'+first.name,...[first,roster[2]].map(s=>'review-'+s.name+'-full')]);
 same(three.record.rounds.map(r=>r.look||'whole'),['whole','first','first','whole']);
-assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: passed by [^.]*\. The full review has finished too\./);
+assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: passed by [^.]*\. The full review has finished\./);
 assert.match(three.agents.at(-1).brief,/Earlier review rounds/);
 assert(three.agents.at(-1).brief.includes('1-'+first.name+'-1'));
 assert(three.record.rounds.at(-1).reviewers.find(r=>r.name===roster[2].name).covered.includes('2-'+first.name+'-1'));
@@ -2485,7 +2485,7 @@ cli('settle','7','2-'+first.name+'-1','fixed'); fix('try-2',"print('a   b')\n");
 const three=await review();
 same(three.agents.map(c=>c.name),['review-'+first.name,...[first,second,third].map(s=>'review-'+s.name+'-full')]);
 same(three.record.rounds.map(r=>r.look||'whole'),['whole','first','first','whole']);
-assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: passed by [^.]*\. The full review has finished too\./);
+assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: passed by [^.]*\. The full review has finished\./);
 same((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
@@ -2502,6 +2502,8 @@ same(partial.outcome,'incomplete');
 const body=partial.sends.at(-1).body;
 assert(body.includes('Not finished: '+second.name+'. First look: passed by '+first.name+'. '),body);
 assert.doesNotMatch(body,/full review has finished/i);
+says=()=>({}); const retried=await review(); same(retried.outcome,'reviewed'); same(retried.agents.map(a=>a.name),['review-'+second.name]);
+assert.match(retried.sends.at(-1).body,/The full review has finished\./);
 cli('settle','7','1-'+first.name+'-1','fixed');
 data[7]=pin(commit('again',data[7].head.sha,{'price.py':"print('a   b')\n"}));
 says=()=>{ process.env.SEAT_MODELS_PATH=path.join(scratchHome,'gone.json'); return {}; };

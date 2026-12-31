@@ -518,12 +518,12 @@ workflow("review", {
     const asked = askedRound(record, round, at);
     const waiting = ran.askedSeats.filter(seat => !asked || !finished(asked, seat)).map(seat => seat.name);
     if (ran.first && waiting.length) firstNote = "First look: incomplete. " + alone;
-    else if (once.first && !ran.first && !waiting.length) firstNote += " The full review has finished too.";
     const answers = open.filter(finding => needsAnswer(finding)).length;
     return { outcome: waiting.length ? "incomplete" : "reviewed", summary: [
       "Review of " + item.head.slice(0, 9) + ": " + answers + " findings to answer, " + (open.length - answers) + " that stop nothing.",
       ...(waiting.length ? ["Not finished: " + waiting.join(", ") + "."] : []),
       ...(firstNote ? [firstNote] : []),
+      ...(!ran.first && !waiting.length ? ["The full review has finished."] : []),
       ...left.filter(Boolean).map(reason => reason + "."),
       ...(waiting.length ? ["Run change review " + p.pr + " again."] : []),
       ...(circles ? ["This looks like it is going in circles: " + circles + "."] : []),
