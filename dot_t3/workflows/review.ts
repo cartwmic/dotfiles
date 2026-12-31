@@ -456,10 +456,10 @@ workflow("review", {
     const done = yield* attempt("first-look", "load", async () => firstLookPassed(readRecord(p.repo, p.pr)!, once.round));
     if (done.reason) return yield* end(once.start, () => ({ outcome: "refused", summary: done.reason!.replace(/\.?$/, ". ") + alone }));
     if (done.value) {
-      const all = yield* pass("-full", once.item);
-      if (!all.ok) return yield* end(once.start, () => ({ outcome: "refused", summary: all.reason.replace(/\.?$/, ". ") + alone }));
-      ran = all;
       firstNote = "First look: passed by " + names + ".";
+      const all = yield* pass("-full", once.item);
+      if (!all.ok) return yield* end(once.start, () => ({ outcome: "refused", summary: firstNote + " " + all.reason.replace(/\.?$/, ". ") + alone }));
+      ran = all;
     } else firstNote = "First look: only " + names + " read the repair, and did not accept it yet. " + alone;
   }
   const { item, at, round, start, reviewers, refused, jobs, left } = ran;

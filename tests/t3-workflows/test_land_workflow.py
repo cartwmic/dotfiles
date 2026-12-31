@@ -2503,12 +2503,12 @@ const body=partial.sends.at(-1).body;
 assert(body.includes('Not finished: '+second.name+'. First look: passed by '+first.name+'. '),body);
 assert.doesNotMatch(body,/full review has finished/i);
 says=()=>({}); const retried=await review(); same(retried.outcome,'reviewed'); same(retried.agents.map(a=>a.name),['review-'+second.name]);
-assert.match(retried.sends.at(-1).body,/The full review has finished\./);
+assert.match(retried.sends.at(-1).body,/The full review has finished\./); assert.doesNotMatch(retried.sends.at(-1).body,/First look/);
 cli('settle','7','1-'+first.name+'-1','fixed');
 data[7]=pin(commit('again',data[7].head.sha,{'price.py':"print('a   b')\n"}));
 says=()=>{ process.env.SEAT_MODELS_PATH=path.join(scratchHome,'gone.json'); return {}; };
 const stopped=await review(); same(stopped.outcome,'refused'); same(stopped.agents.length,1);
-assert.match(stopped.sends.at(-1).body,/[^.]\. The other reviewers were not started, so nothing is still running\./);
+assert(stopped.sends.at(-1).body.includes('First look: passed by '+first.name+'. ')); assert.match(stopped.sends.at(-1).body,/[^.]\. The other reviewers were not started, so nothing is still running\./);
 """)
 
     def test_retry_uses_the_chat_that_answered_and_resumes_the_whole_review(self):
