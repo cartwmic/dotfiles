@@ -435,6 +435,17 @@ const stubCalls = () => (fs.existsSync(mlog) ? fs.readFileSync(mlog, 'utf8').tri
 const forwardRows = () => logRows().filter((x) => x.stage === 'forward-gate');
 const coordLines = () => besides(COORD).map((c) => c.stdin);
 
+for (const replyThreadId of [COORD, REPLY]) {
+  fresh();
+  const s = await sim.start('k1', base({replyThreadId, choices: ['approve', 'reject'], readerText: '**Proceed?**'}));
+  const q = sim.questions('decision')[0];
+  matchFor(JSON.stringify({gate: GATE, rule: 'link'}));
+  await sim.signal(s.runId, q.name, 'ans-independent-1', '{"choice":"approve"}');
+  same(sim.result(s.runId), {outcome:'answered', key:'k1', choice:'approve'}, 'independent decision completed');
+  same(calls().filter(c => !isNewCard(c)).map(c => [c.id, c.stdin]), [[replyThreadId, 'Decision k1: approve.' + BY]], 'only the decision recipient gets the answer');
+  same(forwardRows(), [], 'no forwarding to a later plan');
+}
+
 // 1. route: the card's reply thread is the Coordinator. The answer arrives once (from reply) and the forward sends only the routing line.
 fresh();
 matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));

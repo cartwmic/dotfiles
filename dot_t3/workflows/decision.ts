@@ -469,7 +469,7 @@ workflow(
           : { ok: false };
       }),
     );
-    // Step 3 (gate movers): appended after `reply`, so a run journaled before it replays unchanged. A card about an open owner gate also reaches that gate's run.
+    if (readerText) return done("answered", given.choice);
     yield* step(
       "forward-gate",
       { returns: Schema.Struct({ mode: Schema.String }) },

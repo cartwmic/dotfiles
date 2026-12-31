@@ -379,6 +379,7 @@ def do_open(call, separate=False, send_with_missing=False):
     payload["story"] = story_obj
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
+    payload.pop("readerText", None)
     if not separate:
         gate, rule, detail = match_gate(payload)
         if detail is not None:
@@ -392,7 +393,6 @@ def do_open(call, separate=False, send_with_missing=False):
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     plane_item = normalize_plane_item(item)
     urls = shartifact_urls(payload)
-    payload.pop("readerText", None)
     if not isinstance(payload.get("digest"), dict):
         return usage(call, "Give digest.context for someone who remembers nothing")
     if "question" in payload["digest"]:

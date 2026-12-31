@@ -363,6 +363,10 @@ class Movers(OpenItems):
         question = {"runId": "run-c", "name": "decision", "request": {"data": {"item": "run-p:approve-plan"}, "links": []}}
         self.assertEqual(match(question), {"gate": "run-p:approve-plan", "rule": "item"}, "a question from t3 workflow questions matches too")
 
+        question["request"]["data"]["readerText"] = "**Proceed?**"
+        self.assertEqual(match(question), {"gate": None, "rule": None})
+        self.assertEqual(match({"readerText": "**Proceed?**", "links": plan["request"]["links"]}), {"gate": None, "rule": None})
+
     def test_match_with_no_card_on_stdin_is_a_match_error(self):
         self.fixture_with()
         r = self.run_open_items(args=["--match"], stdin="not json")
