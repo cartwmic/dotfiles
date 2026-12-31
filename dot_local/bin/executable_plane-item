@@ -1703,6 +1703,8 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
     with ThreadPoolExecutor(3) as pool:
         states_f = pool.submit(plane.states, project_id)
         fields = {"fields": "sequence_id,state,updated_at,created_at"} if (prior is not None and not snapshot) else {}
+        if activity and prior is None and not snapshot and not comments_since:
+            fields = {"per_page": 1000, "fields": "id,sequence_id,name,state,labels,priority,created_at,created_by,updated_at,start_date,target_date,description_html,sort_order"}
         labels_f = pool.submit(plane.labels, project_id) if prior is None else None
         entries = list(plane.pages(project_id, "issues", **fields))
         states, labels = states_f.result(), labels_f.result() if labels_f else []

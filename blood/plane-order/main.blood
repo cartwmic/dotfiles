@@ -4,7 +4,6 @@ namespace planeorder
 priv const HELP: str = "usage: plane-order run | show | off | on\n\n  run    read Plane once and write the order (the timer does this every minute)\n  show   print the order in force and when Plane was last read\n  off    stop: the last order stays in force, and `pace-check mark` gives ranks by hand again\n  on     go on\n"
 priv const BOARD: str = "AGENT"
 priv const QUICK_NS: u64 = 20_000_000_000
-/// Usually 15 to 20 seconds; 50 when the watchdog's saved handoffs are missing and every comment is read.
 priv const FULL_NS: u64 = 100_000_000_000
 priv const LOCK_NS: i64 = 5_000_000_000
 
@@ -100,7 +99,7 @@ priv fn succeeded(out: std.sys.Output) -> bool {
 
 priv fn command(program: str, args: [str], limit_ns: u64) -> str needs { std.sys.Process } fails { Bad } {
     let out = try { common.run_command(program, args, limit_ns)? } catch {
-        std.sys.IoError { .. } => fail Bad { detail: "cannot start $program" }
+        std.sys.IoError { kind, .. } => fail Bad { detail: "cannot run $program: ${kind.message()}" }
     }
     if out.timed_out { fail Bad { detail: "$program took too long" } }
     if !succeeded(out) { fail Bad { detail: "$program failed" } }
