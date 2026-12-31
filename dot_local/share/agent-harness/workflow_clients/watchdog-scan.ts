@@ -1094,8 +1094,8 @@ async function scanThreads(dbPath: string, sqliteBin: string, alerted: Alerted, 
     const fleet = path.join(os.homedir(), ".local/bin/fleet-view");
     if (fs.existsSync(fleet)) {
       const result = await runCommandResult(fleet, ["--linked-questions"], { input: JSON.stringify([...held]), timeout: 10000, env: { ...process.env, FLEET_VIEW_T3_DB: dbPath } });
-      if (result.code !== 0) throw new Error("cannot check linked questions");
-      for (const line of result.stdout.trim().split("\n")) if (line) stalledNow.set(line, line);
+      const lines = result.code === 0 ? result.stdout.trim().split("\n") : ["Cannot check linked questions. Check fleet-view on this computer."];
+      for (const line of lines) if (line) stalledNow.set(line, line);
     }
     const stalledFresh = raiseFaults(alerted.threads, stalledNow); // `unavailable` is not in `stalledNow`, so a good read re-arms it
     const orphanFresh = raiseFaults(alerted.orphans, orphansNow);
@@ -1337,9 +1337,9 @@ async function readPaceHeld(): Promise<Set<string>> {
   const r = await runCommandResult(bin, ["list", "--json"], { timeout: 10_000, env: { ...process.env, PATH: checkPath(), XDG_STATE_HOME: stateHome } });
   if (r.code !== 0) return new Set();
   try {
-    const parsed = JSON.parse(r.stdout) as { off?: unknown; held?: Array<{ thread?: unknown }> };
+    const parsed = JSON.parse(r.stdout) as { off?: unknown; held_threads?: string[]; held?: Array<{ thread?: unknown }> };
     if (parsed.off === true) return new Set();
-    return new Set((parsed.held ?? []).map((h) => h.thread).filter((t): t is string => typeof t === "string" && t.length > 0));
+    return new Set([...(parsed.held_threads ?? []), ...(parsed.held ?? []).map((h) => h.thread)].filter((t): t is string => typeof t === "string" && t.length > 0));
   } catch {
     return new Set();
   }

@@ -34,6 +34,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -785,10 +786,10 @@ def linked_questions(held):
             row = json.loads(raw)
             child = row["remoteChild"]
             route = parent, child.get("environmentId"), child.get("threadId")
-            answer = re.search(r"^Answer (linked-[0-9a-f]{32}) card (?:[0-9a-f]{32}|Main): .", row.get("prompt") or "", re.M)
+            answer = re.search(r"^Answer (linked-[0-9a-f]{32}) card (?:[0-9a-f]{32}|Main): .", str(row.get("prompt") or ""), re.M)
             if answer and child.get("runId"):
                 sent.add((*route, answer[1]))
-            question = re.search(r"^Linked question (linked-[0-9a-f]{32}) from ", row.get("result") or "", re.M)
+            question = re.search(r"^Linked question (linked-[0-9a-f]{32}) from ", str(row.get("result") or ""), re.M)
             if question and row.get("status") == "completed":
                 state = " (deleted)" if deleted else " (held)" if parent in held else ""
                 pending.setdefault((*route, question[1]), f"Question waiting since {row['completedAt']} from job {route[2]} on {route[1]}, starting chat {parent}{state}. Check {question[1]}.")
@@ -1773,7 +1774,11 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
     if "threads" not in errors:
-        lines += linked_questions({h["thread"] for h in (data.get("pace_check") or {}).get("held", [])})
+        pace = data.get("pace_check") or {}
+        try:
+            lines += linked_questions(set(pace.get("held_threads") or []) | {h.get("thread") for h in pace.get("held") or [] if isinstance(h, dict)})
+        except sqlite3.Error:
+            lines.append("Could not read waiting questions from linked jobs.")
     if main or thread == "cli":
         entry, read_error = last_allowances(state_dir() / "workflows.jsonl")
         row["pace_scan"] = entry.get("checkedAt") or entry.get("utc")

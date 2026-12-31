@@ -656,7 +656,7 @@ same((await look(60)).map(([dest,text]) => [dest,text.match(/AGENT-\d+/g)]),
 standIn('fleet-view', `exec python3 "${repoRoot}/dot_local/bin/executable_fleet-view" "$@"`);
 await begin();
 chats = {parent:lead()};
-setHeld(['parent']);
+fs.writeFileSync(paceBin, `#!/bin/sh\necho '{"held_threads":["parent"],"held":[]}'\n`, {mode:0o755});
 const key = "linked-" + "a".repeat(32);
 const job = {thread:"parent", status:"completed", completedAt:at(0), remoteChild:{environmentId:"host",threadId:"job",runId:"r"}};
 more.subagents = [{...job, id:"question", result:`Linked question ${key} from host job for parent.`}];
