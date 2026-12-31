@@ -109,6 +109,8 @@ class FakePlane(BaseHTTPRequestHandler):
             state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": "s-todo", **body})
             return self.reply(201, state["items"][-1])
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/activities/"):
+            if parsed.path.endswith("/" + state.get("fail_history", "") + "/activities/"):
+                return self.reply(503, {})
             return self.reply(200, {"results": state.get("activities", [])})
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/comments/"):
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].split("/")[0]
@@ -293,6 +295,39 @@ class PlaneItemTests(unittest.TestCase):
         item["state"] = "s-done"
         self.assertEqual(write("Waiting").returncode, 0)
         self.assertEqual(item["labels"], ["4"])
+
+    def test_large_history_retry_reuses_only_finished_unchanged_tickets(self):
+        self.state.update(items=items(201), page_size=100, fail_history="item-150")
+        for item in self.state["items"]:
+            item.update(updated_at="2026-01-01T12:00:00Z", priority="low")
+        def read():
+            self.state["requests"].clear()
+            result = self.run_script("list", "WORK", "--leads", "--json", "--reader-run", "batch",
+                                     "--priorities-since", "2026-01-01T11:00:00Z", XDG_STATE_HOME=self.tmp.name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        first = read()
+        self.assertEqual([r["key"] for r in first if r.get("history_failed")], ["WORK-150"])
+        self.assertEqual(self.rows()[-1]["histories"], 201)
+        self.assertEqual(self.rows()[-1]["reused"], 0)
+        del self.state["fail_history"]
+        self.state["items"][0].update(priority="urgent", updated_at="2026-01-01T12:05:00Z")
+        self.state["comments"]["item-1"] = [dict(id="a", comment_html="Given to: mcp:next", created_at="2026-01-01T12:05:00Z")]
+        second = read()
+        self.assertEqual(len(second), 201)
+        self.assertFalse(any(r.get("history_failed") for r in second))
+        self.assertEqual(self.rows()[-1]["reused"], 199)
+        self.assertEqual(second[0]["lead"], "mcp:next")
+        self.assertEqual(second[0]["priority_history"]["priority"], "urgent")
+        def fetched(kind):
+            return [path.split("/")[-3] for method, path in self.state["requests"] if path.endswith("/" + kind + "/")]
+        self.assertCountEqual(fetched("activities"), ["item-1", "item-150"])
+        self.assertEqual(fetched("comments"), ["item-1"])
+        self.state["requests"].clear()
+        full = self.run_script("list", "WORK", "--comments-since", "2020-01-01")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(json.loads(full.stdout)[0]["comments"][0]["text"], "Given to: mcp:next")
+        self.assertEqual(fetched("comments"), [])
 
     def test_the_history_says_whose_priority_it_is(self):
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
