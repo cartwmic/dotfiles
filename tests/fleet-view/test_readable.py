@@ -36,3 +36,7 @@ class Readable(unittest.TestCase):
         reply = "## 1. Decisions\n\n**Safeguards**\n" + BODY + "\n\n## 2. Progress"
         self.assertEqual(guard.find_missing_cards(reply, cards)[1], [])
         self.assertEqual(guard.find_missing_cards("Question 209\n" + BODY.replace(NO, "Continue"), cards)[1], [209])
+
+
+if __name__ == "__main__":
+    unittest.main()
