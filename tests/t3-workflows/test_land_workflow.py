@@ -2499,8 +2499,14 @@ data[7]=pin(commit('fix',data[7].head.sha,{'price.py':"print('a  b')\n"}));
 says=name=>name===second.name?{fault:'wrong-model'}:{};
 const partial=await review();
 same(partial.outcome,'incomplete');
-assert.match(partial.summary,/First look: passed by /); assert(partial.summary.includes('Not finished: '+second.name+'.'));
-assert.doesNotMatch(partial.summary,/finished too/);
+const body=partial.sends.at(-1).body;
+assert(body.includes('Not finished: '+second.name+'. First look: passed by '+first.name+'. '),body);
+assert.doesNotMatch(body,/full review has finished/i);
+cli('settle','7','1-'+first.name+'-1','fixed');
+data[7]=pin(commit('again',data[7].head.sha,{'price.py':"print('a   b')\n"}));
+says=()=>{ process.env.SEAT_MODELS_PATH=path.join(scratchHome,'gone.json'); return {}; };
+const stopped=await review(); same(stopped.outcome,'refused'); same(stopped.agents.length,1);
+assert.match(stopped.sends.at(-1).body,/[^.]\. The other reviewers were not started, so nothing is still running\./);
 """)
 
     def test_retry_uses_the_chat_that_answered_and_resumes_the_whole_review(self):
@@ -2565,7 +2571,7 @@ says=name=>name===second.name?{fault:'wrong-model'}:{fits:false,fitsReason:'Miss
 const partial=await review();
 same(partial.outcome,'incomplete');
 same(partial.agents.length,2);
-assert.match(partial.summary,/First look: .*incomplete/);
+assert.match(partial.sends.at(-1).body,/First look: incomplete\. The other reviewers were not started, so nothing is still running\./);
 assert.doesNotMatch(partial.summary,/did not accept/);
 for(const agent of partial.agents) assert(one.record.rounds[0].reviewers.some(r=>r.thread===agent.thread.threadId));
 cli('settle','7','2-'+first.name+'-fits','wrong','Line 1 is covered.','price.py:1');
