@@ -12,14 +12,15 @@ mkdir -p "$N"
 started=$(date -u +%FT%TZ)
 action=preview
 if [[ ${3:-} == go ]]; then action=install; fi
+detail=
 step=fetch
 unpacked=
 finish() {
     local status=$1
     if [[ -n $unpacked ]]; then rm -rf -- "$unpacked"; fi
     jq -cn --arg id "$name-$$" --arg utc "$started" --arg revision "$sha" --arg action "$action" \
-        --arg step "$step" --argjson exit "$status" --argjson seconds "$SECONDS" \
-        '{id:$id,utc:$utc,revision:$revision,action:$action,step:$step,exit:$exit,seconds:$seconds}' >> "$N/actions.jsonl"
+        --arg step "$step" --arg detail "$detail" --argjson exit "$status" --argjson seconds "$SECONDS" \
+        '{id:$id,utc:$utc,revision:$revision,action:$action,step:$step,detail:$detail,exit:$exit,seconds:$seconds}' >> "$N/actions.jsonl"
 }
 interrupted() {
     trap - EXIT "$1"
@@ -34,7 +35,8 @@ umask "$original_mask"
 git -C "$S" fetch -q origin main
 unpacked=$(mktemp -d "$N/new.XXXXXXXX")
 step=archive
-git -C "$S" archive "$sha" | tar -x -C "$unpacked"
+tree=$(git -C "$S" rev-parse --verify "$sha^{tree}")
+git -C "$S" archive "$tree" | tar -x -C "$unpacked"
 
 step=holds
 cp "$holds" "$N/holds.txt"
@@ -72,7 +74,7 @@ while IFS= read -r line; do
     fi
 done < "$N/now.txt"
 for f in "${skip[@]}"; do
-    [[ $f == all ]] || contains "$HOME/$f" "${args[@]}" || { echo "STOP: $f in SKIP is not waiting"; exit 1; }
+    [[ $f == all ]] || contains "$HOME/$f" "${args[@]}" || { step=skip; detail=$f; echo "STOP: $f in SKIP is not waiting"; exit 1; }
 done
 while IFS= read -r line; do
     d=${line:3}
@@ -88,25 +90,40 @@ while IFS= read -r line; do
         run_after_*|run_before_*)
             if contains "$s" "${held[@]}"; then
                 step=held-automatic-script
+                detail=$s
                 echo "STOP: $s is held and can run automatically. Wait for its hold to be released."
                 exit 1
             fi
             echo "automatic script controlled by dotfiles-apply: $s"
-            if contains "$s" "${run[@]}"; then scripts+=("$HOME/$s"); fi
+            if contains "$s" "${run[@]}"; then
+                step=automatic-script
+                detail=$s
+                echo "STOP: $s cannot be run by name. Remove it from RUN and preview again. Only the installer can trigger automatic scripts."
+                exit 1
+            fi
             continue ;;
     esac
     if contains "$s" "${run[@]}" && ! contains "$s" "${held[@]}"; then
         scripts+=("$HOME/$s")
+        echo "selected script: $s"
     else
         echo "script left pending: $s"
         args+=(--leave-pending "$HOME/$s")
     fi
 done < "$N/scripts.txt"
-step=selection
-(( ${#scripts[@]} == ${#run[@]} )) || { echo "STOP: a requested script is held or not waiting"; exit 1; }
-for f in "${first[@]}"; do
-    contains "$HOME/$f" "${files[@]}" || { echo "STOP: $f is held or not selected"; exit 1; }
+step=run
+for s in "${run[@]}"; do
+    contains "$HOME/$s" "${scripts[@]}" || { detail=$s; echo "STOP: $s is held or not waiting"; exit 1; }
 done
+step=first
+for f in "${first[@]}"; do
+    contains "$HOME/$f" "${files[@]}" || { detail=$f; echo "STOP: $f is held or not selected"; exit 1; }
+done
+{
+    echo "$tree"
+    for s in "${scripts[@]}"; do echo "run $s"; done
+    for f in "${first[@]}"; do echo "first $f"; done
+} > "$N/plan.txt"
 cat "$N/selected.txt"
 if [[ ${3:-} != go ]]; then
     step=preview
@@ -114,6 +131,7 @@ if [[ ${3:-} != go ]]; then
     if (( ${#files[@]} )); then
         chezmoi --source "$unpacked" diff --exclude=scripts "${files[@]}" > "$N/diff.txt"
     fi
+    cp "$N/plan.txt" "$N/preview-plan.txt"
     cp "$N/now.txt" "$N/preview.txt"
     cp "$N/holds.txt" "$N/preview-holds.txt"
     cp "$N/selected.txt" "$N/list.txt"
@@ -121,6 +139,7 @@ if [[ ${3:-} != go ]]; then
     exit 0
 fi
 step=compare-preview
+cmp "$N/plan.txt" "$N/preview-plan.txt" || { echo "STOP: tree, scripts or first files changed. Repeat the preview."; exit 1; }
 cmp "$N/now.txt" "$N/preview.txt"
 cmp "$N/holds.txt" "$N/preview-holds.txt"
 cmp "$N/selected.txt" "$N/list.txt"

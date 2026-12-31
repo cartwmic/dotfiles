@@ -510,7 +510,8 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         checkout.symlink_to(self.src)
         self.state.mkdir(parents=True, exist_ok=True)
         self.holds = self.state / "install-holds"
-        self.holds.write_text(".b\n10_mark.sh\n")
+        self.holds.write_text(".b\n10_mark.sh\ngenerated\n")
+        (self.home / "generated").write_text("protected")
         self.install("t3", "#!/bin/sh\necho 'old completed land'\n")
         self.install("dotfiles-apply", f'#!/bin/sh\nexec python3 "{SCRIPT}" "$@"\n')
         verify = self.home / ".local/user_scripts/verify_dotfiles.sh"
@@ -519,7 +520,7 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         verify.chmod(0o755)
         self.write("dot_a", "two\n")
         self.write("dot_b", "two\n")
-        self.write("run_onchange_after_10_mark.sh", '#!/bin/sh\necho changed > "$HOME/script-ran"\n')
+        self.write("run_onchange_after_10_mark.sh", '#!/bin/sh\necho changed > "$HOME/script-ran"\necho replaced > "$HOME/generated"\n')
         change = self.commit("new files and script")
         self.set_green(change)
         self.env.update(XDG_CONFIG_HOME=str(self.home / ".config"), XDG_DATA_HOME=str(self.home / ".local/share"))
@@ -529,6 +530,47 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.env.update(SKIP="", RUN="", FIRST="", SAVE="", UNDO_ROOT=str(self.tmp / "undo"))
         self.receipts = self.home / "tmp/apply-example"
         return ["bash", str(ROOT / "scripts/install-any.sh"), "example", change]
+
+    def test_cannot_request_an_automatic_script_as_a_named_target(self):
+        cmd = self.installer()
+        self.write("run_after_20_always.sh", '#!/bin/sh\necho ran > "$HOME/always-ran"\n')
+        cmd[-1] = self.commit("automatic script without a trigger")
+        self.set_green(cmd[-1])
+        env = {**self.env, "SKIP": "all", "RUN": "20_always.sh"}
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if result.returncode == 0:
+            result = subprocess.run(cmd + ["go"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("20_always.sh", result.stdout)
+        self.assertFalse((self.home / "always-ran").exists())
+        self.assertEqual(self.rev("HEAD"), self.base)
+
+    def test_previewed_script_can_run_alone_after_wait(self):
+        cmd = self.installer()
+        self.holds.write_text(".b\n")
+        env = {**self.env, "SKIP": "all", "RUN": "10_mark.sh"}
+        preview = subprocess.run(cmd, env=env, capture_output=True, check=True, text=True)
+        self.assertIn("selected script: 10_mark.sh", preview.stdout)
+        wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
+        result = subprocess.run(wait, env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.read("script-ran"), "changed\n")
+        self.assertEqual(self.read("generated"), "replaced\n")
+        self.assertEqual((self.read(".a"), self.read(".b")), ("one\n", "one\n"))
+
+    def test_install_cannot_add_or_drop_a_previewed_script(self):
+        cmd = self.installer()
+        self.holds.write_text(".b\n")
+        wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
+        for before, after in (("", "10_mark.sh"), ("10_mark.sh", "")):
+            subprocess.run(cmd, env={**self.env, "RUN": before}, check=True, capture_output=True)
+            for install in (cmd + ["go"], wait):
+                result = subprocess.run(install, env={**self.env, "RUN": after}, capture_output=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(b"preview", result.stdout + result.stderr)
+                self.assertEqual(self.read(".a"), "one\n")
+                self.assertFalse((self.home / "script-ran").exists())
+                self.assertEqual(self.rev("HEAD"), self.base)
 
     def test_install_first_file_then_requested_script(self):
         cmd = self.installer()
@@ -604,6 +646,7 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
         self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
         self.assertFalse((self.home / "script-ran").exists())
+        self.assertEqual(self.read("generated"), "protected")
         for name, data in saved.items():
             self.assertEqual((self.receipts / name).read_bytes(), data)
         self.assertIn("Only explicitly pending paths differ", (self.receipts / "verify.txt").read_text())
@@ -631,12 +674,12 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
     def test_waiting_installer_rechecks_holds(self):
         cmd = self.installer()
         subprocess.run(cmd, env=self.env, check=True, capture_output=True)
-        self.holds.write_text(".b\n10_mark.sh\n.a\n")
+        self.holds.write_text(".b\n10_mark.sh\ngenerated\n.a\n")
         wait = ["bash", str(ROOT / "scripts/install-when-free.sh"), "example", cmd[-1], "1"]
         refused = subprocess.run(wait, env=self.env, capture_output=True, timeout=15)
         self.assertNotEqual(refused.returncode, 0)
         self.assertEqual(self.read(".a"), "one\n")
-        self.holds.write_text(".b\n10_mark.sh\n")
+        self.holds.write_text(".b\n10_mark.sh\ngenerated\n")
         subprocess.run(wait, env=self.env, capture_output=True, check=True, timeout=15)
         self.assertEqual((self.read(".a"), self.read(".b")), ("two\n", "one\n"))
 
