@@ -9,7 +9,7 @@ Make a failure impossible, or loud, instead of promising to do better. Another w
 
 ## 1. Find the class
 
-Two ways in. Both end with a named class and then steps 2 to 7.
+Three ways in. All end with a named class (or preference) and then steps 2 to 7 (with a short path for straightforward owner preferences below).
 
 ### From a repeat
 
@@ -34,6 +34,17 @@ Use this for a serious incident, a bug that cost real time, or a miss in your ow
 5. **Judge what you found.**
    - At least one earlier case: it is a repeated class. Continue with the repeat bar.
    - None: still name the class and pick the fix level, but say plainly that the class rests on one case. Aim the fix at the mechanism of the pattern you find in step 2, which covers siblings nobody has seen by construction. Do not add layered defenses nobody asked for (§9).
+
+### From a lasting owner preference
+
+Use this when the owner states a standing preference about how the stack should work, even when nothing has broken yet.
+
+1. **Use the owner's words as the class.** Check the existing tool where the owner meets this preference.
+2. **Choose the highest tier that fits (`design-principles.md` Enforcement):**
+   - **Code (Tier 1) by default** when changing an existing tool makes the right way the normal path with no extra refusal check.
+   - **Refusal check (Tiers 2–3)** only when a real case already hurt the owner (paired with a paved road).
+   - **Written rule (Tier 4)** only for judgment calls code cannot make.
+3. **Short path:** For a straightforward Tier 1 or prose preference, skip the pattern climb (Step 2) and blind pass (Step 4). Still prove it on the installed tool (Step 5), delete any replaced prose in the same change, update the `Standing Rules` table in private `owner-calls.md` (Step 6), and include one short finish line for the catch-up (`"held by code, old note removed"` or `"kept as a written rule because it needs judgment"`). Ship pure internal-tooling changes under small repairs without a second card; still open a card if it changes what the owner sees, weakens safety or proof, costs money, or touches the work computer.
 
 ## 2. Climb to the pattern above the class
 
@@ -94,9 +105,9 @@ Capture the check's actual refusal on the old mistake. Follow the printed instru
 
 ## 6. Keep the record
 
-- Where the repo has a rule table, or the coordinator playbook has an `Enforced by` field, record what now enforces the rule.
+- Where the repo has a rule table, or private `owner-calls.md` has a `Standing Rules` table, record what now holds the rule (**Code**, **Check**, or **Written rule** with the reason).
 - If the rule was already written and nothing enforced it, that is a repeat: fix it at a higher level in the same change.
-- Drop a rule once its mistake cannot happen.
+- Drop a rule in the same change once its mistake cannot happen or a newer owner word replaces it. Ask on a card before removing an unwaived guard.
 
 ## 7. Reply
 
