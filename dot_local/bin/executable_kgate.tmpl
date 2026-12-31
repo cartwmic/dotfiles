@@ -4601,7 +4601,7 @@ def no_result(reason, given, lost=False, ran_here=False):
     return "%s (neither a pass nor a fail): %s" % ("NO RESULT" if given else "NEVER RAN", reason.splitlines()[0])
 
 
-def run_here(cmd, deadline, show, say):
+def run_here(cmd, deadline, show, say, dispatched):
     """Run cmd on this computer when its turn comes. (started, exit code or None, the signal that stopped kgate or None); no code and no signal: not done at the deadline."""
     stops = []
     over = lambda: bool(stops) or (deadline is not None and time.monotonic() >= deadline)
@@ -4610,10 +4610,19 @@ def run_here(cmd, deadline, show, say):
         lock = take_turn(over, say)
         if lock is None:
             return False, None, stops[0] if stops else None
+        entry = None
         try:
+            thread = os.environ.get("T3CODE_THREAD_ID")
+            if thread and sys.platform == "linux":
+                entry = os.path.join(state_dir(), "local", TestJob.ask + ".json")
+                os.makedirs(os.path.dirname(entry), exist_ok=True)
+                write_json_atomic(entry, dict(pid=os.getpid(), start=proc_identity(os.getpid())[0], thread=thread,
+                                              dispatched=datetime.datetime.fromtimestamp(dispatched, datetime.timezone.utc).isoformat()))
             code = run_child(cmd, over, show)
         finally:
             os.close(lock)
+            if entry:
+                forget(entry)
         return True, code, stops[0] if stops and code is None else None
     finally:
         for number, handler in old.items():
@@ -4661,7 +4670,7 @@ def test_main(args):
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
 
-    started, code, stop = run_here(cmd, deadline if settings else None, show, say)
+    started, code, stop = run_here(cmd, deadline if settings else None, show, say, t0)
     if stop:
         why = "interrupted (%s)" % signal.Signals(stop).name
         say(no_result(why, started), head="")

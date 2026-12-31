@@ -44,7 +44,7 @@ repo= base= head= title= body_file= edit= draft=0
 {{ if eq .profile "personal" -}}
 limit= limits=
 {{ end -}}
-mode= pr= reason= refused=0 copy= rendered= keep_log=1 started=$(date +%s)
+mode= pr= approved_digest= reason= refused=0 copy= rendered= keep_log=1 started=$(date +%s)
 
 fail() { # fail CODE REASON
   printf '[pr-open] ERROR: %s\n' "$2" >&2
@@ -65,8 +65,8 @@ log_run() { # log_run EXIT
   esc=$(printf '%s' "$reason" | tr '\n\t' '  ' | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
   case $pr in ''|*[!0-9]*) pr_json=null ;; *) pr_json=$pr ;; esac
   now=$(date +%s)
-  mkdir -p "$dir" && printf '{"utc":"%s","mode":"%s","repo":"%s","pr":%s,"outcome":"%s","exit":%s,"reason":"%s","duration_s":%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$(printf '%s' "$repo" | tr -d '"\\')" "$pr_json" "$outcome" "$1" "$esc" "$((now - started))" >> "$dir/log.jsonl"
+  mkdir -p "$dir" && printf '{"utc":"%s","mode":"%s","repo":"%s","pr":%s,"intent":"%s","outcome":"%s","exit":%s,"reason":"%s","duration_s":%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$(printf '%s' "$repo" | tr -d '"\\')" "$pr_json" "$approved_digest" "$outcome" "$1" "$esc" "$((now - started))" >> "$dir/log.jsonl"
 }
 
 finish() { # the EXIT trap: the one place every exit path passes through
@@ -163,6 +163,7 @@ fi
 # `change` stored the request under its SHA-256. A request that is not on this machine fills in nothing.
 request=${XDG_STATE_HOME:-$HOME/.local/state}/coordinator/intents/$(sed -n 's/^Intent: \([0-9a-f]\{64\}\)[[:space:]]*$/\1/p' "$copy" | head -n 1).json
 if [ -f "$request" ]; then
+  approved_digest=$(basename "$request" .json)
   asked=$(python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["repo"], r["plane"])' "$request") || fail 2 "cannot read the approved request $request"
   # A number names another pull request in every repository, so an edit goes only where the request, the --repo and the checkout agree.
   if [ -n "$edit" ]; then

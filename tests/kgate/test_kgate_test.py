@@ -475,15 +475,20 @@ class Command(unittest.TestCase):
         self.assertEqual([(r["outcome"], r["exit"]) for r in self.here()], [("refused", 64)])
 
     def test_stopped_while_it_runs_here_it_leaves_nothing_and_says_so(self):
-        proc = self.kgate_popen("test", "tests/slow/test_s.py", "C.test_slow", env={"KGATE_OUT": ""})
+        proc = self.kgate_popen("test", "tests/slow/test_s.py", "C.test_slow", env={"KGATE_OUT": "", "T3CODE_THREAD_ID": "local-lead"})
         self.addCleanup(proc.stdout.close)
         while not (self.pids.exists() and self.pids.read_text().endswith("\n")):   # the test runs, and so does the process it left
             self.assertIsNone(proc.poll(), "it ended before the test ran")
             time.sleep(0.05)
+        folder = self.state / "kgate" / "local"
+        active = [json.loads(path.read_text()) for path in folder.glob("*.json")]
         proc.send_signal(signal.SIGTERM)
         rest = proc.communicate(timeout=30)[0]
         self.assertEqual(proc.returncode, 143, rest)
         self.assertEqual(rest.splitlines()[-1], "NO RESULT (neither a pass nor a fail): interrupted (SIGTERM)")
+        if sys.platform == "linux":
+            self.assertEqual([r["thread"] for r in active], ["local-lead"])
+            self.assertFalse(list(folder.glob("*.json")))
         self.assertNothingLeft()
 
     def test_a_lost_connection_or_a_stop_on_the_cluster_never_reads_as_a_result(self):

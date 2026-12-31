@@ -6,6 +6,7 @@ point the 1Password helper at a stub.
 
 Run directly: python3 tests/plane-page/test_plane_item.py
 """
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -62,6 +63,13 @@ class FakePlane(BaseHTTPRequestHandler):
         state = self.server.state
         parsed = urllib.parse.urlparse(self.path)
         state["requests"].append((method, parsed.path))
+        if "writer" in state and (parsed.path.endswith("/AGENT-1/") or method == "PATCH"):
+            with state["writer"].open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    state["unprotected"].append(method)
+                except BlockingIOError:
+                    pass
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
         if parsed.path.startswith("/api/v1/workspaces/personal/work-items/" + state.get("identifier", "WORK") + "-") and not state.get("legacy"):
@@ -208,6 +216,30 @@ class PlaneItemTests(unittest.TestCase):
         self.state = self.server.state
         self.reviewers = reviewer_stub.Reviewers(self.tmp.name)
 
+    def test_progress_quiet_manual_hold_open_change_and_missing_queue(self):
+        root = Path(self.tmp.name)
+        t3_store.add(root, "orchestration_v2_projection_runs", run_id="r", thread_id="lead", status="completed", completed_at="01")
+        t3_store.add(root, "orchestration_v2_projection_run_attempts", run_id="r", attempt_id="a")
+        t3_store.add(root, "orchestration_v2_projection_provider_turns", run_attempt_id="a", provider_turn_id="t")
+        t3_store.add(root, "workflow_runs", workflow="review", input_json="{}", ended_at="01", status="completed")
+        pr = dict(repository="unit/test", number=11, snapshot=dict(state="open"))
+        t3_store.add(root, "orchestration_v2_projection_threads", payload_json=json.dumps(dict(pullRequests=[pr])))
+        (root / "pr-open").mkdir()
+        digest = "a"*64
+        (root / "pr-open/log.jsonl").write_text(json.dumps(dict(repo="unit/test", pr=11, outcome="created", intent=digest)))
+        (root / "coordinator/intents").mkdir(parents=True)
+        (root / "coordinator/intents" / (digest + ".json")).write_text('{"plane":"Plane: AGENT-1"}')
+        adapter = runpy.run_path(str(SCRIPT))
+        rows = [dict(key="AGENT-1", lead="lead", group="started")]
+        with closing(sqlite3.connect((root / "userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            adapter["add_work"](rows, root, adapter["progress_inputs"](root, db))
+            self.assertEqual(rows[0]["work"], {"building": True})
+            (root / "pace-check").mkdir()
+            (root / "pace-check/queue.json").write_text('{"held_threads":["lead"],"held":[]}')
+            adapter["add_work"](rows, root, adapter["progress_inputs"](root, db))
+            self.assertTrue(rows[0]["work"]["manual"])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux process records")
     def test_progress_matches_the_turn_for_each_direct_test_and_each_held_message(self):
         root = Path(self.tmp.name)
         (root / "pace-check").mkdir()
@@ -227,7 +259,7 @@ class PlaneItemTests(unittest.TestCase):
         t3_store.add(root, "orchestration_v2_projection_threads", payload_json="{}")
         adapter = runpy.run_path(str(SCRIPT))
         with closing(sqlite3.connect((root / "userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
-            refs, workflows, pick, since = adapter["progress_inputs"](root, db)
+            refs, workflows, pick, since, manual = adapter["progress_inputs"](root, db)
             self.assertEqual(since, "2026-04-01")
             self.assertCountEqual(refs, [("1", "held", "second"), ("2", "held", "second"), ("1", "testing", "second")])
             entry.unlink()
@@ -238,6 +270,7 @@ class PlaneItemTests(unittest.TestCase):
         self.state["labels"].extend([{"id": "pass", "name": "May pass the pace"},
                                      {"id": "old", "name": "Waiting"}, {"id": "now", "name": "Working now"},
                                      {"id": "step", "name": "Step 2: building"}, {"id": "custom", "name": "Step 2: drafting"}])
+        self.state.update(writer=self.log.with_name("plane-item.lock"), unprotected=[])
         self.state["items"][0].update(labels=["custom", "old", "lb-ops", "pass"])
         def write(labels):
             return inproc.run(SCRIPT, "progress", "AGENT", input=json.dumps([{"key": "AGENT-1", "labels": labels}]), env=self.env())
@@ -247,6 +280,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertNotEqual(write(["May pass the pace"]).returncode, 0)
         self.assertEqual(self.state["patches"], [("item-1", {"labels": ["custom", "lb-ops", "now", "pass", "step"]})])
         self.assertEqual(self.rows()[0]["changed"], ["AGENT-1"])
+        self.assertEqual(self.state["unprotected"], [])
 
         self.state["items"][0].update(state="s-done", labels=["custom", "now", "pass", "lb-ops", "step"])
         self.assertEqual(write([]).returncode, 0)

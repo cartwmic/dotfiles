@@ -204,7 +204,10 @@ test "a quiet chat has no activity label and a wait ends when its reason does" {
     j.handoff = ""
     assert card(j, Work { picked: true })[0] == "Next"
     j.lead = ""
-    assert card(j, Work {}).is_empty()
+    assert card(j, Work {}) == ["Step 1: just started"]
+    assert card(j, Work { reviewed: true }).is_empty()
+    j.work = .Some(Work { manual: true })
+    assert refresh([j.clone()])[0].manual
     j.group = "unstarted"
     assert card(j, Work {}) == ["Not started"]
 }

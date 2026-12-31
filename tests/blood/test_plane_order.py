@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,11 +52,12 @@ class PlaneOrder(unittest.TestCase):
         path.write_text(f'#!/bin/sh\nD="{self.dir}"\n{body}\n')
         path.chmod(0o755)
 
-    def run_it(self, *args, board=None):
+    def run_it(self, *args, board=None, **options):
         (self.dir / "newest").write_text(self.newest + "\n")
         (self.dir / "board").write_text(json.dumps(self.jobs))
         env = dict(PATH=os.environ["PATH"], HOME=str(self.dir), XDG_STATE_HOME=str(self.dir / "state"), XDG_CONFIG_HOME=str(self.dir / "config"),
                    PLANE_ORDER_PLANE_ITEM=board or str(self.dir / "plane-item"), PACE_CHECK_BIN=str(self.dir / "pace-check"), T3_BIN=str(self.dir / "t3"))
+        env.update(options)
         return subprocess.run([str(self.binary), *(args or ("run",))], env=env, capture_output=True, text=True, timeout=30)
 
     def history(self, priority, *events):
@@ -74,7 +76,7 @@ class PlaneOrder(unittest.TestCase):
         (self.dir / "refuse").touch()
         self.assertEqual(self.run_it().returncode, 0)
         changes = self.dir / "changes"
-        self.assertEqual(json.loads(changes.read_text()), [{"key": "JOB-3", "labels": ["Working now", "Step 2: building"]}])
+        self.assertEqual(json.loads(changes.read_text()), [{"key": "JOB-3", "labels": ["Working now", "Step 2: building"], "manual": False}])
         state = self.dir / "state/plane-order/state.json"
         self.assertEqual(json.loads(state.read_text())["checked"], self.newest.split("|")[0])
         (self.dir / "refuse").unlink()
@@ -198,6 +200,66 @@ class PlaneOrder(unittest.TestCase):
         calls = (self.dir / "calls").read_text().splitlines()
         self.assertEqual(len([c for c in calls if "--newest" in c]), 3)
         self.assertEqual(len([c for c in calls if "--leads" in c]), 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux process records")
+    def test_quiet_chat_with_a_live_test_then_review_then_manual_hold(self):
+        from http.server import ThreadingHTTPServer
+        import threading
+        sys.path.insert(0, str(PKG_DIR.parents[1] / "tests/plane-page"))
+        import test_plane_item as board
+        server = ThreadingHTTPServer(("127.0.0.1", 0), board.FakePlane)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        labels = ["Working now", "Step 2: building", "Step 3: in review or going live", "Waiting", "May pass the pace"]
+        item = dict(board.items(1, "s-prog")[0], updated_at=self.newest, created_at=self.newest, labels=["4"], priority="high")
+        server.state = dict(identifier="AGENT", requests=[], patches=[], items=[item], page_size=2,
+            comments={"item-1": [dict(id="c1", comment_html="<p>Given to: lead</p>", created_at="01")]},
+            labels=[dict(id=str(i), name=name) for i, name in enumerate(labels)])
+        root = self.dir / "state"
+        store = self.dir / ".t3"
+        add = board.t3_store.add
+        add(store, "orchestration_v2_projection_threads", payload_json="{}")
+        add(store, "orchestration_v2_projection_runs", run_id="r", thread_id="second", status="completed",
+            payload_json=json.dumps(dict(startedAt="2026-01-01T00:00:00Z")), completed_at="2026-01-01T01:00:00Z")
+        add(store, "orchestration_v2_projection_run_attempts", run_id="r", attempt_id="a")
+        add(store, "orchestration_v2_projection_provider_turns", run_attempt_id="a", provider_turn_id="t")
+        add(store, "workflow_runs", run_id="review", workflow="review", input_json='{"repo":"unit/test","pr":7}', status="completed", ended_at=None)
+        self.script("task-cost", 'test "$1" = --turns && test ! -e "$D/offline" || exit 1; printf "t\\tAGENT-1\\twritten\\n"')
+        env = dict(PATH=f"{self.dir}:{os.environ['PATH']}", PLANE_BASE_URL=f"http://127.0.0.1:{server.server_port}", PLANE_API_KEY=board.KEY)
+        active = root / "kgate/local/test.json"
+        active.parent.mkdir(parents=True)
+        active.write_text(json.dumps(dict(thread="second", dispatched="2026-01-01T00:20:00Z", pid=os.getpid(),
+                                          start=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])))
+        def read(expected, exit_code=0):
+            result = self.run_it(board=str(board.SCRIPT), **env)
+            self.assertEqual(result.returncode, exit_code, result.stderr)
+            self.assertEqual(set(item["labels"]), set(expected))
+        read("014")
+        self.assertLess(self.order().index("second"), self.order().index("mcp:loose"))
+        (self.dir / "offline").touch()
+        (root / "pace-check/queue.json").write_text('{"held_threads":["lead"],"held":[]}')
+        read("014", 1)
+        self.assertLess(self.order().index("second"), self.order().index("mcp:loose"))
+        (self.dir / "offline").unlink()
+        read("014")
+        install = root / "dotfiles-apply/active/install.json"
+        install.parent.mkdir(parents=True)
+        active.rename(install)
+        read("024")
+        install.unlink()
+        digest = "b" * 64
+        (root / "coordinator/intents").mkdir(parents=True)
+        (root / "coordinator/intents" / (digest + ".json")).write_text('{"plane":"Plane: AGENT-1"}')
+        (root / "coordinator/actions.jsonl").write_text(json.dumps(dict(action="review", stage="evidence", intent=digest, repo="unit/test", pr=7)))
+        board.t3_store.update(store, "workflow_runs", "run_id", "review", status="waiting")
+        read("024")
+        self.assertEqual(self.order()[-1], "second")
+        board.t3_store.finish_workflow(store, "review")
+        read("34")
+        self.assertIn("release", server.state["comments"]["item-1"][-1]["comment_html"])
+        item.update(state="s-done", updated_at="2026-12-30T10:00:00Z")
+        read("4")
 
     def test_without_plane_the_last_order_holds(self):
         self.run_it()

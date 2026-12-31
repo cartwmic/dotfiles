@@ -11,21 +11,22 @@ The priority field in Plane is the only order. Urgent goes first, then High, Med
 - Priority changes the order only. A running turn is never cut off.
 - Only the owner changes a priority the owner set. Agents write to Plane with an account of their own, so its history shows who changed what. When an agent changes such a priority, the next run puts the owner's back, leaves a comment on the job, and tells the chat whose call it was, if T3's calls of that minute show one. The order never uses the agent's value. It looks at every job changed since the last good check, so a change that came and went within the minute, while the program was off or while Plane was away is put back too. What was set before the agents had their account (30 December 2026, 17:48 UTC) counts for nobody.
 - When the owner asks for another priority in a chat: `plane-item priority ITEM --set high --said MESSAGE`. That counts as the owner's own. A choice on the board page counts as the owner's too, also when the job had that priority already.
-- When Plane cannot be read, the last order stays in force. The Coordinator is told once after 30 minutes, also when only the history of a job cannot be read. Until then nothing is lost, because the order holds.
+- When Plane cannot be read, the last order stays in force. The Coordinator is told once after 30 minutes, also when only the history of a job cannot be read. Priority changes and corrections wait for a successful read. If activity records are unavailable, the reader keeps the last order and labels and retries on the next run.
 
 ## Reading the board
 
-To move a job up, raise its priority on the ticket. This changes the running order within minutes. It does not yet start a quiet job or make a lower job give up its place automatically.
+To move a job up, raise its priority on the ticket. This changes the running order within minutes. Raising priority alone does not start a quiet job or end a wait. To resume an idle lead now, send it a message after its wait ends. For an unassigned job the Coordinator starts a lead when there is room.
 
-- **Working now** means a turn, cluster test, review, landing or installation is running. Several chats can count toward one ticket. A quiet chat alone does not count.
-- **Paused until room opens** means the pace is holding work. **Waiting** means there is a separate pause. Open the ticket for its last recorded reason.
-- **Next** shows the latest selection by the job picker. **Not started** marks backlog or unstarted work without a recorded start.
-- **Step 1** shows a chat assignment or turn. **Step 2** shows a linked open change or running test. **Step 3** shows an active review or delivery. A job can return to an earlier step. None of these steps guarantees a place.
+- **Working now** means a turn, local or cluster test, review, landing or installation is running. Several chats can count toward one ticket. A quiet chat alone does not count.
+- **Paused until room opens** means the pace is holding work. The automatic check runs every ten minutes. It releases eligible chats in priority order after at least thirty minutes on hold once the plan is under pace. There is no fixed return time.
+- **Waiting** means a separate pause. Open the ticket for the reason and the event that ends it. A manual hold needs `pace-check release THREAD`. For a stopped plan see [Turn-start pacing](allowance-warning.md#turn-start-pacing-pace-check).
+- **Next** is the latest selection by the job picker. It does not promise an immediate start. **Not started** marks backlog or unstarted work without a recorded start.
+- **Step 1** shows a started ticket, chat assignment or turn. **Step 2** shows a linked open change or running test. **Step 3** shows an active review or delivery. After review the step stays blank without evidence of current work. Any test still running or open change puts it back at Step 2. A running test does not prevent a hold at the next turn. Steps do not yet decide the order or protect a place.
 
 The reader matches each dispatch and held message to its chat and time, then reads the same turn assignments as `task-cost --turns`. It leaves unknown activity blank. The order log lists proposed labels. Match its action id to `reader_run` in `~/.local/state/agent-harness/plane-item.jsonl` for changed tickets, unmatched turns and failures.
 
 Commands: `plane-order show` prints the order and when Plane was last read.
 
-Undo: `plane-order off`. The last order stays in force and `pace-check mark` gives ranks by hand again. `plane-order on` goes back.
+Undo: `plane-order off`. Label updates stop. The last order stays in force and `pace-check mark` gives ranks by hand again. `plane-order on` goes back.
 
 Log: one JSON line per run in `~/.local/state/plane-order/log.jsonl`, with the jobs that moved and why a run failed.

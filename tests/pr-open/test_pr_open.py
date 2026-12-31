@@ -445,6 +445,7 @@ class PrOpen(Base):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(self.posted.read_text(), "What changed.\n\nBuilder: m\nPlane: AGENT-7\n" + intent)
                     self.assertIn("repo cartwmic/scratch: taken from the approved request", result.stderr)
+                    self.assertEqual(self.run_rows()[-1]["intent"], "ab" * 32)
         self.body.write_text(intent)
         env = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.dir), "FAKE_LOG": str(self.log), "FAKE_POSTED": str(self.posted)}
         result = subprocess.run(["sh", str(SCRIPT), "--edit", "7", "--body-file", str(self.body)], cwd=elsewhere, env=env, capture_output=True, text=True, timeout=60)

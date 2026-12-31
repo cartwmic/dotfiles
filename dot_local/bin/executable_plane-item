@@ -672,12 +672,12 @@ def canonical(item_ref):
 
 
 @contextmanager
-def one_writer():
-    """Adding the owner's words, finishing and cancelling happen one at a time on this computer, so that none of them writes over what another has just changed."""
+def one_writer(mode=fcntl.LOCK_EX):
+    """Progress workers change distinct tickets together. Other local writers, including pass edits, need exclusive access."""
     lock = log_path().with_name("plane-item.lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
     with lock.open("w") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        fcntl.flock(handle, mode)
         yield
 
 
@@ -1246,7 +1246,10 @@ def progress_inputs(root, db):
             days.append(at[:10])
             refs.extend((turn, field, thread) for run, turn in found)
 
-    queue = json.loads((Path(os.environ.get("PACE_CHECK_STATE_DIR") or root / "pace-check") / "queue.json").read_text())
+    try:
+        queue = json.loads((Path(os.environ.get("PACE_CHECK_STATE_DIR") or root / "pace-check") / "queue.json").read_text())
+    except FileNotFoundError:
+        queue = {"held": [], "held_threads": []}
     held = set()
     for chat in queue["held"]:
         thread = chat["thread"]
@@ -1261,8 +1264,8 @@ def progress_inputs(root, db):
               AND r.status='running' AND r.completed_at IS NULL"""):
         if thread not in held:
             refs.append((turn, "turn", thread))
-    for program, field in (("kgate", "testing"), ("dotfiles-apply", "installing")):
-        for path in (root / program / "active").glob("*.json"):
+    for folder, field in (("kgate/active", "testing"), ("kgate/local", "testing"), ("dotfiles-apply/active", "installing")):
+        for path in (root / folder).glob("*.json"):
             try:
                 entry = json.loads(path.read_text())
                 proc = Path("/proc") / str(int(entry["pid"])) / "stat"
@@ -1282,7 +1285,7 @@ def progress_inputs(root, db):
     for row in event_rows(root / "agent-ops/lead-next.jsonl"):
         if row.get("action") == "lead-next":
             pick = row.get("pick_item") if row.get("outcome") == "picked" else None
-    return sorted(refs), workflows, pick, min(days)
+    return sorted(refs), workflows, pick, min(days), queue["held_threads"]
 
 
 def work_inputs():
@@ -1292,22 +1295,26 @@ def work_inputs():
         return root, progress_inputs(root, db)
 
 
-def progress_stamp(root, inputs):
+def progress_stamp(inputs):
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
 def add_work(rows, root, inputs):
-    refs, workflows, pick, since = inputs
+    refs, workflows, pick, since, manual = inputs
     facts = {row["key"]: {} for row in rows}
     if pick in facts:
         facts[pick]["picked"] = True
-    keys = {}
+    keys = {(r["repo"], r["pr"]): r["intent"] for r in event_rows(root / "pr-open/log.jsonl")
+            if r.get("outcome") in ("created", "edited") and re.fullmatch("[a-f0-9]{64}", r.get("intent", ""))}
+    reviewed = set()
     for row in event_rows(root / "coordinator/actions.jsonl", b'"evidence"'):
         if row.get("action") != "review" or row.get("stage") != "evidence":
             continue
         digest = row.get("intent") or ""
         if re.fullmatch("[a-f0-9]{64}", digest):
-            keys[row["repo"], row["pr"]] = digest
+            pair = row["repo"], row["pr"]
+            keys.setdefault(pair, digest)
+            reviewed.add(pair)
     tickets = {}
     for pair, digest in keys.items():
         path = root / "coordinator/intents" / (digest + ".json")
@@ -1315,6 +1322,8 @@ def add_work(rows, root, inputs):
             key = json.loads(path.read_text()).get("plane", "").removeprefix("Plane: ").strip()
             if key in facts:
                 tickets[pair] = key
+                if pair in reviewed:
+                    facts[key]["reviewed"] = True
     for name, repo, pr, prs in workflows:
         for number in json.loads(prs) if prs else [pr]:
             if (repo, number) in tickets:
@@ -1337,6 +1346,8 @@ def add_work(rows, root, inputs):
                 unknown.append(turn)
     for row in rows:
         row["work"] = facts[row["key"]]
+        if row.get("lead", "").rstrip(",.;)") in manual:
+            row["work"]["manual"] = True
         if refs and row["key"] in chats:
             row["chats"] = sorted(chats[row["key"]])
     return unknown
@@ -1356,16 +1367,19 @@ def update_progress(plane, project, changes, extra):
         key, wanted = change["key"], change["labels"]
         if not ITEM.fullmatch(key) or not key.startswith(project + "-") or not isinstance(wanted, list) or any(labels.get(n) not in managed for n in wanted):
             raise Failure("unrecognised job or progress label for " + key)
-        found, item = plane.lookup(key)
-        if found != project_id or "labels" not in item:
-            raise Failure("cannot confirm project and labels for " + key)
-        old = {v["id"] if isinstance(v, dict) else v for v in item["labels"]}
-        if item.get("completed_at") or item.get("state") in closed:
-            wanted = []
-        new = (old - managed) | {labels[n] for n in wanted}
-        if new != old:
-            plane.change(project_id, item["id"], {"labels": sorted(new)})
-            extra["changed"].append(key)
+        with one_writer(fcntl.LOCK_SH):
+            found, item = plane.lookup(key)
+            if found != project_id or "labels" not in item:
+                raise Failure("cannot confirm project and labels for " + key)
+            old = {v["id"] if isinstance(v, dict) else v for v in item["labels"]}
+            if item.get("completed_at") or item.get("state") in closed:
+                wanted = []
+            new = (old - managed) | {labels[n] for n in wanted}
+            if new != old:
+                if change.get("manual") and "Waiting" in wanted and labels["Waiting"] not in old:
+                    plane.add_comment(project_id, item["id"], comment_to_html("The chat was put on hold by hand. The hold needs someone to release it, even when room opens."))
+                plane.change(project_id, item["id"], {"labels": sorted(new)})
+                extra["changed"].append(key)
 
     with ThreadPoolExecutor(3) as pool:
         list(pool.map(write, changes))
@@ -1861,7 +1875,7 @@ def main(argv=None):
                 stamp = ""
                 if args.progress:
                     try:
-                        stamp = "|" + progress_stamp(*work_inputs())
+                        stamp = "|" + progress_stamp(work_inputs()[1])
                     except (OSError, sqlite3.Error, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, Failure) as exc:
                         extra["work_error"] = {"type": type(exc).__name__, "source": Path(exc.filename).name if getattr(exc, "filename", None) else getattr(exc, "sqlite_errorname", None)}
                         stamp = "|unavailable"
@@ -1876,8 +1890,7 @@ def main(argv=None):
                     extra["unlinked"] = add_work(rows, *work_inputs())
                 except (OSError, sqlite3.Error, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, Failure) as exc:
                     extra["work_error"] = {"type": type(exc).__name__, "source": Path(exc.filename).name if getattr(exc, "filename", None) else getattr(exc, "sqlite_errorname", None)}
-                    for row in rows:
-                        row.pop("work", None)
+                    raise Failure("activity unavailable, keeping the last order and retrying next minute") from exc
             args.item, outcome = args.item.upper(), "listed"
             extra.update(count=len(rows), keys=[row["key"] for row in rows], waits_for_owner=[row["key"] for row in rows if row.get("waits_for_owner")])
             extra["released"] = [row["key"] for row in rows if row.get("released")]
