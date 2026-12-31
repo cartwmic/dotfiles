@@ -188,6 +188,8 @@ function decision(id, request, choice, message, reason='', evidence={}) {
 }
 const readCard=id=>JSON.parse(command('python3','-IB',path.join(clients,'land-evidence.py'),'card',id));
 const personal = repo==='cartwmic/scratch';
+const declareNoCI=()=>fs.writeFileSync(path.join(bin,'ci-main-status'),
+ "def repos(): return {'sample': {'github': '"+repo+"', 'no_ci': True}}\n");
 if (personal) delete record.card;
 else decision('card',question(record),'approve','  approve\n');
 const kit=path.join(scratchHome,'.local/share/agent-kit/bin/change');
@@ -770,11 +772,84 @@ for (const sha of [head,member]) {
 }
 const polls=events.flatMap((a,i)=>a[1]?.includes(target+'/statuses?')?[i]:[]);
 const published=events.findIndex(a=>a[1]?.endsWith('statuses/'+target));
-assert.equal(polls.length,4,JSON.stringify(events));
-assert(polls.at(-1)<published);
+assert.equal(polls.filter(i=>i<published).length,4,JSON.stringify(events));
+assert(polls.at(-1)>published && polls.at(-1)<events.findIndex(a=>a[1]==='merge'));
+process.env.MERGE_GATE_WAIT_MS='1';
+declareNoCI();
+for (const [fault,reason] of [['unprotected-active',/Timed out waiting for integration CI/],
+                              ['unprotected-404',/gh api failed/],
+                              ['unprotected-incomplete',/Incomplete GitHub Actions workflow list/]]) {
+ await reject(fault,reason,[7,8]);
+ assert(!calls().some(a=>a.includes('context=land/reviewed')));
+}
+""",repo='cartwmic/scratch')
+
+    def test_unlisted_integration_waits_for_external_checks(self):
+        self.journey(r"""
+copy(path.join(repoRoot,'dot_local/bin/executable_ci-main-status'),path.join(bin,'ci-main-status'));
+data.base=commit('new-main',base,{'unrelated':'new file'});
+process.env.MERGE_GATE_POLL_MS='1';
+await reject('unprotected-third-failure',/Failed commit status external/,[7]);
+assert(!calls().some(a=>a.includes('context=land/reviewed')));
 process.env.MERGE_GATE_WAIT_MS='1';
 await reject('unprotected-empty',/Timed out waiting for integration CI/,[7,8]);
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
+""",repo='cartwmic/scratch')
+
+    def test_listed_repository_requires_explicit_no_ci(self):
+        self.journey(r"""
+data.base=commit('new-main',base,{'unrelated':'new file'});
+process.env.MERGE_GATE_POLL_MS='1';
+for (const field of ["", ", 'no_ci': False", ", 'no_ci': 'false'"]) {
+ fs.writeFileSync(path.join(bin,'ci-main-status'),
+  "def repos(): return {'sample': {'github': '"+repo+"'"+field+"}, 'other': {'github': 'other/repo', 'no_ci': True}}\n");
+ data.polls=0;
+ await reject('unprotected-third-failure',/Failed commit status external/,[7]);
+ assert.equal(JSON.parse(fs.readFileSync(file('snapshot'))).polls,3);
+ assert(!calls().some(a=>a.includes('context=land/reviewed')));
+}
+""",repo='cartwmic/scratch')
+
+    def test_premerge_requires_late_source_status_on_the_combined_commit(self):
+        self.journey(r"""
+declareNoCI();
+await reject('unprotected-late-source',/Not finished yet: commit status source-only/,[7,8]);
+const events=calls();
+const published=events.findIndex(a=>a.includes('context=land/reviewed'));
+assert(published>=0);
+assert(events.slice(0,published).some(a=>a[1]?.includes(member+'/statuses?')));
+assert(events.slice(published+1).some(a=>a[1]?.includes(member+'/statuses?')));
+""",repo='cartwmic/scratch')
+
+    def test_integration_only_status_arriving_during_premerge(self):
+        self.journey(r"""
+declareNoCI();
+for (const [fault,reason] of [['unprotected-late-failure',/Failed commit status external/],
+                              ['unprotected-late-pending',/Not finished yet: commit status external/]]) {
+ await reject(fault,reason,[7,8]);
+ assert(calls().some(a=>a.includes('context=land/reviewed')));
+}
+""",repo='cartwmic/scratch')
+
+    def test_unprotected_integration_without_active_workflows(self):
+        self.journey(r"""
+declareNoCI();
+data.base=commit('advanced-main',base,{'unrelated':'new file'});
+for (const [fault,prs] of [['unprotected-none',[7]],['unprotected-empty',[7,8]]]) {
+ const result=await land(fault,prs);
+ assert.equal(result.outcome,'merged',JSON.stringify(result));
+ const target=result.trace.find(r=>r.outcome==='tested').head;
+ assert(![head,member].includes(target));
+ const events=calls();
+ const published=events.findIndex(a=>a.includes('context=land/reviewed'));
+ const merged=events.findIndex(a=>a[1]==='merge');
+ assert(published>0 && merged>published);
+ for (const phase of [events.slice(0,published),events.slice(published+1,merged)]) {
+  for (const route of [target+'/check-runs',target+'/statuses?','/actions/workflows']) {
+   assert.equal(phase.filter(a=>a[1]?.includes(route)).length,1,fault+' '+route);
+  }
+ }
+}
 """,repo='cartwmic/scratch')
 
     def test_land_skips_the_personal_wrapper_for_reads_and_writes(self):
