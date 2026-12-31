@@ -438,9 +438,13 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 # 1Password and the plane-sync row of schedule-approvals.yaml. Disabled: chezmoi leaves the units alone; the load script below stops the timer and removes them.
 .config/systemd/user/plane-sync.service
 .config/systemd/user/plane-sync.timer
+# plane-order (docs/plane-order.md) needs the same Plane and the same key.
+.config/systemd/user/plane-order.service
+.config/systemd/user/plane-order.timer
 {{- end }}
 {{- if and (not $planeSync) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/plane-sync.timer"))) }}
 94_plane_sync_systemd.sh
+95_plane_order_systemd.sh
 {{- end }}
 
 {{- if not (includeTemplate "plane_shared" . | fromJson).host }}

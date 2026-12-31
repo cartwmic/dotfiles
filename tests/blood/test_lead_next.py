@@ -334,10 +334,8 @@ esac""")
             self.assertEqual(hook.returncode, 2, hook.stderr)
             self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start", *extra):
-            if "--rank" not in extra:
-                extra = (*extra, "--rank", "5")
             return self.run_cli(flag,"JOB-1",str(brief),*extra,now=at(0),extra_env=env)
-        # Missing --rank is rejected on --start and --player.
+        # A rank by hand is refused: the place comes from the priority in Plane.
         env["XDG_CONFIG_HOME"] = str(self.dir / ".config")
         marks_log = self.dir / "pace-marks.jsonl"
         fake_pace = _write_fake_bin(self.dir / "fake-pace-check", f'python3 -c \'import json,sys; open({json.dumps(str(marks_log))},"a").write(json.dumps(sys.argv[1:])+"\\n")\' "$@"')
@@ -345,9 +343,9 @@ esac""")
 if [ "$1" = list ]; then echo '{"off":false,"paces":[],"stopped_plans":[]}'; exit 0; fi
 """))
         env["PACE_CHECK_BIN"] = str(fake_pace)
-        self.assertNotEqual(self.run_cli("--start", "JOB-1", str(brief), now=at(0), extra_env=env).returncode, 0)
-        self.assertNotEqual(self.run_cli("--player", "JOB-1", str(brief), now=at(0), extra_env=env).returncode, 0)
-        # Over-pace usable accounts now launch (pace-check governs turns) and record --rank/--top via pace-check mark.
+        self.assertNotEqual(self.run_cli("--start", "JOB-1", str(brief), "--rank", "4", now=at(0), extra_env=env).returncode, 0)
+        self.assertNotEqual(self.run_cli("--player", "JOB-1", str(brief), "--rank", "4", now=at(0), extra_env=env).returncode, 0)
+        # Over-pace usable accounts now launch (pace-check governs turns) and record their place via pace-check mark.
         over_codex = json.loads(json.dumps(accounts[0]))
         over_codex["limits"]["windows"][0]["usedPercent"] = 70
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[1], over_codex])))
@@ -361,6 +359,7 @@ if [ "$1" = list ]; then echo '{"off":false,"paces":[],"stopped_plans":[]}'; exi
         board.setUp()
         self.addCleanup(board.doCleanups)
         board.state.update(identifier="JOB", items=fixtures["items"](4))
+        board.state["items"][0]["priority"] = "high"
         card = "a"*32
         for n in (2, 3, 4):
             self._add_thread(f"assigned-{n}", "codex", at(-200))
@@ -382,12 +381,12 @@ if [ "$1" = list ]; then echo '{"off":false,"paces":[],"stopped_plans":[]}'; exi
         self.assertCountEqual(active["running"], ["JOB-2","JOB-3"])
         self.assertIsNone(active["wake"])
         self.assertEqual([row["key"] for row in active["waiting"]], ["JOB-1"])
-        started_over = start("--start", "--rank", "4", "--top")
+        started_over = start("--start", "--top")
         self.plane_file.write_text(original)
         self.assertIn("Started new", started_over.stdout, started_over.stderr)
         marks = [json.loads(line) for line in marks_log.read_text().splitlines()]
-        self.assertEqual(marks[-2], ["mark", "item:JOB-1", "--rank", "4", "--top"])
-        self.assertEqual(marks[-1], ["mark", "new", "--rank", "4", "--top", "--clear-item", "JOB-1"])
+        self.assertEqual(marks[-2], ["mark", "item:JOB-1", "--rank", "20", "--top"])
+        self.assertEqual(marks[-1], ["mark", "new", "--rank", "20", "--top", "--clear-item", "JOB-1"])
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
         # An exhausted (100% used) account or one that cannot cover the job's estimated cost still waits at start.
@@ -502,12 +501,12 @@ subprocess.run([os.environ["ASK_OWNER_T3_BIN"], "delegate", "task"], input=json.
         for n in range(3, 9):
             self._add_thread(f"active-{n}", "codex", at(-200))
         queue = self.plane_file.read_text()
-        jobs = [dict(key=f"JOB-{n}", group="started", handoff=f"Given to: active-{n}", sort_order=n)
+        jobs = [dict(key=f"JOB-{n}", group="started", handoff=f"Given to: active-{n}")
                 for n in range(3, 9)]
-        jobs.append(dict(key="JOB-9", group="started", sort_order=1, handoff="Waits for: renewal: room, until tomorrow"))
-        jobs.append(dict(key="JOB-10", group="started", sort_order=0, handoff="Waits for: delivery: laptop, until tomorrow"))
+        jobs.append(dict(key="JOB-9", group="started", priority="urgent", created_at=at(-210), handoff="Waits for: renewal: room, until tomorrow"))
+        jobs.append(dict(key="JOB-10", group="started", priority="urgent", created_at=at(-220), handoff="Waits for: delivery: laptop, until tomorrow"))
         waiting = json.loads(queue)
-        waiting[0].update(sort_order=2, group="unstarted", handoff="Waits for: a free place, until JOB-3")
+        waiting[0].update(group="unstarted", handoff="Waits for: a free place, until JOB-3")
         self.plane_file.write_text(json.dumps(waiting + jobs))
         self._write_allowances(at(-1), [dict(driver="claudeAgent", key="kc", kind="weekly", scope="", state="ok",
             left=80, headroomPerHour=0.5, sessionLeft=80, resetsAt=at(60), jobReady=True)])
@@ -547,13 +546,13 @@ fi
         jobs[-2]["handoff"] = "Waits for: Google and Cursor gaps, until 2020-01-01"
         self.plane_file.write_text(json.dumps(waiting + jobs))
         for options in (env, dict(env, LEAD_NEXT_MOVE="JOB-9:neon")):
-            replacement = self.run_cli("--start", "JOB-9", str(brief), "--rank", "5", now=at(0), extra_env=options)
+            replacement = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=options)
             self.assertFalse((self.dir / "received").exists(), replacement.stdout)
             self.assertIn("Resume JOB-9", replacement.stdout)
         (meters / "dispatch.json").unlink()
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, reviewer_only])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
-        jobs[-2]["sort_order"] = 12
+        jobs[-2]["priority"] = "low"
         self.plane_file.write_text(json.dumps(waiting + jobs))
         alone = start()
         self.plane_file.write_text(queue)
@@ -576,7 +575,7 @@ fi
         (meters / "dispatch.json").write_text(json.dumps(dict(since=at(-120), starts=[
             dict(key="claudeAgent", at=at(-1), cost=5, id="earlier", kind="lead", item="JOB-3")
         ])))
-        blocked = self.run_cli("--start", "JOB-2", str(brief), "--rank", "5", now=at(0), extra_env=env)
+        blocked = self.run_cli("--start", "JOB-2", str(brief), now=at(0), extra_env=env)
         self.assertIn("JOB-1", blocked.stdout)
         self.assertFalse((self.dir / "received").exists())
         launched = start()
@@ -629,13 +628,13 @@ fi
         stops = {"off": True, "stopped_plans": [{"plan": name} for name in ("codex", "claudeAgent", "antigravity", "antigravity/Claude and GPT")]}
         stopped_bin = _write_fake_bin(self.dir / "pace-stopped", f"""echo '{json.dumps(stops)}'""")
         for flag in ("--start", "--player"):
-            blocked = self.run_cli(flag, "JOB-1", str(brief), "--rank", "1", "--top", now=at(0),
+            blocked = self.run_cli(flag, "JOB-1", str(brief), "--top", now=at(0),
                                    extra_env={**env, "PACE_CHECK_BIN": str(stopped_bin)})
             self.assertIn("stopped", blocked.stdout, blocked.stderr)
             self.assertFalse((self.dir / "received").exists())
         for body in ("exit 1", "echo '{}'", "echo bad"):
             broken = _write_fake_bin(self.dir / "broken-stop-list", body)
-            refused = self.run_cli("--start", "JOB-1", str(brief), "--rank", "1", "--top", now=at(0),
+            refused = self.run_cli("--start", "JOB-1", str(brief), "--top", now=at(0),
                                    extra_env={**env, "PACE_CHECK_BIN": str(broken)})
             self.assertIn("verify stops", refused.stdout, refused.stderr)
             self.assertFalse((self.dir / "received").exists())
@@ -643,26 +642,26 @@ fi
             if [ "$1" = mark ]; then touch "{self.dir}/stop-now"; exit 0; fi
             if [ -f "{self.dir}/stop-now" ]; then echo '{json.dumps(stops)}'; else echo '{{"off":true,"stopped_plans":[]}}'; fi
         """)
-        raced = self.run_cli("--start", "JOB-1", str(brief), "--rank", "1", "--top", now=at(0),
+        raced = self.run_cli("--start", "JOB-1", str(brief), "--top", now=at(0),
                              extra_env={**env, "PACE_CHECK_BIN": str(changed)})
         self.assertIn("stopped during lookup", raced.stdout, raced.stderr)
         self.assertFalse((self.dir / "received").exists())
         over_pace_bin = self.dir / "pace-check-over"
         over_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":false,"stopped_plans":[],"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
         over_pace_bin.chmod(0o755)
-        over_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "2", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
+        over_res = self.run_cli("--start", "JOB-1", str(brief), now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
         self.assertEqual(over_res.returncode, 0, over_res.stderr)
         self.assertIn("over pace per pace-check", over_res.stdout)
         self.assertFalse((self.dir/"received").exists())
         # --top still starts even while pace-check reports over_pace, and pace-check off also allows normal starts.
-        top_over_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "1", "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
+        top_over_res = self.run_cli("--start", "JOB-1", str(brief), "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
         self.assertIn("Started new", top_over_res.stdout, top_over_res.stderr)
         (meters/"dispatch.json").unlink()
         (self.dir/"received").unlink()
         off_pace_bin = self.dir / "pace-check-off"
         off_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":true,"stopped_plans":[],"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
         off_pace_bin.chmod(0o755)
-        off_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "2", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(off_pace_bin)})
+        off_res = self.run_cli("--start", "JOB-1", str(brief), now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(off_pace_bin)})
         self.assertIn("Started new", off_res.stdout, off_res.stderr)
         (meters/"dispatch.json").unlink()
         (self.dir/"received").unlink()
@@ -1051,7 +1050,7 @@ fi
         # Lead launch via t3_thread_launch is redirected to lead-next --start
         r = check("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("lead-next --start JOB-3 BRIEF_FILE --rank N", r.stdout)
+        self.assertIn("lead-next --start JOB-3 BRIEF_FILE", r.stdout)
 
         # delegate_task with Seat: Lead is exempt
         r = check("delegate_task", {"task": "Seat: Lead — model\nBoard item: JOB-3"})
@@ -1060,11 +1059,11 @@ fi
         # Player launches via delegate_task and create_threads are redirected to --player
         r = check("delegate_task", {"task": "Seat: Fresh player — model\nJOB-9"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("lead-next --player JOB-9 BRIEF_FILE --rank N", r.stdout)
+        self.assertIn("lead-next --player JOB-9 BRIEF_FILE", r.stdout)
 
         r = check("create_threads", {"threads": [{"prompt": "Seat: Test player\nNo item key"}]})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("lead-next --player ITEM BRIEF_FILE --rank N", r.stdout)
+        self.assertIn("lead-next --player ITEM BRIEF_FILE", r.stdout)
 
         # Non-matching seats or seat lines not on line 1 pass
         for text in ("Seat: Reviewer\nJOB-1", "Help me now\nSeat: Lead\nJOB-1", "Seat: Leader\nJOB-1"):

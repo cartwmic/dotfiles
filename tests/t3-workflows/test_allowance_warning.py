@@ -510,7 +510,7 @@ hour = 1;
 const ok = await scan();
 same([ok.texts.length, paceRows().at(-1).outcome, acks().length], [0, 'told', 1], 'Main stays silent, Coordinator receives notices, and ack-notices runs once');
 same(acks()[0], { unranked: ['t-unranked'], top_only_plans: ['codex'], room_offer_plans: ['codex->antigravity'] }, 'ack-notices carries exact delivered keys');
-if (!ok.coord.some((m) => m.includes('pace-check mark t-unranked --rank N'))) fail('unranked notice must include pace-check mark command');
+if (!ok.coord.some((m) => m.includes('t-unranked') && m.includes('give it a job on the board'))) fail('unranked notice must say what gives the chat its place');
 """)
 
     def test_routine_program_notices_collect_while_urgent_stay_direct(self):

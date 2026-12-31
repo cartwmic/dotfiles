@@ -108,6 +108,14 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-03"
     notes: "Deterministic GitHub and TickTick mirror into Plane (plane-sync.timer; no model call, read-only upstream; docs/plane-sync.md)."
+  plane-order:
+    kind: systemd-user-timer
+    schedule: "every minute"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: michael
+    approved_at: "2026-12-30"
+    notes: "Main, message 4d99cc3b-6a2e-4afc-bd82-0f1fca1fb9e0, and the approved card of the change. The priority in Plane orders the agent jobs (plane-order.timer; no model call; docs/plane-order.md)."
   mac-backup:
     kind: systemd-user-timer
     schedule: "hourly, and 2 minutes after boot"

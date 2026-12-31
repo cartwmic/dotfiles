@@ -2224,7 +2224,7 @@ async function tickPaceCheck(now: number): Promise<string> {
       } else unsent += 1;
     }
     if (unranked.length > 0) {
-      const lines = unranked.map((u) => `- ${u.thread} (${u.plan}): ${u.title} — run \`pace-check mark ${u.thread} --rank N\``);
+      const lines = unranked.map((u) => `- ${u.thread} (${u.plan}): ${u.title} — give it a job on the board, or settle it`);
       const text = `Unranked lead(s) passed pace-check:\n${lines.join("\n")}`;
       const ok = (collectNotices() && await collectUpdate(runCommandResult, "coordinator", text))
         || (await deliverNotice("pace-check", coord, text, { items: unranked.map((u) => u.thread) })).ok;

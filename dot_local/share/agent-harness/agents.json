@@ -264,6 +264,11 @@
     },
     {
       "kind": "approval-row",
+      "id": "plane-order",
+      "reason": "Systemd user timer; every minute the priority in Plane orders the agent jobs; the row says no model call."
+    },
+    {
+      "kind": "approval-row",
       "id": "mac-backup",
       "reason": "Systemd user timer; hourly tick of the NAS backup; the row says no model call."
     },

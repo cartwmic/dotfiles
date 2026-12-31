@@ -295,20 +295,14 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       }
       if (args.length) {
         const [, item, path, ...rest] = args;
-        let rank: number | null = null;
         let top = false;
         for (let i = 0; i < rest.length; i++) {
-          if (rest[i] === "--rank") {
-            const rawRank = rest[++i];
-            if (!rawRank || !/^[1-9][0-9]*$/.test(rawRank)) throw Error("Supply a positive integer after --rank");
-            rank = Number(rawRank);
-          } else if (rest[i] === "--top") {
+          if (rest[i] === "--top") {
             top = true;
           } else {
             throw Error("Unknown option: " + rest[i]);
           }
         }
-        if (rank == null) throw Error("Supply --rank N when starting a lead or player");
         const brief = readFileSync(path!, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
@@ -342,6 +336,15 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (board.code) throw Error("lead-next could not read the board");
         const report = JSON.parse(board.stdout);
         const next = report.pick?.item;
+        // The place in the order comes from the priority in Plane. `plane-order` keeps it current after the start.
+        const row = next?.key === item ? next : report.waiting?.find((w: { key?: string }) => w.key === item);
+        let priority = row?.priority;
+        if (kind === "player" && !row) {
+          // The job of a test player is usually under way, so it is not among the waiting ones.
+          const read = await runCommandResult(process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item"), ["priority", item!], { timeout: 30000 });
+          try { priority = JSON.parse(read.stdout).priority; } catch { log("rank-unknown", { item, kind, exit: read.code }); }
+        }
+        const rank = 10 * (["urgent", "high", "medium", "low"].indexOf(priority) + 1 || 5);
         if (kind === "lead" && report.wake) {
           log("wait", { item, kind, resume: report.wake, running: report.running, paused: report.paused, finished: report.finished });
           return report.summary;

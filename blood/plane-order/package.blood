@@ -1,0 +1,10 @@
+/// plane-order: one order for all agent jobs, read from Plane (AGENT-840).
+Package {
+    name: "plane-order"
+    version: "0.1.0"
+    src: "."
+    entry: "planeorder.main"
+    deps: [
+        Dep { name: "common", source: .Path { path: "../common" }, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+    ]
+}
