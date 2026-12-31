@@ -351,6 +351,8 @@ class Open(Base):
 
     def test_linked_question_is_the_result_and_never_opens_on_the_host(self):
         home = self.tmp / ".t3"
+        t3_store.add(home, "workflow_runs", run_id="local-card", workflow="decision", status="waiting",
+                     idempotency_key=PAYLOAD["key"], result_json=None)
         for thread in ("local", "job", "other"):
             source = {} if thread == "local" else {"delegatedFrom": {"environmentId": "desktop", "threadId": "parent"}}
             t3_store.add(home, "orchestration_v2_projection_threads", thread_id=thread, payload_json=json.dumps(source))
@@ -372,8 +374,19 @@ class Open(Base):
         self.assertNotEqual(data["key"], json.loads(ask("other").stdout.splitlines()[-1])["key"])
         self.assertFalse(self.t3_calls())
         self.assertEqual(self.open(raw, self.replies(json.dumps({"id":"card", "status":"running"}))).returncode, 0)
-        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][-1]), data)
-        self.assertEqual(self.open(env=dict(env, T3CODE_THREAD_ID="local", FAKE_REPLY='{"id":"local","status":"running"}')).returncode, 0)
+        sent = json.loads(self.t3_calls()[0]["argv"][-1])
+        visible = sent.pop("readerText")
+        self.assertIn(data["decision"], visible)
+        self.assertIn(data["digest"]["context"], visible)
+        self.assertIn("https://shartifacts.example.org/view/record", visible)
+        self.assertEqual(sent, {k: v for k, v in data.items() if k != "digest"})
+        local = self.open(env=dict(env, T3CODE_THREAD_ID="local"))
+        self.assertEqual(local.stdout.strip(), "Card open: run local-card.")
+        self.assertEqual(len(self.t3_calls()), 1)
+        fresh = self.open(json.dumps(dict(PAYLOAD, key="fresh")),
+                          env=dict(env, T3CODE_THREAD_ID="local", FAKE_REPLY='{"id":"local","status":"running"}'))
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertEqual(json.loads(self.t3_calls()[1]["argv"][-1])["key"], "fresh")
 
     def test_unverified_parent_logs_job_and_cause_without_opening_a_card(self):
         home = self.tmp / ".t3"
