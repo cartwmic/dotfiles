@@ -693,7 +693,7 @@ sys.exit(1)  # accepted, but the caller did not receive confirmation
         self.tick()
         self.holds("held")
         self.tick()
-        self.assertEqual(self.messages.read_text().count(key), 2)
+        self.assertEqual(self.messages.read_text().count(key), 1)
 
     def test_question_before_stop_and_answer_before_retry(self):
         self.file.unlink()
@@ -712,71 +712,26 @@ sys.exit(1)  # accepted, but the caller did not receive confirmation
         self.tick()
         self.assertFalse(self.messages.exists())
 
-    def test_only_unconfirmed_notices_follow_a_coordinator_change(self):
+    def test_receipt_survives_answer_release_and_another_hold(self):
         self.file.unlink()
         self.holds("held_threads")
         key = self.question()
-        t3 = self.w / "bin/t3"
-        script = t3.read_text()
-        t3.write_text("#!/bin/sh\nexit 1\n")
-        self.assertNotEqual(self.tick().returncode, 0)
-        seat = self.here / ".local/state/agent-ops/coordinator-thread-id"
-        seat.write_text("new-coordinator")
-        t3.write_text(script.replace("the-coordinator", "new-coordinator"))
         self.assertEqual(self.tick().returncode, 0)
-        seat.write_text("the-coordinator")
-        t3.write_text(script)
-        self.assertEqual(self.tick().returncode, 0)
-        text = self.messages.read_text()
-        self.assertEqual(text.count(key), 1)
-        self.assertIn("Seat: as new-coordinator", text)
-        self.assertIn("job job on pod", text)
-
-    def test_answer_survives_receipt_cleanup_and_coordinator_replacement(self):
-        self.file.unlink()
-        self.holds("held_threads")
-        self.question(answer=True, parent="unrelated")
-        key = self.question()
-        self.assertEqual(self.tick().returncode, 0)
-        self.assertEqual(self.messages.read_text().count(key), 1)
         self.question(answer=True, parent="the-coordinator")
+        self.holds()
         self.assertEqual(self.tick().returncode, 0)
-        state = self.here / ".local/state/agent-ops"
-        self.assertFalse(list((state / "held-questions").glob("*.json")))
-        (state / "coordinator-thread-id").write_text("replacement")
+        self.holds("held")
         self.assertEqual(self.tick().returncode, 0)
         self.assertEqual(self.messages.read_text().count(key), 1)
         self.assertEqual([r["waiting"] for r in self.log() if r["action"] == "questions"], [1, 0, 0])
 
-    def test_only_the_original_host_job_can_confirm_a_separate_coordinators_answer(self):
-        import sqlite3
+    def test_answer_before_first_scan_needs_no_notice(self):
         self.file.unlink()
-        self.holds("held_threads")
-        key = self.question()
+        self.question()
+        self.holds("stopped_threads")
+        self.question(answer=True)
         self.assertEqual(self.tick().returncode, 0)
-        state = self.here / ".local/state/agent-ops"
-        seat = state / "coordinator-thread-id"
-        seat.write_text("replacement")
-
-        def receive(job="job", desktop="desktop", sender="the-coordinator", request=key):
-            payload = dict(linkedSender=dict(environmentId=desktop, threadId=sender),
-                           text=f"Answer {request} card {'b'*32}: private reply")
-            row = dict(thread_id=job, message_id=sender, role="user", payload_json=json.dumps(payload))
-            with sqlite3.connect(self.there / ".t3/userdata/statev2.sqlite") as db:
-                db.execute("INSERT INTO fixture_rows VALUES ('message', ?)", (json.dumps(row),))
-
-        receive(job="other")
-        receive(desktop="other")
-        receive(sender="unrelated")
-        receive(request="linked-" + "b"*32)
-        self.assertEqual(self.tick().returncode, 0)
-        receive()
-        self.assertEqual(self.tick().returncode, 0)
-        seat.write_text("third")
-        self.assertEqual(self.tick().returncode, 0)
-        self.assertEqual([r["waiting"] for r in self.log() if r["outcome"] == "checked" and r["action"] == "questions"], [1, 1, 0, 0])
-        self.assertEqual(self.messages.read_text().count(key), 1)
-        self.assertNotIn("private reply", json.dumps(self.log()))
+        self.assertFalse(self.messages.exists())
 
     def test_failed_question_delivery_rechecks_and_recovers_once(self):
         self.file.unlink()

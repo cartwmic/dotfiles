@@ -590,49 +590,8 @@ def reports():
         return int(ack_failed or bool(waiting))
 
 
-def there_answers(desktop, requests):
-    accepted = []
-    with sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True) as db:
-        for job, key in requests:
-            for sender, message in db.execute("""SELECT json_extract(payload_json,'$.linkedSender.threadId'),
-                    json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
-                    WHERE thread_id=? AND role='user' AND json_extract(payload_json,'$.linkedSender.environmentId')=?
-                    AND instr(json_extract(payload_json,'$.text'),?)>0""", (job, desktop, "Answer " + key + " card ")):
-                if sender and re.match(r"^Answer " + re.escape(key) + r" card (?:[0-9a-f]{32}|Main): .", message):
-                    accepted.append([job, key, sender])
-    return accepted
-
-
-def reconcile_answers(source, questions, began):
-    questions = [(job, key, parent) for job, key, parent, when in questions
-                 if source.question_coordinator(STATE, job, key, parent, "").parent.is_dir()]
-    if not questions:
-        return
-    host = linked_agent_host(for_reports=True)
-    desktop = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
-    if not desktop:
-        raise NotNow("missing desktop environment")
-    requests = [(job, key) for (env, job), key, parent in questions if env == host]
-    if not requests:
-        return
-    reply = on_agent_host(15, "there-answers", host, desktop, json.dumps(requests))
-    if reply["environmentId"] != host:
-        raise NotNow("answer host changed")
-    for (env, job), key, parent in questions:
-        if env != host:
-            continue
-        for dest, request, sender in reply["accepted"]:
-            if (dest, request) != (job, key):
-                continue
-            if source.question_coordinator(STATE, (env, job), key, parent, sender).is_file():
-                path = source.question_answered(STATE, (env, job), key, parent)
-                replace(path, "")
-                log(began, "questions", outcome="answer-received", nonce=path.name)
-                break
-
-
 def held_questions(db, source, target):
-    questions = list(source.open_linked_questions(db, target, STATE))
+    questions = list(source.open_linked_questions(db, target))
     if not questions:
         return {}
     pace, error = source.read_pace_check(str(Path(HOME, ".local/share/blood/bin/pace-check")))
@@ -647,28 +606,23 @@ def held_questions(db, source, target):
             continue
         if not all(source.THREAD_ID.fullmatch(value) for value in (environment, job, parent)):
             raise ValueError("invalid question route")
-        identity = source.question_answered(STATE, (environment, job), key, parent).name
+        identity = hashlib.sha256(json.dumps([environment, job, key, parent]).encode()).hexdigest()
         pending[identity] = environment, job, key, parent, when
     return pending
 
 
 def deliver_question(db, source, target, folder, identity, question, began):
     environment, job, key, parent, when = question
-    marker = source.question_coordinator(STATE, (environment, job), key, parent, target)
-    if not marker.exists():
-        replace(marker, "")
     path = folder / (identity + ".json")
     saved = json.loads(path.read_text()) if path.exists() else None
     if saved:
         if saved.get("received"):
             return True
-        previous = saved["target"]
-        if report_received(db, previous, saved["message"], saved["since"]):
-            replace(path, json.dumps(dict(target=previous, received=True)))
+        if saved["target"] != target:
+            raise NotNow("pinned Coordinator changed")
+        if report_received(db, target, saved["message"], saved["since"]):
+            replace(path, json.dumps(dict(received=True)))
             return True
-        if previous != target:
-            log(began, "questions", nonce=identity, outcome="coordinator-changed", previous=previous, target=target)
-            saved = None
     if not saved:
         opened = datetime.datetime.fromisoformat(when.replace("Z", "+00:00"))
         minutes = max(0, int((began - opened.timestamp()) // 60))
@@ -685,11 +639,10 @@ def deliver_question(db, source, target, folder, identity, question, began):
     if Path(STATE, "coordinator-thread-id").read_text().strip() != target:
         raise NotNow("Coordinator changed during scan")
     if identity not in held_questions(db, source, target):
-        path.unlink()
         return True
     if send_report(db, began, target, saved["message"], identity, saved["since"], "held-question") != "received":
         return False
-    replace(path, json.dumps(dict(target=target, received=True)))
+    replace(path, json.dumps(dict(received=True)))
     return True
 
 
@@ -706,15 +659,7 @@ def questions():
             target = Path(STATE, "coordinator-thread-id").read_text().strip()
             if not source.THREAD_ID.fullmatch(target):
                 raise NotNow("missing or invalid Coordinator thread")
-            if (folder / "coordinators").is_dir():
-                try:
-                    reconcile_answers(source, list(source.open_linked_questions(db, target, STATE)), began)
-                except REPORT_ERRORS as error:
-                    log(began, "questions", outcome="answer-check-failed", reason=type(error).__name__)
             pending = held_questions(db, source, target)
-            for path in folder.glob("*.json"):
-                if path.stem not in pending:
-                    path.unlink()
             missing = 0
             for identity, question in pending.items():
                 try:
@@ -765,17 +710,15 @@ def main(argv):
             return 1
         print(json.dumps(answer))
         return 0
-    if argv and argv[0] in ("there-apply", "there-look", "there-answers", "there-reports", "there-pace", "there-choose-release"):
+    if argv and argv[0] in ("there-apply", "there-look", "there-reports", "there-pace", "there-choose-release"):
         print("started", flush=True)
         try:
-            if argv[0] in ("there-pace", "there-choose-release", "there-answers", "there-reports"):
+            if argv[0] in ("there-pace", "there-choose-release", "there-reports"):
                 binary = os.path.join(HOME, ".local/share/blood/bin/pace-check")
                 environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
                 if not environment or environment != argv[1]:
                     raise ValueError
-                if argv[0] == "there-answers":
-                    answer = {"environmentId": environment, "accepted": there_answers(argv[2], json.loads(argv[3]))}
-                elif argv[0] == "there-reports":
+                if argv[0] == "there-reports":
                     answer = {"environmentId": environment, "reports": there_reports(json.loads(argv[2]))}
                 elif argv[0] == "there-choose-release":
                     answer = {"environmentId": environment, "choice": json.loads(run(binary, "choose-release", argv[2], check=True).stdout)}
