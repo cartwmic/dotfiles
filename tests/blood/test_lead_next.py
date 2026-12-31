@@ -341,6 +341,9 @@ esac""")
         env["XDG_CONFIG_HOME"] = str(self.dir / ".config")
         marks_log = self.dir / "pace-marks.jsonl"
         fake_pace = _write_fake_bin(self.dir / "fake-pace-check", f'python3 -c \'import json,sys; open({json.dumps(str(marks_log))},"a").write(json.dumps(sys.argv[1:])+"\\n")\' "$@"')
+        fake_pace.write_text(fake_pace.read_text().replace("#!/bin/sh\n", """#!/bin/sh
+if [ "$1" = list ]; then echo '{"off":false,"paces":[],"stopped_plans":[]}'; exit 0; fi
+"""))
         env["PACE_CHECK_BIN"] = str(fake_pace)
         self.assertNotEqual(self.run_cli("--start", "JOB-1", str(brief), now=at(0), extra_env=env).returncode, 0)
         self.assertNotEqual(self.run_cli("--player", "JOB-1", str(brief), now=at(0), extra_env=env).returncode, 0)
@@ -448,6 +451,9 @@ subprocess.run([os.environ["ASK_OWNER_T3_BIN"], "delegate", "task"], input=json.
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google])))
         t3_store.add(self.t3_home, "workflow_runs", run_id="page", workflow="vouch",
                      started_at=at(-1), status="running", input_json=json.dumps({"file":"report.md","notifyThreadId":"new"}))
+        env["PACE_CHECK_BIN"] = str(self.dir / "missing-list")
+        self.assertIn("verify stops", select("page")["reason"])
+        env["PACE_CHECK_BIN"] = str(fake_pace)
         self.assertEqual(select("page")["accounts"], ["codex","antigravity"])
         page_state = json.loads((meters / "dispatch.json").read_text())
         self.assertEqual(page_state["starts"][-1]["reviews"], saved["reviews"])
@@ -620,8 +626,29 @@ fi
         self.assertIn("Already started", start().stdout)
         (meters/"dispatch.json").unlink()
         (self.dir/"received").unlink()
+        stops = {"off": True, "stopped_plans": [{"plan": name} for name in ("codex", "claudeAgent", "antigravity", "antigravity/Claude and GPT")]}
+        stopped_bin = _write_fake_bin(self.dir / "pace-stopped", f"""echo '{json.dumps(stops)}'""")
+        for flag in ("--start", "--player"):
+            blocked = self.run_cli(flag, "JOB-1", str(brief), "--rank", "1", "--top", now=at(0),
+                                   extra_env={**env, "PACE_CHECK_BIN": str(stopped_bin)})
+            self.assertIn("stopped", blocked.stdout, blocked.stderr)
+            self.assertFalse((self.dir / "received").exists())
+        for body in ("exit 1", "echo '{}'", "echo bad"):
+            broken = _write_fake_bin(self.dir / "broken-stop-list", body)
+            refused = self.run_cli("--start", "JOB-1", str(brief), "--rank", "1", "--top", now=at(0),
+                                   extra_env={**env, "PACE_CHECK_BIN": str(broken)})
+            self.assertIn("verify stops", refused.stdout, refused.stderr)
+            self.assertFalse((self.dir / "received").exists())
+        changed = _write_fake_bin(self.dir / "late-stop", f"""
+            if [ "$1" = mark ]; then touch "{self.dir}/stop-now"; exit 0; fi
+            if [ -f "{self.dir}/stop-now" ]; then echo '{json.dumps(stops)}'; else echo '{{"off":true,"stopped_plans":[]}}'; fi
+        """)
+        raced = self.run_cli("--start", "JOB-1", str(brief), "--rank", "1", "--top", now=at(0),
+                             extra_env={**env, "PACE_CHECK_BIN": str(changed)})
+        self.assertIn("stopped during lookup", raced.stdout, raced.stderr)
+        self.assertFalse((self.dir / "received").exists())
         over_pace_bin = self.dir / "pace-check-over"
-        over_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":false,"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
+        over_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":false,"stopped_plans":[],"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
         over_pace_bin.chmod(0o755)
         over_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "2", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
         self.assertEqual(over_res.returncode, 0, over_res.stderr)
@@ -633,7 +660,7 @@ fi
         (meters/"dispatch.json").unlink()
         (self.dir/"received").unlink()
         off_pace_bin = self.dir / "pace-check-off"
-        off_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":true,"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
+        off_pace_bin.write_text('#!/bin/sh\nif [ "$1" = "list" ]; then echo \'{"off":true,"stopped_plans":[],"paces":[{"plan":"codex","over_pace":true},{"plan":"antigravity","over_pace":true},{"plan":"claudeAgent","over_pace":true}]}\'; exit 0; fi\nexit 0\n')
         off_pace_bin.chmod(0o755)
         off_res = self.run_cli("--start", "JOB-1", str(brief), "--rank", "2", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(off_pace_bin)})
         self.assertIn("Started new", off_res.stdout, off_res.stderr)

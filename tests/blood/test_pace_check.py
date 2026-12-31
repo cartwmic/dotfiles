@@ -27,6 +27,7 @@ from blood_toolchain import require_compiler
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/pace-check"
 sys.path.insert(0, str(REPO / "tests/support"))
+import source_slice
 import google_alerts  # noqa: E402
 import t3_store  # noqa: E402
 
@@ -204,6 +205,7 @@ class PaceCheckCli(unittest.TestCase):
             **os.environ,
             "PATH": f"{self.dir}:{os.environ['PATH']}",
             "HOME": str(self.dir),
+            "T3CODE_HOME": str(self.t3_home),
             "XDG_STATE_HOME": str(self.dir / "state"),
             "T3_ACP_MCP_NODE": "",
             "T3CODE_THREAD_ID": "",
@@ -221,12 +223,483 @@ class PaceCheckCli(unittest.TestCase):
             env.update(extra_env)
         return env
 
+    def connect_host(self, environment):
+        follow = self.dir / ".config/agent-harness/agent-host-follow"
+        follow.parent.mkdir(parents=True)
+        follow.write_text("on\n")
+        remote = self.dir / "destination"
+        remote_bin = remote / ".local/share/blood/bin/pace-check"
+        remote_bin.parent.mkdir(parents=True)
+        remote_bin.symlink_to(self._binary)
+        identity = remote / ".t3/userdata/environment-id"
+        identity.parent.mkdir(parents=True)
+        identity.write_text(environment)
+        links = [{"label": "agent-host", "environmentId": environment}, {"label": "office", "environmentId": "other"}]
+        _write_fake_bin(self.dir / "t3", f"""test "$*" = 'environment list --json' && echo '{json.dumps(links)}'""")
+        local = self.dir / ".local/bin/agent-host-sync"
+        local.parent.mkdir(parents=True)
+        local.write_text((REPO / "dot_local/bin/executable_agent-host-sync").read_text())
+        local.chmod(0o755)
+        hosts = self.dir / ".config/kgate/host"
+        hosts.parent.mkdir()
+        hosts.write_text("test-host")
+        _write_fake_bin(self.dir / "ssh", """
+            for command do :; done
+            export HOME="$HOME/destination"
+            export T3CODE_HOME="$HOME/.t3"
+            unset PACE_CHECK_STATE_DIR XDG_STATE_HOME PACE_CHECK_T3_DB
+            case "$command" in
+                *there-choose-release*)
+                    if [ "$DROP_CHOICE" = yes ]; then
+                        eval "${command##* -- }" >/dev/null
+                        printf 'started\\n{}\\n'
+                        exit 0
+                    fi ;;
+            esac
+            eval "exec ${command##* -- }"
+        """)
+        self.idle_store(remote / ".t3")
+        return remote, hosts
+
+    def idle_store(self, home):
+        original = self.t3_home
+        self.t3_home = home
+        try:
+            self._add_thread("idle", "codex", "gpt", "Idle")
+            self._add_run("done", "idle", "codex", "gpt", "2026-12-28T01:00:00Z", "2026-12-28T01:01:00Z")
+        finally:
+            self.t3_home = original
+
+    def test_unknown_stop_never_poisons_later_delivery(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        invalid = self.run_cli("stop", "codxe")
+        self.assertEqual(invalid.returncode, 2, invalid.stderr)
+        self.assertFalse((self.state_dir / "queue.json").exists())
+        refused = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((refused["action"], refused["outcome"]), ("stop", "unknown-plan"))
+        self.run_cli("stop", "codex")
+        q = json.loads((remote / ".local/state/pace-check/queue.json").read_text())
+        self.assertEqual([row["plan"] for row in q["desktop_stops"]], ["codex"])
+
+    def test_upgrade_sends_existing_holds(self):
+        remote, _ = self.connect_host("test-destination")
+        self.state_dir.mkdir(exist_ok=True)
+        (self.state_dir / "queue.json").write_text(json.dumps(dict(held=[], stopped_plans=[
+            dict(plan="codex", stopped_at="2026-12-28T01:00:00Z")])))
+        self.run_cli("tick", "--json")
+        q = json.loads((self.state_dir / "queue.json").read_text())
+        self.assertGreater(q.get("confirmed_revision", 0), 0)
+        host = json.loads((remote / ".local/state/pace-check/queue.json").read_text())
+        self.assertEqual(host["desktop_stops"][0]["plan"], "codex")
+
+    def test_mismatched_environment_refuses_before_writing_any_stop(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        (remote / ".t3/userdata/environment-id").write_text("other")
+        refused = self.run_cli("stop", "codex")
+        self.assertIn("hold-unconfirmed", refused.stderr)
+        self.assertFalse((remote / ".local/state/pace-check/queue.json").exists())
+
+    def test_unreachable_host_reports_partial_stop_and_retries_latest_release(self):
+        self.protected_chats()
+        remote, hosts = self.connect_host("test-destination")
+        env = {"PATH": str(self.dir) + os.pathsep + os.environ["PATH"], "T3_ACP_MCP_NODE": ""}
+        remote_env = {"PACE_CHECK_STATE_DIR": str(remote / ".local/state/pace-check"),
+                      "T3CODE_THREAD_ID": "thread:subagent:test"}
+
+        def child():
+            return self.run_cli("hook", "codex", stdin='{"prompt":"work"}', extra_env=remote_env).stdout
+
+        stopped = self.run_cli("stop", "codex", extra_env=env)
+        self.assertNotIn("hold-unconfirmed", stopped.stderr)
+        self.assertEqual(json.loads((self.state_dir / "queue.json").read_text())["confirmed_environment"], "test-destination")
+        self.assertIn("desktop", child())
+        hosts.rename(hosts.with_suffix(".offline"))
+        released = self.run_cli("release-next", "codex", extra_env=env)
+        self.assertNotEqual(released.returncode, 0)
+        self.assertIn("agent-host", released.stderr)
+        self.assertIn("desktop", child())
+        self.assertIn("hold-unconfirmed", self.run_cli("stop", "claude", extra_env=env).stderr)
+        hosts.with_suffix(".offline").rename(hosts)
+        self.assertEqual(self.run_cli("tick", "--json", extra_env=env).returncode, 0)
+        self.assertNotIn("desktop", child())
+        self.assertIn("desktop", self.run_cli("hook", "claude", stdin='{"prompt":"work"}', extra_env=remote_env).stdout)
+
+    def test_manual_hold_and_ranked_loser_can_be_released_after_plan(self):
+        self.protected_chats()
+        self.connect_host("test-destination")
+        self.run_cli("hold", "manual")
+        self.run_cli("stop", "codex")
+        for name, rank in (("manual", 1), ("first", 2), ("second", 3)):
+            self.run_cli("mark", name, "--rank", str(rank))
+            self.assertIn("held", self.run_cli("hook", "codex", stdin='{"prompt":"order"}',
+                                              extra_env={"T3CODE_THREAD_ID": name}).stdout)
+        self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertEqual(self.run_cli("release", "manual").returncode, 0)
+        for line in self.sends_log.read_text().splitlines():
+            sent = json.loads(line)
+            accepted = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": sent["body"]}),
+                                    extra_env={"T3CODE_THREAD_ID": sent["thread"]})
+            self.assertEqual(accepted.stdout, "")
+        (self.dir / ".config/agent-harness/agent-host-follow").write_text("off")
+        self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertEqual([json.loads(x)["thread"] for x in self.sends_log.read_text().splitlines()],
+                         ["first", "manual", "second"])
+
+    def test_remote_failed_send_retries_original_winner(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        self.run_cli("stop", "codex")
+        for tid, state in (("away", remote / ".local/state/pace-check"), ("here", self.state_dir)):
+            env = {"PACE_CHECK_STATE_DIR": str(state), "T3CODE_THREAD_ID": tid}
+            self.run_cli("mark", tid, "--rank", "1" if tid == "away" else "2", extra_env=env)
+            self.assertIn("held", self.run_cli("hook", "codex", stdin='{"prompt":"order"}', extra_env=env).stdout)
+        self.fail_flag.touch()
+        self.assertNotEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertFalse(self.sends_log.exists())
+        self.fail_flag.unlink()
+        self.run_cli("tick", "--json")
+        self.run_cli("tick", "--json")
+        self.assertEqual([json.loads(x)["thread"] for x in self.sends_log.read_text().splitlines()], ["away"])
+        self.assertEqual(self.run_cli("release-next", "claude").returncode, 0)
+
+    def test_remote_queued_turn_must_drain_before_release(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        self.run_cli("stop", "codex")
+        self.run_cli("hook", "codex", stdin='{"prompt":"order"}', extra_env={"T3CODE_THREAD_ID": "here"})
+        home = remote / ".t3"
+        runs = "orchestration_v2_projection_runs"
+        t3_store.update(home, runs, "run_id", "done", status="queued", completed_at=None)
+        self.assertNotEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertFalse(self.sends_log.exists())
+        queue = json.loads((remote / ".local/state/pace-check/queue.json").read_text())
+        self.assertEqual(queue["desktop_stops"][0]["plan"], "codex")
+        self.assertIn("hold-unconfirmed", self.run_cli("stop", "claude").stderr)
+        queue = json.loads((remote / ".local/state/pace-check/queue.json").read_text())
+        self.assertEqual({sp["plan"] for sp in queue["desktop_stops"]}, {"codex", "claudeAgent"})
+        t3_store.update(home, runs, "run_id", "done", status="completed", completed_at="2026-12-28T06:01:00Z")
+        self.run_cli("tick", "--json")
+        self.assertEqual([json.loads(x)["thread"] for x in self.sends_log.read_text().splitlines()], ["here"])
+
+    def cross_plan_family(self):
+        self._add_thread("parent", "antigravity", "gemini-4-neon", "Parent")
+        for tid in ("saved", "replacement"):
+            self._add_thread(tid, "codex", "gpt", tid)
+            t3_store.update(self.t3_home, "orchestration_v2_projection_threads", "thread_id", tid,
+                            payload_json=json.dumps(dict(providerInstanceId="codex", lineage=dict(
+                                parentThreadId="parent", relationshipToParent="subagent"))))
+
+    def test_receiver_keeps_cross_plan_waiters_until_choice(self):
+        self.protected_chats()
+        self.cross_plan_family()
+        self.off_file.touch()
+        def send(tid):
+            return self.run_cli("hook", "codex", stdin='{"prompt":"work"}', extra_env={"T3CODE_THREAD_ID": tid}).stdout
+        self.assertEqual(self.run_cli("receive-holds", json.dumps(dict(revision=1, plans=["antigravity"]))).returncode, 0)
+        self.assertIn("held", send("saved"))
+        snapshot = json.dumps(dict(revision=2, choice_revision=2, plans=[]))
+        self.assertEqual(self.run_cli("receive-holds", snapshot).returncode, 0)
+        self.assertEqual(self.run_cli("receive-holds", snapshot).returncode, 0)
+        self.assertIn("held", send("replacement"))
+        self.run_cli("tick", "--json")
+        self.assertFalse(self.sends_log.exists())
+        choice = self.run_cli("choose-release", json.dumps(dict(plan="antigravity", revision=2, rank=1)))
+        self.assertEqual(choice.returncode, 0, choice.stderr)
+        self.run_cli("tick", "--json")
+        self.assertFalse(self.sends_log.exists())
+        self.assertNotEqual(self.run_cli("release-next", "codex").returncode, 0)
+        next_request = json.dumps(dict(revision=3, choice_revision=3, plans=[]))
+        self.assertEqual(self.run_cli("receive-holds", next_request).returncode, 0)
+        choice = self.run_cli("choose-release", json.dumps(dict(plan="codex", revision=3, rank=2**64 - 1)))
+        self.assertEqual(choice.returncode, 0, choice.stderr)
+        self.assertEqual([json.loads(x)["thread"] for x in self.sends_log.read_text().splitlines()], ["saved"])
+
+    def test_pending_release_retains_cross_plan_helpers_until_selection(self):
+        self.protected_chats()
+        remote, hosts = self.connect_host("test-destination")
+        self.cross_plan_family()
+        self.off_file.touch()
+        self.run_cli("stop", "gemini")
+        def send(tid, harness):
+            return self.run_cli("hook", harness, stdin='{"prompt":"work"}', extra_env={"T3CODE_THREAD_ID": tid}).stdout
+        self.assertIn("held", send("parent", "antigravity"))
+        self.assertIn("held", send("saved", "codex"))
+        hosts.rename(hosts.with_suffix(".offline"))
+        self.assertNotEqual(self.run_cli("release-next", "gemini").returncode, 0)
+        with self.subTest("captured"):
+            self.assertIn("saved", json.loads(self.run_cli("list", "--json").stdout)["stopped_threads"])
+        with self.subTest("new descendant"):
+            self.assertIn("held", send("replacement", "codex"))
+        self.run_cli("tick", "--json")
+        with self.subTest("while disconnected"):
+            self.assertFalse(self.sends_log.exists())
+        hosts.with_suffix(".offline").rename(hosts)
+        self.run_cli("tick", "--json")
+        self.run_cli("tick", "--json")
+        self.assertEqual([json.loads(line)["thread"] for line in self.sends_log.read_text().splitlines()], ["parent"])
+
+    def test_unconfirmed_release_and_new_stop_both_visible_without_duplicate_advice(self):
+        self.protected_chats()
+        _, hosts = self.connect_host("test-destination")
+        self.run_cli("stop", "codex")
+        def message():
+            return self.run_cli("hook", "codex", stdin='{"prompt":"order"}', extra_env={"T3CODE_THREAD_ID":"waiting"}).stdout
+        self.assertIn("held", message())
+        hosts.rename(hosts.with_suffix(".offline"))
+        self.assertNotEqual(self.run_cli("release-next", "codex").returncode, 0)
+        with self.subTest("pending"):
+            self.assertNotIn("release-next", message())
+        self.run_cli("stop", "claude")
+        for status in [self.run_cli("list").stdout, json.loads(self.run_cli("list", "--json").stdout)["agent_host"]]:
+            with self.subTest(status=status):
+                self.assertIn("holds unconfirmed", status)
+                self.assertIn("release unconfirmed", status)
+        self.run_cli("stop", "codex")
+        self.assertEqual(message().count("release-next codex"), 1)
+
+    def test_same_plan_stopped_on_both_computers_needs_both_releases(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        state = remote / ".local/state/pace-check"
+        host = {"HOME": str(remote), "PACE_CHECK_STATE_DIR": str(state), "T3CODE_HOME": str(remote / ".t3"),
+                "PACE_CHECK_T3_DB": str(remote / ".t3/userdata/statev2.sqlite")}
+        here, self.t3_home = self.t3_home, remote / ".t3"
+        for tid in ("main-thread-1", "coord-thread-1"):
+            self._add_thread(tid, "codex", "gpt", tid)
+        self.t3_home = here
+        first = "release-next codex on this computer, then pace-check release-next codex on the desktop"
+
+        def order():
+            return self.run_cli("hook", "codex", stdin='{"prompt":"order"}',
+                                extra_env={**host, "T3CODE_THREAD_ID": "away"}).stdout
+
+        for desktop_first in (False, True):
+            with self.subTest(desktop_first=desktop_first):
+                self.run_cli("stop", "codex", extra_env=host)
+                self.assertTrue(json.loads((state / "queue.json").read_text())["stopped_plans"])
+                self.run_cli("stop", "codex")
+                self.assertIn(first, order())
+                if desktop_first:
+                    self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
+                    self.assertFalse(self.sends_log.exists())
+                    self.assertIn(first, order())
+                own = self.run_cli("release-next", "codex", extra_env=host)
+                self.assertEqual(own.returncode, 0, own.stderr)
+                self.assertIn("release-next codex on the desktop", own.stdout)
+                self.assertFalse(self.sends_log.exists())
+                self.assertNotIn("this computer", order())
+                self.assertNotEqual(self.run_cli("release-next", "codex", extra_env=host).returncode, 0)
+                last = self.run_cli("release-next", "codex")
+                self.assertEqual(last.returncode, 0, last.stderr)
+                sent, = [json.loads(line) for line in self.sends_log.read_text().splitlines()]
+                self.assertEqual(sent["thread"], "away")
+                accepted = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": sent["body"]}),
+                                        extra_env={**host, "T3CODE_THREAD_ID": "away"})
+                self.assertEqual(accepted.stdout, "")
+                self.sends_log.unlink()
+
+    def test_desktop_choice_before_the_host_release_resumes_only_one_chat(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        state = remote / ".local/state/pace-check"
+        host = {"HOME": str(remote), "PACE_CHECK_STATE_DIR": str(state), "T3CODE_HOME": str(remote / ".t3"),
+                "PACE_CHECK_T3_DB": str(remote / ".t3/userdata/statev2.sqlite")}
+        here, self.t3_home = self.t3_home, remote / ".t3"
+        for tid in ("main-thread-1", "coord-thread-1"):
+            self._add_thread(tid, "codex", "gpt", tid)
+        self.t3_home = here
+        (remote / ".config/agent-harness").mkdir(parents=True, exist_ok=True)
+        self.off_file.touch()
+
+        def order(tid, env):
+            return self.run_cli("hook", "codex", stdin='{"prompt":"order"}', extra_env={**env, "T3CODE_THREAD_ID": tid}).stdout
+
+        self.run_cli("stop", "codex", extra_env=host)
+        self.run_cli("stop", "codex")
+        for tid, env, rank in (("here", {}, 2), ("away", host, 3), ("late", host, 1)):
+            self.run_cli("mark", tid, "--rank", str(rank), extra_env=env)
+        self.assertIn("held", order("here", {}))
+        self.assertIn("held", order("away", host))
+        self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertIn("held", order("late", host))
+        cleared = self.run_cli("release-next", "codex", extra_env=host)
+        self.assertEqual(cleared.returncode, 0, cleared.stderr)
+        self.assertIn("No chat was sent. To resume one waiting chat", cleared.stdout)
+        self.run_cli("tick", "--json", extra_env=host)
+        self.assertEqual([json.loads(line)["thread"] for line in self.sends_log.read_text().splitlines()], ["here"])
+
+    def test_disconnected_release_retries_one_choice_on_tick(self):
+        self.protected_chats()
+        remote, hosts = self.connect_host("test-destination")
+        self.run_cli("stop", "codex")
+        self.off_file.touch()
+        for name, state, rank in [("first", remote / ".local/state/pace-check", 1), ("second", self.state_dir, 2)]:
+            env = {"PACE_CHECK_STATE_DIR": str(state), "T3CODE_THREAD_ID": name}
+            self.run_cli("mark", name, "--rank", str(rank), extra_env=env)
+            self.assertIn("held", self.run_cli("hook", "codex", stdin='{"prompt":"pending"}', extra_env=env).stdout)
+        hosts.rename(hosts.with_suffix(".offline"))
+        self.assertNotEqual(self.run_cli("release-next", "codex").returncode, 0)
+        attempts = [json.loads(line) for line in (self.state_dir / "log.jsonl").read_text().splitlines()]
+        request = next(r for r in attempts if r["action"] == "release-next")
+        self.assertEqual((request["plan"], request["thread"], request["detail"]), ("codex", "second", "revision=2"))
+        self.assertIn("hold-unconfirmed", self.run_cli("stop", "claude").stderr)
+        self.run_cli("tick", "--json")
+        self.assertFalse(self.sends_log.exists())
+        hosts.with_suffix(".offline").rename(hosts)
+        self.run_cli("tick", "--json")
+        self.run_cli("tick", "--json")
+        sent, = self.sends_log.read_text().splitlines()
+        self.assertEqual(json.loads(sent)["thread"], "first")
+
+    def test_release_next_selects_one_across_hosts_and_replay_cannot_send_again(self):
+        self.protected_chats()
+        remote, _ = self.connect_host("test-destination")
+        remote_state = remote / ".local/state/pace-check"
+        remote_env = {"HOME": str(remote), "PACE_CHECK_STATE_DIR": str(remote_state),
+                      "T3CODE_HOME": str(remote / ".t3"), "PACE_CHECK_T3_DB": str(remote / ".t3/userdata/statev2.sqlite")}
+        for plan, harness, local_rank, remote_rank, winner in [
+            ("codex", "codex", 5, 1, "away"),
+            ("claudeAgent", "claude", 1, 5, "here"),
+            ("antigravity/Claude and GPT", "antigravity", 1, 1, "here"),
+            ("antigravity", "antigravity", 3, 2, "away"),
+        ]:
+            self.run_cli("stop", plan)
+            for where, env, rank in [("here", {}, local_rank), ("away", remote_env, remote_rank)]:
+                tid = f"{where}-{plan}"
+                if plan == "antigravity/Claude and GPT":
+                    original_home = self.t3_home
+                    self.t3_home = Path(env.get("T3CODE_HOME", original_home))
+                    self._add_thread(tid, "antigravity", "claude-opus-4", tid)
+                    self.t3_home = original_home
+                self.assertEqual(self.run_cli("mark", tid, "--rank", str(rank), extra_env=env).returncode, 0)
+                held = self.run_cli("hook", harness, stdin='{"prompt":"save this"}',
+                                    extra_env={**env, "T3CODE_THREAD_ID": tid})
+                self.assertIn("held", held.stdout)
+            lose_reply = plan == "antigravity"
+            result = self.run_cli("release-next", plan, extra_env={"DROP_CHOICE": "yes" if lose_reply else "no"})
+            self.assertEqual(result.returncode, 1 if lose_reply else 0, result.stderr)
+            if lose_reply:
+                self.assertIn("release unconfirmed", result.stderr)
+            sent, = self.sends_log.read_text().splitlines()
+            self.assertEqual(json.loads(sent)["thread"], f"{winner}-{plan}")
+            self.sends_log.unlink()
+            if lose_reply:
+                status = json.loads(self.run_cli("list", "--json").stdout)
+                self.assertEqual(status["agent_host"], "release unconfirmed")
+                self.assertIn("agent-host: release unconfirmed", self.run_cli("list").stdout)
+                host_log = [json.loads(line) for line in (remote_state / "log.jsonl").read_text().splitlines()]
+                chosen = [r for r in host_log if r["action"] == "choose-release"][-1]
+                self.assertEqual(chosen["thread"], f"{winner}-{plan}")
+                self.assertEqual(chosen["detail"], f"revision={status['revision']}")
+                transport = self.dir / ".local/state/agent-ops/agent-host-sync.jsonl"
+                failure = json.loads(transport.read_text().splitlines()[-1])
+                self.assertEqual((failure["action"], failure["outcome"], failure["revision"]),
+                                 ("choose-release", "unconfirmed", status["revision"]))
+                self.off_file.touch()
+                self.run_cli("tick", "--json")
+                self.run_cli("tick", "--json", extra_env=remote_env)
+                self.assertFalse(self.sends_log.exists(), "automatic tick released a second chat")
+            q = json.loads((remote_state / "queue.json").read_text())
+            replay = self.run_cli("choose-release", json.dumps(dict(plan=plan, revision=q["desktop_revision"],
+                                  rank=local_rank)), extra_env=remote_env)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertFalse(self.sends_log.exists())
+
+    def test_installed_helper_commands_respect_hard_stops_while_pacing_is_off(self):
+        binary = self.dir / ".local/share/blood/bin/pace-check"
+        binary.parent.mkdir(parents=True)
+        binary.symlink_to(self._binary)
+        switch = self.dir / ".config/agent-harness/pace-check.off"
+        switch.parent.mkdir(parents=True)
+        switch.touch()
+        env = dict(os.environ, HOME=str(self.dir), T3CODE_HOME=str(self.t3_home), PACE_CHECK_STATE_DIR=str(self.state_dir),
+                   T3CODE_THREAD_ID="thread:subagent:example")
+        self.idle_store(self.t3_home)
+        stopped = self.run_cli("receive-holds", json.dumps(dict(revision=1, plans=["codex", "claudeAgent", "antigravity"])))
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        config = self.dir / "chezmoi.yaml"
+        config.write_text('{"data":{"profile":"personal","hub":{"enabled":false}}}')
+        commands = [(REPO / ".chezmoitemplates/codex_pace_check_command").read_text()]
+        for template in ["dot_claude/modify_settings.json.tmpl", "dot_gemini/config/modify_hooks.json.tmpl"]:
+            text = (REPO / template).read_text()
+            script = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(text)), "--config", str(config),
+                                     "execute-template"],
+                                    input=text, env=env, capture_output=True, text=True, check=True).stdout
+            settings = json.loads(subprocess.run(["sh", "-c", script], input="{}", env=env,
+                                                 capture_output=True, text=True, check=True).stdout)
+            if "pace-check" in settings:
+                commands.append(settings["pace-check"]["PreInvocation"][0]["command"])
+            else:
+                commands.extend(h["command"] for group in settings["hooks"]["UserPromptSubmit"]
+                                for h in group["hooks"] if "pace-check" in h["command"])
+        self.assertEqual(len(commands), 3)
+        for command in commands:
+            with self.subTest(command=command):
+                result = subprocess.run(["sh", "-c", command], input='{"prompt":"inspect checkout"}',
+                                        env=env, capture_output=True, text=True, check=True)
+                self.assertIn("desktop", result.stdout)
+
+    @unittest.skipIf(Path("/run/systemd/system").exists(), "requires a host without a system manager")
+    def test_container_receiver_without_managed_scopes(self):
+        self.idle_store(self.t3_home)
+        tools = self.dir / "empty"
+        tools.mkdir()
+        result = self.run_cli("receive-holds", json.dumps(dict(revision=1, plans=["codex"])),
+                              extra_env={"PATH": str(tools)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_desktop_stop_blocks_remote_helpers_until_confirmed_release(self):
+        def receive(revision, plans):
+            return self.run_cli("receive-holds", json.dumps(dict(revision=revision, plans=plans)))
+
+        def helper():
+            return self.run_cli("hook", "codex", stdin='{"prompt":"check the diff"}',
+                                extra_env={"T3CODE_THREAD_ID": "thread:subagent:child"})
+
+        self.off_file.touch()
+        self.idle_store(self.t3_home)
+        first = receive(2, ["codex"])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(json.loads(first.stdout), dict(revision=2, plans=["codex"]))
+        self.assertEqual(receive(2, ["codex"]).returncode, 0)
+        self.assertNotEqual(receive(1, []).returncode, 0)
+        self.assertNotEqual(receive(2, []).returncode, 0)
+        self.assertIn("desktop", helper().stdout)
+        self.assertNotEqual(self.run_cli("release-next", "codex").returncode, 0)
+        self.assertIn("desktop", helper().stdout)
+        self.protected_chats()
+        self.run_cli("stop", "claude", extra_env={"T3_ACP_MCP_NODE": ""})
+        self.assertEqual(receive(3, []).returncode, 0)
+        self.assertNotEqual(receive(2, ["codex"]).returncode, 0)
+        self.assertNotIn("desktop", helper().stdout)
+        self.assertEqual([r["plan"] for r in json.loads(self.run_cli("list", "--json").stdout)["stopped_plans"]], ["claudeAgent"])
+
     def test_plain_shell_gemini_holds_before_interrupt_and_preserves_queued_work(self):
+        self.exercise_interrupt(False)
+
+    def test_desktop_interrupts_nested_helper_and_checks_for_survivors(self):
+        self.exercise_interrupt(True)
+
+    def test_local_stop_interrupts_nested_helper(self):
+        self.exercise_interrupt(False, nested=True)
+
+    def exercise_interrupt(self, remote, nested=False):
         self.protected_chats()
         for tid in ("busy", "waiting", "caller", "thread:delegated-task:helper"):
             self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
             self._add_run("run-" + tid, tid, "antigravity", "gemini-4-neon", "2026-12-28T05:55:00Z", None)
         t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "run-waiting", status="queued")
+        if remote or nested:
+            self._add_thread("middle", "codex", "gpt", "middle")
+            for child, parent in (("middle", "busy"), ("thread:delegated-task:helper", "middle"), ("caller", None)):
+                t3_store.update(self.t3_home, "orchestration_v2_projection_threads", "thread_id", child,
+                                payload_json=json.dumps(dict(providerInstanceId="codex", lineage=dict(
+                                    parentThreadId=parent, relationshipToParent="subagent" if parent else None))))
+                if child != "middle":
+                    t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "run-" + child,
+                                    provider_instance_id="codex")
         import base64
         import hashlib
         import http.server
@@ -269,7 +742,7 @@ class PaceCheckCli(unittest.TestCase):
                     mask = self.rfile.read(4)
                     request = json.loads(bytes(v ^ mask[i % 4] for i, v in enumerate(self.rfile.read(length))))
                     assert request["tag"] == "orchestration.dispatchCommand"
-                    assert set(json.loads(queue_file.read_text())["stopped_plans"][0]["threads"]) == {
+                    assert set(json.loads(queue_file.read_text())["desktop_stops" if remote else "stopped_plans"][0]["threads"]) == {
                         "busy", "waiting", "thread:delegated-task:helper",
                     }
                     cmd = request["payload"]
@@ -290,6 +763,19 @@ class PaceCheckCli(unittest.TestCase):
         cli = _write_fake_bin(self.dir / "session", 'test "$1" = auth && echo test-only')
         _write_fake_bin(self.dir / "sleep", "exit 1")
         env = {"T3CODE_THREAD_ID": "caller", "PACE_CHECK_T3_BIN": str(cli), "PACE_CHECK_NODE_BIN": "node"}
+        if remote:
+            command = ("receive-holds", json.dumps(dict(revision=1, plans=["antigravity"])))
+            pending = self.run_cli(*command, extra_env=env)
+            self.assertNotEqual(pending.returncode, 0)
+            self.assertIn("interrupt pending:busy", pending.stderr)
+            self.assertFalse(pending.stdout)
+            done = self.run_cli(*command, extra_env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout), json.loads(command[1]))
+            self.assertEqual([c["threadId"] for c in calls], ["busy", "thread:delegated-task:helper"] * 2)
+            hook = self.run_cli("hook", "codex", stdin='{"prompt":"replacement"}', extra_env={"T3CODE_THREAD_ID":"middle"})
+            self.assertIn("desktop", hook.stdout)
+            return
         pending = self.run_cli("stop", "gemini", extra_env={**env, "PATH": f"{self.dir}:{os.environ['PATH']}"})
         self.assertEqual(pending.returncode, 1, pending.stderr)
         self.assertIn("interrupt pending:busy", pending.stderr)
@@ -315,6 +801,9 @@ class PaceCheckCli(unittest.TestCase):
                           by_thread["thread:delegated-task:helper"]["runId"],
                           by_thread["thread:delegated-task:helper"]["holdQueue"]),
                          ("run.interrupt", "run-thread:delegated-task:helper", False))
+        if nested:
+            hook = self.run_cli("hook", "codex", stdin='{"prompt":"replacement"}', extra_env={"T3CODE_THREAD_ID":"middle"})
+            self.assertIn("held", hook.stdout)
         self.assertIn("threads=2 queues=1", stop.stdout + stop.stderr)
         self.assertIn("Other computers were not touched", stop.stdout + stop.stderr)
         for tid in ("busy", "waiting"):
@@ -1509,7 +1998,7 @@ print(json.dumps({'structuredContent': out}))
             self.assertEqual(self.run_cli("hold", "shared-a").returncode, 0)
             t3 = "/x/userdata/providers/antigravity/a"
             for root, profile, outcomes, says in (("chat-a", t3, ["hold-stopped"], "This chat is held"), ("nobody", t3, ["pass-unknown-chat"], "{}"), ("nobody", "", [], "{}"),
-                                                  ("nobody", t3, ["stopped-unknown-chat", "hold-stopped"], "This message was not saved: send it again after `pace-check release-next antigravity`")):
+                                                  ("nobody", t3, ["stopped-unknown-chat", "hold-stopped"], "This message was not saved: to clear the stop, run pace-check release-next antigravity, then check pace-check list --json because each plan resumes its highest-ranked eligible chat. Then send it again.")):
                 if "stopped-unknown-chat" in outcomes:
                     queue = json.loads((self.state_dir / "queue.json").read_text())
                     (self.state_dir / "queue.json").write_text(json.dumps({**queue, "stopped_plans": [{"plan": "antigravity", "stopped_at": "2026-12-28T05:00:00Z", "reason": "test"}]}))
