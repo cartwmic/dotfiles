@@ -2720,6 +2720,9 @@ const seen=await review();
 assert.equal(seen.outcome,'reviewed',JSON.stringify(seen.summary));
 for (const {brief} of seen.agents) {
  assert.match(brief,/The owner was not asked\. The lead says this is a small repair .*"It repairs one of our own tests\.".*Afterwards he reads only this: "Repaired the price test\."/);
+ assert.match(brief,/update of an outside library that closes known security flaws, that he would not notice and that one step undoes/);
+ assert.match(brief,/touches access, sign-ins, data, privacy, or any other security behavior.*touches the work computer in a new way/);
+ assert.match(brief,/Set fits to false if the diff changes anything beyond that narrow scope/);
  assert.doesNotMatch(brief,/Treat it as approved/);
 }
 reviewed(7,doubted([first,'declined']));

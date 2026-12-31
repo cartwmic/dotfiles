@@ -85,9 +85,9 @@ export function brief(p: Payload, item: Loaded & { evidence?: string }, job: Job
     "List a project folder with " + git + " show " + item.head + ":<folder>/. For installed tools, use command -v when permitted and follow the launcher. With only repository access, read the install instructions instead. " +
       "Search only a named project, install or state folder. Never scan the whole home folder or filesystem root, even with a depth or time limit. Say which evidence you could not locate.",
     "Any file as the change leaves it: " + git + " show " + item.head + ":<path>",
-    "", small ? "The owner was not asked. The lead says this is a small repair of our own tests or agent set-up that he would not notice: " + JSON.stringify(small.reason) +
-      " Judge that yourself. It is not small if he would notice it, or if it cuts something, weakens safety or proof, costs money, touches data, privacy or security, " +
-      "changes a promise, or brings anything new to the work computer. Afterwards he reads only this: " + JSON.stringify(small.repaired) +
+    "", small ? "The owner was not asked. The lead says this is a small repair (a repair of our own tests or agent set-up, or an update of an outside library that closes known security flaws, that he would not notice and that one step undoes): " + JSON.stringify(small.reason) +
+      " Judge that yourself from the diff. It is not small if he would notice it, if it is not one-step reversible, or if it cuts something, weakens safety or proof, costs money, touches access, sign-ins, data, privacy, or any other security behavior, " +
+      "changes a promise, or touches the work computer in a new way. Set fits to false if the diff changes anything beyond that narrow scope (such as mislabeling an application, access, or sign-in change as a library update). Afterwards he reads only this: " + JSON.stringify(small.repaired) +
       " Set fits to false if that does not say plainly and truly what this repairs. What the lead asks for:"
       : "What the owner approved, or was asked for and has not answered yet. Treat it as approved:",
     ...lines.map((line, i) => "line-" + (i + 1) + ": " + line),
