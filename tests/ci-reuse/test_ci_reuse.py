@@ -269,7 +269,38 @@ class Workflow(unittest.TestCase):
         self.assertCountEqual(job.split("needs: [")[1].split("]")[0].split(", "), names)
         check = textwrap.dedent(job.rsplit("        run: |\n", 1)[1])
 
-        def verify(event, expected, run="", ref="refs/heads/main", blood_changed="true", **changes):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        gh = root / "gh"
+        gh.write_text(GH)
+        gh.chmod(0o755)
+        repo = "cartwmic/dotfiles"
+        owner = {"full_name": repo, "owner": {"id": 8123}}
+        merge, head = "a" * 40, "b" * 40
+        mac = dict(name="mise-tests", id=73, run_id=77, run_attempt=2, head_sha=head,
+                   status="completed", conclusion="cancelled", runner_id=0, runner_name="",
+                   runner_group_id=0, runner_group_name="", steps=[], labels=["macos-15-intel"],
+                   created_at="2026-12-28T18:59:07Z", started_at="2026-12-28T18:59:07Z",
+                   completed_at="2026-12-28T19:14:09Z")
+        passed = dict(context="mini/mise-tests/77/2", description=f"reviewed {merge} job 73",
+                      creator={"id": 8123}, state="success")
+        env = {"PATH": f"{root}:{os.environ['PATH']}", "FAKE_GH_FIXTURE": str(root / "api"),
+               "GITHUB_EVENT_PATH": str(root / "event"), "GITHUB_REPOSITORY": repo,
+               "GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SHA": merge}
+
+        def verify(event, expected, run="", ref="refs/heads/main", blood_changed="true",
+                   statuses=(), rows=(mac,), source=owner, repository=owner, notice=True, **changes):
+            pr = {"number": 42, "head": {"repo": source, "sha": head}, "base": {"repo": owner, "ref": "main"},
+                  "merge_commit_sha": merge}
+            (root / "event").write_text(json.dumps({"repository": repository, "pull_request": pr}))
+            (root / "api").write_text(json.dumps({
+                f"repos/{repo}/commits/{merge}/statuses": [statuses],
+                f"repos/{repo}/check-runs/73/annotations": [
+                    {"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}
+                ] if notice else [],
+                f"repos/{repo}/actions/runs/77/attempts/2/jobs": {"total_count": len(rows), "jobs": rows},
+            }))
             results = dict.fromkeys(names, "success")
             results["plan" if event == "pull_request" else "pr-checks"] = "skipped"
             if event == "pull_request" and blood_changed == "false" and "blood" not in changes:
@@ -281,7 +312,8 @@ class Workflow(unittest.TestCase):
             if event == "pull_request" and blood_changed is not None:
                 needs["pr-checks"]["outputs"] = {"blood_changed": blood_changed}
             done = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True,
-                                  env={**os.environ, "NEEDS": json.dumps(needs), "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref})
+                                  timeout=5 if statuses and statuses[0]["state"] == "pending" else None,
+                                  env={**env, "NEEDS": json.dumps(needs), "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref})
             self.assertEqual(done.returncode, expected, (event, results, run, blood_changed, done.stdout, done.stderr))
             self.assertEqual(json.loads(done.stdout), {"event_name": event, "ref": ref, "plan.outputs.run": run, **results})
 
@@ -317,6 +349,53 @@ class Workflow(unittest.TestCase):
         for invalid in ("0", " ", "unverified", "-1"):
             verify("push", 1, invalid, **skipped)
         verify("unknown", 1)
+
+        def verdict(expected, hosted="cancelled", statuses=(passed,), **kwargs):
+            kwargs.setdefault("rows", [dict(mac, conclusion=hosted)])
+            verify("pull_request", expected, ref="refs/pull/42/merge", statuses=statuses,
+                   **{"mise-tests": hosted}, **kwargs)
+
+        verdict(0)
+        verdict(0, hosted="abandoned", rows=[mac])
+        verdict(1, hosted="abandoned", rows=[mac], notice=False)
+        verdict(1, repository=dict(owner, full_name="other/dotfiles"))
+        for invalid in (None, 0, -1, True, 8123.0, "8123", 8124):
+            verdict(1, repository=dict(owner, owner={"id": invalid}))
+        verdict(0, rows=[dict(mac, completed_at="2026-12-28T19:14:07Z")])
+        verdict(1, hosted="failure")
+        verdict(1, tests="failure")
+        verdict(1, blood="failure")
+        verdict(1, source=dict(owner, full_name="other/dotfiles"))
+        verdict(1, rows=[mac, mac])
+        verdict(1, rows=[])
+        for change in (dict(runner_id=1), dict(runner_name="Runner"), dict(steps=[{}]),
+                       dict(run_attempt=1), dict(run_id=78), dict(head_sha=merge), dict(id=74),
+                       dict(conclusion="failure"), dict(completed_at="2026-12-28T19:14:06Z")):
+            with self.subTest(change=change):
+                verdict(1, rows=[dict(mac, **change)])
+        for change in (dict(creator={"id": 1}), dict(state="error"),
+                       dict(description=f"reviewed {head} job 73")):
+            with self.subTest(change=change):
+                verdict(1, statuses=[dict(passed, **change)])
+        failed = dict(passed, state="failure")
+        for previous in ("mini/mise-tests/77/1", "MINI/mise-tests/66/3"):
+            old = dict(failed, context=previous, description=f"reviewed {merge} job 11")
+            for hosted, current in (("success", []), ("cancelled", [passed])):
+                with self.subTest(hosted=hosted, previous=previous):
+                    verdict(1, hosted=hosted, statuses=current + [old])
+                    verdict(0, hosted=hosted, statuses=current + [dict(old, state="error")])
+                    verdict(0, hosted=hosted, statuses=current + [dict(old, creator={"id": 1})])
+        verdict(1, notice=False)
+        verdict(1, statuses=[], rows=[dict(mac, runner_id=4)])
+        verdict(0, statuses=[passed, dict(passed, state="pending")])
+        verdict(1, statuses=[passed, passed])
+        verdict(1, statuses=[failed, passed])
+        verdict(1, hosted="success", statuses=[failed])
+        unavailable = [dict(passed, state="error"), dict(passed, state="pending")]
+        verdict(0, hosted="success", statuses=unavailable)
+        verdict(0, hosted="success", statuses=unavailable[1:])
+        verdict(1, statuses=unavailable)
+        verdict(0, hosted="success", statuses=[])
 
 
 if __name__ == "__main__":

@@ -88,8 +88,14 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
             cut_path = cwd / "cut"
             if prog_name in ("gh", "t3") and cut_path.exists():
                 cut = json.loads(cut_path.read_text())
-                seen = sum(any(cut["text"] in arg for arg in json.loads(line)) for line in calls_path.read_text().splitlines())
-                if any(cut["text"] in arg for arg in args) and seen == cut["count"] and not cut["after"]:
+                calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
+                if following := cut.get("following"):
+                    # The final PR read follows the second owner comment check.
+                    checks = [i for i, call in enumerate(calls) if any(following in arg for arg in call)]
+                    calls = calls[checks[1] + 1:] if len(checks) >= 2 else []
+                def matches(call):
+                    return any(arg.endswith(cut["text"]) if following else cut["text"] in arg for arg in call)
+                if matches(args) and sum(map(matches, calls)) == cut["count"] and not cut["after"]:
                     hold_before = True
         if hold_before:
             _hold(cwd, client_pid, server_ppid)
@@ -187,6 +193,41 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                         emit(data.get("comments", []))
                     emit([])
                 route = args[1].split("/", 3)[-1]
+                if "mini" in data:
+                    mini = data["mini"]
+                    target = data[str(mini["run"]["pull_requests"][0]["number"])]
+                    if mini.get("watch") and "/check-runs?" in route:
+                        app = {"slug": "github-actions"}
+                        finished = (cwd / "sent").exists()
+                        aggregate = dict(mini["aggregate"][0], id=45, app=app)
+                        if finished:
+                            aggregate.update(status="completed", conclusion="success")
+                        emit([{"check_runs": [dict(mini["job"], app=app), aggregate]}])
+                    if args[1] == "repos/cartwmic/dotfiles":
+                        emit(mini["repository"])
+                    if route == "user":
+                        emit({"id": mini["account"]})
+                    if route == "actions/workflows/ci.yml/runs?event=pull_request&head_sha=" + target["head"]["sha"] + "&per_page=100":
+                        emit({"total_count": 1, "workflow_runs": [mini["run"]]})
+                    if route == "actions/runs/33/attempts/2/jobs?per_page=100":
+                        job = mini["job"]
+                        jobs = [job] + mini.get("aggregate", [])
+                        emit({"total_count": len(jobs), "jobs": jobs})
+                    if route == "commits/" + target["merge_commit_sha"] + "/statuses?per_page=100":
+                        pending = cwd / "pending"
+                        history = mini.get("history", {}).get(target["merge_commit_sha"], [])
+                        emit([[json.loads(pending.read_text())] if pending.exists() else [], mini.get("statuses", []) + history])
+                    if route == "check-runs/44/annotations":
+                        emit([] if mini.get("external") else [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}])
+                    if route == "statuses/" + target["merge_commit_sha"]:
+                        row = dict(arg.split("=", 1) for arg in args if "=" in arg)
+                        row["creator"] = {"id": mini["account"]}
+                        if row["state"] == "pending":
+                            row["id"] = 45
+                            (cwd / "pending").write_text(json.dumps(row))
+                        else:
+                            (cwd / "sent").write_text(json.dumps(row))
+                        emit(row)
                 if route == "commits/main":
                     if data["fault"] == "move":
                         original = data["base"]
@@ -241,6 +282,9 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                             emit(dict(target, merged=False))
                         if reads == 1:
                             emit(dict(target, merge_commit_sha=None))
+                    if not target.get("merged") and "merge_commit_sha" not in target:
+                        target = dict(target, merge_commit_sha="b" * 40,
+                                      base={"repo": {"owner": {"id": 8123}}, **target["base"]})
                     emit(target)
                 if route.startswith("statuses/"):
                     assert "context=land/reviewed" in args and "state=success" in args
@@ -328,6 +372,11 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                             run["id"] = 100 + number
                         # What an earlier (id 1) or a later (id 999) test run of the same head gave.
                         pages[0]["check_runs"][:0] = [{**pages[0]["check_runs"][0], "id": int(run), "conclusion": how} for run, how in data.get("again", {}).get(head, {}).items()]
+                        if "macSuite" in data:
+                            ok = pages[0]["check_runs"][0]
+                            ok["check_suite"] = {"id": 71}
+                            pages[0]["check_runs"].append({**ok, "name": "mise-tests", "id": 44,
+                                "check_suite": {"id": data["macSuite"]}, "conclusion": data.get("macResult", "cancelled")})
                         if broken:  # The other jobs of the run and how each ended.
                             pages[0]["check_runs"] += [{"name": name, "status": "completed", "conclusion": how, "app": {"slug": "github-actions"}, "head_sha": head}
                                                        for name, how in data.get("jobs", {}).items()]

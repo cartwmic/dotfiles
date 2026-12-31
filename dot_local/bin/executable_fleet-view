@@ -633,7 +633,7 @@ def saved_question(need):
     return not need.get("is_gate") and bool(need.get("readerText"))
 
 
-def need_lines(need, now, *, expand_cached=False):
+def need_lines(need, now, *, expand_cached=False, for_reader=False):
     """Always include the full question. Saved wording is only a writing aid."""
     asked = fs.parse_time(need["askedAt"])
     age = ", %s old" % ago(now - asked) if asked else ""
@@ -649,7 +649,7 @@ def need_lines(need, now, *, expand_cached=False):
     saved = None if (expand_cached or has_story) else need.get("cached_text")
     suffix = " [WRITE NEW — save as === %s ===]" % tag if tag and not saved else ""
     out = [header + suffix]
-    if has_story and need.get("reserved_release"):
+    if has_story and need.get("reserved_release") and not for_reader:
         out.append("[VERBATIM — copy word for word]")
     if saved:
         out.append("[CACHED — check against full item; key=%s] %s" % (tag, saved))
@@ -693,7 +693,7 @@ def need_lines(need, now, *, expand_cached=False):
         out.append("Opened: %d %s" % (asked_u.day, asked_u.strftime("%b")))
     if need.get("owner"):
         out.append("After your answer: %s" % need["owner"])
-    if need.get("context_lines"):
+    if need.get("context_lines") and not for_reader:
         out += [""] + list(need["context_lines"])
     answers = ["- %s%s%s" % (c.get("value"), ": " + flat(c["description"]) if c.get("description") else "", " (needs a reason)" if c.get("requireReason") else "")
                for c in need["choices"]]
@@ -1466,7 +1466,7 @@ DEFAULT_RUNNING_GROUPS = frozenset({
 })
 
 
-def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sections=False, use_memo=True):
+def check_in(now, row, start, save_shown=True, *, questions_only=False, include_chat=False, all_sections=False, use_memo=True):
     thread = row["thread"]
     since = fs.parse_time(start)
     if start is not None and (since is None or since > now):
@@ -1476,10 +1476,10 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     prev_shot = None
     prev_shot_utc = None
     prev_shot_since = None
-    if main:
+    if main or questions_only:
         try:
             prev_shot = load_shot()
-            prev_shot_utc = fs.parse_time(prev_shot.get("utc"))
+            prev_shot_utc = fs.parse_time(prev_shot.get("unread_utc", prev_shot.get("utc")))
             prev_shot_since = fs.parse_time(prev_shot.get("since"))
             if since is None:
                 since = prev_shot_since
@@ -1487,7 +1487,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             pass
     compact = main and since is None
     saved = fs.utc_stamp(since) if since else None
-    if main:
+    if main and not questions_only:
         try:
             talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, since=since)
         except Exception as error:
@@ -1496,12 +1496,12 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     since = since or context
     explicit_since = fs.parse_time(start) if start is not None else None
     unread_since = explicit_since if explicit_since is not None else (prev_shot_since or prev_shot_utc)
-    pending_queue, pending_news = read_saved_news_snapshot(thread) if main else (None, None)
+    pending_queue, pending_news = read_saved_news_snapshot(thread) if main and not questions_only else (None, None)
     effective_save_shown = save_shown and os.environ.get("FLEET_VIEW_SAVE_SHOWN", "1") != "0"
 
     # Save previous check-in's decision numbers (using saved board_keys) BEFORE running unread sync in parallel with gather()
     pre_context_error = None
-    if main and ic is not None and prev_shot is not None:
+    if main and not questions_only and ic is not None and prev_shot is not None:
         pre_context_error = ic.save_active_decisions_to_cache(
             state_dir() / "plane-context-cache.json",
             prev_shot,
@@ -1512,7 +1512,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     effective_all = bool(all_sections or not main)
     # Overlap gather() and unread-results sync+render in parallel!
     with ThreadPoolExecutor(max_workers=2) as par:
-        gather_fut = par.submit(gather, now, context)
+        gather_fut = par.submit(gather_cards_only, now) if questions_only else par.submit(gather, now, context)
         unread_fut = par.submit(
             read_unread_results,
             thread, unread_since, now,
@@ -1520,7 +1520,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             notices_file=pending_queue if (pending_queue is not None and pending_news) else None,
             check_in_id=row["id"],
             save_shown=effective_save_shown,
-        ) if main else None
+        ) if main and not questions_only else None
         data = gather_fut.result()
         unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx, unread_sync_locked, pending_bg_msgs = (
             unread_fut.result() if unread_fut is not None else ([], None, set(), set(), None, False, 0)
@@ -1532,14 +1532,13 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     if unread_error:
         errors["unread_results"] = unread_error
     try:
-        paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
-        if not isinstance(paragraphs, dict):
-            raise ValueError
-        data["paragraphs"] = paragraphs
-    except FileNotFoundError:
-        pass
-    except (ValueError, OSError):
-        errors["background"] = "Could not read older card paragraphs."
+        data["paragraphs"] = read_card_paragraphs()
+    except Failure as error:
+        errors["background"] = str(error)
+    missing = [UNREAD[key] for key in ("open_items", "gate_table", "threads", "background") if key in errors]
+    if questions_only and missing:
+        row["errors"] = errors
+        raise Failure("Could not read " + ", ".join(missing) + ". Refresh the questions before showing a batch.")
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
     ctx_bundle = None
@@ -1615,6 +1614,21 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             need["owner"] = resolve_need_owner(need, data.get("handoffs"), thread_titles, plane_items_map)
         if pre_context_error:
             errors["owner_context"] = pre_context_error
+    linked = data["db"].get("linked_questions", [])
+    if questions_only:
+        previous = prev_shot or {}
+        prior = ic.decision_context(previous) if ic else previous.get("needs", [])
+        answer_context = [{k: q.get(k) for k in ("n", "runId", "board_keys", "text", "question", "links")}
+                          for q in prior]
+        lines = check_in_lines(needs, len(needs), {"since": None}, [], now)
+        save_shot({"id": row["id"], "utc": fs.utc_stamp(now), "needs": needs,
+                   "since": saved, "unread_utc": fs.utc_stamp(prev_shot_utc) if prev_shot_utc else None,
+                   "answer_context": answer_context, "linked_count": len(linked)})
+        if errors:
+            lines += ["", "Could not be read: %s." % ", ".join(title for key, title in UNREAD.items() if key in errors)]
+        print_lines(lines + linked + ["", "End of the material."])
+        row.update(outcome="partial" if errors else "ok", count=len(needs), linked_questions=len(linked), errors=errors)
+        return 0
     coordinator_id, _ = fs.coordinator_thread_id(state_dir())
     steward_ids, _ = fs.load_steward_ids(state_dir())
     in_flight = fs.build_in_flight(
@@ -1807,7 +1821,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
-    lines += data["db"].get("linked_questions", [])
+    lines += linked
     if main or thread == "cli":
         entry, read_error = last_allowances(state_dir() / "workflows.jsonl")
         row["pace_scan"] = entry.get("checkedAt") or entry.get("utc")
@@ -1851,7 +1865,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                 ))
                 for need in needs
             ]
-        current_shot = {"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": details}
+        current_shot = {"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": details, "linked_count": len(linked), "missing_sources": missing}
         try:
             staged_name, staged_path = stage_shot(current_shot)
         except Failure:
@@ -1891,9 +1905,68 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     return 0
 
 
-def item(now, row, n):
+def ordered_questions(needs, deadlines):
+    return sorted(needs, key=lambda q: (not q.get("urgent"), q["n"] not in deadlines, deadlines.get(q["n"])))
+
+
+def reader_shot(row):
     shot = load_shot()
     row["check_in"] = shot["id"]
+    if UNREAD["background"] in shot.get("missing_sources", []):
+        raise Failure("Could not read older card background. Refresh the questions before using their wording.")
+    return shot
+
+
+def shown_questions(args, row):
+    shot = reader_shot(row)
+    numbered = {q["n"]: q for q in shot["needs"]}
+    for n in args.urgent:
+        if n not in numbered:
+            raise Failure("use --urgent with a question number in this check-in")
+        numbered[n] = dict(numbered[n], urgent=True)
+    row["urgent_updates"] = args.urgent
+    if args.clarify:
+        if len(set(args.clarify)) != len(args.clarify) or not numbered.keys() >= set(args.clarify):
+            raise Failure("give each question number from the posted check-in once")
+        selected = [numbered[n] for n in args.clarify]
+        lines = ["Which question and choice did you mean?"]
+        remaining = 0
+    else:
+        if shot.get("missing_sources"):
+            raise Failure("Could not read " + ", ".join(shot["missing_sources"]) + ". Refresh questions before showing a batch.")
+        if args.batch < 1:
+            raise Failure("give a positive batch size")
+        shown = set(args.shown)
+        deadlines = {}
+        for spec in args.due:
+            key, _, stamp = spec.partition("=")
+            when = fs.parse_time(stamp)
+            if not key.isdecimal() or int(key) not in numbered or int(key) in deadlines or when is None:
+                raise Failure("use --due NUMBER=ISO_TIME once per dated question from this check-in")
+            deadlines[int(key)] = when
+        pending = [q for n, q in numbered.items() if n not in shown]
+        selected = ordered_questions(pending, deadlines)[:args.batch]
+        remaining = len(pending) - len(selected)
+        row.update(shown=sorted(shown), deadlines={str(n): fs.utc_stamp(t) for n, t in deadlines.items()})
+        lines = []
+    linked_count = 0 if args.clarify else shot.get("linked_count", 0)
+    for question in selected:
+        if lines:
+            lines.append("")
+        lines.extend(need_lines(question, fs.parse_time(shot["utc"]), expand_cached=True, for_reader=True))
+    if remaining:
+        lines.extend(["", f"{remaining} more waiting. Say “next” or “all” to see them."])
+    if linked_count:
+        if lines:
+            lines.append("")
+        lines.append("1 question without a card needs checking." if linked_count == 1 else f"{linked_count} questions without cards need checking.")
+    print_lines(lines or ["No questions left in this check-in."])
+    row.update(outcome="ok", numbers=[q["n"] for q in selected], remaining=remaining, linked_questions=linked_count)
+    return 0
+
+
+def item(now, row, n):
+    shot = reader_shot(row)
     need = next((it for it in shot["needs"] if it.get("n") == n or n in (it.get("folded_numbers") or [])), None)
     has_explicit_numbers = any(isinstance(it.get("n"), int) for it in shot["needs"])
     if need is None and not has_explicit_numbers and 1 <= n <= len(shot["needs"]):
@@ -1934,6 +2007,18 @@ def gather_cards_only(now):
     }
 
 
+def read_card_paragraphs():
+    try:
+        paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
+        if not isinstance(paragraphs, dict):
+            raise ValueError("card-paragraphs.json must contain a JSON object")
+        return paragraphs
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as error:
+        raise Failure("Could not read card-paragraphs.json: %s" % error) from error
+
+
 def _prepare_numbered_cards(now):
     """Load all numbered open cards/gates/undelivered decisions with resolved follow-up owners in one pass."""
     if card_story is None:
@@ -1943,15 +2028,7 @@ def _prepare_numbered_cards(now):
     open_err = errs.get("open_items")
     if open_err:
         raise Failure("Could not read open questions: %s" % open_err)
-    try:
-        paragraphs = json.loads((state_dir() / "card-paragraphs.json").read_text(encoding="utf-8"))
-        if not isinstance(paragraphs, dict):
-            raise ValueError("card-paragraphs.json must contain a JSON object")
-        data["paragraphs"] = paragraphs
-    except FileNotFoundError:
-        pass
-    except (ValueError, OSError) as error:
-        raise Failure("Could not read card-paragraphs.json: %s" % error) from error
+    data["paragraphs"] = read_card_paragraphs()
     view = gather_view(data, now, compact=True)
     needs = view["needs"]
     thread_titles = {}
@@ -2261,6 +2338,12 @@ def main(argv=None):
         2, outcome="usage-error", error="unrecognized arguments" if message.startswith("unrecognized arguments") else message[:300])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--since", metavar="ISO_TIME", help="start of the last check-in that covered finished work, UTC unless an offset is given")
+    mode.add_argument("--batch", type=int, metavar="COUNT", help="print a batch from this thread's check-in in deadline order")
+    mode.add_argument("--clarify", type=int, nargs="+", metavar="N", help="ask about the listed questions in full, in posted order")
+    parser.add_argument("--urgent", action="append", type=int, default=[], metavar="N", help="question reported urgent after opening")
+    parser.add_argument("--due", action="append", default=[], metavar="N=ISO_TIME", help="current deadline for a question in --batch")
+    parser.add_argument("--shown", type=int, nargs="+", default=[], help="fixed question numbers already posted in this catch-up")
+    mode.add_argument("--questions-only", dest="mode", action="store_const", const="questions-only", help="refresh questions without replacing the numbered unread results")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
     mode.add_argument("--card", type=int, metavar="N", help="print open question N finished (story, choices, advice) under its fixed number, ready to paste")
     mode.add_argument("--cards-json", dest="mode", action="store_const", const="cards-json", help="print all currently numbered open questions as JSON in one pass")
@@ -2282,8 +2365,19 @@ def main(argv=None):
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
         row["utc"] = fs.utc_stamp(now)
+        if args.urgent and args.batch is None and not args.clarify:
+            raise Failure("--urgent requires --batch or --clarify")
+        if args.batch is None and (args.due or args.shown):
+            raise Failure("--due and --shown require --batch")
+        if args.batch is not None or args.clarify:
+            row["action"] = "batch" if args.batch is not None else "clarify"
+            return finish(shown_questions(args, row))
         if args.card is not None:
             return finish(card_cmd(now, row, args.card))
+        if args.mode == "questions-only":
+            if args.no_save_shown or os.environ.get("FLEET_VIEW_SAVE_SHOWN") == "0":
+                raise Failure("saving must be enabled for --questions-only")
+            return finish(check_in(now, row, None, questions_only=True))
         if args.mode == "cards-json":
             return finish(cards_json_cmd(now, row))
         if args.item is not None:

@@ -434,6 +434,7 @@ def check_main_reply(
     return (
         f"agent-check [main-reply-guard / playbook: AGENT-736]: Your reply mentioned open question(s) {nums_str} "
         f"without their finished text. Per the owner's standing rule, assume he has not read earlier messages and "
-        f"use the decision below, including the choices, advice and record link:\n\n"
+        f"repeat the same fleet-view --batch command for a catch-up or --clarify for an unclear answer. "
+        f"Replace the entire block in order. For other replies use the decision below, including the choices, advice and record link:\n\n"
         + "\n\n---\n\n".join(blocks)
     )
