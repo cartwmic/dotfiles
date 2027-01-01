@@ -464,7 +464,7 @@ class PlaneItemTests(unittest.TestCase):
             entry = dict(event="start", thread="mcp:lead", cmd=["dotfiles-apply"], pid=os.getpid(), pid_start=start)
             log.write_text(json.dumps(entry) + "\n")
             self.assertEqual(working(), [True, False])
-            log.write_text(json.dumps(dict(entry, cmd=["bash", "-c", "until kgate list; do sleep 60; done"])) + "\n")
+            log.write_text(json.dumps(dict(entry, cmd=["bash", "-c", "until kgate list; do :; done"])) + "\n")
             self.assertEqual(working(), [False, False], "a waiting loop is no work")
             log.write_text(json.dumps(dict(entry, pid_start="0")) + "\n")
             self.assertEqual(working(), [False, False], "the number belongs to another process now")
