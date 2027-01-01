@@ -987,10 +987,19 @@ class PaceCheckCli(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout or "{}")
 
+        def switch(action):
+            result = subprocess.run([sys.executable, "-IB", str(REPO / "dot_local/bin/executable_agent-check"), "replies", action],
+                                    capture_output=True, text=True, timeout=15,
+                                    env=self.cli_env(extra_env={"AGENT_CHECK_ROUTING_FILE": str(route),
+                                                                "AGENT_OPS_STATE_DIR": str(self.dir / "agent-ops")}))
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        original = (REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text()
         self.assertEqual(start("main-thread-1"), {})
         route.write_text("{")
         self.assertEqual(start("coord-thread-1"), {})
-        route.write_text(json.dumps({"reply_chats": {"main": "count", "coordinator": "once"}}))
+        route.write_text(original)
+        switch("split")
         self.assertEqual(start("main-thread-1", "antigravity", 1), {})
         self.assertEqual(start("ordinary-thread"), {})
         for thread in ("main-thread-1", "coord-thread-1"):
@@ -1001,7 +1010,8 @@ class PaceCheckCli(unittest.TestCase):
             self.assertEqual(start(thread, "antigravity"), {"terminationBehavior": "", "injectSteps": [
                 {"systemMessage": {"systemMessage": expected}},
             ]})
-        route.write_text("{}")
+        switch("undo")
+        self.assertEqual(json.loads(route.read_text()), json.loads(original))
         self.assertEqual(start("main-thread-1"), {})
         self.assertEqual(start("coord-thread-1", "antigravity"), {})
 

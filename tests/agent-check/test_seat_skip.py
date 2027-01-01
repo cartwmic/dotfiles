@@ -167,6 +167,31 @@ class StopSeatSkipTests(unittest.TestCase):
         self.assertEqual(json.loads((self.state / "modes.json").read_text()), modes)
         self.assertEqual(self._run_stop("t-main").returncode, 2)
 
+    def test_flagged_reply_with_open_decision_counts_in_main_and_refuses_once_in_coordinator(self):
+        self.state.mkdir(parents=True)
+        (self.state / "main-thread-id").write_text("t-main")
+        (self.state / "coordinator-thread-id").write_text("t-coord")
+        route = self.root / "routing.json"
+        route.write_bytes((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_bytes())
+        cards = self.root / "fleet-view"
+        cards.write_text("#!/bin/sh\ncat <<'EOF'\n" + json.dumps({"cards": {"201": "**201. Question, 2 days old**\nAllow it?\n"}}) + "\nEOF\n")
+        cards.chmod(0o755)
+        self.base_env.update(AGENT_CHECK_ROUTING_FILE=str(route), MAIN_REPLY_GUARD_FLEET_VIEW_BIN=str(cards),
+                             MAIN_REPLY_GUARD_LOG=str(self.root / "main-guard.jsonl"))
+        self.assertEqual(inproc.run(CLI, "replies", "split", env=self.base_env, isolated=False).returncode, 0)
+        reply = "Question 201 is open and the fix is live. SCORE=0.95"
+        main = self._run_stop("t-main", reply)
+        self.assertEqual(main.returncode, 2)
+        self.assertIn("## 201.", main.stderr)
+        self.assertNotIn("unverified-assertion", main.stderr)
+        self.assertEqual(self._logs()[-1]["outcome"], "counted")
+        coord = self._run_stop("t-coord", reply)
+        self.assertEqual(coord.returncode, 2)
+        self.assertNotIn("## 201.", coord.stderr)
+        self.assertEqual(self._logs()[-1]["outcome"], "refused")
+        self.assertEqual(self._run_stop("t-coord", reply).returncode, 0)
+        self.assertEqual(self._logs()[-1]["outcome"], "let-through")
+
     def test_split_cannot_reenable_global_count_or_off(self):
         self.state.mkdir(parents=True)
         (self.state / "coordinator-thread-id").write_text("t-coord")
