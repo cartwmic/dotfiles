@@ -9,7 +9,7 @@
 
     open-items --match
         Reads one card as JSON on stdin (a decision-open payload with item and links, or a question from `t3 workflow questions --json`) and prints
-        {"gate": key or null, "rule": "item" or "link" or null}. A card matches an open owner gate when its item equals the gate key, or when one of its link URLs
+        {"gate": key or null, "rule": "item" or "link" or null}. Set includeTitle to true to also get the matched gate title. A card matches an open owner gate when its item equals the gate key, or when one of its link URLs
         equals one of the gate's link URLs. A formatted decision stays independent. The run id alone never matches.
 
     open-items --measures [--json]
@@ -251,7 +251,9 @@ def entry(question, table):
         mover = "unknown" if table is None else (hit["mover"] if hit else None)
         page = bool(hit["pageBacked"]) if hit else (table is None and bool(PAGE_BACKED_NAME.fullmatch(str(name))))
     title = (data.get("readerText") if kind == "card" else None) or request.get("title")
-    question_text = title.strip() if isinstance(title, str) and title.strip() else None
+    question_text = title if isinstance(title, str) and title.strip() else None
+    if kind == "card" and question_text:
+        question_text = question_text.strip()
     recommendation = data.get("recommendation")
     text = recommendation.strip() if isinstance(recommendation, str) and recommendation.strip() else None
     missing = data.get("missing")
@@ -452,7 +454,10 @@ def match_mode(call, table):
         key, rule = None, None
     else:
         key, rule = match_card(card_for_match(card), gates)
-    print(json.dumps({"gate": key, "rule": rule}))
+    result = {"gate": key, "rule": rule}
+    if key and card.get("includeTitle") is True:
+        result["title"] = next(g["question"] for g in gates if g["key"] == key)
+    print(json.dumps(result))
     return call.finish(EXIT_OK, "match", failed_step=None, error=None, matched=rule or "none", table_missing=table is None)
 
 

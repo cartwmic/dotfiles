@@ -398,6 +398,7 @@ def need_of(row, paragraphs=None):
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
         "runId": row["runId"], "folds": folded_ids, "is_gate": row.get("kind") != "card", "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
+        "answer_target": row.get("card_key") if row["kind"] == "card" else row.get("question"),
         "reply_to": row.get("reply_to"),
         **({"reply_thread_id": row["replyThreadId"]} if isinstance(row.get("replyThreadId"), str) and row["replyThreadId"].strip() else {}),
     }
@@ -719,9 +720,10 @@ def answer_lines(need, shot):
             reason = " (needs a reason)" if choice.get("requireReason") else ""
             description = flat(choice.get("description") or "")
             mapping.append("- " + (label + " → " if label else "") + value + reason + (": " + description if description else ""))
+    target = need.get("answer_target") or "<copy exact card key or gate title>"
     return mapping + ["", "From the check-in of %s. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:" % asked, "",
             "For an approval or override on a decision card, append --owner-message '<messageId>' from the owner's reply in Main.",
-            "    decision-answer send --run %s --wait %s --id ans-%s-<n> --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), need["runId"])]
+            "    decision-answer send --run %s --wait %s --question %s --id %s --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), quote_shell(target), quote_shell("ans-" + need["runId"] + "-<n>"))]
 
 
 def clock(when):

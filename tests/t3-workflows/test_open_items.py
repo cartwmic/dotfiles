@@ -357,6 +357,8 @@ class Movers(OpenItems):
             return json.loads(r.stdout)
 
         self.assertEqual(match({"item": "run-p:approve-plan"}), {"gate": "run-p:approve-plan", "rule": "item"})
+        self.assertEqual(match({"item": "run-p:approve-plan", "includeTitle": True}),
+                         {"gate": "run-p:approve-plan", "rule": "item", "title": "Plan?"})
         self.assertEqual(match({"item": "no-such", "links": [{"url": "https://example.test/plan"}]}), {"gate": "run-p:approve-plan", "rule": "link"})
         self.assertEqual(match({"runId": "run-p", "item": "run-p"}), {"gate": None, "rule": None}, "the run alone never matches")
         self.assertEqual(match({"item": "run-p:repair-stop-gaps-r1", "links": [{"url": "https://example.test/agent"}]}),

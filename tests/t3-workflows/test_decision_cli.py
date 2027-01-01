@@ -49,7 +49,10 @@ _stdin = sys.stdin.read()
 with open(os.environ["FAKE_T3_LOG"], "a", encoding="utf-8") as _log:
     _log.write(json.dumps({{"argv": sys.argv[1:], "stdin": _stdin}}) + "\\n")
 """
-FAKE_REPLY = """sys.stdout.write(os.environ.get("FAKE_REPLY", ""))
+FAKE_REPLY = """if sys.argv[1:] == ["workflow", "questions", "--json"] and "TARGETS" in os.environ:
+    print(os.environ["TARGETS"])
+    sys.exit(0)
+sys.stdout.write(os.environ.get("FAKE_REPLY", ""))
 sys.stderr.write(os.environ.get("FAKE_ERR", ""))
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 """
@@ -143,8 +146,39 @@ class Base(unittest.TestCase):
 
 class Answer(Base):
     def send(self, *extra, choice="pick", stdin="", env=None, real=False):
-        return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", choice, *extra],
+        env = {"TARGETS": json.dumps([CARD]), **(env or {})}
+        return self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--question", "k1", "--id", "ans-run-1-1", "--choice", choice, *extra],
                             stdin=stdin, env=env, real=real)
+
+    def signals(self):
+        return [c for c in self.t3_calls() if c["argv"][:2] == ["workflow", "signal"]]
+
+    def test_check_the_intended_question_before_signalling(self):
+        second = dict(CARD, runId="run-2", request={"data": {"key": "k2", "decision": "Other?"}})
+        gate = dict(runId="run-3", name="approve-plan", request={"title": "Plan?"})
+        def attempt(run, target, wait="decision", rows=None):
+            args = ["send", "--run", run, "--wait", wait, "--choice", "pick", "--id", "test"]
+            if target is not None:
+                args += ["--question", target]
+            return self.run_cmd(ANSWER, args, real=True, env={"TARGETS": json.dumps(
+                [CARD, second, gate] if rows is None else rows), "FAKE_REPLY": "Delivered."})
+
+        old = attempt("run-1", None)
+        self.assertIn("Pass --question", old.stderr)
+        self.assertNotEqual(old.returncode, 0)
+        self.assertFalse(self.t3_calls())
+        for run, target, wait in [("run-2", "k1", "decision"), ("run-2", "Merge PR 12?", "decision"),
+                                  ("run-1", " k1", "decision"), ("run-1", "k1", "other"),
+                                  ("run-3", "k1", "approve-plan"), ("run-1", "", "decision")]:
+            self.assertNotEqual(attempt(run, target, wait).returncode, 0)
+        for rows in ([], [CARD, dict(CARD, runId="other")], {}, [None]):
+            self.assertNotEqual(attempt("run-1", "k1", rows=rows).returncode, 0)
+        self.assertFalse(self.signals())
+        for run, target, wait in [("run-1", "k1", "decision"), ("run-1", "Merge PR 12?", "decision"),
+                                  ("run-3", "Plan?", "approve-plan")]:
+            sent = attempt(run, target, wait)
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+        self.assertEqual([c["argv"][3] for c in self.signals()], ["run-1", "run-1", "run-3"])
 
     def test_list_prints_each_card_with_its_choices_descriptions_reasons_other_and_links(self):
         r = self.run_cmd(ANSWER, ["list"], env=self.replies(json.dumps([CARD, {"runId": "r9", "name": "n9"}])))
@@ -225,17 +259,17 @@ class Answer(Base):
         r = self.send("--reason-stdin", stdin=note, env=self.replies("Delivered.\n"), real=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(marker.exists(), "the reason is data, never run")
-        argv = self.t3_calls()[0]["argv"]
+        argv = self.signals()[0]["argv"]
         self.assertEqual(argv[:8], ["workflow", "signal", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1"])
         self.assertEqual(json.loads(argv[8]), {"choice": "pick", "reason": note[:-1]}, "one trailing newline is dropped, the rest kept")
         self.assertTrue(self.last()["has_reason"])
         self.assertNotIn("quoted", self.log.read_text(encoding="utf-8"), "the log never holds the reason")
         self.send("--reason-stdin", stdin="a\n\n", env=self.replies("Delivered.\n"), real=True)
-        self.assertEqual(json.loads(self.t3_calls()[1]["argv"][8])["reason"], "a\n")
+        self.assertEqual(json.loads(self.signals()[1]["argv"][8])["reason"], "a\n")
 
     def test_without_reason_stdin_no_reason_is_sent(self):
         self.send(env=self.replies("Delivered.\n"))
-        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][8]), {"choice": "pick"})
+        self.assertEqual(json.loads(self.signals()[0]["argv"][8]), {"choice": "pick"})
         self.assertFalse(self.last()["has_reason"])
 
     def owner_message(self, mid, by="user", thread="main"):
@@ -265,8 +299,8 @@ class Answer(Base):
             self.assertEqual(self.last()["outcome"], "input-refused")
             self.assertIn("--owner-message", self.last()["error"])
         self.assertEqual(self.send("--owner-message", "m1", choice="approve", env=self.replies("Delivered."), real=True).returncode, 0)
-        self.assertEqual(len(self.t3_calls()), 1)
-        signal = json.loads(self.t3_calls()[0]["argv"][-1])
+        self.assertEqual(len(self.signals()), 1)
+        signal = json.loads(self.signals()[0]["argv"][-1])
         home = self.tmp / ".t3"
         question = dict(key="k", decision="Accept?", choices=["approve", "reject"])
         t3_store.add(home, "workflow_runs", run_id="run-1", workflow="decision", status="completed",
@@ -287,7 +321,7 @@ class Answer(Base):
         for sent, logged in ((spoken, "message:mcp:client%3Aowner's assistant:thread-send:m1"), (typed, typed)):
             self.assertEqual(self.send("--owner-message", sent, env=self.replies("Delivered.")).returncode, 0)
             self.assertEqual(self.last()["owner_message"], logged)
-            self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][-1])["ownerMessage"], sent)
+            self.assertEqual(json.loads(self.signals()[-1]["argv"][-1])["ownerMessage"], sent)
         self.assertNotIn("made-up-sign-in", self.log.read_text(encoding="utf-8"))
 
     def test_a_usage_error_exits_64_and_is_logged(self):

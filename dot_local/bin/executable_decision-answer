@@ -4,7 +4,8 @@
     decision-answer list [--has-key KEY]
         Print the open decision cards, one numbered item each: key, question, recommendation, choices, links, runId and name.
         "Nothing is open." when there are none. With --has-key, say whether a card with that key is open.
-    decision-answer send --run RUN --wait NAME --id ID --choice CHOICE [--reason-stdin] [--owner-message ID]
+    decision-answer send --run RUN --wait NAME --question TEXT --id ID --choice CHOICE [--reason-stdin] [--owner-message ID]
+        Copy the exact card key or decision text, or the gate title, into --question.
         Answer a card (or a Coordinator gate) with `t3 workflow signal`. The reason comes only from stdin, never from the command line,
         and one trailing newline is dropped. --owner-message is the id of Michael's own chat message that carries a relayed approval
         (his messageId from t3_thread_read). It goes into the answer as "ownerMessage" and T3 keeps it with the answer, so the
@@ -94,7 +95,7 @@ class Parser(argparse.ArgumentParser):
 HELP_EPILOG = """\
 Examples:
   decision-answer list --has-key <key>
-  decision-answer send --run <run id> --wait <gate ask name> --id <key>-1 --choice '<choice>' --reason-stdin <<'DECISION_NOTE_END'
+  decision-answer send --run <run id> --wait <gate ask name> --question '<title>' --id <key>-1 --choice '<choice>' --reason-stdin <<'DECISION_NOTE_END'
   <note>
   DECISION_NOTE_END
 
@@ -117,6 +118,7 @@ def build_parser():
                                epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     for flag in ("--run", "--wait", "--id", "--choice"):
         send.add_argument(flag, required=True)
+    send.add_argument("--question", help="exact card key or decision text, or the exact title of a gate")
     send.add_argument("--reason-stdin", dest="reason_stdin", action="store_true", help="read the reason from stdin")
     send.add_argument("--owner-message", dest="owner_message", default=None, metavar="ID",
                       help="the id of Michael's chat message that relays this approval (kept in the answer)")
@@ -270,7 +272,26 @@ def check_owner_message(mid):
         return "Cannot check --owner-message. Check the local T3 store and Main workflow, then retry."
 
 
+def matches_question(questions, run, wait, expected):
+    """The supplied text must identify one open question, at this run and wait."""
+    matches = []
+    for row in questions:
+        request = dig(row, "request")
+        if not isinstance(request, dict):
+            return False
+        if row.get("kind") == "decision" or request.get("kind") == "decision" or row.get("name") == "decision":
+            values = (dig(request, "data", "key"), dig(request, "data", "decision"))
+        else:
+            values = (request.get("title"),)
+        if expected in values:
+            matches.append((row.get("runId"), row.get("name")))
+    return matches == [(run, wait)]
+
+
 def do_send(call, args):
+    call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id)
+    if not (args.question or "").strip():
+        return usage(call, "Pass --question with the exact card key or decision text, or the exact gate title.")
     if args.wait == "decision" and args.choice in ("approve", "override") and args.owner_message is None:
         return usage(call, "For approval, supply --owner-message with the original messageId from Main")
     if args.owner_message is not None and not args.owner_message.strip():
@@ -281,6 +302,16 @@ def do_send(call, args):
             call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, error=error)
             print(error, file=sys.stderr)
             return call.finish(EXIT_ERROR, "input-refused")
+    code, out, _ = run_t3(["workflow", "questions", "--json"])
+    questions = parse_cards(out) if code == 0 else None
+    if questions is None:
+        return fail(call, "Cannot read the open questions. Nothing was sent.")
+    if not matches_question(questions, args.run, args.wait, args.question):
+        error = ("The question does not uniquely match this open run and wait. "
+                 "Check the intended card and pass its exact key or the gate title with --question.")
+        call.rec["error"] = error
+        print(error, file=sys.stderr)
+        return call.finish(EXIT_ERROR, "input-refused")
     reason = read_reason() if args.reason_stdin else None
     call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, choice=args.choice, has_reason=reason is not None,
                     owner_message=args.owner_message and re.sub(r"^(message:mcp:client%3A)[^:]+", r"\1owner's assistant", args.owner_message))
