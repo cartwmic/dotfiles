@@ -44,7 +44,7 @@ Each started job also shows how far it is. Started means that it has a lead or a
 - **Step 2: building**: a request is written, and no change has been reviewed yet.
 - **Step 3: in review or going live**: a change is in review, or merged and not known to be in use.
 - **Step 4: part live**: at least one change is in use, or even all of them, but something that step 5 needs is missing.
-- **Step 5: only the last check left**: every known change is in use, each request of the ticket has a closing record that names nothing open, and the job waits only for a count.
+- **Step 5: only the last check left**: every known change is in use, each request of the ticket has a closing record that names nothing open, and the job waits only for a count. A request that was declined or replaced counts too: without its closing record the job stays at step 4.
 
 If the records of a job cannot be read, its step stays as it was, and after 30 minutes the Coordinator gets a warning. A step does not change the order yet: among equal priorities the one who waited longer still goes first.
 
