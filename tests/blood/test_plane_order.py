@@ -43,7 +43,7 @@ class PlaneOrder(unittest.TestCase):
             dict(key="JOB-3", title="Three", group="started", priority="high", labels=[], lead="mcp:b"),
             {"key": "JOB-4", "group": "completed"},
         ]
-        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *--put-back*) echo \'["mcp:changer"]\';; *) cat "$D/board";; esac')
+        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *--put-back*) echo \'["mcp:changer"]\';; progress*) cat "$D/facts" || { shift 4; for j; do echo "{\\"key\\":\\"${j%%=*}\\"}"; done | paste -sd, | sed "s/^/[/;s/$/]/"; };; *) cat "$D/board";; esac')
         self.script("pace-check", 'echo \'{"unranked":[{"thread":"mcp:loose"}]}\'')
         self.script("t3", 'echo "$3" >> "$D/sent"; cat >> "$D/sent"')
 
@@ -104,6 +104,32 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.run_it().returncode, 1)
         self.assertFalse((self.dir / "changes").exists())
         self.assertEqual(before, self.ranks.read_bytes())
+
+    def test_the_steps_follow_the_order_and_stay_when_they_cannot_be_read(self):
+        self.labels = ["Step 2: building", "Step 4: part live"]
+        client = (self.dir / "plane-item").read_text()
+        self.script("plane-item", client.split("\n", 2)[2].replace('case "$*" in', 'case "$*" in activity*) cat > "$D/written";;', 1))
+        (self.dir / "facts").write_text(json.dumps([dict(key="JOB-1", requested=True), dict(key="JOB-2", merged=1, live=1), dict(key="JOB-3")]))
+        self.jobs[0]["updated_at"] = "2026-12-30T08:00:00Z"
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertEqual(json.loads((self.dir / "written").read_text()), [dict(key="JOB-1", labels=["Step 2: building"]), dict(key="JOB-2", labels=["Step 4: part live"])])
+        self.assertIn("JOB-1=2026-12-30T08:00:00Z", (self.dir / "calls").read_text())
+        self.assertNotIn("JOB-4=", (self.dir / "calls").read_text())
+        def last():
+            return json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
+        self.assertEqual([f["key"] for f in last()["progress"]], ["JOB-1", "JOB-2"], "the log says why")
+        (self.dir / "facts").write_text(json.dumps([dict(key="JOB-1", requested=True), dict(key="JOB-3")]))
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertEqual(last()["failed"], ["progress JOB-2"], "a job that stays unreadable is no success")
+        (self.dir / "written").unlink()
+        (self.dir / "facts").write_text("broken")
+        self.jobs[0].update(labels=["Step 2: building"], priority="urgent")
+        self.jobs[1].update(labels=["Step 4: part live"])
+        self.newest = "2026-12-30T10:05:00Z"
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertEqual(self.order()[0], "mcp:a", "the order goes on")
+        self.assertFalse((self.dir / "written").exists(), "the steps stay as they are")
+        self.assertEqual((last()["outcome"], last()["failed"]), ("written", ["progress"]))
 
     def test_a_large_label_change_is_written_in_parts_after_the_order(self):
         self.jobs = [dict(key=f"JOB-{n}", group="started", priority="low", labels=[], lead=f"mcp:{n}", working=n == 150) for n in range(1, 151)]

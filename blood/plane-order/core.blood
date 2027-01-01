@@ -18,6 +18,8 @@ pub struct Job {
     pub working: bool = false
     pub handoff: str = ""
     pub waits_for_owner: bool = false
+    /// Its note says that it waits only for a count, also when that count is due.
+    pub counts: bool = false
     /// The item this job waits for is finished.
     pub dependency_done: bool = false
     pub updated_at: str = ""
@@ -120,6 +122,7 @@ pub fn end_waits(mut jobs: Vec<Job>, utc: str) {
     for job in jobs { if job.group == "completed" { let _ = done.insert(job.key.clone()) } }
     for i in 0..jobs.len() {
         if !std.text.ascii_lower_str(jobs[i].handoff).starts_with("waits for:") { continue }
+        jobs[i].counts = std.text.ascii_lower_str(jobs[i].handoff).starts_with("waits for: count:")
         let parts = jobs[i].handoff.split(", until ")
         if parts.len() < 2u64 { continue }
         let end = parts[parts.len() - 1].trim().clone()
@@ -201,6 +204,34 @@ pub const LABELS_AT_ONCE: u64 = 20
 
 priv const ACTIVITY: [str; 7] = ["Working now", "Paused", "Paused by hand", "Paused: plan stopped", "Paused until there is room", "Waiting", "Not started"]
 
+priv const STEPS: [str; 5] = ["Step 1: just started", "Step 2: building", "Step 3: in review or going live", "Step 4: part live", "Step 5: only the last check left"]
+
+/// What the records say about one job (`plane-item progress`).
+@derive(std.Json)
+pub struct Facts {
+    pub key: str
+    pub requested: bool = false
+    pub open: u64 = 0
+    pub merged: u64 = 0
+    pub live: u64 = 0
+    /// Its closing record covers every line, and nothing was added or handed over later.
+    pub accounted: bool = false
+}
+
+/// In doubt the lower step: one that is too high makes a job look nearly finished.
+pub fn step_of(job: Job, facts: Facts) -> str {
+    if facts.live > 0 {
+        if facts.open == 0 && facts.live == facts.merged && facts.accounted && job.counts { return STEPS[4].clone() }
+        return STEPS[3].clone()
+    }
+    if facts.merged > 0 || facts.open > 0 { return STEPS[2].clone() }
+    if facts.requested { STEPS[1].clone() } else { STEPS[0].clone() }
+}
+
+pub fn is_started(job: Job) -> bool {
+    is_open(job) && (!job.lead.is_empty() || !job.workers.is_empty() || job.group == "started")
+}
+
 /// What `pace-check` says about a chat that may not go on now.
 @derive(std.Json)
 pub struct PausedChat {
@@ -210,6 +241,11 @@ pub struct PausedChat {
 
 priv fn is_activity(label: str) -> bool {
     for known in ACTIVITY { if known == label { return true } }
+    is_step(label)
+}
+
+priv fn is_step(label: str) -> bool {
+    for known in STEPS { if known == label { return true } }
     false
 }
 
@@ -251,12 +287,18 @@ priv fn activity_of(job: Job, paused: [PausedChat], known: Vec<str>) -> Vec<str>
 priv fn bare(chat: str) -> str { if chat.starts_with("mcp:") { chat[4..chat.len()].clone() } else { chat.clone() } }
 
 /// The labels that differ from what the board shows. What works or stopped working comes first.
-pub fn activity(jobs: [Job], paused: [PausedChat], known: Vec<str>) -> Vec<Activity> {
+/// A job whose records could not be read keeps its step.
+pub fn activity(jobs: [Job], paused: [PausedChat], known: Vec<str>, facts: [Facts]) -> Vec<Activity> {
     let first: Vec<Activity> = []
     let rest: Vec<Activity> = []
     for job in jobs {
         let labels = activity_of(job, paused, known)
         let shown = job.labels.filter { s => is_activity(s) }
+        if is_started(job) {
+            let steps = job.labels.filter { s => is_step(s) }
+            for f in facts { if f.key == job.key { steps = [step_of(job, f)] } }
+            for step in steps { if known.contains(step) { labels.push(step.clone()) } }
+        }
         let same = shown.len() == labels.len()
         for label in labels { if !shown.contains(label) { same = false } }
         if same { continue }
