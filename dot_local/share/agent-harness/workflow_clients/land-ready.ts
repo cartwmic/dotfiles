@@ -18,7 +18,7 @@ import type { Loaded, Pin } from "./land-io.ts";
 export type Protection = { names: string[]; strict: boolean } | null;
 export type Combined = { base: string; head: string; tree: string };
 export type Question = {
-  key: string; decision: string; recommendation: string; choices: { value: string; description: string }[];
+  key: string; decision: string; recommendation: string; choices: { value: string; description: string; requireReason?: boolean }[];
   background?: string; story?: CardStory; digest?: { question: string; context: string };
 };
 export type Override = ReturnType<typeof overrideTarget> | null;
@@ -78,6 +78,22 @@ export function landReady(p: { repo: string; projectPath: string; objectionUrgen
     const [question, ...detail] = request.decision.split(/(?<=\?)\s+/);
     const context = [...new Set([story.what, item.intent.small?.repaired, item.intent.digest?.context && "About the build: " + item.intent.digest.context, "The release is paused until you settle the objection.", ...detail].filter(Boolean))].join(" ");
     return await openCard({ ...request, story, background, urgent, digest: { question, context } });
+  };
+  const renewOverride = async (pin: Pin, base: string): Promise<never> => {
+    const item = await io.load(pin, base);
+    const target = p.repo + "#" + pin.pr;
+    const context = "The content of “" + pin.title + "” changed after your override. Your earlier answer applies only to the previous version.";
+    const id = await asked(item, {
+      key: "land-override:" + target + "@" + pin.head,
+      decision: "Override review for " + target + "?",
+      digest: { question: "Override review for “" + pin.title + "” again?", context },
+      choices: [
+        { value: "override", description: "Allow this version despite the review and give your reason.", requireReason: true },
+        { value: "hold", description: "Keep this version on hold." },
+      ],
+      recommendation: "Hold until you have checked the revised change.",
+    }, context, "The revised change is on hold pending your decision.", "release");
+    throw Error("Changed content. Await owner decision " + id + ", then retry land with the new card.");
   };
   // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.
   const approved = async (id: string, request: Question, read?: string[], altDecisions?: Array<string | undefined>) => {
@@ -409,7 +425,7 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
     }
     return { pins, left };
   };
-  return { ...io, comments, admit, checkLaterNo, protection, ci, compose, look };
+  return { ...io, comments, admit, renewOverride, checkLaterNo, protection, ci, compose, look };
 }
 
 async function miniTest(pr: number, projectPath = process.cwd(), expected?: { head: string; job: number }) {

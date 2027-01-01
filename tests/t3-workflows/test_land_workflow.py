@@ -1349,6 +1349,43 @@ const found=await start(); assert.equal(found.outcome,'merged',JSON.stringify(fo
 same(found.trace.filter(r=>r.step==='left-out').map(r=>r.pr),[8,10]); assert.equal(made().filter(title=>title==='Test main alone').length,1);
 """)
 
+    def test_override_recovers_the_approved_revision_from_origin(self):
+        self.journey(r"""
+const remote=git('-c','user.name=Test','-c','user.email=test@example.org','--git-dir='+origin,'commit-tree',head+'^{tree}','-p',base,'-m','approved elsewhere');
+git('--git-dir='+origin,'update-ref','refs/heads/earlier',remote);
+assert.throws(()=>git('cat-file','-e',remote));
+decision('remote',{key:'land-override:'+repo+'#7@'+remote,decision:'Override review for '+repo+'#7?',choices:['override','hold']},
+ 'override','For Price, override. It fixes billing.','It fixes billing.');
+data.base=commit('new-main',base,{unrelated:'new'});
+data[7]=pin(commit('updated',data.base,sources));
+decision('lost',{key:'land-override:'+repo+'#7@'+'e'.repeat(40),decision:'Override review for '+repo+'#7?',choices:['override','hold']},
+ 'override','For Price, override. It fixes billing.','It fixes billing.');
+await reject('',/Cannot retrieve the approved commit/,[7],'lost');
+const result=await land('',[7],'remote');
+assert.equal(result.outcome,'merged',result.summary);
+assert.equal(result.trace.find(r=>r.action==='override-check').approvedHead,remote);
+assert(!fs.existsSync(file('decision')));
+""")
+
+    def test_changed_override_asks_for_the_new_revision(self):
+        self.journey(r"""
+decision('prior',{key:'land-override:'+repo+'#7@'+head,decision:'Override review for '+repo+'#7?',choices:['override','hold']},
+ 'override','For Price, override. It fixes billing.','It fixes billing.');
+data.base=commit('new-main',base,{unrelated:'new'});
+data[7]=pin(commit('changed',data.base,{...sources,extra:'changed'}));
+await reject('',/Await owner decision/,[7],'prior',{notifyThreadId:'lead-thread'});
+const card=JSON.parse(fs.readFileSync(file('decision')));
+assert.equal(card.key,'land-override:'+repo+'#7@'+data[7].head.sha);
+assert.equal(card.decision,'Override review for '+repo+'#7?');
+same(card.choices.map(c=>c.value),['override','hold']);
+assert.equal(card.choices[0].requireReason,true);
+assert.equal(card.replyThreadId,'lead-thread');
+checkQuestion('Price','changed');
+decision('renewed',card,'override','For Price, override. Billing needs both fixes.','Billing needs both fixes.');
+const result=await land('',[7],'renewed');
+assert.equal(result.outcome,'merged',result.summary);
+""")
+
     def test_override_follows_only_an_unchanged_update_to_main(self):
         self.journey(r"""
 const request={key:'land-override:'+repo+'#7@'+head,decision:'Override review for '+repo+'#7?',choices:['override','hold']};
@@ -1366,12 +1403,12 @@ for(const [branch,files] of Object.entries({
  binary:{...sources,other:Buffer.from([0,255])}
 })){
  data[7]=pin(commit(branch,data.base,files));
- await reject('',/unchanged/,[7],'named');
+ await reject('',/Await owner decision/,[7],'named');
 }
 commit('mode',data.base,sources);
 fs.chmodSync(file('other'),0o755); git('add','other'); git('commit','-qm','mode only'); git('push','-q','origin','mode');
 data[7]=pin(git('rev-parse','HEAD'));
-await reject('',/unchanged/,[7],'named');
+await reject('',/Await owner decision/,[7],'named');
 const updated=commit('rebased',data.base,sources);
 data[7]=pin(updated);
 const result=await land('',[7],'named');

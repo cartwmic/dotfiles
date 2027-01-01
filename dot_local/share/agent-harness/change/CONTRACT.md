@@ -723,7 +723,9 @@ For a new head on updated main, compare the complete change from the
 approved head’s unique common ancestor with main to the change from
 current main to the pinned head. Both must have the same nonempty set
 of paths, modes and before and after object IDs. Record both heads.
-An unknown comparison, a base moving during the run or a head that
+Fetch a missing approved commit from the verified origin. Different content
+stops the merge and opens a question for the new head. An unknown
+comparison, a base moving during the run or a head that
 needs recomposition blocks the override.
 Intent, public text, owner comments, Plane, CI, pinning and readback still apply.
 An override also wins over a missing or earlier answer about the review. It

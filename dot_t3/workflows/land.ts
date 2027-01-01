@@ -439,6 +439,7 @@ workflow("land", {
       }
       if (override) {
         override = await pinOverride(override, base, pins[0].head, io.git);
+        if (!override) return io.renewOverride(pins[0], base);
         log("load", "authorized", Date.now(), { action: "override-check", ...override });
       }
       // In order, so of two batches with the same PRs one gets them all.
