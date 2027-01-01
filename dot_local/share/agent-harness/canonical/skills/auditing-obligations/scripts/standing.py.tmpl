@@ -9,7 +9,8 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
        standing.py earlier --out OUT SOURCE NUMBER TERM [--before ID]
        standing.py replies --out OUT ID [--all]
-       standing.py comments --out OUT KEY [KEY ...]
+       standing.py comments --out OUT KEY [KEY ...] [--after VALUE]
+       standing.py questions --out OUT [--full NUMBER] [--after VALUE] [--t3-home DIR]
        standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
 {{ end }}       standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
@@ -54,7 +55,7 @@ import readers
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
-COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "earlier", "replies", "comments", "merge-verdicts", "capture", "candidate"]{{ end }}
+COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "earlier", "replies", "comments", "questions", "merge-verdicts", "capture", "candidate"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
@@ -1114,6 +1115,7 @@ def decision_card(run_id, started_at, title, subject_key, payload):
         "text": payload.get("text", ""),
         "recommendation": payload.get("recommendation", ""),
         "context": payload.get("context", ""),
+        "withdrawn_because": "",
         "choices": payload.get("choices", []),
         "options": payload.get("options", []),
     }
@@ -1178,11 +1180,12 @@ def load_withdrawn_cards(t3_home, end_iso):
         select_title = "title" if "title" in cols else "''"
         select_subj = "subject_key" if "subject_key" in cols else "''"
         end_col = next((c for c in ("ended_at", "updated_at", "completed_at") if c in cols), "started_at")
+        select_why = "detail" if "detail" in cols else "''"
         withdrawn_cond = "status = 'cancelled'"
         if "result_json" in cols:
             withdrawn_cond = "(status = 'cancelled' OR json_extract(result_json, '$.outcome') = 'withdrawn')"
         rows = db.execute(
-            f"SELECT run_id, started_at, {end_col}, {select_title}, {select_subj}, input_json FROM workflow_runs WHERE workflow = 'decision' AND {withdrawn_cond} AND started_at <= ? ORDER BY started_at",
+            f"SELECT run_id, started_at, {end_col}, {select_title}, {select_subj}, {select_why}, input_json FROM workflow_runs WHERE workflow = 'decision' AND {withdrawn_cond} AND started_at <= ? ORDER BY started_at",
             (end_iso,),
         ).fetchall()
     except sqlite3.Error as exc:
@@ -1192,7 +1195,7 @@ def load_withdrawn_cards(t3_home, end_iso):
     finally:
         db.close()
     cards = []
-    for run_id, started_at, ended_at, title, subject_key, input_json in rows:
+    for run_id, started_at, ended_at, title, subject_key, why, input_json in rows:
         if ended_at and ended_at > end_iso:
             continue
         try:
@@ -1202,7 +1205,7 @@ def load_withdrawn_cards(t3_home, end_iso):
         if not isinstance(payload, dict):
             payload = {}
         card = decision_card(run_id, started_at, title, subject_key, payload)
-        card["completed_at"] = ended_at or ""
+        card.update(completed_at=ended_at or "", withdrawn_because=why or "")
         if not standing_narrow.card_keys_of(card):
             card["item"] = merge_question_task(payload.get("key", "")) or card["item"]
         if standing_narrow.card_searchable_text(card):
@@ -1578,11 +1581,8 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
         status_lookups=status_lookups,
         **plan["counts"],
     )
-    matched = {cid for entry in plan["to_check"] for cid in entry["withdrawn_cards"]}
-    questions = {standing_narrow.card_id_of(c): standing_narrow.card_searchable_text(c)
-                 for c in withdrawn_cards if standing_narrow.card_id_of(c) in matched}
     print(json.dumps({**plan["counts"], "board_items": len(board_items), "task": task_path,
-                      "status_lookups": status_lookups, "withdrawn_questions": questions}))
+                      "status_lookups": status_lookups, "withdrawn_questions": len(standing_narrow.question_numbers(plan["to_check"]))}))
     return 0
 
 
@@ -1620,34 +1620,105 @@ def cmd_replies(a, stats):
     return 0
 
 
-def cmd_comments(a, stats):
-    plan = read_json_dict(os.path.join(a.out, "narrow-plan.json"))
-    run_id = read_window(a.out)["run_id"]
-    if "to_check" not in plan or plan.get("run_id") != run_id:
-        raise Refused("no current plan, run prepare before judging")
-    since_by_key = {}
-    for entry in plan["to_check"]:
-        for key, start in (entry.get("status_since") or {}).items():
-            since_by_key[key] = min(since_by_key.get(key, start), start)
-    requested = list(dict.fromkeys(a.keys))
-    unknown = [k for k in requested if k not in since_by_key]
-    if unknown:
-        raise Refused(f"choose task keys from the current status lookups (unknown: {', '.join(unknown)})")
-    stats.update(run_id=run_id, tasks=len(requested))
-    updates = tracked_updates({k: since_by_key[k] for k in requested}, plan["end"], stats)
-    receipts = {}
-    for key in sorted(updates):
-        for comment in updates[key]:
-            print(json.dumps({"task": key, "created_at": comment["created_at"], "text": comment["text"]}, ensure_ascii=False))
-        receipts[key] = standing_narrow.sha256_hex(json.dumps([run_id, key, updates[key]]))[:12]
-        print(json.dumps({"task": key, "comments": len(updates[key]), "receipt": receipts[key]}))
+# Claude Code shows about 30,000 characters of a command's output and Antigravity about 9,800 bytes. Both hide the rest.
+PART_BYTES = 8000
+
+
+def in_parts(run_id, name, rows):
+    """Text lines of at most PART_BYTES together, each part with the value that proves it was read."""
+    lines = []
+    for row in rows:
+        text = row["text"]
+        pieces = [text[i:i + 1500] for i in range(0, len(text), 1500)] if len(json.dumps(row, ensure_ascii=False).encode()) > PART_BYTES // 2 else [text]
+        lines += [json.dumps({**row, "text": piece, **({"piece": f"{n} of {len(pieces)}"} if len(pieces) > 1 else {})}, ensure_ascii=False)
+                  for n, piece in enumerate(pieces, 1)]
+    parts, size = [[]], 0
+    for line in lines:
+        length = len(line.encode()) + 1
+        if parts[-1] and size + length > PART_BYTES - 200:
+            parts, size = parts + [[]], 0
+        parts[-1].append(line)
+        size += length
+    return [(part, standing_narrow.sha256_hex(json.dumps([run_id, name, n, lines]))[:12]) for n, part in enumerate(parts)]
+
+
+def show_part(head, parts, after):
+    """Print one part. Its last line has the value for the next part, or the receipt when nothing is left."""
+    values = [value for _, value in parts]
+    if after and after not in values[:-1]:
+        raise Refused("--after needs the `continue` value of the part before")
+    n = values.index(after) + 1 if after else 0
+    last = n == len(parts) - 1
+    for line in parts[n][0]:
+        print(line)
+    print(json.dumps({**head, "part": n + 1, "of": len(parts), "receipt" if last else "continue": values[n]}))
+    return {next(iter(head.values())): values[n]} if last else {}
+
+
+def save_receipts(out, run_id, receipts):
     sys.stdout.flush()
-    read_path = os.path.join(a.out, "narrow", "comments-read.json")
+    read_path = os.path.join(out, "narrow", "comments-read.json")
     os.makedirs(os.path.dirname(read_path), exist_ok=True)
     with locked():
         prev = read_json_dict(read_path)
         seen = prev.get("receipts") or {} if prev.get("run_id") == run_id else {}
         write_json_atomic(read_path, {"run_id": run_id, "receipts": {**seen, **receipts}})
+
+
+def current_plan(out):
+    plan = read_json_dict(os.path.join(out, "narrow-plan.json"))
+    run_id = read_window(out)["run_id"]
+    if "to_check" not in plan or plan.get("run_id") != run_id:
+        raise Refused("no current plan, run prepare before judging")
+    return plan, run_id
+
+
+def cmd_questions(a, stats):
+    plan, run_id = current_plan(a.out)
+    numbers = standing_narrow.question_numbers(plan["to_check"])
+    cards = {numbers[cid]: card for card in load_withdrawn_cards(a.t3_home, plan["end"])
+             if (cid := standing_narrow.card_id_of(card)) in numbers}
+    if len(cards) != len(numbers):
+        raise Refused("a withdrawn question is no longer in the store, run prepare again")
+    stats.update(run_id=run_id, questions=len(cards), full=bool(a.full))
+    if a.full:
+        if a.full not in cards:
+            raise Refused(f"choose a question number from 1 to {len(cards)}")
+        name = f"question {a.full}"
+        show_part({"text_of": name}, in_parts(run_id, name, [{"text": standing_narrow.card_searchable_text(cards[a.full])}]), a.after)
+        return 0
+    rows = [standing_narrow.question_line(n, cards[n]) for n in sorted(cards)]
+    parts = in_parts(run_id, "questions", [{**{k: v for k, v in row.items() if k != "asked"}, "text": row["asked"]} for row in rows])
+    save_receipts(a.out, run_id, show_part({"list": "questions"}, parts, a.after))
+    return 0
+
+
+def cmd_comments(a, stats):
+    plan, run_id = current_plan(a.out)
+    since_by_key = {}
+    for entry in plan["to_check"]:
+        for key, start in (entry.get("status_since") or {}).items():
+            since_by_key[key] = min(since_by_key.get(key, start), start)
+    requested = list(dict.fromkeys(a.keys))
+    if a.after and len(requested) > 1:
+        raise Refused("--after continues one task, name only that one")
+    unknown = [k for k in requested if k not in since_by_key]
+    if unknown:
+        raise Refused(f"choose task keys from the current status lookups (unknown: {', '.join(unknown)})")
+    stats.update(run_id=run_id, tasks=len(requested))
+    updates = tracked_updates({k: since_by_key[k] for k in requested}, plan["end"], stats)
+    receipts, size, left = {}, 0, []
+    for key in sorted(updates):
+        parts = in_parts(run_id, key, [{"task": key, **comment} for comment in updates[key]])
+        length = sum(len(line.encode()) + 1 for line in parts[0][0]) + 200
+        if left or (size and size + length > PART_BYTES):
+            left.append(key)
+            continue
+        size += length
+        receipts.update(show_part({"task": key, "comments": len(updates[key])}, parts, a.after))
+    if left:
+        print(json.dumps({"not_printed": left}))
+    save_receipts(a.out, run_id, receipts)
     return 0
 
 
@@ -1696,13 +1767,13 @@ def cmd_merge_verdicts(a, stats):
         for entry in plan["to_check"]:
             row_receipts = given.get(entry["id"])
             row_receipts = row_receipts if isinstance(row_receipts, dict) else {}
-            keys = [k for k in entry.get("status_since") or () if not receipts.get(k) or row_receipts.get(k) != receipts[k]]
+            keys = [k for k in [*(entry.get("status_since") or ()), *(["questions"] if entry.get("withdrawn_cards") else [])] if not receipts.get(k) or row_receipts.get(k) != receipts[k]]
             if keys:
                 unread[entry["id"]] = sorted(keys)
         if unread:
             stats["unread"] = len(unread)
             shown = "; ".join(f"{rid}: {', '.join(keys)}" for rid, keys in list(unread.items())[:8])
-            return refuse(stats, f"{len(unread)} request(s) judged without the receipt of their status comments ({shown}). Run `standing.py comments --out {a.out} KEY ...` a few tasks at a time, judge those requests again and copy each receipt into `receipts`")
+            return refuse(stats, f"{len(unread)} request(s) judged without the receipt of their status comments or questions ({shown}). Run `standing.py comments --out {a.out} KEY ...` or `standing.py questions --out {a.out}` to the last part, judge those requests again and copy each receipt into `receipts`")
 
     probed_at = fmt(parse(a.now).replace(microsecond=0)) if a.now else end
     place_paths = {str(r.get("place_path", "")).strip() for r in judged_records if r.get("place_path")}
@@ -1818,6 +1889,12 @@ def cli(argv, stats):
     p = sub.add_parser("comments")
     p.add_argument("--out", required=True)
     p.add_argument("keys", nargs="+")
+    p.add_argument("--after")
+    p = sub.add_parser("questions")
+    p.add_argument("--out", required=True)
+    p.add_argument("--full", type=int)
+    p.add_argument("--after")
+    p.add_argument("--t3-home")
     p = sub.add_parser("merge-verdicts")
     p.add_argument("--out", required=True)
     p.add_argument("--judged")
@@ -1832,7 +1909,7 @@ def cli(argv, stats):
     p.add_argument("--miss", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "earlier": cmd_earlier, "replies": cmd_replies, "comments": cmd_comments, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
+        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "earlier": cmd_earlier, "replies": cmd_replies, "comments": cmd_comments, "questions": cmd_questions, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
     except Refused as e:
         return refuse(stats, str(e))
     except (OSError, sqlite3.Error) as e:

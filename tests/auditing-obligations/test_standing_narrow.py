@@ -777,6 +777,35 @@ class PureNarrowCoreTest(unittest.TestCase):
     def test_tag_id_keys_cache_directly_for_shared_message_tags(self):
         self.assertEqual(sn.wish_key("a", "b", "2030-05-01T09:00:00Z", tag_id="tag-42"), "tag:tag-42")
 
+    def test_the_first_full_reading_of_old_requests_is_spread_and_the_rest_stay_due(self):
+        board = [{"key": "TASK-7", "title": "Reports", "group": "started", "state": "In Progress",
+                  "updated_at": "2030-05-01T09:00:00Z", "text": "Finished when: reports are sent."}]
+        rows = [make_reg_row(f"O{n}", f"Send report {n} TASK-7", "Reports", time_str=f"2030-04-{28 - n % 28:02}T{n % 24:02}:00:00Z", rtype="ask") for n in range(100)]
+        old = {sn.row_key(r, ""): {"verdict": "INCOMPLETE", "evidence": f"old {r['id']}", "mark": "old", "tracked_items": ["TASK-7"],
+                                   "judged_run": "1903838400000", "row": r} for r in rows[:90]}
+        cache, read, dates = dict(old), set(), []
+        for hour, left in ((10, 50), (11, 10), (12, 0)):
+            plan = sn.build_narrow_plan(rows, board, [], [], cache, f"2030-05-01T{hour}:00:00Z", today="2030-05-01")
+            now = {e["id"]: e["row"]["time"] for e in plan["to_check"]}
+            self.assertEqual(plan["counts"]["not_read_yet"], left)
+            self.assertEqual(plan["counts"]["to_check"], len(now))
+            self.assertEqual(len(plan["cached_verdicts"]) + len(now), 100)
+            if hour == 10:
+                self.assertLessEqual({f"O{n}" for n in range(90, 100)}, set(now))
+                waiting = next(v for v in plan["cached_verdicts"] if v["id"] not in now)
+                self.assertEqual((waiting["verdict"], waiting["probed_at"]), ("PARTIAL", "2030-05-01T04:00:00Z"))
+            dates.append([t for i, t in now.items() if i not in read and i in {r["id"] for r in rows[:90]}])
+            read |= set(now)
+            judged = [{"id": i, "verdict": "GATED", "item": "TASK-7", "evidence": "TASK-7 is open."} for i in now]
+            _, cache, _, problems = sn.merge_narrow_verdicts(plan, judged, board, cache, str(hour), f"2030-05-01T{hour}:00:00Z", today="2030-05-01")
+            self.assertEqual(problems, [])
+            for key, entry in old.items():
+                if entry["row"]["id"] not in read:
+                    self.assertEqual(cache[key], entry)
+        self.assertEqual(len(read), 100)
+        self.assertLessEqual(max(dates[0]), min(dates[1]))
+        self.assertLessEqual(max(dates[1]), min(dates[2]))
+
 
 class RealCallerJourneyTest(unittest.TestCase):
     def setUp(self):
@@ -849,9 +878,8 @@ class RealCallerJourneyTest(unittest.TestCase):
         (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
         prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
         self.assertEqual(prep.returncode, 0, prep.stderr)
-        questions = json.loads(prep.stdout)["withdrawn_questions"]
-        self.assertEqual(set(questions), {"gone", "brief"})
-        self.assertIn("Send daily reports by email", questions["brief"])
+        self.assertEqual(json.loads(prep.stdout)["withdrawn_questions"], 2)
+        self.assertNotIn("Approve daily reports?", prep.stdout)
         self.assertIn("withdrawn card brief", (out / "narrow/requests/O1.md").read_text())
         self.assertEqual(json.loads(prep.stdout)["status_lookups"], 1)
         self.assertNotIn("First report failed", prep.stdout)
@@ -863,6 +891,13 @@ class RealCallerJourneyTest(unittest.TestCase):
         shown = stand("comments", "--out", str(out), "TASK-7", env=env)
         self.assertEqual(shown.returncode, 0, shown.stderr)
         *comments, receipt = [json.loads(line) for line in shown.stdout.splitlines()]
+        listed = stand("questions", "--out", str(out), "--t3-home", str(self.t3), env=env)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        *questions, listed_receipt = [json.loads(line) for line in listed.stdout.splitlines()]
+        self.assertEqual([(q["question"], q["text"]) for q in questions],
+                         [(1, "Approve daily reports?"), (2, "Send daily reports by email")])
+        full = stand("questions", "--out", str(out), "--full", "2", "--t3-home", str(self.t3), env=env)
+        self.assertIn("Send daily reports by email", full.stdout)
         self.assertEqual(comments, [{"task": "TASK-7", **failure}])
         # A judgment written before its comments were read stays refused, even when the file is saved again later.
         (out / "narrow/judged.jsonl").touch()
@@ -876,10 +911,66 @@ class RealCallerJourneyTest(unittest.TestCase):
             self.assertNotIn("First report failed", path.read_text())
         self.assertIn("withdrawn card gone", (out / "narrow/requests/O1.md").read_text())
         (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report.", "receipts": {"TASK-7": receipt["receipt"]}}) + "\n")
+        unread = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertNotEqual(unread.returncode, 0)
+        self.assertIn("O1: questions", unread.stderr)
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report.", "receipts": {"TASK-7": receipt["receipt"], "questions": listed_receipt["receipt"]}}) + "\n")
         self.assertEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
         self.assertEqual(stand("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z", env=env).returncode, 0)
         self.assertIn("\ttracked\t", (STATE / "standing/open.tsv").read_text())
         self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
+        # After the last step the summary is saved and the added texts are not.
+        saved = "".join(f.read_text() for f in STATE.rglob("*") if f.is_file())
+        self.assertIn("TASK-7 covers the report.", saved)
+        for text in ("Approve daily reports?", "Send daily reports by email", "First report failed"):
+            self.assertNotIn(text, saved)
+
+    def test_long_comments_and_questions_come_in_short_parts_and_every_part_is_needed(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
+            "key": "TASK-7", "title": "Send reports", "group": "started", "state": "In Progress",
+            "updated_at": "2030-05-01T09:35:00Z", "text": "Finished when: reports are sent."}])}
+        long = [{"created_at": f"2030-05-01T09:{n:02}:00Z", "text": f"start{n} " + "\u00e4 \"quoted\"\n" * 900 + f"end{n}"} for n in range(5, 9)]
+        data = json.loads(self.board_data.read_text())
+        data["show"] = {"comments": long}
+        self.board_data.write_text(json.dumps(data))
+        for n in range(60):
+            self.add_card(f"card{n}", "2030-05-01T09:15:00.000Z", {"item": "TASK-7", "decision": f"Question {n}? " + "Why. " * 80, "choices": [f"choice{n}"]}, status="cancelled")
+        self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
+        run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3203", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(run.stdout)["out"])
+        row = make_reg_row("O1", "Send daily reports TASK-7", "Daily reports", "2030-05-01T09:00:00Z", "ask", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+
+        def read(*command):
+            rows, after = [], []
+            while True:
+                part = stand(command[0], "--out", str(out), *command[1:], *after, env=env)
+                self.assertEqual(part.returncode, 0, part.stderr)
+                self.assertLessEqual(len(part.stdout.encode()), 8000)
+                *lines, tail = [json.loads(line) for line in part.stdout.splitlines()]
+                rows += lines
+                if "receipt" in tail:
+                    self.assertGreater(tail["of"], 1)
+                    return rows, tail["receipt"]
+                after = ["--after", tail["continue"]]
+
+        def merge(receipts):
+            (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "GATED", "item": "TASK-7", "evidence": "TASK-7 is open.", "receipts": receipts}) + "\n")
+            return stand("merge-verdicts", "--out", str(out), env=env)
+
+        comments, comment_receipt = read("comments", "TASK-7")
+        self.assertEqual("".join(c["text"] for c in comments), "".join(c["text"] for c in long))
+        first = json.loads(stand("questions", "--out", str(out), "--t3-home", str(self.t3), env=env).stdout.splitlines()[-1])
+        refused = merge({"TASK-7": comment_receipt, "questions": first["continue"]})
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("O1: questions", refused.stderr)
+        questions, question_receipt = read("questions", "--t3-home", str(self.t3))
+        self.assertEqual([q["question"] for q in questions], list(range(1, 61)))
+        self.assertTrue(all(q["text"].startswith("Question ") and "choice" not in json.dumps(q) for q in questions))
+        self.assertEqual(merge({"TASK-7": comment_receipt, "questions": question_receipt}).returncode, 0)
+        self.assertNotEqual(stand("comments", "--out", str(out), "TASK-7", "--after", "wrong", env=env).returncode, 0)
 
     def test_a_tracked_request_with_a_clock_time_but_no_date_is_still_checked(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
@@ -896,10 +987,12 @@ class RealCallerJourneyTest(unittest.TestCase):
         (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
         prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
         self.assertEqual(prep.returncode, 0, prep.stderr)
-        self.assertEqual(set(json.loads(prep.stdout)["withdrawn_questions"]), {"gone"})
+        self.assertEqual(json.loads(prep.stdout)["withdrawn_questions"], 1)
         shown = stand("comments", "--out", str(out), "TASK-7", env=env)
         self.assertIn("First report failed", shown.stdout, shown.stderr)
-
+        # The id of a carried row names the day it was first seen, so older comments are not read.
+        self.assertEqual(sn.earliest_time(dict(row, id="F20300501-3")), "2030-04-30T00:00:00Z")
+        self.assertEqual(sn.earliest_time(row), "1970-01-01T00:00:00Z")
     def test_a_withdrawn_merge_question_reaches_the_request_of_its_task_in_other_words(self):
         with tempfile.TemporaryDirectory() as tmp:
             state, digest = Path(tmp), "a" * 64
@@ -927,12 +1020,15 @@ class RealCallerJourneyTest(unittest.TestCase):
             (out / "OBLIGATIONS.tsv").write_text("\n".join(["\t".join(obligations.COLUMNS), *("\t".join(r[c] for c in obligations.COLUMNS) for r in rows)]) + "\n")
             prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
             self.assertEqual(prep.returncode, 0, prep.stderr)
-            self.assertEqual(set(json.loads(prep.stdout)["withdrawn_questions"]), {"finding", "fits", "unknown"})
+            self.assertEqual(json.loads(prep.stdout)["withdrawn_questions"], 3)
             matched = {e["id"]: set(e["withdrawn_cards"]) for e in json.loads((out / "narrow-plan.json").read_text())["to_check"]}
             self.assertEqual(matched, {"O1": {"finding", "fits"}, "O2": {"unknown"}})
             # The program reads both records, but only the task number may reach the reader or a saved file.
-            self.assertIn("TASK-7", json.loads(prep.stdout)["withdrawn_questions"]["finding"])
-            shown = [run.stdout, run.stderr, prep.stdout, prep.stderr, *(f.read_text() for f in STATE.rglob("*") if f.is_file())]
+            listed = stand("questions", "--out", str(out), "--t3-home", str(self.t3), env=env)
+            full = stand("questions", "--out", str(out), "--full", "1", "--t3-home", str(self.t3), env=env)
+            self.assertIn("TASK-7", listed.stdout)
+            self.assertIn("Accept this cut?", listed.stdout)
+            shown = [x for step in (run, prep, listed, full) for x in (step.stdout, step.stderr)] + [*(f.read_text() for f in STATE.rglob("*") if f.is_file())]
             self.assertTrue(any("== WITHDRAWN QUESTION CARDS" in text for text in shown))
             for text in shown:
                 self.assertNotIn("PRIVATE-RE", text)
