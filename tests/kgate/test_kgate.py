@@ -7750,12 +7750,12 @@ case "$last" in
     if test -e "$HOME/started" && { test ! -e "$HOME/after-start" || test -e "$HOME/latch-read"; }; then
       echo '{"items":[{"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable","message":"Insufficient cpu"}]},"metadata":{"name":"ordinary"}}]}'
     else echo '{"items":[{"status":{"phase":"Running"},"spec":{"nodeName":"node"},"metadata":{"name":"here"}},{"status":{"phase":"Running"},"spec":{"nodeName":"other"},"metadata":{"name":"there"}}]}'; fi ;;
-  *'get cronjobs -A -o json'*)
+  *'get cronjobs -A -o json')
     if test -e "$HOME/started" && test -e "$HOME/after-start"; then
       touch "$HOME/latch-read"
       cat "$HOME/after-start"
     else echo "$SCHEDULE"; fi ;;
-  *'get jobs -n rustic -o json'*) cat "$HOME/active" ;;
+  *'get jobs -n rustic -o json') cat "$HOME/active" ;;
   *'get --raw'*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
   *'get namespace '*) touch "$HOME/started"; exec cat "$HOME/block" ;;
   *'touch /out/nightly-stop'*) touch "$HOME/request"; exit 1 ;;
@@ -7766,7 +7766,7 @@ esac
                 (root / f).chmod(0o755)
             env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", PATH=tmp + ":" + os.environ["PATH"])
             log = root / "job.log"
-            failover = {"metadata": {"name": "failover-check", "namespace": "ops"}}
+            failover = self.failover
             def attempt():
                 result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(int(time.time()) + 600), log],
                                         env=env, cwd=repo, capture_output=True, text=True, timeout=30)
@@ -7774,7 +7774,8 @@ esac
                 return result
 
             active = root / "active"
-            active.write_text(json.dumps({"items": []}))
+            finished = {"metadata": {"name": "finished"}, "status": {"active": 0}}
+            active.write_text(json.dumps({"items": [finished]}))
             job = "kgate-123-45"
             for folder in ("active", "queue"):
                 (root / "kgate" / folder).mkdir(parents=True)
@@ -7790,6 +7791,27 @@ esac
                 env["LOOKUP"] = f"{ns} -l job-name=running"
                 self.assertIn(f"maintenance or backup: {ns}/running on here", attempt().stderr)
                 self.assertFalse((root / "started").exists())
+            ordinary = {"metadata": {"namespace": "other", "name": "ordinary"}, "status": {"active": [{"name": "running"}]}}
+            owner = dict(kind="CronJob", name="rustic-stop-guard", uid="current", controller=True)
+            monitor = {"metadata": {"namespace": "rustic", "name": owner["name"], "uid": owner["uid"]},
+                       "status": {"active": [{"name": "probe"}]}}
+            probe = {"metadata": {"name": "probe", "ownerReferences": [owner]}, "status": {"active": 1}}
+            def blocked(schedule, preceding, name):
+                env["SCHEDULE"] = json.dumps({"items": [failover, schedule]})
+                job = {"metadata": {"name": name}, "status": {"active": 1}}
+                active.write_text(json.dumps({"items": [*preceding, job]}))
+                env["LOOKUP"] = "rustic -l job-name=" + name
+                self.assertIn(f"maintenance or backup: rustic/{name} on here", attempt().stderr)
+                self.assertFalse((root / "started").exists())
+                self.assertEqual(log.read_text(), "")
+
+            blocked(ordinary, [finished], "manual")
+            blocked(ordinary, [], "manual")
+            manual = "rustic-omarchy-sample-manual-20270101"
+            blocked(ordinary, [], manual)
+            blocked(monitor, [probe], manual)
+            blocked(monitor, [finished, probe], manual)
+            active.write_text(json.dumps({"items": []}))
             latch = {"metadata": {"namespace": "rustic", "name": "rustic-backup",
                                   "annotations": {"backup.cartwmic.com/stop-latched": "true"}},
                      "spec": {"suspend": True}}
@@ -7805,21 +7827,14 @@ esac
             env["LOOKUP"] = "rustic -l job-name=" + sample
             self.assertIn(f"maintenance or backup: rustic/{sample} on here", attempt().stderr)
             self.assertFalse((root / "started").exists())
-            ordinary = {"metadata": {"namespace": "other", "name": "ordinary"}, "status": {"active": [{"name": "running"}]}}
             env["SCHEDULE"] = json.dumps({"items": [failover, ordinary]})
-            for name in ("manual", "rustic-omarchy-sample-manual-20270101"):
-                active.write_text(json.dumps({"items": [{"metadata": {"name": name}, "status": {"active": 1}}]}))
-                env["LOOKUP"] = "rustic -l job-name=" + name
-                self.assertIn(f"maintenance or backup: rustic/{name} on here", attempt().stderr)
-                self.assertFalse((root / "started").exists())
-            self.assertEqual(log.read_text(), "")
-            active.write_text(json.dumps({"items": []}))
+            active.write_text(json.dumps({"items": [finished]}))
             from procscan import stop_at_launch
             for sig in (signal.SIGTERM, signal.SIGINT):
                 with self.subTest(sig=sig):
                     case = root / sig.name
                     case.mkdir()
-                    (case / "active").write_text(json.dumps({"items": []}))
+                    (case / "active").write_text(json.dumps({"items": [finished]}))
                     os.mkfifo(case / "block")
                     hook = stop_at_launch(case, sys.executable, first_arg=os.path.abspath(SCRIPT), sig=sig)
                     pid = case / "launch-hook/pid"
@@ -7836,12 +7851,9 @@ esac
                             with contextlib.suppress(ProcessLookupError):
                                 os.kill(int(pid.read_text()), signal.SIGKILL)
                         raise
-            owner = dict(kind="CronJob", name="rustic-stop-guard", uid="current", controller=True)
-            monitor = {"metadata": {"namespace": "rustic", "name": owner["name"], "uid": owner["uid"]},
-                       "status": {"active": [{"name": "probe"}]}}
-            probe = {"metadata": {"name": "probe", "ownerReferences": [owner]}, "status": {"active": 1}}
             waiting = "pod waiting for room"
-            for schedule, jobs, stop in ((ordinary, [], waiting), (monitor, [probe], waiting), (monitor, [probe], reason)):
+            for schedule, jobs, stop in ((ordinary, [finished], waiting), (ordinary, [], waiting),
+                                         (monitor, [probe], waiting), (monitor, [probe], reason)):
                 with self.subTest(schedule=schedule["metadata"]["name"], stop=stop):
                     if stop == reason:
                         (root / "after-start").write_text(held)
@@ -8153,8 +8165,12 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertTrue(self.room(value))
         self.assertTrue(self.room(backup="activating"))
         self.assertEqual(self.room(schedules=[]), "maintenance status missing")
+        active = {"active": [{"name": "active"}]}
+        self.assertIn("failover-check/active", self.room(schedules=[dict(self.failover, status=active)]))
+        backup = {"metadata": {"namespace": "db", "name": "db-backup"}, "status": active}
+        self.assertIn("db/active", self.room(schedules=[self.failover, backup]))
 
-    failover = {"metadata": {"namespace": "ops", "name": "failover-check"}}
+    failover = {"metadata": {"namespace": "failover-check", "name": "failover-check"}}
 
     def test_only_the_exact_monitor_owner_is_exempt_and_its_stop_still_blocks(self):
         meta = {"namespace": "rustic", "name": "rustic-stop-guard", "uid": "live"}
