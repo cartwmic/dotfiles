@@ -418,9 +418,97 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(second["workers"], ["child", "loose", "player"])
         self.assertEqual(self.rows()[-1]["no_job"], [])
 
+    def test_progress_counts_what_is_merged_and_what_is_in_use(self):
+        self.state.update(identifier="AGENT", items=items(3, "s-prog"))
+        root = Path(self.tmp.name)
+        records, source, tools = root / "coordinator", root / ".local/share/chezmoi", root / "tools"
+        for folder in (records / "intents", records / "closeouts", source, tools, root / "dotfiles-apply"):
+            folder.mkdir(parents=True)
+        def git(*args):
+            return subprocess.run(["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@t", *args], capture_output=True, text=True, check=True).stdout.strip()
+        git("init", "-q")
+        commits = []
+        for name in ("one", "two"):
+            git("commit", "-q", "--allow-empty", "-m", name)
+            commits.append(git("rev-parse", "HEAD"))
+        pulls = {"1": dict(state="MERGED", mergeCommit=dict(oid=commits[0]), files=[dict(path="dot_config/private_dot_tool/executable_run.sh.tmpl")]),
+                 "2": dict(state="MERGED", mergeCommit=dict(oid=commits[1]), files=[dict(path="k8s/app.yaml")]), "3": dict(state="OPEN", mergeCommit=None, files=[])}
+        (tools / "answers.json").write_text(json.dumps(pulls))
+        gh = tools / "gh"
+        gh.write_text("#!%s\nimport json,sys\nfrom pathlib import Path\nhere=Path(__file__).parent\n(here/'asked').open('a').write(' '.join(sys.argv[1:4])+'\\n')\n"
+                      "print(json.dumps(json.loads((here/'answers.json').read_text())[sys.argv[3]]))\n" % sys.executable)
+        gh.chmod(0o755)
+        (records / "intents/a.json").write_text('{"plane":"Plane: AGENT-1","lines":["1. x"]}')
+        (records / "intents/b.json").write_text('{"plane":"Plane: AGENT-2","lines":["1. x"]}')
+        closing = records / "closeouts/a.json"
+        closing.write_text('{"lines":[{"line":"1. x","evidence":["e"],"not_done":""}],"observations":{"e":{"kind":"use","result":"seen"},"i":{"kind":"installation","result":""}}}')
+        def land(number, repo="cartwmic/dotfiles", left=""):
+            return dict(action="land", stage="merge", outcome="sending", repo=repo, pins=[dict(pr=number, plane="AGENT-1", left=left)])
+        def record(*events):
+            (records / "actions.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+        def install(commit, *left):
+            (root / "dotfiles-apply/log.jsonl").write_text(json.dumps(dict(outcome="applied", dry_run=False, commit=commit, left=[str(root / p) for p in left])) + "\n")
+        env = self.env(XDG_STATE_HOME=str(root), PATH="%s:%s" % (tools, os.environ["PATH"]))
+        def facts(*keys, at="2026-12-30T08:00:00Z"):
+            done = inproc.run(SCRIPT, "progress", "AGENT", *("%s=%s" % (k, at) for k in keys), env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return [tuple(f[k] for k in ("requested", "open", "merged", "live", "accounted")) for f in json.loads(done.stdout)]
+        self.state["activities"] = []
+        record(land(1))
+        install(commits[1], ".config/.tool/run.sh")
+        self.assertEqual(facts("AGENT-1", "AGENT-2", "AGENT-3"), [(True, 0, 1, 0, True), (True, 0, 0, 0, False), (False, 0, 0, 0, False)], "a file that an installation left out is not in use")
+        install(commits[1])
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, True)])
+        self.assertEqual((tools / "asked").read_text().count("pr view 1"), 1, "a merged change is read once")
+        install(commits[0])
+        record(land(2), dict(action="review", stage="evidence", intent="b", repo="cartwmic/dotfiles", pr=2))
+        self.assertEqual(facts("AGENT-1", "AGENT-2"), [(True, 0, 0, 0, True), (True, 0, 1, 0, False)], "a change that moved counts for its last ticket")
+        record(land(2))
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 0, True)], "merged after the last installation")
+        record(land(2, left="the page"), dict(action="review", stage="evidence", intent="a", repo="cartwmic/dotfiles", pr=3))
+        self.assertEqual(facts("AGENT-1"), [(True, 1, 1, 0, False)])
+        for repo, live in [("cartwmic/cartwmic-homelab-v2", 0), ("cartwmic/eval-cases", 1), ("cartwmic/void", 0)]:
+            record(land(2, repo))
+            self.assertEqual(facts("AGENT-1"), [(True, 0, 1, live, True)], repo)
+        install(commits[1])
+        record(land(1))
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, True)])
+        install(git("commit-tree", "-m", "before", commits[0] + "^{tree}"))
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 0, True)], "an installation went back behind the change")
+        install(commits[0])
+        newer = records / "intents/c.json"
+        newer.write_text('{"plane":"Plane: AGENT-1","lines":["1. y"]}')
+        os.utime(closing)
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, False)], "another request has no closing record, whichever was written last")
+        (records / "closeouts/c.json").write_text(closing.read_text().replace('"not_done":""', '"not_done":"the page"'))
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, False)], "another request names something open")
+        (records / "closeouts/c.json").write_text(closing.read_text())
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, True)], "every request is closed")
+        (records / "closeouts/c.json").write_text("{")
+        self.assertEqual(facts("AGENT-1", "AGENT-2"), [(True, 0, 0, 0, False)], "an unreadable closing record keeps the step")
+        self.assertIn("closing record", self.rows()[-1]["failed"][0])
+        newer.unlink()
+        moved = dict(action="review", stage="evidence", intent="b", repo="cartwmic/dotfiles", pr=2)
+        record(land(1), land(2, left="the page"), moved)
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, True)], "what a change left open moves with it")
+        record(land(2, "cartwmic/void"))
+        later = "2099-01-01T00:00:00Z"
+        self.state["activities"] = [dict(field="description", created_at=later)]
+        self.assertEqual(facts("AGENT-1", at="2026-12-30T08:01:00Z"), [(True, 0, 1, 0, False)], "words added after the closing record")
+        self.state["activities"] = []
+        self.state["comments"]["item-1"] = [dict(id="1", created_at=later, comment_html="<p>Given to: lead</p>")]
+        self.assertEqual(facts("AGENT-1", at="2026-12-30T08:02:00Z"), [(True, 0, 1, 0, False)], "handed over after the closing record")
+        (tools / "answers.json").write_text("{}")
+        record(land(9))
+        self.assertEqual(facts("AGENT-1", "AGENT-2"), [(True, 0, 0, 0, False)], "a job whose change cannot be read is left out")
+        self.assertIn("AGENT-1", self.rows()[-1]["failed"][0])
+        (records / "actions.jsonl").unlink()
+        self.assertEqual(inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=x", env=env).returncode, 1, "lost records are no sign of a job without changes")
+
     def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
         self.state.update(identifier="AGENT", items=items(2, "s-prog"))
-        names = ["Working now", "Paused", "Waiting", "Not started", "May pass the pace", "Paused by hand", "Paused: plan stopped", "Paused until there is room"]
+        names = ["Working now", "Paused", "Waiting", "Not started", "May pass the pace", "Paused by hand", "Paused: plan stopped", "Paused until there is room",
+                 "Step 1: just started", "Step 2: building", "Step 3: in review or going live", "Step 4: part live", "Step 5: only the last check left"]
         self.state["labels"] = [dict(name=n, id=str(i)) for i, n in enumerate(names)]
         item = self.state["items"][0]
         item.update(labels=["4"], updated_at="01")

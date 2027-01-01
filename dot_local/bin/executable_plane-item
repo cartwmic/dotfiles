@@ -1177,15 +1177,19 @@ def kept_read(entry, kind, read):
     except (OSError, ValueError, KeyError, TypeError):
         pass
     found = list(read())
+    keep(path, {"updated_at": changed, "found": found})
+    return found
+
+
+def keep(path, value):
     fresh = path.with_name("%s.%s" % (path.name, uuid.uuid4().hex))
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fresh.touch(mode=0o600)  # the comments are private
-        fresh.write_text(json.dumps({"updated_at": changed, "found": found}))
+        fresh.write_text(json.dumps(value))
         os.replace(fresh, path)
     except OSError:
         pass  # the next run reads it again
-    return found
 
 
 def read_handoffs(plane, project_id, rows, prior, entries=None):
@@ -1447,9 +1451,160 @@ def reviewed_tickets(root, changes):
             out[change] = json.loads((root / "coordinator/intents" / (digest + ".json")).read_text())["plane"].removeprefix("Plane: ").strip()
     return out
 
+
+# What puts a merged change of each repository into use. With none named, nobody can tell, so its jobs stay at the lower step.
+IN_USE = {
+    "cartwmic/dotfiles": "installed",  # the installation log of this computer
+    "cartwmic/eval-cases": "merged",  # agent-cases reads its main branch
+}
+
+
+def gh_json(*args):
+    try:
+        done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=20)
+        return json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def kept_github(name, lasts, *args):
+    """One answer of GitHub, kept for as many seconds as `lasts` says."""
+    path = log_path().parent / "plane-item-reads" / (quote(name) + ".json")
+    with suppress(OSError, ValueError):
+        saved = json.loads(path.read_text())
+        if time.time() - path.stat().st_mtime < lasts(saved):
+            return saved
+    found = gh_json(*args)
+    if found is None:
+        raise Failure("cannot read %s from GitHub" % name)
+    keep(path, found)
+    return found
+
+
+def last_installation(root):
+    """The commits that the last installation of the settings contains, and the files that it left as they were."""
+    last = None
+    with (root / "dotfiles-apply/log.jsonl").open("rb") as stream:
+        for line in stream:
+            if b'"applied"' in line:
+                event = json.loads(line)
+                if event.get("outcome") == "applied" and not event.get("dry_run"):
+                    last = event
+    if not last:
+        return set(), set()
+    held = subprocess.run(["git", "-C", str(Path.home() / ".local/share/chezmoi"), "rev-list", last["commit"]], capture_output=True, text=True)
+    if held.returncode:
+        raise Failure("cannot read the installed settings")
+    return set(held.stdout.split()), {os.path.relpath(p, Path.home()) for p in last.get("left") or []}
+
+
+def target_name(source):
+    """Where chezmoi puts this source file, below the home folder."""
+    parts = []
+    for part in source.removesuffix(".tmpl").split("/"):
+        bare = re.sub(r"^(?:(?:run|onchange|once|before|after|private|executable|readonly|exact|create|modify|symlink|encrypted|empty)_)+", "", part)
+        parts.append("." + bare[4:] if bare.startswith("dot_") else bare)
+    return "/".join(parts)
+
+
+def change_in_use(repo, pull, installation):
+    how, files = IN_USE.get(repo), [f["path"] for f in pull.get("files") or []]
+    if how == "merged":
+        return True
+    commits, left = installation
+    return how == "installed" and (pull.get("mergeCommit") or {}).get("oid") in commits and not any(target_name(f) in left for f in files)
+
+
+def progress(plane, project, jobs, extra):
+    """What the records say about each started job. `plane-order` turns it into a step."""
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    records = root / "coordinator"
+    requests, asked, tickets, landed, rests = {}, {}, {}, {}, {}
+    for path in (records / "intents").glob("*.json"):
+        try:
+            request = json.loads(path.read_text())
+            requests[path.stem] = key = (request.get("plane") or "").removeprefix("Plane: ").strip()
+            asked.setdefault(key, []).append((path.name, len(request.get("lines") or [])))
+        except (OSError, ValueError, AttributeError) as exc:
+            raise Failure("cannot read the request %s (%s)" % (path.stem[:12], type(exc).__name__)) from exc
+    with (records / "actions.jsonl").open("rb") as stream:
+        for line in stream:
+            if b'"pins"' not in line and b'"evidence"' not in line:
+                continue
+            event = json.loads(line)
+            if event.get("action") == "land" and event.get("stage") == "merge":
+                for pin in event.get("pins") or []:
+                    if pin.get("plane"):
+                        change = event["repo"], pin["pr"]
+                        tickets[change] = pin["plane"]
+                        landed.pop(change, None)
+                        landed[change] = pin.get("left") or ""
+            elif event.get("action") == "review" and event.get("intent") in requests:
+                tickets[event["repo"], event["pr"]] = requests[event["intent"]]
+    changes = {}
+    for change, key in tickets.items():  # a change that moved counts for its last ticket only
+        changes.setdefault(key, []).append(change)
+    for change, left in landed.items():
+        rests[tickets[change]] = left
+    installation = last_installation(root)
+    project_id = plane.project(project)
+
+    def marks(key, updated_at):
+        def read():
+            _, item = plane.lookup(key)
+            edits = [str(e.get("created_at")) for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") in ("description", "name")]
+            yield max(edits, default="")
+            comments = plane.comments(project_id, item["id"])
+            yield max((str(c.get("created_at")) for c in comments if "given to: " in plain_text(c.get("comment_html") or "").lower()), default="")
+        return kept_read({"id": key, "updated_at": updated_at}, "marks", read)
+
+    def closed(key):
+        """When the last request of this ticket was closed, or None while one of them is open or names something open."""
+        last = 0
+        for name, count in asked.get(key, ()):
+            path = records / "closeouts" / name
+            try:
+                at, closing = path.stat().st_mtime, json.loads(path.read_text())
+                lines = closing.get("lines") or []
+                unproven = [o for o in (closing.get("observations") or {}).values() if not o.get("result") and o.get("kind") != "installation"]
+                if not 0 < count <= len(lines) or unproven or any(r.get("not_done") or not r.get("evidence") for r in lines):
+                    return None
+                last = max(last, at)
+            except FileNotFoundError:
+                return None
+            except (OSError, ValueError, AttributeError, TypeError) as exc:
+                raise Failure("cannot read the closing record %s (%s)" % (name[:12], type(exc).__name__)) from exc
+        return last or None
+
+    def one(job):
+        key, _, updated_at = job.partition("=")
+        fact = dict(key=key, requested=key in asked, open=0, merged=0, live=0, accounted=False)
+        try:
+            for repo, number in sorted(changes.get(key, ())):
+                pull = kept_github("pull %s %s" % (repo, number), lambda p: float("inf") if p["state"] == "MERGED" else 600, "pr", "view", str(number), "-R", repo, "--json", "state,mergeCommit,files")
+                if pull["state"] == "OPEN":
+                    fact["open"] += 1
+                elif pull["state"] == "MERGED":
+                    fact["merged"] += 1
+                    fact["live"] += change_in_use(repo, pull, installation)
+            at = closed(key)
+            if at and rests.get(key, "").lower().strip(". ") in ("", "nothing"):
+                since = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+                fact["accounted"] = max(marks(key, updated_at))[:19] <= since
+            return fact
+        except Failure as exc:
+            extra.setdefault("failed", []).append("%s: %s" % (key, exc))
+
+    with ThreadPoolExecutor(5) as pool:
+        facts = [fact for fact in pool.map(one, jobs) if fact]
+    extra["count"] = len(facts)
+    return facts
+
+
 def write_activity(plane, project, changes, extra):
     project_id = plane.project(project)
-    names = {"Working now", "Paused", "Paused by hand", "Paused: plan stopped", "Paused until there is room", "Waiting", "Not started"}
+    names = {"Working now", "Paused", "Paused by hand", "Paused: plan stopped", "Paused until there is room", "Waiting", "Not started",
+             "Step 1: just started", "Step 2: building", "Step 3: in review or going live", "Step 4: part live", "Step 5: only the last check left"}
     labels = {r["name"]: r["id"] for r in plane.labels(project_id) if r["name"] in names}
     closed = {s["id"] for s in plane.states(project_id) if s["group"] in ("completed", "cancelled")}
     extra["requested"], extra["changed"] = changes, []
@@ -1886,6 +2041,10 @@ def parser():
     p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
     p.add_argument("--priorities-since", metavar="TIME", help="for plane-order: with --json, add who set the priority to each open item changed since this UTC time")
     p.add_argument("--reader-run")
+    p = sub.add_parser("progress", help="for plane-order: what the records say about how far each started job is, as JSON")
+    p.add_argument("item", metavar="project")
+    p.add_argument("jobs", nargs="*", metavar="KEY=UPDATED_AT")
+    p.add_argument("--reader-run")
     p = sub.add_parser("activity", help="set only activity labels from the board timer on stdin")
     p.add_argument("item", metavar="project")
     p.add_argument("--reader-run")
@@ -1920,7 +2079,7 @@ def main(argv=None):
             if not all((text or "").strip() for text in needed) or (args.words is not None and not args.words.strip()):
                 raise Usage("the title, the words, where they were said, when it is finished and who does it must all say something")
             extra = {}
-        elif args.command in ("nightly", "activity"):
+        elif args.command in ("nightly", "activity", "progress"):
             if not re.fullmatch(PROJECT, args.item):
                 raise Usage("expected project identifier")
         elif args.command == "list":
@@ -1943,6 +2102,13 @@ def main(argv=None):
             extra = {}
             write_activity(plane, args.item, json.load(sys.stdin), extra)
             outcome = "updated"
+        elif args.command == "progress":
+            extra = {}
+            try:
+                print(json.dumps(progress(plane, args.item, args.jobs, extra)))
+            except OSError as exc:
+                raise Failure("cannot read the records of the changes (%s)" % type(exc).__name__) from exc
+            outcome = "read"
         elif args.command == "nightly":
             count = report_nightly(plane, args.item, args.log, args.revision)
             outcome = "reported"

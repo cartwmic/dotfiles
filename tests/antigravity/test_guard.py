@@ -108,7 +108,7 @@ class AntigravityGuard(unittest.TestCase):
 
     def test_the_decision_inbox_commands_main_runs_from_a_chat_turn_are_allowed(self):
         # canonical/skills/main-inbox/SKILL.md (pointed to from profile-personal.md): a refused command would break the phone flow ("what's open?", answering a card or gate, "what happened?", "what's moving?", "catch me up").
-        note = ("decision-answer send --run run-1 --wait decision --id ans-run-1-2 --choice other --reason-stdin <<'DECISION_NOTE_END'\nit's a \"quote\"\nDECISION_NOTE_END")
+        note = ("decision-answer send --run run-1 --wait decision --question 'k1' --id ans-run-1-2 --choice other --reason-stdin <<'DECISION_NOTE_END'\nit's a \"quote\"\nDECISION_NOTE_END")
         for command in (
             "decision-answer list",
             "decision-answer list --has-key k1",
@@ -118,7 +118,7 @@ class AntigravityGuard(unittest.TestCase):
             "fleet-view --more notes",
             "fleet-view --item 1",
             note,
-            "decision-answer send --run run-1 --wait decision --id ans-run-1-1 --choice pick",
+            "decision-answer send --run run-1 --wait decision --question 'k1' --id ans-run-1-1 --choice pick",
             "t3 thread send reply-thread - <<'DECISION_MSG_END'\nDecision k1: pick. fine\n(answered by Main)\nDECISION_MSG_END",
             "t3 workflow store list --json",
             "decision-open <<'DECISION_INPUT_END'\n{\"key\":\"k1\"}\nDECISION_INPUT_END",

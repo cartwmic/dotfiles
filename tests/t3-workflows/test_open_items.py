@@ -59,6 +59,9 @@ fx = json.load(open(os.environ["FAKE_T3_FIXTURE"], encoding="utf-8"))
 if os.environ.get("FAKE_T3_LOG"):
     with open(os.environ["FAKE_T3_LOG"], "a", encoding="utf-8") as handle:
         handle.write(json.dumps(args) + "\n")
+if args == ["workflow", "questions", "--json"]:
+    print(json.dumps(fx["all"]))
+    sys.exit(0)
 if args[:2] == ["workflow", "signal"]:
     sys.stdout.write(fx.get("signal_reply", "Delivered.") + "\n")
     sys.exit(0)
@@ -149,6 +152,10 @@ class Listing(OpenItems):
         row = self.log_rows()[-1]
         self.assertEqual((row["outcome"], row["exit"], row["failed_step"]), ("usage-error", 64, "usage"))
 
+    def test_key_survives_listing_exactly(self):
+        self.fixture_with(all_items=[card("key ", "Keep it?")])
+        self.assertEqual(json.loads(self.run_open_items(args=["--json"]).stdout)[0]["card_key"], "key ")
+
     def test_a_runid_and_name_from_json_answer_through_decision_answer_send(self):
         plan = gate("approve-plan-o1", "run-plan-7", "Plan round two?", PLAN_CHOICES)
         merge = gate("approve-merge", "run-merge-9", "Merge?", MERGE_CHOICES)
@@ -164,7 +171,7 @@ class Listing(OpenItems):
             run_id, name = footers[index]
             with self.subTest(choice=choice):
                 self.t3_log.unlink(missing_ok=True)
-                cmd = [sys.executable, str(DECISION_ANSWER), "send", "--run", run_id, "--wait", name, "--id", "ans-%s-1" % run_id, "--choice", choice]
+                cmd = [sys.executable, str(DECISION_ANSWER), "send", "--run", run_id, "--wait", name, "--question", listed[index]["question"], "--id", "ans-%s-1" % run_id, "--choice", choice]
                 if reason is not None:
                     cmd.append("--reason-stdin")
                 env = dict(os.environ, DECISION_T3_BIN=str(t3_signal), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
@@ -357,6 +364,8 @@ class Movers(OpenItems):
             return json.loads(r.stdout)
 
         self.assertEqual(match({"item": "run-p:approve-plan"}), {"gate": "run-p:approve-plan", "rule": "item"})
+        self.assertEqual(match({"item": "run-p:approve-plan", "includeTitle": True}),
+                         {"gate": "run-p:approve-plan", "rule": "item", "title": "Plan?"})
         self.assertEqual(match({"item": "no-such", "links": [{"url": "https://example.test/plan"}]}), {"gate": "run-p:approve-plan", "rule": "link"})
         self.assertEqual(match({"runId": "run-p", "item": "run-p"}), {"gate": None, "rule": None}, "the run alone never matches")
         self.assertEqual(match({"item": "run-p:repair-stop-gaps-r1", "links": [{"url": "https://example.test/agent"}]}),
