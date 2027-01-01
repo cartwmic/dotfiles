@@ -7792,6 +7792,28 @@ esac
             self.assertFalse((root / "started").exists())
             self.assertEqual(log.read_text(), "")
             active.write_text("0\n")
+            from procscan import stop_at_launch
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(sig=sig):
+                    case = root / sig.name
+                    case.mkdir()
+                    (case / "active").write_text("0\n")
+                    os.mkfifo(case / "block")
+                    hook = stop_at_launch(case, sys.executable, first_arg=os.path.abspath(SCRIPT), sig=sig)
+                    pid = case / "launch-hook/pid"
+                    try:
+                        with mock.patch.dict(env, hook, HOME=str(case), XDG_STATE_HOME=str(case)):
+                            stopped = attempt()
+                            self.assertNotIn("idle check stopped:", stopped.stderr)
+                            self.assertNotIn("idle check unavailable:", stopped.stderr)
+                            (Path(env["HOME"]) / "started").touch()
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(pid.read_text()), 0)
+                    except BaseException:
+                        if pid.exists():
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(int(pid.read_text()), signal.SIGKILL)
+                        raise
             result = attempt()
             self.assertTrue((root / "started").exists())
             self.assertIn("pod waiting for room", result.stderr)

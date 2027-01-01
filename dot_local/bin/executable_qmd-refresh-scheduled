@@ -39,18 +39,31 @@ cap=${QMD_REFRESH_LOG_MAX_BYTES:-2097152}
 refresh=${QMD_REFRESH_BIN:-$HOME/.local/bin/qmd-refresh}
 case $keep$cap in ''|*[!0-9]*) echo "$prog: QMD_REFRESH_LOG_DAYS and QMD_REFRESH_LOG_MAX_BYTES must be whole numbers" >&2; exit 2 ;; esac
 
-mkdir -p "$logdir"
-log=$logdir/qmd-refresh-${QMD_REFRESH_LOG_DATE:-$(date +%Y-%m-%d)}.log
-find "$logdir" -maxdepth 1 -type f -name 'qmd-refresh-*.log' -mtime "+$keep" -exec rm -f {} + 2>/dev/null || :
 size() { if [ -f "$1" ]; then wc -c < "$1" | tr -d ' '; else echo 0; fi; }
-[ ! -f "$logdir/launchd.log" ] || [ "$(size "$logdir/launchd.log")" -le "$cap" ] || : > "$logdir/launchd.log"
 # say LINE: append one line to the day log only if the file stays within the cap.
 say() {
     n=$(printf '%s\n' "$1" | wc -c | tr -d ' ')
-    [ $(( $(size "$log") + n )) -gt "$cap" ] || printf '%s\n' "$1" >> "$log"
+    if [ $(( $(size "$log") + n )) -le "$cap" ]; then
+        printf '%s\n' "$1" >> "$log"
+    else
+        printf '%s\n' "$1" > "$logdir/last-overflow" || :
+    fi
 }
 
 stamp() { date +%Y-%m-%dT%H:%M:%S%z; }
+stop_setup() {
+    trap '' TERM INT HUP
+    mkdir -p "$logdir"
+    log=$logdir/qmd-refresh-${QMD_REFRESH_LOG_DATE:-$(date +%Y-%m-%d)}.log
+    say "== $(stamp) end rc=$stop_status during setup"
+    exit "$stop_status"
+}
+stop_status=143
+trap stop_setup TERM INT HUP
+mkdir -p "$logdir"
+log=$logdir/qmd-refresh-${QMD_REFRESH_LOG_DATE:-$(date +%Y-%m-%d)}.log
+find "$logdir" -maxdepth 1 -type f -name 'qmd-refresh-*.log' -mtime "+$keep" -exec rm -f {} + 2>/dev/null || :
+[ ! -f "$logdir/launchd.log" ] || [ "$(size "$logdir/launchd.log")" -le "$cap" ] || : > "$logdir/launchd.log"
 started=$(stamp)
 t0=$(date +%s)
 
@@ -64,8 +77,9 @@ if ! command -v perl >/dev/null 2>&1; then
     PATH="${0%/*}:$PATH" exec agent-refuse "$prog" helper-missing 127 "perl not found"
 fi
 
+tmp=
+trap 'if [ -n "$tmp" ]; then rm -rf "$tmp"; fi' EXIT
 tmp=$(mktemp -d "$logdir/.run.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
 mkfifo "$tmp/fifo"
 # The output is filtered as it arrives, and at most the room left in today's file (less 512 bytes for the start, end and cut lines)
 # is kept; the rest is still read, so qmd-refresh never blocks on a full pipe. LC_ALL=C: awk counts bytes, and the progress-bar
@@ -76,9 +90,15 @@ esc=$(printf '\033')
 # a private line from the same pipe, so even a delayed reader gets every earlier
 # write. Perl is already required by qmd-refresh on both platforms.
 end=${tmp##*/}
+stop=0
+trap 'stop=1' TERM INT HUP
+exec 3<> "$tmp/fifo"
+exec 4< "$tmp/fifo"
+exec 3> "$tmp/fifo"
+: > "$tmp/out"
 (
 trap '' TERM INT HUP
-QMD_END="$end" perl -ne 'last if $_ eq "$ENV{QMD_END}\n"; tr/\r/\n/; print' < "$tmp/fifo" | sed "s/${esc}\[[0-9;?]*[A-Za-z]//g" | LC_ALL=C awk -v room="$room" '
+QMD_END="$end" perl -ne 'last if $_ eq "$ENV{QMD_END}\n"; tr/\r/\n/; print' | sed "s/${esc}\[[0-9;?]*[A-Za-z]//g" | LC_ALL=C awk -v room="$room" '
     function out(s) {
         if (cut) return
         if (used + length(s) + 1 > room) { cut = 1; return }
@@ -96,18 +116,27 @@ QMD_END="$end" perl -ne 'last if $_ eq "$ENV{QMD_END}\n"; tr/\r/\n/; print' < "$
         if (trunc) out(sprintf("(%d \"truncated to fit embedding context\" warnings, expected with QMD_EMBED_CONTEXT_SIZE=506)", trunc))
         if (cut) print "(output cut: the day log is near its size cap)"
     }' > "$tmp/out"
-) &
+) <&4 4<&- 3>&- &
 fpid=$!
-exec 3> "$tmp/fifo"
-"$refresh" --wait "$wait_s" >&3 2>&1 3>&- < /dev/null &
-pid=$!
-trap 'kill -TERM "$pid" 2>/dev/null || :' TERM INT HUP
-# A trapped signal interrupts wait with a status above 128; keep waiting until qmd-refresh itself has exited.
-while :; do
-    rc=0
-    wait "$pid" || rc=$?
-    kill -0 "$pid" 2>/dev/null || break
-done
+exec 4<&-
+if [ "$stop" = 1 ]; then
+    rc=$stop_status
+else
+    "$refresh" --wait "$wait_s" >&3 2>&1 3>&- < /dev/null &
+    pid=$!
+    stop_refresh() {
+        trap '' TERM INT HUP
+        kill -TERM "$pid" 2>/dev/null || :
+    }
+    trap stop_refresh TERM INT HUP
+    if [ "$stop" = 1 ]; then stop_refresh; fi
+    while :; do
+        rc=0
+        wait "$pid" || rc=$?
+        kill -0 "$pid" 2>/dev/null || break
+    done
+fi
+trap '' TERM INT HUP
 # Start the marker on its own line even if the last message had no newline.
 trap '' PIPE
 printf '\n%s\n' "$end" >&3 || :

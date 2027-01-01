@@ -171,9 +171,21 @@ def run(id, version, model, effort):
     began, results, last, ran, broke = time.time(), None, "", False, None   # results: where kgate puts what comes back; broke: what the script in the container says went wrong
     log("run", id=id, job=os.environ.get("RUN_AND_WAKE_JOB"))
     env = {k: v for k, v in os.environ.items() if k != "KGATE_PRIORITY_CLASS"}
+    job = None
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        if job is None:
+            stopping = True
+        else:
+            job.terminate()
+
+    signal.signal(signal.SIGTERM, stop)
     job = subprocess.Popen(["kgate", "--profile", str(folder / "profile.toml"), "--node", MACHINE, "--wait", str(QUEUE_S), "--", "sh", ".cluster-builder/run.sh", version, model, effort],
                            cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    signal.signal(signal.SIGTERM, lambda *_: job.terminate())   # kgate deletes the container and says so, and the end below is still written
+    if stopping:
+        job.terminate()
     for line in job.stdout:
         print(line, end="", flush=True)
         last = line.strip() or last

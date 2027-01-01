@@ -85,6 +85,13 @@ class ClusterBuilder(T.Black):
         self.assertRegex(done.stdout, words)
         self.assertEqual(self.rows()[-1]["action"], "refused")
 
+    def test_stop_during_cluster_launch(self):
+        from procscan import stop_at_launch
+        hook = stop_at_launch(self.tmp, "kgate")
+        self.stand_in("kgate", 'exec python3 -c "import signal; signal.alarm(3); signal.pause()"')
+        done, end = self.start(**hook)
+        self.assertEqual((end["action"], end.get("exit")), ("end", -15), done.stdout)
+
     def test_the_change_comes_back_as_a_patch_that_fits_and_a_report(self):
         done, end = self.start()
         self.assertEqual(done.returncode, 0, done.stdout)

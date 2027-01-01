@@ -111,6 +111,25 @@ class WrapperTest(unittest.TestCase):
         sc.chmod(0o755)
         return fake_bin, log, active_flag
 
+    def test_stop_during_proxy_launch(self):
+        from procscan import stop_at_launch
+        hook = stop_at_launch(self.home, self.home / ".local/share/mise/shims/browse", wait_for_stop=True)
+        self.shim("""#!/usr/bin/env python3
+import os, signal, sys
+def stopped(*_):
+    open(os.path.join(os.environ["HOME"], "stopped"), "w").close()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stopped)
+signal.alarm(5)
+os.kill(os.getpid(), signal.SIGSTOP)
+signal.pause()
+""")
+        fake_bin, _, _ = self._install_fake_systemctl(active=True)
+        r = subprocess.run([str(self.wrapper), "mcp"], input="", env=self.env(PATH=f"{fake_bin}:{BARE_PATH}", **hook),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 143, r.stderr)
+        self.assertTrue((self.home / "stopped").exists())
+
     def test_when_relay_unit_exists_relay_commands_start_it_and_status_skips_it(self):
         self.shim('#!/bin/sh\necho "shim $* autostart=${OPENCODE_BROWSER_AUTOSTART:-unset}"\nexit 7\n')
         fake_bin, log, _ = self._install_fake_systemctl(active=False)
