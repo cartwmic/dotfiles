@@ -183,5 +183,11 @@ test "the board shows what works, is held, waits or has not started" {
     held.labels = ["Paused"]
     assert activity([held.clone()], [paused("two", ["room"])], ["Paused", "Paused by hand"]).is_empty()
     assert activity([held.clone()], [paused("two", ["something new"])], known).is_empty()
-    assert activity([held], [paused("two", ["by hand", "room"])], known)[0].labels.len() == 2
+    assert activity([held.clone()], [paused("two", ["by hand", "plan stopped"])], ["Paused", "Paused by hand"])[0].labels == ["Paused by hand", "Paused"]
+    assert activity([held.clone()], [paused("two", ["by hand", "room"])], known)[0].labels.len() == 2
+    held.lead = ""
+    held.group = "backlog"
+    held.workers = ["mcp:helper"]
+    assert activity([held.clone()], [paused("helper", ["room"])], known)[0].labels == ["Paused until there is room"]
+    assert activity([held], [], known)[0].labels.is_empty()
 }

@@ -626,4 +626,6 @@ test "each paused chat names what must end, for both Google plans and for a hold
     assert text == "hand=by hand;both=by hand+plan stopped;silent=by hand;moved=plan stopped;gemini=plan stopped;other=room;room=room;"
     q.stopped_plans = []
     assert paused_chats(q)[1].reasons == ["by hand"]
+    q.ranked_waiters = ["room"]
+    for p in paused_chats(q) { if p.thread == "room" { assert p.reasons == ["plan stopped"] } }
 }

@@ -335,6 +335,9 @@ class PaceCheckCli(unittest.TestCase):
             self.run_cli("mark", name, "--rank", str(rank))
             self.assertIn("held", self.run_cli("hook", "codex", stdin='{"prompt":"order"}',
                                               extra_env={"T3CODE_THREAD_ID": name}).stdout)
+        def paused():
+            return {p["thread"]: p["reasons"] for p in json.loads(self.run_cli("list", "--json").stdout)["paused"]}
+        self.assertEqual(paused(), {"manual": ["by hand", "plan stopped"], "first": ["plan stopped"], "second": ["plan stopped"]})
         self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
         self.assertEqual(self.run_cli("release", "manual").returncode, 0)
         for line in self.sends_log.read_text().splitlines():
@@ -342,6 +345,7 @@ class PaceCheckCli(unittest.TestCase):
             accepted = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": sent["body"]}),
                                     extra_env={"T3CODE_THREAD_ID": sent["thread"]})
             self.assertEqual(accepted.stdout, "")
+        self.assertEqual(paused(), {"second": ["plan stopped"]}, "the stop is gone, but this chat still needs its own release")
         (self.dir / ".config/agent-harness/agent-host-follow").write_text("off")
         self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
         self.assertEqual([json.loads(x)["thread"] for x in self.sends_log.read_text().splitlines()],

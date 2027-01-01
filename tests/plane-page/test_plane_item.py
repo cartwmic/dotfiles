@@ -267,6 +267,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         board = json.loads(result.stdout)
         self.assertEqual([(r["lead"], r["workers"]) for r in board["jobs"]], [("one", []), ("mcp:two", [])])
+        self.assertEqual(board["label_names"], sorted(label["name"] for label in self.state["labels"]))
         self.assertEqual(board["no_job"], [])
 
     def test_assignment_read_errors_are_logged_with_the_reader(self):
@@ -471,9 +472,9 @@ class PlaneItemTests(unittest.TestCase):
         self.state.update(writer=self.log.with_name("plane-item.lock"), unprotected=[])
         def write(label):
             return inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([dict(key="AGENT-1", labels=[label])]), env=env)
-        for label in names[:4]:
+        for label in [n for n in names if n != "May pass the pace"]:
             self.assertEqual(write(label).returncode, 0)
-            self.assertEqual(item["labels"], [str(names.index(label)), "4"])
+            self.assertEqual(item["labels"], sorted([str(names.index(label)), "4"]))
         self.assertEqual(self.state["unprotected"], [])
         self.assertNotEqual(write(names[4]).returncode, 0)
         gone = self.state["labels"].pop(1)

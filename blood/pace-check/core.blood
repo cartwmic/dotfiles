@@ -579,7 +579,8 @@ pub fn paused_chats(q: HoldQueue) -> Vec<PausedChat> {
     for id in ids {
         let reasons: Vec<str> = []
         if q.held_threads.contains(id) { reasons.push("by hand") }
-        let stopped = false
+        // After a linked stop clears, its other chats stay reserved: each needs its own release-next too.
+        let stopped = q.ranked_waiters.contains(id)
         for sp in effective_stops(q) { if sp.threads.contains(id) { stopped = true } }
         if find_held(q.held.view_of(), id) is .Some(h) && is_plan_stopped(q, h.plan).is_some() { stopped = true }
         if stopped { reasons.push("plan stopped") }

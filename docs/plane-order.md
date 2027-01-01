@@ -29,14 +29,14 @@ For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD
 Each minute the reader labels the open tickets. Agents and people do not set these by hand, because the next read puts them right.
 
 - **Working now**: one of its chats has a turn, a `kgate` test run or an installation running, or its change is in review or landing. Reminders and waiting loops do not count. A review counts for the ticket of its change, also when the chat has moved on.
-- **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. It shows plain **Paused** only while Plane lacks one of the next three labels. Otherwise it names each hold:
+- **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. Without a lead, its other chats count. The ticket names each hold. Plain **Paused** stands in for a hold whose label does not exist in Plane yet:
   - **Paused until there is room**: the pace holds it. It goes on by itself when its plan has room, in the order of priority.
   - **Paused by hand**: it goes on after `pace-check release THREAD`.
-  - **Paused: plan stopped**: it goes on after `pace-check release-next PLAN`, which starts one chat at a time.
+  - **Paused: plan stopped**: it goes on after `pace-check release-next PLAN`, which starts one chat at a time, so a chat can still need its own release after the stop itself is gone. [allowance-warning.md](allowance-warning.md) has the plan names and says on which computer to run it.
 
   Several holds can apply at once, and the ticket stays paused until the last one is gone. A lack of room shows only once no other hold is left. `pace-check list --json` names every reason for each chat under `paused`. A saved message in `held` is no reason by itself.
 - **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, a wait for room included. The note says what ends it. A ticket that waits for the owner counts too.
-- **Not started**: no lead, and the ticket is in the backlog or still to do.
+- **Not started**: no chat works on it, and the ticket is in the backlog or still to do.
 
 A ticket can be paused and waiting at once, and then it shows both labels. Both must end before it goes on. When the wait ends, the holds still apply.
 

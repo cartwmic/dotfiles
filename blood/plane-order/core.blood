@@ -223,8 +223,8 @@ priv fn pause_labels(reasons: [str], known: Vec<str>) -> Vec<str> {
             "room" => "Paused until there is room"
             _ => ""
         }
-        if !known.contains(named) { return ["Paused".clone()] }
-        out.push(named.clone())
+        let label = if known.contains(named) { named } else { "Paused" }
+        if !out.contains(label) { out.push(label.clone()) }
     }
     if out.is_empty() { return ["Paused".clone()] }
     out
@@ -235,13 +235,16 @@ priv fn activity_of(job: Job, paused: [PausedChat], known: Vec<str>) -> Vec<str>
     if !is_open(job) { return [] }
     if job.working { return ["Working now".clone()] }
     let out: Vec<str> = []
+    // Without a lead, its other chats are all that can carry the job on.
+    let chats: Vec<str> = job.workers.clone()
+    if !job.lead.is_empty() { chats = [job.lead.clone()] }
     for chat in paused {
-        if !job.lead.is_empty() && bare(chat.thread) == bare(job.lead) {
+        if (chats.any { id => bare(id) == bare(chat.thread) }) {
             for label in pause_labels(chat.reasons, known) { if !out.contains(label) { out.push(label.clone()) } }
         }
     }
     if job.waits_for_owner || std.text.ascii_lower_str(job.handoff).starts_with("waits for:") { out.push("Waiting") }
-    if out.is_empty() && job.lead.is_empty() && (job.group == "backlog" || job.group == "unstarted") { out.push("Not started") }
+    if out.is_empty() && chats.is_empty() && (job.group == "backlog" || job.group == "unstarted") { out.push("Not started") }
     out
 }
 
