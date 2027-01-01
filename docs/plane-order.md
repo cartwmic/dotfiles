@@ -38,12 +38,22 @@ Each minute the reader labels the open tickets. Agents and people do not set the
 - **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, also when the note names room on a plan. The note says what ends it. A ticket that waits for the owner counts too.
 - **Not started**: it has no lead and no other chat, and the ticket is in the backlog or still to do.
 
+Each started job also shows how far it is. Started means that it has a lead or another chat, or that the ticket is In Progress. The program sets the step from records, so it can be too low, and in doubt it is. Step 5 is only as good as the lead's closing records. In use means installed, where a change has to be installed. Work without a pull request, such as a keyboard release, is not counted.
+
+- **Step 1: just started**: no request for a change is written yet.
+- **Step 2: building**: a request is written, and no change has been reviewed yet.
+- **Step 3: in review or going live**: a change is in review, or merged and not known to be in use.
+- **Step 4: part live**: at least one change is in use, or even all of them, but something that step 5 needs is missing.
+- **Step 5: only the last check left**: every known change is in use, each request of the ticket has a closing record that names nothing open, and the job waits only for a count. A request that was declined or replaced counts too: without its closing record the job stays at step 4.
+
+If the records of a job cannot be read, its step stays as it was, and after 30 minutes the Coordinator gets a warning. A step does not change the order yet: among equal priorities the one who waited longer still goes first.
+
 A ticket can be paused and waiting at once, and then it shows both labels. Both must end before it goes on. When the wait ends, the holds still apply.
 
 A ticket without a label has an idle chat, or it was started and has no chat now. A closed ticket has none. The reader writes at most 20 labels a minute, working jobs first, and always after the order. If labels cannot be written for 30 minutes, the Coordinator gets a warning. The order goes on. A label that does not exist in Plane is named in the log. Its tickets lose the label that no longer holds and get no new one, except that plain **Paused** stands in for a missing pause label. The agents' account cannot create labels.
 
 ## Check or stop the reader
 
-Run `plane-order show` for the current order and last successful read. Progress and automatic switching come later. The order alone does not start a job, lift a hold or show progress. Calling a review final gives it no special protection.
+Run `plane-order show` for the current order and last successful read. Automatic switching comes later. The order alone does not start a job or lift a hold. Calling a review final gives it no special protection.
 
 Run `plane-order off` to keep the last order and allow manual ranks again. Run `plane-order on` to resume. The timer writes the order to `~/.local/state/pace-check/ranks.json`. Match the action id in `~/.local/state/plane-order/log.jsonl` to `reader_run` in `~/.local/state/agent-harness/plane-item.jsonl` to see assignments, priority changes and failures.
