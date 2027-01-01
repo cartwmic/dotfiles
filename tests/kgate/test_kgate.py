@@ -7741,7 +7741,11 @@ class IdleTest(unittest.TestCase):
 for last do :; done
 case "$last" in
   *'get resourcequotas'*) echo '{"items":[]}' ;;
-  *'get pods -n '*) echo '{"items":[{"spec":{"nodeName":"here"}}]}' ;;
+  *'get pods -n '*)
+    case "$last" in
+      *"get pods -n $LOOKUP -o json") echo '{"items":[{"spec":{"nodeName":"here"}}]}' ;;
+      *) echo '{"items":[{"spec":{"nodeName":"other"}}]}' ;;
+    esac ;;
   *'get pods'*)
     if test -e "$HOME/started"; then
       echo '{"items":[{"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable","message":"Insufficient cpu"}]},"metadata":{"name":"ordinary"}}]}'
@@ -7779,11 +7783,13 @@ esac
             for ns, name in (("rustic", "manual-copy"), ("db", "hourly-backup"), ("ops", "failover-check")):
                 task = {"metadata": {"namespace": ns, "name": name, "uid": "id"}, "status": {"active": [{"name": "running"}]}}
                 env["SCHEDULE"] = json.dumps({"items": [failover, task]})
+                env["LOOKUP"] = f"{ns} -l job-name=running"
                 self.assertIn(f"maintenance or backup: {ns}/running on here", attempt().stderr)
                 self.assertFalse((root / "started").exists())
             ordinary = {"metadata": {"namespace": "other", "name": "ordinary"}, "status": {"active": [{"name": "running"}]}}
             env["SCHEDULE"] = json.dumps({"items": [failover, ordinary]})
             active.write_text(json.dumps({"items": [{"metadata": {"name": "manual"}, "status": {"active": 1}}]}))
+            env["LOOKUP"] = "rustic -l job-name=manual"
             self.assertIn("maintenance or backup: rustic/manual on here", attempt().stderr)
             self.assertFalse((root / "started").exists())
             self.assertEqual(log.read_text(), "")
@@ -7810,11 +7816,21 @@ esac
                             with contextlib.suppress(ProcessLookupError):
                                 os.kill(int(pid.read_text()), signal.SIGKILL)
                         raise
-            result = attempt()
-            self.assertTrue((root / "started").exists())
-            self.assertIn("pod waiting for room", result.stderr)
-            self.assertIn("SIGTERM", log.read_text())
-            self.assertTrue((root / "request").exists())
+            owner = dict(kind="CronJob", name="rustic-stop-guard", uid="current", controller=True)
+            monitor = {"metadata": {"namespace": "rustic", "name": owner["name"], "uid": owner["uid"]},
+                       "status": {"active": [{"name": "probe"}]}}
+            probe = {"metadata": {"name": "probe", "ownerReferences": [owner]}, "status": {"active": 1}}
+            for schedule, jobs in ((ordinary, []), (monitor, [probe])):
+                with self.subTest(schedule=schedule["metadata"]["name"]):
+                    env["SCHEDULE"] = json.dumps({"items": [failover, schedule]})
+                    active.write_text(json.dumps({"items": jobs}))
+                    result = attempt()
+                    self.assertTrue((root / "started").exists(), result.stderr)
+                    self.assertIn("pod waiting for room", result.stderr)
+                    self.assertIn("SIGTERM", log.read_text())
+                    self.assertTrue((root / "request").exists())
+                    (root / "started").unlink()
+                    (root / "request").unlink()
 
     def test_yield_reads_the_last_failure_without_reporting_interrupted_tests(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -8123,8 +8139,13 @@ for case in ('test_failure', 'test_a', 'test_b'):
         ref = dict(kind="CronJob", name=meta["name"], uid="live", controller=True)
         job = {"metadata": {"name": "probe", "ownerReferences": [ref]}, "status": {"active": 1}}
         tasks = {"cronjobs": [self.failover, monitor], "jobs": [job], "pods": [{"spec": {"nodeName": "west"}}]}
+        def read(args):
+            if args[0] == "pods":
+                name = tasks["jobs"][0]["metadata"]["name"] if tasks["jobs"] else "sample"
+                self.assertEqual(args, ["pods", "-n", "rustic", "-l", "job-name=" + name, "-o", "json"])
+            return {"items": tasks[args[0]]}
         def reason():
-            return K.idle_maintenance(lambda args: {"items": tasks[args[0]]})
+            return K.idle_maintenance(read)
         self.assertIsNone(reason())
         for field, wrong in (("uid", "old"), ("name", "rustic-stop-guard-other"), ("controller", False)):
             original = ref[field]
