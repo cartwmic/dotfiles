@@ -37,43 +37,24 @@ priv fn expired(today: str, until: str, confirmed: bool) -> bool {
     !confirmed && today >= until
 }
 
-priv fn report_missed(home: str, state: str, today: str, clock: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError, std.Malformed } {
-    let done = std.sys.Fs.read_text("$state/done") ?? ""
-    let notified = std.sys.Fs.read_text("$state/notified") ?? ""
-    let entries = std.sys.Fs.list(state)?
-    for entry in entries.view_of() {
-        if !entry.name.starts_with("pending-") || entry.name.len() != 18 { continue }
-        let day = entry.name[8..].clone()
-        if day > today || (day == today && clock < "07:15") { continue }
-        let path = "$state/${entry.name}"
-        if day == done.trim() || day == notified.trim() {
-            std.sys.Fs.remove(path)?
-            continue
-        }
-        let last = std.sys.Fs.read_text(path)?.trim()
-        let message = "No Linux check finished on $day Pacific. Last attempt at $last. See the nightly-full-check service journal for blockers."
-        let _ = checked("sh", ["-c", r#"echo "$1" | python3 -IB "$2" coordinator routine --replace "$3""#, "notice", message, "$home/.local/share/agent-harness/workflow_clients/notice_delivery.py", "nightly-$day"])?
-        std.sys.Stdio.eprintln("nightly date=$day slot=$last notice=accepted key=nightly-$day")
-        std.sys.Fs.write_atomic("$state/notified", std.bytes.of_str(day.clone()).view_of())?
-        std.sys.Fs.remove(path)?
-    }
-}
-
 priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError, std.Malformed } {
     let home = std.os.env("HOME") ?? fail Problem { what: "HOME missing" }
     let state = "$home/.local/state/nightly-full-check"
     std.sys.Fs.make_dir_all(state)?
     let now = checked("date", ["+%F %H:%M"])?.split(" ")
-    if now.len() != 2 { return 1 }
-    let due = if slot(now[1]) { "" } else { now[1].clone() }
-    try { report_missed(home, state, now[0], due)? } catch {
-        _ => { std.sys.Stdio.eprintln("nightly notice pending for retry") }
-    }
-    if !slot(now[1]) { return 0 }
+    if now.len() != 2 || !slot(now[1]) { return 0 }
     let finished_day = "$state/done"
     if std.sys.Fs.exists(finished_day)? && std.sys.Fs.read_text(finished_day)?.trim() == now[0] {
         std.sys.Stdio.eprintln("not run: ${now[0]} ${now[1]} already completed")
         return 0
+    }
+    defer {
+        let finished = checked("date", ["+%H:%M"]) ?? now[1].clone()
+        for minute in ["05:30", "05:45", "06:00", "06:15", "06:30", "06:45", "07:00", "07:15"] {
+            if now[1] < minute && minute <= finished {
+                std.sys.Stdio.eprintln("not run: $minute occupied by the ${now[1]} check")
+            }
+        }
     }
     let last = "$state/until"
     if !std.sys.Fs.exists(last)? {
@@ -86,33 +67,6 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
     if expired(now[0], until, confirmed) {
         let _ = checked("systemctl", ["--user", "disable", "--now", "nightly-full-check.timer"])?
         return 0
-    }
-    let notified = "$state/notified"
-    if std.sys.Fs.exists(notified)? && std.sys.Fs.read_text(notified)?.trim() == now[0] { return 0 }
-    let pending = "$state/pending-${now[0]}"
-    std.sys.Fs.write_atomic(pending, std.bytes.of_str(now[1].clone()).view_of())?
-    let result = attempt(state, now) catch {
-        Problem { what } => { std.sys.Stdio.eprintln(what); 1u8 }
-        _ => { std.sys.Stdio.eprintln("nightly check could not read or write run state"); 1u8 }
-    }
-    if std.sys.Fs.exists(finished_day)? && std.sys.Fs.read_text(finished_day)?.trim() == now[0] {
-        std.sys.Fs.remove(pending)?
-    } else {
-        let end = checked("date", ["+%H:%M"]) ?? now[1].clone()
-        if end >= "07:15" { report_missed(home, state, now[0], end)? }
-    }
-    result
-}
-
-priv fn attempt(state: str, now: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    let finished_day = "$state/done"
-    defer {
-        let finished = checked("date", ["+%H:%M"]) ?? now[1].clone()
-        for minute in ["05:30", "05:45", "06:00", "06:15", "06:30", "06:45", "07:00", "07:15"] {
-            if now[1] < minute && minute <= finished {
-                std.sys.Stdio.eprintln("not run: $minute occupied by the ${now[1]} check")
-            }
-        }
     }
     let _ = checked("find", [state.clone(), "-maxdepth", "1", "-type", "f", "-name", "????-??-??-??:??.log", "-mtime", "+14", "-delete"])?
     let deadline = checked("date", ["-d", "${now[0]} 07:30", "+%s"])?

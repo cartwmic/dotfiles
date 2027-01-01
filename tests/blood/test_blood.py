@@ -93,14 +93,6 @@ if [ "$OUTCOME" = long ]; then touch "$HOME/finished"; exit 1; fi
 if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
 exit "$OUTCOME"''')
             exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
-            sender = root / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
-            sender.parent.mkdir(parents=True)
-            shutil.copyfile(ROOT / "dot_local/share/agent-harness/workflow_clients/notice_delivery.py", sender)
-            queue = root / ".local/state/agent-ops"
-            queue.mkdir(parents=True)
-            (queue / "notice-minutes").write_text("20")
-            def notices():
-                return [item["replace_key"] for item in json.loads((queue / "waiting-coordinator.json").read_text())]
             manager = shutil.which("systemctl")
             exe(root / "systemctl", """echo "$@" >>"$HOME/calls"
 test "$*" = "--user disable --now nightly-full-check.timer" || exit 2
@@ -108,7 +100,7 @@ if test -n "$MANAGER"; then
     exec "$MANAGER" --root "$HOME" disable "$4"
 fi""")
             def run(day, slot="05:30", outcome="busy", expected=0):
-                env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=str(queue.parent), TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY=day,
+                env = dict(os.environ, HOME=tmp, TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY=day,
                            SLOT=slot, OUTCOME=outcome, MANAGER=manager or "")
                 result = subprocess.run([binary], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, expected, result.stderr)
@@ -149,34 +141,21 @@ fi""")
                 day = f"2027-01-{18 + idx}"
                 run(day, outcome=code, expected=1)
                 self.assertEqual((root / "calls").read_text().splitlines()[-2:], [f"{day} 05:30", "reported"])
-            env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=str(queue.parent), TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-20", SLOT="05:15", OUTCOME="stop")
+            env = dict(os.environ, HOME=tmp, TZ="America/Los_Angeles", PATH=tmp + ":" + os.environ["PATH"], TODAY="2027-01-20", SLOT="05:15", OUTCOME="stop")
             stopped = subprocess.run(["sh", "-c", 'export SCHEDULER=$$; exec "$1"', "test", binary],
                                      cwd=repo, env=env, capture_output=True, timeout=60)
             self.assertEqual(stopped.returncode, -15, stopped.stderr)
             self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-20 05:15")
-            for slot in self.slots[:-1]:
-                self.assertIn("not run: backup", run("2027-07-04", slot))
-            self.assertEqual(notices(), ["nightly-2027-01-17", "nightly-2027-01-20"])
-            self.assertIn("notice=accepted key=nightly-2027-07-04", run("2027-07-04", self.slots[-1]))
-            run("2027-07-04", self.slots[-1])
-            run("2027-07-05", self.slots[-2])
-            self.assertNotIn("nightly-2027-07-05", notices())
-            run("2027-07-06", self.slots[0], "0")
-            self.assertEqual(notices().count("nightly-2027-07-05"), 1)
-            offline = sender.rename(root / "offline")
-            run("2027-07-07", self.slots[-1], expected=1)
-            offline.rename(sender)
-            run("2027-07-08", self.slots[0], "0")
-            (state / "pending-2027-07-08").write_text("05:15")
-            run("2027-07-09", self.slots[0])
-            run("2027-07-09", "07:16")
-            self.assertEqual(notices(), ["nightly-2027-01-17", "nightly-2027-01-20", "nightly-2027-07-04", "nightly-2027-07-05",
-                                         "nightly-2027-07-07", "nightly-2027-07-09"])
-            receipts = [json.loads(line) for line in (queue / "workflows.jsonl").read_text().splitlines()]
-            self.assertEqual(len(receipts), len(notices()))
+            before = (root / "calls").read_text().splitlines()
+            for slot in self.slots:
+                log = run("2027-07-04", slot)
+                self.assertIn(f"nightly Linux 2027-07-04 {slot} ", log)
+                self.assertIn("not run: backup", log)
+            self.assertEqual((root / "calls").read_text().splitlines(),
+                             before + [f"2027-07-04 {slot}" for slot in self.slots])
             for record in (root / "deadlines").read_text().splitlines():
                 day, epoch = record.split()
-                hour = 14 if day.startswith("2027-07-") else 15
+                hour = 14 if day == "2027-07-04" else 15
                 expected = datetime.datetime.fromisoformat(f"{day}T{hour}:30:00+00:00")
                 self.assertEqual(int(epoch), int(expected.timestamp()))
             log = run("2027-01-21", "05:15", "long", expected=1)
