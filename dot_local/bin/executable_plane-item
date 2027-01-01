@@ -1164,6 +1164,30 @@ def release_answers(rows):
     return apply_delivered(rows, delivered)
 
 
+def kept_read(entry, kind, read):
+    """One ticket's comments or history. Each answer is saved as it arrives, so a list that runs out of time goes on from there. A change in the last two minutes is read again: Plane writes its history a moment later."""
+    changed = str(entry.get("updated_at") or "")
+    if not changed or changed >= (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat():
+        return read()
+    path = log_path().parent / "plane-item-reads" / ("%s.%s.json" % (quote(entry["id"]), kind))
+    try:
+        saved = json.loads(path.read_text())
+        if saved["updated_at"] == changed:
+            return saved["found"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    found = list(read())
+    fresh = path.with_name("%s.%s" % (path.name, uuid.uuid4().hex))
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fresh.touch(mode=0o600)  # the comments are private
+        fresh.write_text(json.dumps({"updated_at": changed, "found": found}))
+        os.replace(fresh, path)
+    except OSError:
+        pass  # the next run reads it again
+    return found
+
+
 def read_handoffs(plane, project_id, rows, prior, entries=None, activity=False):
     def read(row):
         cached = prior.get(row["key"], {})
@@ -1173,7 +1197,7 @@ def read_handoffs(plane, project_id, rows, prior, entries=None, activity=False):
                 and cached.get("words") and "lead" in cached and "wake_id" in cached):
             return cached.copy()
         entry = entries[row["key"]] if entries is not None else plane.lookup(row["key"])[1]
-        comments = plane.comments(project_id, entry["id"])
+        comments = kept_read(entry, "comments", lambda: plane.comments(project_id, entry["id"]))
         fields = handoff_fields(entry.get("description_html"), comments)
         return {**fields, "reader": HANDOFF_READER, "key": row["key"],
                 "updated_at": row["updated_at"], "created_at": row["created_at"]}
@@ -1516,12 +1540,12 @@ def agents_ids(plane, project_id):
 
 def priority_events(plane, project_id, item, agents):
     """The item's priority and who set each earlier one, oldest first. `by` is "agents" only for the agents' own account; what that account sets on the owner's word counts as the owner's."""
-    changes = sorted((e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"), key=lambda e: str(e.get("created_at")))
+    changes = sorted((e for e in kept_read(item, "history", lambda: [e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"])), key=lambda e: str(e.get("created_at")))
     now = item.get("priority") or "none"
     first = (changes[0].get("old_value") or "none") if changes else now
     events = [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
     events += [{"at": str(e.get("created_at")), "to": e.get("new_value") or "none", "by": "agents" if e.get("actor") in agents else "owner"} for e in changes]
-    for note in plane.comments(project_id, item["id"]):
+    for note in kept_read(item, "comments", lambda: plane.comments(project_id, item["id"])):
         word = OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", note.get("comment_html") or "")))
         if word:
             events.append({"at": str(note.get("created_at") or ""), "to": word[1] or word[2], "by": "owner"})

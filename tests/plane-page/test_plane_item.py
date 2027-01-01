@@ -47,6 +47,8 @@ def items(count, state="s-todo"):
 
 
 class FakePlane(BaseHTTPRequestHandler):
+    counting = threading.Lock()
+
     def log_message(self, *args):
         pass
 
@@ -109,6 +111,11 @@ class FakePlane(BaseHTTPRequestHandler):
             state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": "s-todo", **body})
             return self.reply(201, state["items"][-1])
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/activities/"):
+            if "activities_left" in state:
+                with FakePlane.counting:
+                    state["activities_left"] -= 1
+                    if state["activities_left"] < 0:
+                        return self.reply(500, {})
             return self.reply(200, {"results": state.get("activities", [])})
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/comments/"):
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].split("/")[0]
@@ -515,6 +522,29 @@ class PlaneItemTests(unittest.TestCase):
         self.state["members"] = []
         rows = read()
         self.assertEqual([key for key, row in rows.items() if row.get("history_failed")], ["WORK-1"], "one that cannot be read is said to be so, and the list still comes")
+
+    def test_a_read_cut_short_after_a_large_change_goes_on_where_it_stopped(self):
+        self.state.update(items=items(150, "s-prog"), page_size=200)
+        for item in self.state["items"]:
+            item.update(created_at="2026-12-01T10:00:00Z", created_by="u-owner", updated_at="2026-12-31T10:00:00Z")
+        self.state["activities"] = [{"field": "priority", "created_at": "2026-12-31T09:00:00Z", "old_value": "none", "new_value": "high", "actor": "u-owner"}]
+        def read():
+            self.state["requests"].clear()
+            done = self.run_script("list", "WORK", "--leads", "--json", "--priorities-since", "2026-12-31T00:00:00Z")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rows = json.loads(done.stdout)
+            asked = [str(r) for r in self.state["requests"]]
+            return sum("priority_history" in r for r in rows), sum("/activities/" in r for r in asked), sum("/comments/" in r for r in asked)
+        self.state["activities_left"] = 60
+        self.assertEqual(read()[0], 60)
+        del self.state["activities_left"]
+        self.assertEqual(read(), (150, 90, 0))
+        self.assertEqual(read(), (150, 0, 0))
+        self.state["items"][0]["updated_at"] = "2026-12-31T11:00:00Z"
+        self.assertEqual(read(), (150, 1, 1), "a changed ticket is read again")
+        self.state["items"][0]["updated_at"] = datetime.now(timezone.utc).isoformat()
+        read()
+        self.assertEqual(read(), (150, 1, 2), "a fresh change is not trusted yet")
 
     def test_putting_back_names_the_chat_that_changed_it(self):
         self.state["items"][0]["priority"] = "low"
