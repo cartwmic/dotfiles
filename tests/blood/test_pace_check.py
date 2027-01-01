@@ -1461,7 +1461,10 @@ print(json.dumps({'structuredContent': out}))
         self.assertEqual(hook(helper)[0], "", "a wake is answered with one word")
         [chat] = json.loads(queue.read_text())["held"]
         self.assertIn("finished while this chat was held", chat["messages"][-1]["prompt"])
-        self.assertEqual(hook(lead, lastUserInput=body)[0], "terminate")
+        queue.write_text(json.dumps({**json.loads(before_stop), "stopped_plans": [stop]}))
+        self.assertEqual(hook(lead, lastUserInput=body), ("", "blocked-reactive-wakeup"))
+        [chat] = json.loads(queue.read_text())["held"]
+        self.assertIn("finished while this chat was held", chat["messages"][-1]["prompt"])
         queue.write_text(before_stop)
         # The same release sent again is another message in another turn.
         t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "run-first",
