@@ -32,15 +32,15 @@ Each minute the reader labels the open tickets. Agents and people do not set the
 - **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. Without a lead, its other chats count. The ticket names each hold. Plain **Paused** stands in for a hold whose label does not exist in Plane yet:
   - **Paused until there is room**: the pace holds it. It goes on by itself when its plan has room, in the order of priority.
   - **Paused by hand**: it goes on after `pace-check release THREAD`.
-  - **Paused: plan stopped**: it goes on after `pace-check release-next PLAN`, which starts one chat at a time, so a chat can still need its own release after the stop itself is gone. [allowance-warning.md](allowance-warning.md) has the plan names and says on which computer to run it.
+  - **Paused: plan stopped**: it goes on after `pace-check release-next PLAN`, which starts one chat at a time. The others keep this label after the stop itself is gone. Run the same command again for each of them. [allowance-warning.md](allowance-warning.md) has the plan names and says on which computer to run it.
 
   Several holds can apply at once, and the ticket stays paused until the last one is gone. A lack of room shows only once no other hold is left. `pace-check list --json` names every reason for each chat under `paused`. A saved message in `held` is no reason by itself.
-- **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, a wait for room included. The note says what ends it. A ticket that waits for the owner counts too.
-- **Not started**: no chat works on it, and the ticket is in the backlog or still to do.
+- **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, also when the note names room on a plan. The note says what ends it. A ticket that waits for the owner counts too.
+- **Not started**: it has no lead and no other chat, and the ticket is in the backlog or still to do.
 
 A ticket can be paused and waiting at once, and then it shows both labels. Both must end before it goes on. When the wait ends, the holds still apply.
 
-A started ticket without a label has an idle lead or no lead. A closed ticket has none. The reader writes at most 20 labels a minute, working jobs first, and always after the order. If labels cannot be written for 30 minutes, the Coordinator gets a warning. The order goes on. A label that does not exist in Plane is named in the log. Its tickets lose the label that no longer holds and get no new one, except that plain **Paused** stands in for a missing pause label. The agents' account cannot create labels.
+A ticket without a label has an idle chat, or it was started and has no chat now. A closed ticket has none. The reader writes at most 20 labels a minute, working jobs first, and always after the order. If labels cannot be written for 30 minutes, the Coordinator gets a warning. The order goes on. A label that does not exist in Plane is named in the log. Its tickets lose the label that no longer holds and get no new one, except that plain **Paused** stands in for a missing pause label. The agents' account cannot create labels.
 
 ## Check or stop the reader
 
