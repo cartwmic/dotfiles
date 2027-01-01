@@ -801,17 +801,18 @@ pub fn last_input(tail: str) -> Option<str> {
         let cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
         let kind = try { cursor.field("type")?.as_str()? } catch { std.json.Bad { .. } => "" }
         if kind == "USER_INPUT" {
-            previous = try { .Some(unwrap_request(cursor.field("content")?.as_str()?)) } catch { std.json.Bad { .. } => .None }
+            previous = try { .Some(cursor.field("content")?.as_str()?.clone()) } catch { std.json.Bad { .. } => .None }
         }
     }
     previous
 }
 
 /// Google records each input inside an envelope, with its own notes after it, but hands the hook the bare text.
-priv fn unwrap_request(content: str) -> str {
+pub fn unwrap_request(content: str) -> str {
     let text = content.trim()
     let inner = try { std.text.strip_prefix(text, "<USER_REQUEST>")? } catch { std.NotFound { .. } => return text.clone() }
-    let end = try { inner.find("\n</USER_REQUEST>")? } catch { std.NotFound { .. } => return inner.trim().clone() }
+    let parts = inner.split("\n</USER_REQUEST>")
+    let end = if parts.len() > 1u64 { inner.len() - parts[parts.len() - 1u64].len() - "\n</USER_REQUEST>".len() } else { inner.len() }
     inner[0u64..end].trim().clone()
 }
 

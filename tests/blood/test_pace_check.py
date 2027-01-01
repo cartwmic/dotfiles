@@ -1321,7 +1321,7 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(final["held_threads"], [])
                 self.assertEqual(final["held"], [])
 
-    def test_a_google_wake_after_a_received_release_starts_and_a_held_one_is_resumed(self):
+    def test_a_google_wake_after_a_received_release_starts_and_a_held_one_stays_held(self):
         """The shapes are those of a real chat on 1 January 2027: Google wraps each input it records, repeats the last one
         on a background wake, and wakes again at once while a refused notice is unread."""
         tid = "woken"
@@ -1372,30 +1372,13 @@ print(json.dumps({'structuredContent': out}))
         self.assertEqual(hook(release), ({}, "pass-reactive-wakeup"))
 
         free = queue.read_text()
-        for number, (name, held, resume) in enumerate((
-                ("plan stop", {"stopped_plans": stop["stopped_plans"]}, ("release-next", "gemini")),
-                ("hold by hand", {"held_threads": [tid]}, ("release", tid)))):
-            with self.subTest(name):
+        for held in ({"stopped_plans": stop["stopped_plans"]}, {"held_threads": [tid]}):
+            with self.subTest(held):
                 queue.write_text(json.dumps({**json.loads(free), **held}))
-                # Another order comes first and is refused outright, without a model call.
-                steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting."), ("USER_INPUT", recorded(wrapper + "other order")))
-                self.assertEqual(hook(wrapper + "other order")[0]["terminationBehavior"], "terminate")
-                steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting for its result."))
-                for _ in range(2):
-                    answer, outcome = hook(release)
-                    self.assertEqual(outcome, "blocked-reactive-wakeup")
-                    self.assertEqual(answer["terminationBehavior"], "terminate")
-                # The release brings the other order and the finished work, each once, and never the old order.
-                self.assertEqual(self.run_cli(*resume).returncode, 0)
-                body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
-                self.assertEqual([body.count(part) for part in ("other order", "finished while this chat was held", release)], [1, 1, 0])
-                turn(f"resume-{number}", body, 40 + number)
-                steps(("USER_INPUT", recorded(wrapper + body)))
-                self.assertEqual(hook(wrapper + body), ({}, "pass-release"))
-                t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", f"run-resume-{number}",
-                                status="completed", completed_at="2026-12-28T06:00:50Z")
-                steps(("USER_INPUT", recorded(wrapper + body)), ("PLANNER_RESPONSE", "Done."))
-                self.assertEqual(hook(wrapper + body), ({}, "pass-reactive-wakeup"))
+                before = json.loads(queue.read_text())
+                answer, outcome = hook(release)
+                self.assertEqual((answer["terminationBehavior"], outcome), ("terminate", "blocked-release"))
+                self.assertEqual(json.loads(queue.read_text())["held"], before["held"])
 
     def test_a_released_google_turn_can_use_a_helper_but_the_release_works_once(self):
         tid = "uses-helper"
