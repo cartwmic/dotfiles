@@ -2655,7 +2655,9 @@ print(json.dumps({'structuredContent': out}))
         self.assertFalse((self.state_dir / "queue.json").exists() and json.loads((self.state_dir / "queue.json").read_text()).get("held"))
 
         for i in range(4):
-            self._add_run(f"r-burst-{i}", "t-bg", "codex", "gpt-6.3-astra", "2027-01-01T01:20:00Z", "2027-01-01T01:35:00Z")
+            peer = f"t-peer-{i}"
+            self._add_thread(peer, "codex", "gpt-6.3-astra", f"Peer job {i}")
+            self._add_run(f"r-burst-{i}", peer, "codex", "gpt-6.3-astra", "2027-01-01T01:38:00Z", "2027-01-01T01:53:00Z")
         h_burst = self.run_cli("hook", "codex", now="2027-01-01T02:00:00Z",
                                stdin=json.dumps({"prompt": "burst post-reset turn"}),
                                extra_env={"T3CODE_THREAD_ID": "t-bg"})
