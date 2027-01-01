@@ -468,7 +468,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 0, True)], "merged after the last installation")
         record(land(2, left="the page"), dict(action="review", stage="evidence", intent="a", repo="cartwmic/dotfiles", pr=3))
         self.assertEqual(facts("AGENT-1"), [(True, 1, 1, 0, False)])
-        for repo, live in [("cartwmic/cartwmic-homelab-v2", 1), ("cartwmic/eval-cases", 1), ("cartwmic/void", 0)]:
+        for repo, live in [("cartwmic/cartwmic-homelab-v2", 0), ("cartwmic/eval-cases", 1), ("cartwmic/void", 0)]:
             record(land(2, repo))
             self.assertEqual(facts("AGENT-1"), [(True, 0, 1, live, True)], repo)
         install(commits[1])

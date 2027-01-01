@@ -1456,7 +1456,6 @@ def reviewed_tickets(root, changes):
 IN_USE = {
     "cartwmic/dotfiles": "installed",  # the installation log of this computer
     "cartwmic/eval-cases": "merged",  # agent-cases reads its main branch
-    "cartwmic/cartwmic-homelab-v2": "synced",  # the cluster follows k8s/; the rest is run by hand
 }
 # His keyboard has no pull requests: its tickets link each published release.
 HEX_RELEASE = re.compile(r"github\.com/(cartwmic/hex)/releases/(?:download|tag)/([\w.-]+)")
@@ -1514,8 +1513,6 @@ def change_in_use(repo, pull, installation):
     how, files = IN_USE.get(repo), [f["path"] for f in pull.get("files") or []]
     if how == "merged":
         return True
-    if how == "synced":
-        return bool(files) and all(f.startswith(("k8s/", "docs/")) or f.endswith(".md") for f in files)
     commits, left = installation
     return how == "installed" and (pull.get("mergeCommit") or {}).get("oid") in commits and not any(target_name(f) in left for f in files)
 
