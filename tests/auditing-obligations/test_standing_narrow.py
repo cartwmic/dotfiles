@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(support.SCRIPTS))
@@ -68,6 +69,7 @@ class PureNarrowCoreTest(unittest.TestCase):
         tmap = {"O1": "t-main"}
 
         plan1 = sn.build_narrow_plan(reg, board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of=tmap, today="2030-05-01")
+        self.assertEqual(plan1["to_check"][0]["status_since"], {"TASK-123": reg[0]["time"]})
         v1, cache1, _, probs1 = sn.merge_narrow_verdicts(
             plan1,
             [{"id": "O1", "verdict": "DONE", "item": "TASK-123", "evidence": "TASK-123 Finished when names every unresolved question and the five answers."}],
@@ -87,7 +89,7 @@ class PureNarrowCoreTest(unittest.TestCase):
         plan_stalled = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-01T12:00:00.000Z", thread_of=tmap, today="2030-05-01", watchdog_status={"gaps": ["TASK-123"], "covered": {}})
         self.assertEqual(plan_stalled["counts"]["to_check"], 1)
         bundle_stalled = sn.render_narrow_bundle(plan_stalled["to_check"], board, "/tmp/b", "2", "2030-05-01T12:00:00.000Z")
-        self.assertNotIn("STALLED", bundle_stalled["request_files"]["O1"])
+        self.assertIn("No active lead or valid wait at the last scan: TASK-123", bundle_stalled["request_files"]["O1"])
         v_stalled, _, _, probs_s = sn.merge_narrow_verdicts(
             plan_stalled,
             [{"id": "O1", "verdict": "GATED", "item": "TASK-123", "evidence": "TASK-123 is open."}],
@@ -178,7 +180,8 @@ class PureNarrowCoreTest(unittest.TestCase):
         title = "Daily exports " * 25 + "with receipts"
         plan = sn.build_narrow_plan([row], board, [{"run_id": "other", "item": "TASK-7"}], [], {}, end,
                                     withdrawn_cards=[{"run_id": "earlier", "item": "TASK-7", "title": title}])
-        self.assertIn(title, plan["to_check"][0]["withdrawn_cards"])
+        self.assertNotIn(title, json.dumps(plan))
+        self.assertIn("earlier", plan["to_check"][0]["withdrawn_cards"])
 
     def test_transcript_identity_and_order(self):
         tid = "standalone-cursor-123"
@@ -809,10 +812,22 @@ class RealCallerJourneyTest(unittest.TestCase):
         os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
         return str(script)
 
+    def test_quiet_check_falls_back_when_withdrawal_read_is_locked(self):
+        import standing
+        with (patch.object(standing, "fetch_board_snapshot", return_value=[]),
+              patch.object(standing, "load_waiting_cards", return_value=[]),
+              patch.object(standing, "load_withdrawn_cards", side_effect=sqlite3.OperationalError("locked")),
+              patch.object(standing, "plan_sources", return_value=([], {}))):
+            self.assertIsNone(standing.quiet_board_check([], {}, {}, None, "2030-05-01T10:00:00Z", "2030-05-01", {}))
+
     def test_withdrawn_card_and_other_waiting_card_keep_board_only_request_tracked(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
             "key": "TASK-7", "title": "Send reports", "group": "started", "state": "In Progress",
-            "text": "Finished when: send reports every day."}])}
+            "updated_at": "2030-05-01T09:35:00Z", "text": "Finished when: send reports every day."}])}
+        data = json.loads(self.board_data.read_text())
+        failure = {"created_at": "2030-05-01T09:35:00Z", "text": "First report failed"}
+        data["show"] = {"comments": [dict(failure, created_at="2030-05-01T08:55:00Z"), failure]}
+        self.board_data.write_text(json.dumps(data))
         self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
         self.add_card("gone", "2030-05-01T09:15:00.000Z", {"item": "TASK-7", "decision": "Approve daily reports?"}, status="cancelled")
         self.add_card("waiting", "2030-05-01T09:25:00.000Z", {"item": "TASK-7", "decision": "Change the icon?"})
@@ -822,6 +837,11 @@ class RealCallerJourneyTest(unittest.TestCase):
         (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
         prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
         self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertEqual(json.loads(prep.stdout)["withdrawn_questions"], {"gone": "Approve daily reports?"})
+        self.assertEqual(json.loads(prep.stdout)["status_comments"], {"TASK-7": [failure]})
+        for path in [out / "narrow-plan.json", out / "narrow/requests/O1.md"]:
+            self.assertNotIn("Approve daily reports?", path.read_text())
+            self.assertNotIn("First report failed", path.read_text())
         self.assertIn("withdrawn card gone", (out / "narrow/requests/O1.md").read_text())
         (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report."}) + "\n")
         self.assertEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)

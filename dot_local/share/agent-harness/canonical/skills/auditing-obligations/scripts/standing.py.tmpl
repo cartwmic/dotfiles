@@ -1366,11 +1366,12 @@ def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today, 
     try:
         board_items = fetch_board_snapshot("AGENT")
         open_cards = load_waiting_cards(t3_home, end_iso)
+        withdrawn = load_withdrawn_cards(t3_home, end_iso)
         answers, internal = plan_sources(t3_home, carried, thread_map, prev_cache, end_iso)
     except (Refused, OSError, sqlite3.Error, ValueError):
         return None
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
-    plan = standing_narrow.build_narrow_plan(carried, board_items, open_cards, answers, prev_cache, end_iso, thread_of=thread_map, place_digests=read_place_digests(place_paths), today=today, internal_promises=internal, watchdog_status=load_watchdog_status(end_iso, stats), withdrawn_cards=load_withdrawn_cards(t3_home, end_iso))
+    plan = standing_narrow.build_narrow_plan(carried, board_items, open_cards, answers, prev_cache, end_iso, thread_of=thread_map, place_digests=read_place_digests(place_paths), today=today, internal_promises=internal, watchdog_status=load_watchdog_status(end_iso, stats), withdrawn_cards=withdrawn)
     return plan["counts"]
 
 
@@ -1456,7 +1457,11 @@ def cmd_prepare(a, stats):
         answers=len(answers),
         **plan["counts"],
     )
-    print(json.dumps({**plan["counts"], "board_items": len(board_items), "task": task_path, "status_comments": updates}))
+    matched = {cid for entry in plan["to_check"] for cid in entry["withdrawn_ids"].split(",") if cid}
+    questions = {standing_narrow.card_id_of(c): c.get("title") or c.get("decision") or c.get("question")
+                 for c in withdrawn_cards if standing_narrow.card_id_of(c) in matched}
+    print(json.dumps({**plan["counts"], "board_items": len(board_items), "task": task_path,
+                      "status_comments": updates, "withdrawn_questions": questions}))
     return 0
 
 
