@@ -12,8 +12,24 @@ export function overrideTarget(card: Card & { answeredAt?: string }, id: string)
     throw Error("Owner must approve this exact PR head");
   }
   requireText(card.reason, "owner override reason");
-  return { repo, pr: Number(pr), head, reason: card.reason, card: id, answeredAt: card.answeredAt };
+  return { repo, pr: Number(pr), head, approvedHead: head, reason: card.reason, card: id, answeredAt: card.answeredAt };
 }
+
+// Compare tree entries, not patches. This includes both blob IDs, both modes
+// and the complete path even for binary files, renames and submodules.
+const pinOverride = async (approval: ReturnType<typeof overrideTarget>, base: string, head: string,
+                                  git: (...args: string[]) => Promise<string>) => {
+  if (head === approval.approvedHead) return approval;
+  const fork = await git("merge-base", "--all", base, approval.approvedHead);
+  const entries = (from: string, to: string) => git("diff", "--raw", "-z", "--no-abbrev", "--no-renames",
+    "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--no-relative", from, to, "--");
+  if (/^[a-f0-9]{40}$/.test(fork) && fork !== base && await git("merge-base", "--all", base, head) === base) {
+    const original = await entries(fork, approval.approvedHead);
+    if (original && original === await entries(base, head)) return { ...approval, head, fork, base };
+  }
+  throw Error("Cannot verify an unchanged update to current main. Obtain a new decision for changed content.");
+};
+export { pinOverride };
 
 export function receipt(merge_sha: string, override?: ReturnType<typeof overrideTarget>) {
   if (!/^[a-f0-9]{40}$/.test(merge_sha)) throw Error("Missing full merge SHA");

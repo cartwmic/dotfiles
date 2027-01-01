@@ -353,7 +353,7 @@ print(any(row and row.get("github") == sys.argv[2] and row.get("no_ci") is True 
     }
     if (overrideBase && (overrideBase !== base || pins.length !== 1 ||
         await git("merge-base", base, pins[0].head) !== base)) {
-      throw Error("Override requires the approved head on current main. Rebase and obtain a new decision.");
+      throw Error("Override requires current main. Update the branch and retry with the same card if the change is identical.");
     }
     let head = base;
     for (const item of pins) {

@@ -3,7 +3,7 @@
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
-import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
+import { overrideTarget, pinOverride, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { leftOpen, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, jobAt, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -138,7 +138,11 @@ export function clients(p: Payload) {
     }
     // The owner may have written, or taken the override back, since `premerge`. Nothing slower comes after this.
     for (const { pr } of new Set([...pins, target])) await about(pr, comments(pr));
-    if (override) overrideTarget(await evidence("card", override.card), override.card);
+    if (override) {
+      const latest = overrideTarget(await evidence("card", override.card), override.card);
+      if (latest.repo !== override.repo || latest.pr !== override.pr || latest.head !== override.approvedHead ||
+          latest.reason !== override.reason || latest.answeredAt !== override.answeredAt) throw Error("Override changed before merge");
+    }
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
     await hold(
       { ...combined, pr: target.pr, pins: pins.map(item => noteOf(p.repo, item)), override },
@@ -429,11 +433,14 @@ workflow("land", {
       const base = await io.fetchAll(pins);
       const moved = pins.find(item => item.head !== p.heads[p.prs.indexOf(item.pr)]);
       if (moved) throw Object.assign(Error("#" + moved.pr + " has another head than when land was started. Run land again"), { pr: moved.pr });
-      const override = await approvedOverride();
-      if (override && (pins.length !== 1 || override.repo !== p.repo || override.pr !== pins[0].pr || override.head !== pins[0].head)) {
-        throw Error("Override must name the exact repository, PR and head");
+      let override = await approvedOverride();
+      if (override && (pins.length !== 1 || override.repo !== p.repo || override.pr !== pins[0].pr)) {
+        throw Error("Override must name the exact repository and PR");
       }
-      if (override) log("load", "authorized", Date.now(), { action: "override-check", ...override });
+      if (override) {
+        override = await pinOverride(override, base, pins[0].head, io.git);
+        log("load", "authorized", Date.now(), { action: "override-check", ...override });
+      }
       // In order, so of two batches with the same PRs one gets them all.
       for (const pr of prs.toSorted((a, b) => a - b)) await about(pr, io.take(pr, run.id));
       let personal = true;

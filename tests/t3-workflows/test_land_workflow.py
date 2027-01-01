@@ -1349,6 +1349,38 @@ const found=await start(); assert.equal(found.outcome,'merged',JSON.stringify(fo
 same(found.trace.filter(r=>r.step==='left-out').map(r=>r.pr),[8,10]); assert.equal(made().filter(title=>title==='Test main alone').length,1);
 """)
 
+    def test_override_follows_only_an_unchanged_update_to_main(self):
+        self.journey(r"""
+const request={key:'land-override:'+repo+'#7@'+head,decision:'Override review for '+repo+'#7?',choices:['override','hold']};
+decision('named',request,'override','Yes to the first. For Price, override. It fixes billing. Hold the last.','It fixes billing.');
+decision('incomplete',request,'override','For Price, override.');
+await reject('',/owner override reason/,[7],'incomplete');
+decision('unverified',request,'override',null,'It fixes billing.');
+await reject('',/verified Main relay/,[7],'unverified');
+await reject('',/exact repository/,[8],'named');
+data[7]=pin(commit('rewritten',base,sources));
+await reject('',/unchanged/,[7],'named');
+data.base=commit('fresh-main',base,{unrelated:'new'});
+for(const [branch,files] of Object.entries({
+ whitespace:{...sources,other:'second \n'}, extra:{...sources,extra:'x'}, missing:{other:sources.other},
+ binary:{...sources,other:Buffer.from([0,255])}
+})){
+ data[7]=pin(commit(branch,data.base,files));
+ await reject('',/unchanged/,[7],'named');
+}
+commit('mode',data.base,sources);
+fs.chmodSync(file('other'),0o755); git('add','other'); git('commit','-qm','mode only'); git('push','-q','origin','mode');
+data[7]=pin(git('rev-parse','HEAD'));
+await reject('',/unchanged/,[7],'named');
+const updated=commit('rebased',data.base,sources);
+data[7]=pin(updated);
+const result=await land('',[7],'named');
+assert.equal(result.outcome,'merged',JSON.stringify(result));
+const audit=result.trace.find(r=>r.action==='override-check');
+same([audit.head,audit.approvedHead,audit.reason],[updated,head,'It fixes billing.']);
+assert(calls().some(a=>a[1]==='merge'&&a.includes('--admin')&&a.includes(updated)));
+""")
+
     def test_override(self):
         self.journey(r"""
 const target=repo+'#7@'+head;

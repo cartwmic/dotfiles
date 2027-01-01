@@ -718,7 +718,13 @@ question `Override review for OWNER/REPO#N?` (legacy
 `Override review for OWNER/REPO#N@HEAD?` is also accepted), choice
 `override` and a nonblank reason. This permits an administrative merge of
 that PR only. It never publishes a review status or creates an integration
-PR. A moved base or a head that needs recomposition blocks the override.
+PR. Main may relay a named override with its reason among other answers.
+For a new head on updated main, compare the complete change from the
+approved head’s unique common ancestor with main to the change from
+current main to the pinned head. Both must have the same nonempty set
+of paths, modes and before and after object IDs. Record both heads.
+An unknown comparison, a base moving during the run or a head that
+needs recomposition blocks the override.
 Intent, public text, owner comments, Plane, CI, pinning and readback still apply.
 An override also wins over a missing or earlier answer about the review. It
 opens no card about a finding or about work that does not fit. Only the owner's
