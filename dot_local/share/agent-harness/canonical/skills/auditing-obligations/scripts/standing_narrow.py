@@ -923,7 +923,10 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
                 "See withdrawn_questions from prepare for context. Do not copy question text into evidence.",
             ])
         if item.get("status_since"):
-            block.append("Check status comments from prepare for: " + ", ".join(item["status_since"]))
+            block.append(
+                "Check status comments for " + ", ".join(item["status_since"])
+                + f": run python3 -I <skill>/scripts/standing.py comments --out {os.path.dirname(bundle_dir)} {item['id']}"
+            )
         request_files[item["id"]] = "\n".join(block) + "\n"
 
     req_dir = f"{bundle_dir}/requests"

@@ -9,6 +9,7 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
        standing.py earlier --out OUT SOURCE NUMBER TERM [--before ID]
        standing.py replies --out OUT ID [--all]
+       standing.py comments --out OUT ID
        standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
 {{ end }}       standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
@@ -53,7 +54,7 @@ import readers
 import standing_narrow  # noqa: E402
 import thread_seats  # noqa: E402
 {{ end }}
-COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "earlier", "replies", "merge-verdicts", "capture", "candidate"]{{ end }}
+COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "earlier", "replies", "comments", "merge-verdicts", "capture", "candidate"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
@@ -1199,18 +1200,31 @@ def tracked_updates(entries, end, stats):
             since[key] = min(since.get(key, start), start)
     updates = {}
     stats["status_lookups"] = len(since)
-    for key, start in since.items():
+    if not since:
+        stats["status_comments"] = 0
+        return updates
+    plane_bin = resolve_plane_bin() or "plane-item"
+    end_dt = parse(end)
+
+    def fetch(item):
+        key, start = item
         try:
-            result = subprocess.run([resolve_plane_bin() or "plane-item", "show", key],
+            result = subprocess.run([plane_bin, "show", key],
                                     capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30, check=True)
             comments = json.loads(result.stdout)["comments"]
             if not isinstance(comments, list):
                 raise ValueError()
-            updates[key] = [dict(created_at=c["created_at"], text=c["text"]) for c in comments
-                            if parse(start) <= parse(c["created_at"]) < parse(end)]
+            start_dt = parse(start)
+            return key, [dict(created_at=c["created_at"], text=c["text"]) for c in comments
+                         if start_dt <= parse(c["created_at"]) < end_dt]
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             stats["status_failed"] = key
             raise Refused(f"could not read status comments for {key}: {type(exc).__name__}") from exc
+
+    items = sorted(since.items())
+    with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+        for key, rows in pool.map(fetch, items):
+            updates[key] = rows
     stats["status_comments"] = sum(map(len, updates.values()))
     return updates
 
@@ -1470,7 +1484,7 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
         watchdog_status=watchdog_status,
         withdrawn_cards=withdrawn_cards,
     )
-    updates = tracked_updates(plan["to_check"], end, stats)
+    status_lookups = len({key for entry in plan["to_check"] for key in entry["status_since"]})
     invalidate_judgments(a.out)
 
     narrow_dir = os.path.join(a.out, "narrow")
@@ -1520,13 +1534,14 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
         board_items=len(board_items),
         open_cards=len(open_cards),
         answers=len(answers),
+        status_lookups=status_lookups,
         **plan["counts"],
     )
     matched = {cid for entry in plan["to_check"] for cid in entry["withdrawn_cards"]}
     questions = {standing_narrow.card_id_of(c): standing_narrow.card_searchable_text(c)
                  for c in withdrawn_cards if standing_narrow.card_id_of(c) in matched}
     print(json.dumps({**plan["counts"], "board_items": len(board_items), "task": task_path,
-                      "status_comments": updates, "withdrawn_questions": questions}))
+                      "status_lookups": status_lookups, "withdrawn_questions": questions}))
     return 0
 
 
@@ -1561,6 +1576,21 @@ def cmd_replies(a, stats):
                  characters=sum(len(r["text"]) for r in replies))
     for reply in replies:
         print(json.dumps({key: reply[key] for key in ("time", "line", "text") if key in reply}, ensure_ascii=False))
+    return 0
+
+
+def cmd_comments(a, stats):
+    plan = read_json_dict(os.path.join(a.out, "narrow-plan.json"))
+    if "to_check" not in plan or plan.get("run_id") != read_window(a.out)["run_id"]:
+        raise Refused("no current plan, run prepare before judging")
+    entry = next((e for e in plan["to_check"] if e["id"] == a.id), None)
+    if not entry:
+        raise Refused("choose a request from the current task")
+    updates = tracked_updates([entry], plan["end"], stats)
+    stats.update(run_id=plan["run_id"], request_id=a.id)
+    for key in sorted(updates):
+        for comment in updates[key]:
+            print(json.dumps({"task": key, "created_at": comment["created_at"], "text": comment["text"]}, ensure_ascii=False))
     return 0
 
 
@@ -1712,6 +1742,9 @@ def cli(argv, stats):
     p.add_argument("--out", required=True)
     p.add_argument("id")
     p.add_argument("--all", action="store_true")
+    p = sub.add_parser("comments")
+    p.add_argument("--out", required=True)
+    p.add_argument("id")
     p = sub.add_parser("merge-verdicts")
     p.add_argument("--out", required=True)
     p.add_argument("--judged")
@@ -1726,7 +1759,7 @@ def cli(argv, stats):
     p.add_argument("--miss", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "earlier": cmd_earlier, "replies": cmd_replies, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
+        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close{{ if eq .profile "personal" }}, "capture": cmd_capture, "candidate": cmd_candidate, "prepare": cmd_prepare, "earlier": cmd_earlier, "replies": cmd_replies, "comments": cmd_comments, "merge-verdicts": cmd_merge_verdicts{{ end }}}[a.cmd](a, stats)
     except Refused as e:
         return refuse(stats, str(e))
     except (OSError, sqlite3.Error) as e:
