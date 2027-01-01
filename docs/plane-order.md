@@ -30,11 +30,11 @@ Each minute the reader labels the open tickets. Agents and people do not set the
 
 - **Working now**: one of its chats has a turn, a `kgate` test run or an installation running, or its change is in review or landing. Reminders and waiting loops do not count. A review counts for the ticket of its change, also when the chat has moved on.
 - **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. Without a lead, its other chats count. The ticket names each hold. Plain **Paused** stands in for a hold whose label does not exist in Plane yet:
-  - **Paused until there is room**: the pace holds it. It goes on by itself when its plan has room, in the order of priority.
-  - **Paused by hand**: it goes on after `pace-check release THREAD`.
-  - **Paused: plan stopped**: it goes on after `pace-check release-next PLAN`, which starts one chat at a time. After that, go by the label of each other chat. If it still says this, the chat needs the same command again, also when the stop itself is gone. That happens when this computer is linked to another. If it says **Paused until there is room**, leave it: another release would start it over the pace. [allowance-warning.md](allowance-warning.md) has the plan names and says on which computer to run it.
+  - **Paused until there is room**: the pace holds it until its plan has room.
+  - **Paused by hand**: somebody held this chat.
+  - **Paused: plan stopped**: a stop of a whole plan holds it.
 
-  Several holds can apply at once, and the ticket stays paused until the last one is gone. A lack of room shows only once no other hold is left. `pace-check list --json` names every reason for each chat under `paused`. A saved message in `held` is no reason by itself.
+  Several holds can apply at once, and the ticket stays paused until the last one is gone. A lack of room shows only once no other hold is left. Before you release anything, look at `pace-check list --json` and follow [allowance-warning.md](allowance-warning.md).
 - **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, also when the note names room on a plan. The note says what ends it. A ticket that waits for the owner counts too.
 - **Not started**: it has no lead and no other chat, and the ticket is in the backlog or still to do.
 
