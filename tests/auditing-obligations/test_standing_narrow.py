@@ -111,7 +111,7 @@ class PureNarrowCoreTest(unittest.TestCase):
         scan = {"gaps": ["TASK-123"], "utc": "2030-05-01T12:01:00Z"}
         handoff = sn.build_narrow_plan(reg, reassigned, [], [], cache1, "2030-05-01T12:03:00Z", thread_of=tmap, watchdog_status=scan)
         request = sn.render_narrow_bundle(handoff["to_check"], reassigned, "/tmp/b", "3", "2030-05-01T12:03:00Z")["request_files"]["O1"]
-        self.assertIn("Check status comments for TASK-123: run python3 -I <skill>/scripts/standing.py comments --out /tmp TASK-123 (each shared task only needs one check per run)", request)
+        self.assertIn("Check status comments for TASK-123: run python3 -I <skill>/scripts/standing.py comments --out /tmp TASK-123. Read them before judging, then copy each task's receipt", request)
         self.assertEqual(handoff["to_check"][0]["status_since"]["TASK-123"], "2030-05-01T10:00:00.000Z")
         result, after, _, errors = sn.merge_narrow_verdicts(
             handoff, [{"id": "O1", "verdict": "GATED", "item": "TASK-123", "evidence": "New lead assigned at 12:02 and work resumed."}],
@@ -862,21 +862,68 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertIn("TASK-7", refused.stderr)
         shown = stand("comments", "--out", str(out), "TASK-7", env=env)
         self.assertEqual(shown.returncode, 0, shown.stderr)
-        self.assertEqual([json.loads(line) for line in shown.stdout.splitlines()], [{"task": "TASK-7", **failure}])
-        # A judgment written before checking status comments is still refused until rewritten.
+        *comments, receipt = [json.loads(line) for line in shown.stdout.splitlines()]
+        self.assertEqual(comments, [{"task": "TASK-7", **failure}])
+        # A judgment written before its comments were read stays refused, even when the file is saved again later.
+        (out / "narrow/judged.jsonl").touch()
         stale = stand("merge-verdicts", "--out", str(out), env=env)
         self.assertNotEqual(stale.returncode, 0)
-        self.assertIn("predates the status comments check", stale.stderr)
+        self.assertIn("O1: TASK-7", stale.stderr)
+        self.assertFalse((out / "VERDICTS.tsv").exists())
         for path in [out / "narrow-plan.json", out / "narrow/requests/O1.md"]:
             self.assertNotIn("Approve daily reports?", path.read_text())
             self.assertNotIn("Send daily reports by email", path.read_text())
             self.assertNotIn("First report failed", path.read_text())
         self.assertIn("withdrawn card gone", (out / "narrow/requests/O1.md").read_text())
-        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report."}) + "\n")
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report.", "receipts": {"TASK-7": receipt["receipt"]}}) + "\n")
         self.assertEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
         self.assertEqual(stand("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z", env=env).returncode, 0)
         self.assertIn("\ttracked\t", (STATE / "standing/open.tsv").read_text())
         self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
+
+    def test_a_request_judged_before_its_comments_stays_refused_after_later_rows_are_added(self):
+        items = [{"key": f"TASK-{n}", "title": name, "group": "started", "state": "In Progress",
+                  "updated_at": "2030-05-01T09:35:00Z", "text": f"Finished when: {name} every day."}
+                 for n, name in [(7, "send reports"), (8, "rotate backups")]]
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane(items)}
+        data = json.loads(self.board_data.read_text())
+        data["show"] = {"comments": [{"created_at": "2030-05-01T09:35:00Z", "text": "First run failed"}]}
+        self.board_data.write_text(json.dumps(data))
+        self.add_msg("2030-05-01T09:00:00.000Z", "send reports TASK-7 and rotate backups TASK-8", run="ask")
+        run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3198", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(run.stdout)["out"])
+        rows = [make_reg_row(rid, words, words, "2030-05-01T09:00:00Z", "ask", str(out / "threads/t-main.json"))
+                for rid, words in [("O1", "send reports TASK-7"), ("O2", "rotate backups TASK-8")]]
+        (out / "OBLIGATIONS.tsv").write_text("\n".join("\t".join(r) for r in [
+            obligations.COLUMNS, *([row[c] for c in obligations.COLUMNS] for row in rows)]) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertEqual(json.loads(prep.stdout)["status_lookups"], 2)
+
+        def verdict(rid, key, receipts):
+            return json.dumps({"id": rid, "verdict": "INCOMPLETE" if receipts else "GATED", "item": key,
+                               "evidence": f"{key} status", "receipts": receipts}) + "\n"
+
+        judged = out / "narrow/judged.jsonl"
+        early = verdict("O1", "TASK-7", {})
+        judged.write_text(early)
+        receipts = {}
+        for key in ("TASK-7", "TASK-8"):
+            shown = stand("comments", "--out", str(out), key, env=env)
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            receipts[key] = json.loads(shown.stdout.splitlines()[-1]).get("receipt", "")
+        second = verdict("O2", "TASK-8", {"TASK-8": receipts["TASK-8"]})
+        judged.write_text(early + second)
+        refused = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("O1: TASK-7", refused.stderr)
+        self.assertNotIn("O2", refused.stderr)
+        self.assertFalse((out / "VERDICTS.tsv").exists())
+        judged.write_text(verdict("O1", "TASK-7", {"TASK-7": receipts["TASK-8"]}) + second)
+        self.assertNotEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
+        judged.write_text(verdict("O1", "TASK-7", {"TASK-7": receipts["TASK-7"]}) + second)
+        merged = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertEqual(merged.returncode, 0, merged.stderr)
 
     def test_unmatched_correction_gets_a_new_read_after_a_later_report(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
@@ -1539,11 +1586,12 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.board_data.write_text(json.dumps({"items": updated, "show": {"comments": comments}}))
         read = stand("comments", "--out", str(out), "TASK-1", env=env)
         self.assertEqual(read.returncode, 0, read.stderr)
-        self.assertEqual([json.loads(line) for line in read.stdout.splitlines()], [{"task": "TASK-1", **c} for c in comments[:3]])
+        *shown, receipt = [json.loads(line) for line in read.stdout.splitlines()]
+        self.assertEqual(shown, [{"task": "TASK-1", **c} for c in comments[:3]])
         self.assertFalse(any("missing receipt" in path.read_text() for path in out.rglob("*") if path.is_file()))
         self.assertEqual(log_rows("standing-comments")[-1]["status_comments"], 3)
         self.assertNotEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
-        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "F20300501-1", "verdict": "GATED", "item": "TASK-1", "evidence": "Reviewed comments"}) + "\n")
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "F20300501-1", "verdict": "GATED", "item": "TASK-1", "evidence": "Reviewed comments", "receipts": {"TASK-1": receipt["receipt"]}}) + "\n")
         self.assertEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
 
         items_edited = [dict(it) for it in items]
