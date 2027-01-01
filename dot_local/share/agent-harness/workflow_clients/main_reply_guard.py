@@ -1,20 +1,23 @@
 """Plain-code (no-model) guard ensuring every Main reply that mentions an open decision/gate number includes its finished text.
 
-Personal profile only. Called from `agent-check stop` (shared by Claude Code, Antigravity, Codex, Cursor, and Pi)
+Personal profile only. Stores prepared questions for fleet-view and verifies numbered replies for decision-answer.
+Called from `agent-check stop` (shared by Claude Code, Antigravity, Codex, Cursor, and Pi)
 ONLY when the active thread is Main. Never calls an AI model. Logs every check as one JSON line to
 `<state>/agent-harness/main-reply-guard.jsonl`.
 """
 from __future__ import annotations
 
 import datetime
-from itertools import pairwise
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import time
 import uuid
+from contextlib import closing
+from itertools import pairwise
 
 # Patterns that look like numbers in prose/markdown/links but are NOT open decision card numbers.
 _URL_OR_CODE_RE = re.compile(
@@ -347,6 +350,93 @@ def main_thread_id(state_dir: Path | None = None) -> str:
 def is_main_thread(thread_id: str | None = None, state_dir: Path | None = None) -> bool:
     tid = (thread_id if thread_id is not None else os.environ.get("T3CODE_THREAD_ID") or "").strip()
     return bool(tid) and tid == main_thread_id(state_dir)
+
+
+def answer_identity(row):
+    """Everything that can change the meaning or destination of a workflow answer."""
+    return {key: row.get(key) for key in (
+        "runId", "name", "kind", "card_key", "askedAt", "thread", "replyThreadId",
+        "question", "readerText", "choices", "links", "intent", "missing", "folded_cards",
+    )}
+
+
+def answer_history():
+    folder = _state_dir() / "question-history"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = sqlite3.connect(folder / "prepared.sqlite")
+    db.execute("""CREATE TABLE IF NOT EXISTS prepared (
+        thread TEXT, number INTEGER, prepared_at TEXT, block TEXT, need TEXT)""")
+    db.execute("CREATE INDEX IF NOT EXISTS by_question ON prepared(thread,number,prepared_at)")
+    return db
+
+
+def remember_questions(thread, timestamp, entries):
+    """Keep each candidate separately. Printing a batch does not prove anyone saw it."""
+    with closing(answer_history()) as db, db:
+        db.executemany("INSERT INTO prepared VALUES (?,?,?,?,?)", [
+            (thread, need["n"], timestamp, block.strip(), json.dumps(need))
+            for need, block in entries
+        ])
+
+
+def posted_question(messages, thread, owner_id, number, *, whole_list=False):
+    """Only the last post of this number before the reply can authorize a send."""
+    error = ValueError(f"Cannot match the full post for question {number}.")
+    posts = messages.execute("""
+        SELECT post.created_at, json_extract(post.payload_json, '$.text')
+        FROM orchestration_v2_projection_messages post
+        JOIN orchestration_v2_projection_messages reply ON reply.thread_id=post.thread_id
+        WHERE reply.thread_id=? AND reply.message_id=? AND reply.role='user'
+          AND post.role='assistant' AND julianday(post.created_at)<julianday(reply.created_at)
+          AND instr(json_extract(post.payload_json, '$.text'), ?) > 0
+        ORDER BY julianday(post.created_at) DESC, post.message_id DESC
+    """, (thread, owner_id, "" if whole_list else str(number)))
+    for stamp, text in posts:
+        markers = [m for m in _NUMBERED_LINE.finditer(text) if int(m[1]) == number]
+        if not markers:
+            if whole_list and any(_WRITER_HEADER_RE.match(line.strip()) for line in text.splitlines()):
+                raise error
+            continue
+        if len(markers) != 1:
+            raise error
+        after = text[markers[0].start():].strip()
+        lines = [s.rstrip() for s in after.splitlines()]
+        with closing(answer_history()) as history:
+            rows = history.execute("""SELECT block,need FROM prepared
+                WHERE thread=? AND number=? AND julianday(prepared_at)<=julianday(?)
+                ORDER BY rowid DESC""", (thread, number, stamp))
+            matched = None
+            for block, raw in rows:
+                # Keep punctuation, labels and ordering. Markdown hard breaks may lose trailing spaces.
+                expected = [s.rstrip() for s in block.splitlines()]
+                if lines[:len(expected)] != expected:
+                    continue
+                rest = '\n'.join(lines[len(expected):]).strip()
+                if rest and not re.match(r"(?:\*\*\d+\. |#|\d+ more waiting\.|1 question without a card|\d+ questions without cards)", rest):
+                    continue
+                need = json.loads(raw)
+                if not need.get("identity") or (matched and matched["identity"] != need["identity"]):
+                    raise error
+                matched = need
+        if not matched:
+            raise error
+        return matched
+    raise error
+
+
+def checked_question(owner_id, number):
+    import runpy
+    evidence = runpy.run_path(str(Path(__file__).with_name("land-evidence.py")))
+    path = Path.home() / ".t3/userdata/statev2.sqlite"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as messages:
+        reply = evidence["owner_message"](messages, owner_id, "now")
+        if not reply:
+            raise ValueError("No matching owner message in Main.")
+        # Main interprets the answer. A supplied number must still be one the owner named.
+        named = _expand_num_list(strip_non_card_numbers(reply), {number})
+        if not named and not re.fullmatch(r"\s*(?:yes to|approve) all[.!]?\s*", reply, re.I):
+            raise ValueError("The reply does not name that question.")
+        return posted_question(messages, evidence["main_thread_id"](), owner_id, number, whole_list=not named)
 
 
 def load_rendered_cards() -> tuple[dict[int, str], str | None]:

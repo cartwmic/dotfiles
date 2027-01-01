@@ -238,14 +238,77 @@ class Answer(Base):
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][8]), {"choice": "pick"})
         self.assertFalse(self.last()["has_reason"])
 
-    def owner_message(self, mid, by="user", thread="main"):
+    def owner_message(self, mid, by="user", thread="main", text="Yes"):
         self.env["HOME"] = str(self.tmp)
         workflows = self.tmp / ".t3/workflows"
         workflows.mkdir(parents=True, exist_ok=True)
         (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "main"')
         t3_store.add(self.tmp / ".t3", "orchestration_v2_projection_messages", message_id=mid, thread_id=thread,
                      role="user", created_at="2026-01-01T00:00:00Z",
-                     payload_json=json.dumps({"createdBy": by, "creationSource": "web", "text": "Yes"}))
+                     payload_json=json.dumps({"createdBy": by, "creationSource": "web", "text": text}))
+
+    def test_match_actual_numbered_post_before_signalling(self):
+        import runpy
+        fleet = ANSWER.with_name("executable_fleet-view")
+        fv = runpy.run_path(str(fleet))
+        self.owner_message("reply", text="205 no, 206 pick")
+        state = self.tmp / "ops"
+        self.env.update(T3CODE_THREAD_ID="main", FLEET_VIEW_STATE=str(state),
+                        FLEET_VIEW_NOW="2025-12-30T00:00:00Z", FLEET_VIEW_OPEN_ITEMS=str(self.open_items),
+                        FLEET_VIEW_UNREAD_RESULTS="unused", FAKE_REPLY="Delivered.")
+        (state / "check-ins").mkdir(parents=True)
+        (state / "main-thread-id").write_text("main")
+        row = dict(runId="run-1", name="decision", kind="card", replyThreadId="recipient",
+                   askedAt="2025-12-29T00:00:00Z", question="Choose a home?", choices=[
+                       dict(value="pick", description="Stay"), dict(value="move", description="Move"),
+                       dict(value="both", description="Use both")])
+
+        def batch(entry):
+            need = dict(fv["need_of"](entry), n=206)
+            shot = dict(utc=self.env["FLEET_VIEW_NOW"], id="s", needs=[need])
+            (state / "check-ins/main.json").write_text(json.dumps(shot))
+            result = self.run_cmd(fleet, ["--batch", "1"], real=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        def post(text, minute):
+            t3_store.add(self.tmp / ".t3", "orchestration_v2_projection_messages",
+                         message_id=f"post-{minute}", thread_id="main", role="assistant",
+                         created_at=f"2025-12-31T12:{minute:02}:00Z", payload_json=json.dumps({"text": text}))
+
+        def live(entry):
+            self.open_items.write_text("#!/bin/sh\ncat <<'EOF'\n" + json.dumps([entry]) + "\nEOF\n")
+
+        def send():
+            return self.send("--owner-message", "reply", "--number", "206", real=True)
+
+        body = batch(row)
+        live(row)
+        self.assertNotEqual(send().returncode, 0)
+        self.assertNotEqual(self.send("--owner-message", "reply", real=True).returncode, 0)
+        self.assertNotEqual(self.send("--owner-message", "reply", "--number", "207", real=True).returncode, 0)
+        for minute, text in enumerate([body.rsplit("\n", 1)[0], body.replace("Choose", "Leave"),
+                                       body + "\n- extra", body + "\n" + body]):
+            post(text, minute)
+            self.assertNotEqual(send().returncode, 0)
+        post("**205. Question**\nMissing choices.\n\n" + body, 4)
+        self.assertNotEqual(self.send("--owner-message", "reply", "--number", "205", real=True).returncode, 0)
+        for change in (dict(runId="another"), dict(name="gate"), dict(replyThreadId="other"),
+                       dict(question="Changed?"), dict(choices=row["choices"][:-1]),
+                       dict(choices=[dict(row["choices"][0], requireReason=True), *row["choices"][1:]])):
+            live(dict(row, **change))
+            self.assertNotEqual(send().returncode, 0)
+        self.assertFalse(self.calls.exists())
+        live(row)
+        self.env["FLEET_VIEW_NOW"] = "2025-12-31T13:00:00Z"
+        batch(dict(row, runId="unposted", replyThreadId="other"))
+        lookup = self.run_cmd(fleet, ["--item", "206", "--owner-message", "reply"], real=True)
+        self.assertIn("--run 'run-1'", lookup.stdout, lookup.stderr)
+        self.assertIn("--number 206", lookup.stdout)
+        for _ in range(2):
+            result = send()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call["argv"][3] for call in self.t3_calls()], ["run-1"])
 
     def test_approval_requires_its_message_before_sending(self):
         for choice in ("approve", "override"):
