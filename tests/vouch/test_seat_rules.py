@@ -237,7 +237,8 @@ class SeatRules(unittest.TestCase):
     def test_one_lead_owns_each_job_large_or_small_and_builders_are_only_for_parallel_parts(self):
         self.need("coordinator", ("Give each job, large or small, to one lead, who owns it from start to finish", "Start one new lead for each job, as a top-level thread in `personal hq`",
                                   "Use one ticket for two or three small items when they belong together",
-                                  "Each chat works on one ticket at a time", "A board note alone does not move a chat",
+                                  "Each chat works on one ticket at a time", "A board note alone does not move a chat with an explicit assignment or clear",
+                                  "must name it on exactly one open ticket",
                                   "then the board item (whose `Said:` message pointers carry the owner's own words"))
         self.need("lead", ("Own one job, large or small, from the owner's request to the closeout", "build it yourself",
                            "Work on one ticket per chat at a time", "Use a builder only for a part that can run beside other work; the job stays yours",

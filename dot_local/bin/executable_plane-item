@@ -1233,8 +1233,7 @@ def assignment_key(value):
     return canonical(value) if value and ITEM.fullmatch(value) else value
 
 
-def job_assignment(start, messages, parent, coordinators, assigning=None):
-    """Only a launch brief or a direct handover can assign work. Never follow wake references."""
+def job_assignment(start, messages, parent, coordinators, assigning=None, board_leads=()):
     start = assignment_key(start)
     parent = assignment_key(parent)
     _, author, sender, text = messages[0] if messages else ("", None, None, "")
@@ -1247,6 +1246,8 @@ def job_assignment(start, messages, parent, coordinators, assigning=None):
     elif author == "agent" and sender and (launch or parent):
         sources.update(thread_aliases(sender))
     key = start or brief or parent
+    if not key and brief is None and len(board_leads) == 1:
+        key = board_leads[0]
     if start and brief and start != brief:
         key = None
     for _, author, sender, text in messages[1:]:
@@ -1270,7 +1271,6 @@ def assign_chats(rows, chats, extra):
     tickets = {r["key"]: r for r in rows if r["group"] not in ("completed", "cancelled")}
     for row in tickets.values():
         row["workers"] = []
-    leaders = {row["lead"].rstrip(",.;)") for row in tickets.values() if row.get("lead")}
     coordinator = os.environ.get("AGENT_COORDINATOR_THREAD_ID")
     if not coordinator:
         coordinator = (root / "agent-ops/coordinator-thread-id").read_text().strip()
@@ -1278,9 +1278,18 @@ def assign_chats(rows, chats, extra):
     db = Path.home() / ".t3/userdata/statev2.sqlite"
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.execute("BEGIN")
-        running = {t for t, in conn.execute("""
-            SELECT thread_id FROM orchestration_v2_projection_runs
-            WHERE status='running' AND completed_at IS NULL""")}
+        running = set()
+        ordinary = set()
+        for thread, scheduled in conn.execute("""
+            SELECT r.thread_id, m.message_id LIKE 'scheduled-task-message:%'
+                   OR json_extract(m.payload_json,'$.scheduledTaskId') IS NOT NULL
+            FROM orchestration_v2_projection_runs r
+            LEFT JOIN orchestration_v2_projection_messages m
+              ON m.message_id=json_extract(r.payload_json,'$.userMessageId') AND m.thread_id=r.thread_id
+            WHERE r.status='running' AND r.completed_at IS NULL"""):
+            running.add(thread)
+            if not scheduled:
+                ordinary.add(thread)
         names = {}
         def stored_name(thread):
             if thread and thread not in names:
@@ -1292,9 +1301,12 @@ def assign_chats(rows, chats, extra):
             return names.get(thread, thread)
 
         launches = {stored_name(t): start for t, start in launches.items()}
-        selected = {stored_name(t) for t in set(chats) | leaders | running | launches.keys()}
+        board_leads = {}
         for row in tickets.values():
             row["lead"] = stored_name(row.get("lead", "").rstrip(",.;)"))
+            if row["lead"]:
+                board_leads.setdefault(row["lead"], []).append(row["key"])
+        selected = {stored_name(t) for t in set(chats) | running} | board_leads.keys() | launches.keys()
         records = {}
         def lookup(thread, until=None, seen=()):
             if not thread or thread in seen:
@@ -1322,7 +1334,9 @@ def assign_chats(rows, chats, extra):
                 messages = [m for m in messages if m[0] <= until]
             parent = lookup(stored_name(meta[1]), meta[0], (*seen, thread)) if meta and meta[1] else None
             start = launches.get(thread, {})
-            return job_assignment(start.get("item"), messages, parent, coordinators, start.get("caller") or (meta and meta[1]))
+            candidates = board_leads.get(thread, ()) if meta and not until else ()
+            return job_assignment(start.get("item"), messages, parent, coordinators,
+                                  start.get("caller") or (meta and meta[1]), candidates)
 
         unassigned, links = [], []
         for thread in sorted(selected):
@@ -1334,7 +1348,8 @@ def assign_chats(rows, chats, extra):
                 continue
             if key not in tickets:
                 title = (meta[2] or "") if meta else ""
-                if (thread.startswith(("workflow:", "thread:subagent:")) or (meta and meta[6])
+                if ((thread in running and thread not in ordinary)
+                        or thread.startswith(("workflow:", "thread:subagent:")) or (meta and meta[6])
                         or title in ("Coordinator", "Homelab") or title.startswith("Homelab Lead:")):
                     continue
                 unassigned.append(thread)
