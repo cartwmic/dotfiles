@@ -24,8 +24,19 @@ Agents use their own account. When an agent changes a priority the owner set, th
 
 For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD/MESSAGE`. Check that the owner named this ticket and priority before you cite the message. The command records the reference without verifying the words. If the owner clears a priority, ask the Coordinator before changing it. The reader can still replace a cleared priority. To put a job below Medium, choose Low.
 
+## What the board shows
+
+Each minute the reader gives an open ticket one of four labels. Agents and people do not set these by hand, because the next read puts them right.
+
+- **Working now**: one of its chats has a turn, a test, a review or an installation running. A test or installation counts when it was started through `kgate` or `run-and-wake` on this computer.
+- **Paused**: nothing runs, and its lead is held by the pace, by hand or by a plan stop. `pace-check list` names the plan. A pace hold ends by itself when that plan has room.
+- **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended. The note says what ends it. A ticket that waits for the owner counts too.
+- **Not started**: no lead, and the ticket is in the backlog or still to do.
+
+A started ticket without a label has a lead whose chat is idle. A closed ticket has none. The reader writes at most 20 labels a minute, working jobs first, and always after the order. If labels cannot be written for 30 minutes, the Coordinator gets a warning. The order goes on.
+
 ## Check or stop the reader
 
-Run `plane-order show` for the current order and last successful read. Automatic activity labels stay paused until the separate activity update. Progress and automatic switching come later. The order alone does not start a job, lift a hold or show progress. Calling a review final gives it no special protection.
+Run `plane-order show` for the current order and last successful read. Progress and automatic switching come later. The order alone does not start a job, lift a hold or show progress. Calling a review final gives it no special protection.
 
 Run `plane-order off` to keep the last order and allow manual ranks again. Run `plane-order on` to resume. The timer writes the order to `~/.local/state/pace-check/ranks.json`. Match the action id in `~/.local/state/plane-order/log.jsonl` to `reader_run` in `~/.local/state/agent-harness/plane-item.jsonl` to see assignments, priority changes and failures.

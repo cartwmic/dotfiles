@@ -21,6 +21,9 @@ priv struct LogRow {
     pub moved: Vec<str> = []
     pub told: u64 = 0
     pub put_back: Vec<str> = []
+    @std.Json(omit_empty: true)
+    pub labels: Vec<Activity> = []
+    pub labels_left: u64 = 0
     pub failed: Vec<str> = []
     @std.Json(omit_empty: true)
     pub error: Option<str> = .None
@@ -165,10 +168,10 @@ priv fn write_order(p: Paths, jobs: [Job], mut row: LogRow, pace: PaceList, snap
     row.outcome = "written"
 }
 
-priv fn send(program: str, args: [str], text: str) -> bool needs { std.sys.Process } {
+priv fn send(program: str, args: [str], text: str, limit_ns: u64 = QUICK_NS) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, QUICK_NS)
+    std.sys.timeout(mut cmd, limit_ns)
     let started: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(child) = started else { return false }
     let wrote = try { child.write_all(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
@@ -299,6 +302,19 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     }
     state.unsent = waiting
     state.read_at_ms = now_ms
+    save(p, state)?
+    let held = pace.held_threads.clone()
+    for id in pace.stopped_threads { held.push(id.clone()) }
+    for h in pace.held { held.push(h.thread.clone()) }
+    let changes: Vec<Activity> = []
+    for change in activity(jobs, held) {
+        if changes.len() < LABELS_AT_ONCE { changes.push(change.clone()) } else { row.labels_left += 1 }
+    }
+    row.labels = changes.clone()
+    if !changes.is_empty() && !send(p.plane_item, ["activity", BOARD, "--reader-run", row.action_id.clone()], std.json.encode(changes), FULL_NS) {
+        row.failed.push("activity labels")
+        fail Bad { detail: "the order is current, but activity labels could not be written" }
+    }
     state.failing_since_ms = 0
     state.told_stale = false
     save(p, state)?

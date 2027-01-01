@@ -151,3 +151,25 @@ test "only an open assignment resets a missing chat notice" {
     let out = still_unassigned(["lead", "helper", "quiet", "previous"], [active, closed])
     assert out.len() == 2 && out[0] == "quiet" && out[1] == "previous"
 }
+
+test "the board shows what works, is held, waits or has not started" {
+    let works = job("A-1", "low", "mcp:one")
+    works.working = true
+    let held = job("A-2", "low", "two")
+    let waits = job("A-3", "low", "three")
+    waits.handoff = "Waits for: delivery: a part, until A-9"
+    let fresh = job("A-4", "low", "")
+    fresh.group = "unstarted"
+    let idle = job("A-5", "low", "five")
+    idle.labels = ["Working now", "ops"]
+    let closed = job("A-6", "low", "six")
+    closed.group = "completed"
+    closed.labels = ["Waiting"]
+    let same = job("A-7", "low", "seven")
+    same.working = true
+    same.labels = ["Working now"]
+    let out = activity([waits, held, closed, fresh, same, works, idle], ["mcp:two", "one"])
+    let text = ""
+    for c in out { text.push("${c.key}=${c.label};") }
+    assert text == "A-1=Working now;A-5=;A-3=Waiting;A-2=Paused;A-6=;A-4=Not started;"
+}

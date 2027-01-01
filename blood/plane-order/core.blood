@@ -14,6 +14,8 @@ pub struct Job {
     pub labels: Vec<str> = []
     pub lead: str = ""
     pub workers: Vec<str> = []
+    /// One of its chats has a turn, a test, a review or an installation running.
+    pub working: bool = false
     pub handoff: str = ""
     pub waits_for_owner: bool = false
     /// The item this job waits for is finished.
@@ -189,6 +191,42 @@ pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str) -> Vec<Ra
         else { std.text.cmp(a.thread, b.thread) }
     }
     out
+}
+
+@derive(std.Json)
+pub struct Activity { pub key: str, pub label: str }
+
+/// A large change is written over several minutes, so that it never fills a whole read.
+pub const LABELS_AT_ONCE: u64 = 20
+
+priv fn is_activity(label: str) -> bool { label == "Working now" || label == "Paused" || label == "Waiting" || label == "Not started" }
+
+priv fn activity_of(job: Job, held: Set<str>) -> str {
+    if !is_open(job) { return "" }
+    if job.working { return "Working now" }
+    if held.contains(bare(job.lead)) { return "Paused" }
+    if is_paused(job) { return "Waiting" }
+    if job.lead.is_empty() && (job.group == "backlog" || job.group == "unstarted") { return "Not started" }
+    ""
+}
+
+priv fn bare(chat: str) -> str { if chat.starts_with("mcp:") { chat[4..chat.len()].clone() } else { chat.clone() } }
+
+/// The labels that differ from what the board shows. What works or stopped working comes first.
+pub fn activity(jobs: [Job], held_chats: [str]) -> Vec<Activity> {
+    let held: Set<str> = Set.new()
+    for id in held_chats { if !id.is_empty() { let _ = held.insert(bare(id)) } }
+    let first: Vec<Activity> = []
+    let rest: Vec<Activity> = []
+    for job in jobs {
+        let label = activity_of(job, held)
+        let shown = job.labels.filter { s => is_activity(s) }
+        if (shown.is_empty() && label.is_empty()) || (shown.len() == 1 && shown[0] == label) { continue }
+        let change = Activity { key: job.key.clone(), label: label.clone() }
+        if label == "Working now" || shown.contains("Working now") { first.push(change) } else { rest.push(change) }
+    }
+    for change in rest { first.push(change.clone()) }
+    first
 }
 
 pub fn priorities(jobs: [Job]) -> Map<str, str> {
