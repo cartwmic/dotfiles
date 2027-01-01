@@ -1321,6 +1321,82 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(final["held_threads"], [])
                 self.assertEqual(final["held"], [])
 
+    def test_a_google_wake_after_a_received_release_starts_and_a_held_one_is_resumed(self):
+        """The shapes are those of a real chat on 1 January 2027: Google wraps each input it records, repeats the last one
+        on a background wake, and wakes again at once while a refused notice is unread."""
+        tid = "woken"
+        self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
+        self.assertEqual(self.run_cli("mark", tid, "--rank", "1").returncode, 0)
+        queue = self.state_dir / "queue.json"
+        stop = {"held": [], "stopped_plans": [{"plan": "antigravity", "stopped_at": "2026-12-28T06:00:00Z"}]}
+        queue.parent.mkdir(exist_ok=True)
+        queue.write_text(json.dumps(stop))
+        transcript = self.dir / "transcript_full.jsonl"
+        wrapper = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n"
+
+        def recorded(text):
+            return ("<USER_REQUEST>\n" + text + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
+                    "The current local time is: 2027-01-01T07:48:31-08:00.\n</ADDITIONAL_METADATA>")
+
+        def steps(*rows):
+            transcript.write_text("".join(json.dumps({"step_index": n, "type": kind, "content": text}) + "\n"
+                                          for n, (kind, text) in enumerate(rows)))
+
+        def turn(name, text, second):
+            t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="message-" + name, thread_id=tid,
+                         role="user", created_at=f"2026-12-28T06:00:{second}Z", payload_json=json.dumps({"text": text}))
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", run_id="run-" + name, thread_id=tid,
+                         provider_instance_id="antigravity", requested_at=f"2026-12-28T06:00:{second}Z", completed_at=None,
+                         status="running", payload_json=json.dumps({"startedAt": f"2026-12-28T06:00:{second}Z",
+                                                                    "userMessageId": "message-" + name}))
+
+        def hook(last_input):
+            result = self.run_cli("hook", "antigravity", stdin=json.dumps({
+                "invocationNum": 0, "lastUserInput": last_input, "transcriptPath": str(transcript)}),
+                extra_env={"T3CODE_THREAD_ID": tid})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout), json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"]
+
+        steps(("USER_INPUT", recorded(wrapper + "order")))
+        self.assertEqual(hook(wrapper + "order")[0]["terminationBehavior"], "terminate")
+        self.assertEqual(self.run_cli("release-next", "gemini").returncode, 0)
+        release = wrapper + json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        turn("release", release.removeprefix(wrapper), 10)
+        steps(("USER_INPUT", recorded(release)))
+        self.assertEqual(hook(release), ({}, "pass-release"))
+
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "run-release",
+                        status="completed", completed_at="2026-12-28T06:00:20Z")
+        turn("wake", "Background task completed.", 30)
+        steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting for its result."))
+        self.assertEqual(hook(release), ({}, "pass-reactive-wakeup"))
+
+        free = queue.read_text()
+        for number, (name, held, resume) in enumerate((
+                ("plan stop", {"stopped_plans": stop["stopped_plans"]}, ("release-next", "gemini")),
+                ("hold by hand", {"held_threads": [tid]}, ("release", tid)))):
+            with self.subTest(name):
+                queue.write_text(json.dumps({**json.loads(free), **held}))
+                # Another order comes first and is refused outright, without a model call.
+                steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting."), ("USER_INPUT", recorded(wrapper + "other order")))
+                self.assertEqual(hook(wrapper + "other order")[0]["terminationBehavior"], "terminate")
+                steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting for its result."))
+                for _ in range(2):
+                    answer, outcome = hook(release)
+                    self.assertEqual(outcome, "blocked-reactive-wakeup")
+                    self.assertEqual(answer["terminationBehavior"], "terminate")
+                # The release brings the other order and the finished work, each once, and never the old order.
+                self.assertEqual(self.run_cli(*resume).returncode, 0)
+                body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+                self.assertEqual([body.count(part) for part in ("other order", "finished while this chat was held", release)], [1, 1, 0])
+                turn(f"resume-{number}", body, 40 + number)
+                steps(("USER_INPUT", recorded(wrapper + body)))
+                self.assertEqual(hook(wrapper + body), ({}, "pass-release"))
+                t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", f"run-resume-{number}",
+                                status="completed", completed_at="2026-12-28T06:00:50Z")
+                steps(("USER_INPUT", recorded(wrapper + body)), ("PLANNER_RESPONSE", "Done."))
+                self.assertEqual(hook(wrapper + body), ({}, "pass-reactive-wakeup"))
+
     def test_a_released_google_turn_can_use_a_helper_but_the_release_works_once(self):
         tid = "uses-helper"
         self._add_thread(tid, "antigravity", "gemini-4-neon", tid)

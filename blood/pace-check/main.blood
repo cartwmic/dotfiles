@@ -1472,10 +1472,17 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 }
             }
             if blocked && repeated && !pending {
+                let noted = true
+                if !thread_id.is_empty() && !thread_id.starts_with("thread:subagent:") {
+                    let no_message = LatestMessage { message_id: "", text: "", sender_thread: "", created_by: "", is_scheduled: false, attachments_json: "" }
+                    let note = "Background work of this chat finished while this chat was held. Read its result and continue."
+                    noted = save_held_message(paths, mut q_stop, thread_id, harness, plan, utc, now_ms, note, no_message, coord_id, "wake").is_some()
+                }
                 std.sys.Fs.Lock.release(move lk_stop)
                 let row = simple_log(utc, "hook", "blocked-reactive-wakeup", timer.elapsed_ms())
                 row.thread = .Some(thread_id.clone())
                 row.detail = .Some("Ignored previous input on internal Gemini wake, step=$last_step id=$step_id")
+                if !noted { row.error = .Some("failed to save the note to resume") }
                 append_log(paths, row)
                 let output = format_hook_output(harness, .Some("Held. Ignored internal background wake. No new order saved."))
                 let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }

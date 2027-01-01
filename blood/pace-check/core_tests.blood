@@ -512,6 +512,8 @@ test "last_input returns the latest user input across multiple turns" {
         .Some(v) => assert v == "latest \"order\""
         .None => assert false
     }
+    assert (last_input("{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nfirst\\nsecond\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nnoon\\n</ADDITIONAL_METADATA>\"}\n") ?? "") == "first\nsecond"
+    assert (last_input("{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\ncut off\"}\n") ?? "") == "cut off"
     assert last_input("{\"type\":\"PLANNER_RESPONSE\",\"content\":\"only reply\"}\n").is_none()
     assert last_input("not json USER_INPUT\n").is_none()
     assert last_input("").is_none()
