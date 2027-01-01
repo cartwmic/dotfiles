@@ -119,18 +119,20 @@ class PlaneOrder(unittest.TestCase):
             self.assertEqual(json.loads((self.dir / "then").read_text())["entries"][0]["thread"], "mcp:150", "the order is there before the labels")
             self.assertEqual((len(log()["labels"]), log()["labels_left"]), (len(part), left))
             for change in part:
-                self.jobs[int(change["key"][4:]) - 1]["labels"] = [change["label"]]
+                self.jobs[int(change["key"][4:]) - 1]["labels"] = change["labels"]
             written += part
-        self.assertEqual(written[0], dict(key="JOB-150", label="Working now"))
-        self.assertEqual(sorted(c["label"] for c in written), ["Paused by hand"] * 149 + ["Working now"])
+        self.assertEqual(written[0], dict(key="JOB-150", labels=["Working now"]))
+        self.assertEqual(sorted(c["labels"][0] for c in written), ["Paused by hand"] * 149 + ["Working now"])
         (self.dir / "written").unlink()
         self.assertEqual(self.run_it().returncode, 0)
         self.assertFalse((self.dir / "written").exists(), "nothing changed, so nothing is written")
-        self.jobs[149].update(working=False, history_failed=True)
+        self.jobs[149].update(working=False)
+        self.jobs[0]["history_failed"] = True
         self.newest = "2026-12-30T10:05:00Z"
         self.assertEqual(self.run_it().returncode, 1)
-        self.assertFalse((self.dir / "written").exists(), "a read that failed publishes nothing")
-        self.jobs[149].update(history_failed=False, priority="urgent")
+        self.assertFalse((self.dir / "written").exists(), "one ticket that cannot be read keeps back the labels of all")
+        self.jobs[0]["history_failed"] = False
+        self.jobs[149]["priority"] = "urgent"
         self.newest = "2026-12-30T10:06:00Z"
         self.script("plane-item", client.split("\n", 2)[2].replace('case "$*" in', 'case "$*" in activity*) exit 1;;', 1))
         self.assertEqual(self.run_it().returncode, 1)

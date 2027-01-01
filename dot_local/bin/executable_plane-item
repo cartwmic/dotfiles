@@ -1455,19 +1455,18 @@ def write_activity(plane, project, changes, extra):
     extra["requested"], extra["changed"] = changes, []
     extra["missing_labels"] = sorted(names - set(labels))
     if any(not ITEM.fullmatch(c["key"]) or not c["key"].startswith(project + "-")
-                                  or c["label"] not in names | {""} for c in changes):
+                                  or not set(c["labels"]) <= names for c in changes):
         raise Failure("unrecognised ticket or activity label")
-    # A label that Plane does not have yet stops nothing: its tickets stay as they are.
-    changes = [c for c in changes if c["label"] in labels or not c["label"]]
+    # A label that Plane does not have yet stops nothing. The log names it, and what no longer holds still goes.
     def write(change):
-        key, label = change["key"], change["label"]
+        key = change["key"]
         found, item = plane.lookup(key)
         if found != project_id or "labels" not in item:
             raise Failure("cannot confirm project and labels for " + key)
         old = {v["id"] if isinstance(v, dict) else v for v in item["labels"]}
         new = old.difference(labels.values())
-        if label and not item.get("completed_at") and item["state"] not in closed:
-            new.add(labels[label])
+        if not item.get("completed_at") and item["state"] not in closed:
+            new.update(labels[name] for name in change["labels"] if name in labels)
         if new != old:
             plane.change(project_id, item["id"], {"labels": sorted(new)})
             extra["changed"].append(key)

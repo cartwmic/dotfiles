@@ -470,16 +470,17 @@ class PlaneItemTests(unittest.TestCase):
             self.assertEqual(working(), [False, False], "the number belongs to another process now")
         self.state.update(writer=self.log.with_name("plane-item.lock"), unprotected=[])
         def write(label):
-            return inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([dict(key="AGENT-1", label=label)]), env=env)
+            return inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([dict(key="AGENT-1", labels=[label])]), env=env)
         for label in names[:4]:
             self.assertEqual(write(label).returncode, 0)
             self.assertEqual(item["labels"], [str(names.index(label)), "4"])
         self.assertEqual(self.state["unprotected"], [])
         self.assertNotEqual(write(names[4]).returncode, 0)
         gone = self.state["labels"].pop(5)
-        before = list(item["labels"])
         self.assertEqual(write(gone["name"]).returncode, 0)
-        self.assertEqual((item["labels"], self.rows()[-1]["missing_labels"]), (before, ["Paused by hand"]))
+        self.assertEqual((item["labels"], self.rows()[-1]["missing_labels"]), (["4"], ["Paused by hand"]))
+        self.state["labels"].append(gone)
+        self.assertEqual(write(names[3]).returncode, 0)
         self.state["fail_patch"] = True
         self.assertNotEqual(write("Working now").returncode, 0)
         self.assertEqual(item["labels"], ["3", "4"])
