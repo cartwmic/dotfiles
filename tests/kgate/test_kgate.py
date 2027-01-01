@@ -7803,7 +7803,9 @@ esac
                     pid = case / "launch-hook/pid"
                     try:
                         with mock.patch.dict(env, hook, HOME=str(case), XDG_STATE_HOME=str(case)):
-                            attempt()
+                            stopped = attempt()
+                            self.assertNotIn("idle check stopped:", stopped.stderr)
+                            self.assertNotIn("idle check unavailable:", stopped.stderr)
                             (Path(env["HOME"]) / "started").touch()
                         with self.assertRaises(ProcessLookupError):
                             os.kill(int(pid.read_text()), 0)
