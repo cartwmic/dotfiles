@@ -629,3 +629,90 @@ test "each paused chat names what must end, for both Google plans and for a hold
     q.ranked_waiters = ["room"]
     for p in paused_chats(q) { if p.thread == "room" { assert p.reasons == ["plan stopped"] } }
 }
+
+test "post-reset rate divides new use by the full two-hour window and still stops a real burst" {
+    let reset_ms: i64 = 1_798_766_340_000
+    let old_reset: i64 = reset_ms + 5 * DAY_MS
+    let new_reset: i64 = reset_ms + 7 * DAY_MS
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: reset_ms - 12 * HOUR_MS, account: "cx", used_pct: 85.0, resets_at_ms: old_reset },
+        AllowanceSample { at_ms: reset_ms - 10 * 60_000, account: "cx", used_pct: 97.0, resets_at_ms: old_reset },
+        AllowanceSample { at_ms: reset_ms, account: "cx", used_pct: 0.0, resets_at_ms: new_reset },
+    ]
+    let pre_turns: Vec<TurnSpan> = [
+        TurnSpan { thread: "old1", plan: "codex", start_ms: reset_ms - 12 * HOUR_MS, end_ms: reset_ms - 2 * HOUR_MS, running: false },
+    ]
+    let light_turns: Vec<TurnSpan> = [
+        pre_turns[0].clone(),
+        TurnSpan { thread: "post1", plan: "codex", start_ms: reset_ms + 60_000, end_ms: reset_ms + 14 * 60_000 + 36_000, running: false },
+    ]
+    let empty_exp: Vec<ExpectedReset> = []
+    let at_18m = reset_ms + 18 * 60_000
+    let .Some(p_light) = compute_plan_pace("codex", samples.view_of(), empty_exp.view_of(), light_turns.view_of(), at_18m) else {
+        assert false
+        return
+    }
+    assert !p_light.over_pace
+    assert p_light.short_agent_h_per_h < 0.15
+    assert p_light.allowed_agent_h_per_h > 0.40
+    let ranks: Vec<RankEntry> = [RankEntry { thread: "post1", rank: 1, top: false, since: "" }]
+    let all_paces: Vec<PlanPace> = [p_light.clone()]
+    assert best_room_plan(all_paces.view_of(), "claudeAgent") == .Some("codex")
+    match decide_turn("post1", "codex", .Some(p_light), all_paces.view_of(), ranks.view_of(), TurnState { currently_held: false, has_lower_active: false }) {
+        TurnDecision.Pass => (),
+        _ => assert false,
+    }
+
+    let burst_turns: Vec<TurnSpan> = [
+        pre_turns[0].clone(),
+        TurnSpan { thread: "b1", plan: "codex", start_ms: reset_ms + 60_000, end_ms: reset_ms + 16 * 60_000, running: false },
+        TurnSpan { thread: "b2", plan: "codex", start_ms: reset_ms + 60_000, end_ms: reset_ms + 16 * 60_000, running: false },
+        TurnSpan { thread: "b3", plan: "codex", start_ms: reset_ms + 60_000, end_ms: reset_ms + 16 * 60_000, running: false },
+        TurnSpan { thread: "b4", plan: "codex", start_ms: reset_ms + 60_000, end_ms: reset_ms + 16 * 60_000, running: false },
+    ]
+    let at_41m = reset_ms + 41 * 60_000
+    let .Some(p_burst) = compute_plan_pace("codex", samples.view_of(), empty_exp.view_of(), burst_turns.view_of(), at_41m) else {
+        assert false
+        return
+    }
+    assert p_burst.over_pace
+    assert p_burst.short_agent_h_per_h > p_burst.allowed_agent_h_per_h
+}
+
+test "first hour after a reset on a five-hour-window plan allows light work and holds a burst" {
+    let reset_ms: i64 = 1_798_766_340_000
+    let old_reset: i64 = reset_ms + 3 * DAY_MS
+    let new_reset: i64 = reset_ms + 7 * DAY_MS
+    let samples: Vec<AllowanceSample> = [
+        AllowanceSample { at_ms: reset_ms - 10 * HOUR_MS, account: "ag", used_pct: 80.0, resets_at_ms: old_reset },
+        AllowanceSample { at_ms: reset_ms - 10 * 60_000, account: "ag", used_pct: 90.0, resets_at_ms: old_reset },
+        AllowanceSample { at_ms: reset_ms, account: "ag", used_pct: 0.0, resets_at_ms: new_reset },
+    ]
+    let pre = TurnSpan { thread: "old", plan: "antigravity", start_ms: reset_ms - 10 * HOUR_MS, end_ms: reset_ms - 2 * HOUR_MS, running: false }
+    let light_turns: Vec<TurnSpan> = [
+        pre.clone(),
+        TurnSpan { thread: "g1", plan: "antigravity", start_ms: reset_ms + 60_000, end_ms: reset_ms + 16 * 60_000, running: false },
+    ]
+    let empty_exp: Vec<ExpectedReset> = []
+    let at_20m = reset_ms + 20 * 60_000
+    let .Some(p_ok) = compute_plan_pace("antigravity", samples.view_of(), empty_exp.view_of(), light_turns.view_of(), at_20m) else {
+        assert false
+        return
+    }
+    assert !p_ok.over_pace
+    assert p_ok.short_agent_h_per_h < 0.20
+
+    let burst_turns: Vec<TurnSpan> = [
+        pre,
+        TurnSpan { thread: "g1", plan: "antigravity", start_ms: reset_ms + 60_000, end_ms: reset_ms + 22 * 60_000, running: false },
+        TurnSpan { thread: "g2", plan: "antigravity", start_ms: reset_ms + 60_000, end_ms: reset_ms + 22 * 60_000, running: false },
+        TurnSpan { thread: "g3", plan: "antigravity", start_ms: reset_ms + 60_000, end_ms: reset_ms + 22 * 60_000, running: false },
+        TurnSpan { thread: "g4", plan: "antigravity", start_ms: reset_ms + 60_000, end_ms: reset_ms + 22 * 60_000, running: false },
+    ]
+    let at_30m = reset_ms + 30 * 60_000
+    let .Some(p_over) = compute_plan_pace("antigravity", samples.view_of(), empty_exp.view_of(), burst_turns.view_of(), at_30m) else {
+        assert false
+        return
+    }
+    assert p_over.over_pace
+}
