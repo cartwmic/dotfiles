@@ -26,13 +26,41 @@ A file edited by hand on the agent host is never overwritten by a run: the apply
 
 While it follows, a `dotfiles-apply` without `--kept-commit` and a `dotfiles-update` typed on the agent host are refused: only this computer changes the dotfiles there.
 
+## Where a new lead starts
+
+On the desktop, `lead-next --start` checks room under the same lock that reserves spending. Players and reviews keep their existing route. A new lead stays here if full memory pressure over the last minute is below 5 percent and current use plus reservations stays below both memory limits. An unreadable limit means wait. The desktop ceiling stays at 14 GiB.
+
+The desktop sample was 9.13 GiB for 18 jobs and the host sample was 5.52 GiB for two. Each unconfirmed start and the proposed start reserve one average share on their own computer. These figures include shared processes and cache. Overestimating delays work. Underestimating can slow a machine or kill a job.
+
+Only a new lead from the pinned Coordinator chat can go to the linked agent host. Other chats wait if the desktop is full. Before offering a remote start, the starter checks the stop receipt, project, installed settings, programs, model, access and free memory on the node and in the pod. The host’s coordinator workspace is the destination for the Coordinator workspace. A repository workspace must match the clean checkout and commit. The Codex proxy reports unknown sign-in status even on successful turns. It must still be enabled, ready and offer the requested model. Other providers must confirm sign-in.
+
+The existing dispatch record stores the original chat, destination and exact delegation under the launch lock before the call is offered. The launch hook checks the pinned chat, the whole request, the current pace, stops and the destination again. A priority override applies only to the original request. Local starts keep their existing refusal on an uncertain outcome.
+
+An unconfirmed start stays visible in the fleet view. The next allowance scan alerts the Coordinator once unless the starter has already given the warning on retry. Repeat the starter with the original brief in the original pinned chat to retrieve the identical call. No other chat can take it over. No timeout, failed check, empty lookup or change in desktop memory clears the request. Only after checking the original chat and the host and ruling out an accepted or in-flight start may the pinned Coordinator run `agent-host-sync clear-lead ITEM REQUEST`. If unsure, leave it pending.
+
+Once T3 identifies the child, the starter drops the launch text and keeps the child and request in normal start history. A direct answer can finish on the host without another desktop record. The starter needs no record of the last turn to release the launch reservation.
+
+If the reply is missing, match the launch request in the starting chat to one child in the selected environment. Read that child there. Its first message must match both the request and the item. Stop on a mismatch. Read the board before and after each write. Move an open unassigned item to In Progress, record `Given to: <child>` and then `Result <request>: <child and verified final result>` once completed. Skip entries already present. A lost write reply requires another read. A confirmed start blocks a repeat of the same item and trimmed brief while in history. A changed brief goes through the usual board checks.
+
+The scan records a meter increase as `sharedPoints` if activity on that plan on the linked machine overlaps the interval since the last increase, including flat readings. It counts the increase once in the plan total and excludes it from local job charges and price estimates. Local jobs crossing that interval are incomplete samples.
+
+### Known limits
+
+- Read the plan meter again before the next start. Spending is measured for the plan as a whole. There is no separate charge estimate for an individual remote lead after it runs. Starts on the plan, including reviewers, wait for a reading newer than the remote start. This can take hours. No capacity is reserved for a later review.
+- The starting chat updates the board with the confirmed child and result. The starter makes no remote assignment updates.
+- The starting chat handles a lost reply. Check the original chat and the remote job separately. Never start another copy while the outcome is unclear.
+
+To exercise one approved start without adding load, prefix just its command with `LEAD_NEXT_FULL_ONCE=ITEM`, replacing ITEM with that lead’s board key. The starter still requires a memory reading and runs every other check. Repeating the command reconciles the saved request.
+
+Look for `placement` and `lead-rank` in the host sync log and `reserved`, `retry`, `unconfirmed` and `started` in the job log. To keep new leads here, run `touch ~/.local/state/steward-checks/allowances/local-only`. Remove that file to allow placement again. Neither action moves an existing job or overrides a memory limit.
+
 ## Questions for held chats
 
 When a linked job returns a question and its starting chat is held or stopped, the desktop tells the Coordinator. A hold alone is enough, even before a turn queues. The notice gives the chat, job, destination, request id, age and how to answer. Read the original result and check for an existing card before opening one. Never redirect an answer or start a replacement job.
 
 Keep the original reply address. On the desktop, use `t3 workflow show <run id> --json` and read the result of `log-answered` for that card. Wait for an actual answer or withdrawal. Check the original job before sending, even if the starting chat is still held. Use the exact answer and the original request id. A notice receipt does not mean the answer arrived.
 
-The desktop supports one pinned Coordinator. Hold changes and blocked turns trigger `agent-host-sync questions`. The ten-minute notice pass retries unconfirmed sends. Before sending, the desktop checks the fleet view’s records for an answer or cancellation and checks the hold again. A receipt under `agent-ops/held-questions` prevents a second notice for the same question even after release and another hold. A pending notice stays bound to the pinned chat. See `agent-host-sync.jsonl` for attempts and failures. Revert the change and apply the previous version to return to manual checks in the fleet view.
+The desktop supports one pinned Coordinator. Hold changes and blocked turns trigger `agent-host-sync questions`. The ten-minute notice pass retries unconfirmed sends. The scan checks desktop records for answers and cancellations. For unresolved requests it checks the linked job for a direct reply from the starting chat or pinned Coordinator on this desktop. A match saves only a receipt under `held-questions/answered` and clears the fleet warning. If the host cannot be checked, the question stays visible. The desktop checks the hold again before sending. A receipt under `agent-ops/held-questions` prevents a second notice for the same question even after release and another hold. A pending notice stays bound to the pinned chat. See `agent-host-sync.jsonl` for attempts and failures. Revert the change and apply the previous version to return to manual checks in the fleet view.
 
 ## Comparing
 

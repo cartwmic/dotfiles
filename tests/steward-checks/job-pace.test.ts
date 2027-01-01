@@ -553,3 +553,32 @@ it("a lead crossing the average keeps a bounded reserve for its review and the n
     assert.ok(Math.abs(short.reviewBudget(0).spare - (4 - short.price * hour / 2)) < 1e-8);
   }
 });
+
+it("keeps shared meter jumps out of local prices even across flat readings", () => {
+  const linked = [{ start: now - 1.8 * hour, end: now - 1.5 * hour }];
+  const flat = history.map((h, i) => i === 1 ? { ...h, usedPercent: 38 } : h);
+  for (const turns of [[], [done]]) {
+    const shared = forecast(row, turns, flat, now, linked);
+    assert.equal(shared.sharedPoints, 2);
+    assert.equal(shared.measured, 2);
+    assert.equal(shared.price, 0);
+    assert.equal(shared.estimates.lead, null);
+    assert.deepEqual(shared.jobs.get("done")?.charges ?? [], []);
+  }
+  const clean = forecast(row, [done], history, now, linked);
+  assert.equal(clean.sharedPoints, 1);
+  assert.equal(clean.jobs.get("done")!.points, 1);
+  assert.equal(clean.estimates.lead, null);
+  assert.equal(clean.price, 1 / hour);
+});
+
+it("only a reading strictly after a remote start releases its plan", async () => {
+  const { awaitingReading } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const starts = [{ key: "codex", at: time(-2), id: "", link: { sentAt: now } }];
+  const readings = [{ key: "codex", at: now }, { key: "claudeAgent", at: now + 1 }];
+  assert.deepEqual([...awaitingReading(starts, readings)], ["codex"]);
+  readings[0]!.at++;
+  assert.equal(awaitingReading(starts, readings).size, 0);
+  assert.deepEqual([...awaitingReading([{ ...starts[0]!, id: "child", at: time(1) }], readings)], ["codex"]);
+  assert.equal(awaitingReading([{ ...starts[0]!, link: {} }], readings).size, 0);
+});

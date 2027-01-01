@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """agent-host-sync: keep the agent host (the T3 server in the cluster) the same as this computer. docs/agent-host-sync.md.
 
+    agent-host-sync clear-lead ITEM REQUEST  pinned Coordinator only, after a manual check.
+    agent-host-sync lead-rank ENV ITEM RANK TOP  save the pending priority on the selected host.
+    agent-host-sync placement JSON  check room here and, only if full, the linked agent host.
     agent-host-sync questions       tell the Coordinator about held chats with unanswered linked questions.
     agent-host-sync reports         verify and recover relay messages on the desktop.
     agent-host-sync pace JSON       deliver desktop holds and print the confirmed snapshot. Exit 1 if unconfirmed.
@@ -12,6 +15,7 @@ Both send this file to the agent host and run it there (`there-apply`, `there-lo
 ~/.local/state/agent-ops/agent-host-sync.jsonl. The agent host switch is `agentHostSync.follow` in .chezmoidata.toml, rendered to ~/.config/agent-harness/agent-host-follow.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import datetime
 import fcntl
 import hashlib
@@ -202,6 +206,8 @@ def on_agent_host(limit, *args):
         if len(lines) > 1:
             answer = json.loads(lines[-1])
             if "error" in answer:
+                if args[0] == "there-lead":
+                    raise NotNow("host " + answer["error"])
                 raise RuntimeError("the step there failed: " + answer["error"])
             return answer
         if lines and done.returncode == 124:
@@ -415,14 +421,238 @@ def compare(telling):
     return {True: 0, False: 1, None: 2}[row["equal"]]
 
 
-def linked_agent_host(*, for_reports=False):
+def linked_agent_host(*, for_reports=False, for_lead=False):
     if not for_reports and Path(HOME, ".config/agent-harness/agent-host-follow").read_text().strip() != "on":
         raise NotNow("following is switched off")
     links = json.loads(run("t3", "environment", "list", "--json", timeout=5, check=True).stdout)
     target, = [row["environmentId"] for row in links if row["label"] == "agent-host"]
+    if for_lead and not any(row["environmentId"] == target and row["status"] == "reachable" and row["access"] == "full-access" for row in links):
+        raise NotNow("host unavailable")
     if not isinstance(target, str) or not target:
         raise ValueError
     return target
+
+
+DESKTOP_BYTES = round(9.13 * 2**30 / 18)
+HOST_BYTES = round(5.52 * 2**30 / 2)
+
+
+def fits(pressure, current, high, maximum, reserve):
+    match = re.search(r"^full .*?\bavg60=(\d+(?:\.\d+)?)\b", pressure, re.M)
+    if not match or current < 0 or reserve < 0 or min(high, maximum) <= 0:
+        raise ValueError("missing memory reading")
+    return float(match[1]) < 5 and current + reserve < min(high, maximum)
+
+
+def memory_room(group, reserve, desktop=False, proc=Path("/proc")):
+    current = int((group / "memory.current").read_text())
+    maximum = int((group / "memory.max").read_text())
+    high = (group / "memory.high").read_text().strip()
+    if desktop:
+        return fits((proc / "pressure/memory").read_text(), current, int(high), min(maximum, 14 * 2**30), reserve)
+    node = re.search(r"^MemAvailable:\s+(\d+) kB$", (proc / "meminfo").read_text(), re.M)
+    if not node:
+        raise ValueError("missing node memory")
+    available = int(node[1]) * 1024
+    return (fits((group / "memory.pressure").read_text(), current, maximum if high == "max" else int(high), maximum, reserve)
+            and fits((proc / "pressure/memory").read_text(), 0, available, available, reserve))
+
+
+def model_ready(cache, provider, model):
+    authorized = cache["auth"]["status"] == "authenticated" or (provider == "codex" and cache["auth"]["status"] == "unknown")
+    return cache["enabled"] and cache["status"] == "ready" and authorized and any(m["slug"] == model for m in cache["models"])
+
+
+def stop_received(queue, target, revision):
+    return (queue["confirmed_environment"] == target and revision > 0
+            and queue["revision"] == queue["confirmed_revision"] == revision and not queue["stopped_plans"])
+
+
+def lead_target(request):
+    home = Path(HOME)
+    queue = load(home / ".local/state/pace-check/queue.json")
+    if (queue["desktop_revision"] != request["revision"] or queue["desktop_draining"]
+            or queue["desktop_stops"] or queue["stopped_plans"]):
+        return {"wait": "host stops"}
+    if not memory_room(Path("/sys/fs/cgroup"), HOST_BYTES * (1 + request["pending"])):
+        return {"wait": "host memory"}
+    provider = request["provider"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", provider):
+        return {"wait": "provider"}
+    cache = load(home / ".t3/caches" / (provider + ".json"))
+    if not model_ready(cache, provider, request["model"]):
+        return {"wait": "host model"}
+    project = lead_project(home, request)
+    if "wait" in project:
+        return project
+    return {**project, "comparison": there_look()}
+
+
+def lead_project(home, request):
+    name = request["project"]
+    root = home / "coordinator-seat"
+    if name in SHARED_PROJECTS:
+        root = home / "git" / name
+        if head(root) != request["commit"] or run("git", "-C", root, "status", "--porcelain", check=True).stdout:
+            return {"wait": "project revision"}
+    elif name != "coordinator-seat":
+        return {"wait": "project"}
+    if not root.is_dir():
+        return {"wait": "project missing"}
+    with closing(sqlite3.connect((home / ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        (project,), = db.execute("SELECT project_id FROM projection_projects WHERE workspace_root=? AND deleted_at IS NULL AND archived_at IS NULL AND NOT auto_pull", (str(root),))
+    return {"projectId": project}
+
+
+def placement(request):
+    uid = os.getuid()
+    group = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-t3code.slice")
+    if memory_room(group, DESKTOP_BYTES * (1 + request["local"]), desktop=True) and not request.get("pretendFull"):
+        return {"destination": "local"}
+    if request["localOnly"] or Path(STATE, "coordinator-thread-id").read_text().strip() != request["caller"]:
+        return {"wait": "local memory"}
+    home = Path(HOME)
+    target = linked_agent_host(for_lead=True)
+    queue = load(home / ".local/state/pace-check/queue.json")
+    if not stop_received(queue, target, request["revision"]):
+        return {"wait": "stop receipt"}
+    with closing(sqlite3.connect((home / ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        (root,), = db.execute("SELECT workspace_root FROM projection_projects WHERE project_id=? AND archived_at IS NULL AND deleted_at IS NULL", (request["projectId"],))
+    path = Path(root)
+    if path.name == "coordinator-workspace" and Path(STATE, "coordinator-thread-id").read_text().strip() == request["caller"]:
+        name, revision = "coordinator-seat", None
+    elif path.name in SHARED_PROJECTS and path == home / "git" / path.name and not run("git", "-C", root, "status", "--porcelain", check=True).stdout:
+        name, revision = path.name, head(root)
+    else:
+        return {"wait": "no matching project"}
+    probe = dict(project=name, commit=revision, provider=request["provider"], model=request["model"],
+                 revision=queue["revision"], pending=request["remote"])
+    answer = on_agent_host(45, "there-lead", target, json.dumps(probe))
+    here = look()
+    here["things"]["commit"] = to_send()[0]
+    return checked_target(target, probe, here, answer)
+
+
+def checked_target(target, request, here, answer):
+    if answer["environmentId"] != target:
+        return {"wait": "link changed"}
+    if "wait" in answer:
+        return {"wait": answer["wait"]}
+    there, name = answer["comparison"], request["project"]
+    if name in SHARED_PROJECTS and not here["things"].get("project " + name):
+        return {"wait": "unknown project origin"}
+    if (not answer["projectId"] or there["waits"] or differences(here, there) or here["versions"] != there["versions"]
+            or not here["things"].get("agent program " + request["provider"])
+            or not all(here["versions"].values()) or not all(value for key, value in here["things"].items() if key.startswith("login "))):
+        return {"wait": "host out of step"}
+    return {"destination": "agent-host", "environmentId": target, "projectId": answer["projectId"]}
+
+
+def reserved_call(start, caller, call):
+    link = start["link"]
+    request = link["admission"]
+    if not caller or caller != link["parent"] or start["id"] or start.get("reported") or call != link["call"]:
+        raise NotNow("different or confirmed request")
+    return request
+
+
+def confirm_destination(link, route, local_only, now):
+    request = link["admission"]
+    if local_only or (request["expires"] is not None and now >= request["expires"]):
+        raise NotNow("local only or expired")
+    if (route.get("destination") != "agent-host" or route.get("environmentId") != link["environmentId"]
+            or route.get("projectId") != link["projectId"]):
+        raise NotNow(route.get("wait", "admission changed"))
+    link["sentAt"] = now
+
+
+def check_budget(start, reading, now):
+    request = start["link"]["admission"]
+    if request["expires"] is not None and now >= request["expires"]:
+        raise NotNow("allowance expired")
+    if type(reading["revision"]) is not int or not isinstance(reading["stopped_plans"], list):
+        raise NotNow("unknown stops")
+    if reading["revision"] != request["revision"] or reading["stopped_plans"]:
+        raise NotNow("stop state changed")
+    if reading["agent_host"] != "confirmed" or reading["confirmed_revision"] != request["revision"]:
+        raise NotNow("unconfirmed stop receipt")
+    if reading["off"] is True:
+        return
+    values = [p["over_pace"] for p in reading["paces"] if p["plan"] == start["key"]]
+    if reading["off"] is not False or len(values) != 1 or type(values[0]) is not bool:
+        raise NotNow("unknown pace")
+    if values[0] and request["top"] is not True:
+        raise NotNow("over pace")
+
+
+def save_dispatch(root, state):
+    with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as out:
+        json.dump(state, out)
+    os.replace(out.name, root / "dispatch.json")
+
+
+def check_pin(caller):
+    if not caller or Path(STATE, "coordinator-thread-id").read_text().strip() != caller:
+        raise NotNow("only the pinned Coordinator can start a remote lead")
+
+
+def dispatch_root():
+    return Path(os.environ.get("XDG_STATE_HOME") or Path(HOME, ".local/state")) / "steward-checks/allowances"
+
+
+def clear_lead(item, request):
+    root = dispatch_root()
+    with closing(sqlite3.connect(root / "dispatch.lock", timeout=3)) as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+        check_pin(os.environ.get("T3CODE_THREAD_ID"))
+        state = load(root / "dispatch.json")
+        start, = [s for s in state["starts"] if s["run"] == request and s["item"] == item and s.get("link") and not s["id"]]
+        state["starts"].remove(start)
+        save_dispatch(root, state)
+
+
+def lead_notice(began, target, item, request, environment):
+    check_pin(target)
+    message = (f"Unconfirmed start for {item} on {environment}. Check request {request} in the original chat and on the host. "
+               "Only the original Coordinator may retry that identical request. Do not start another copy.")
+    with closing(sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        return bool(report_received(db, target, message)) or send_report(db, began, target, message, request, action="unconfirmed-start") == "received"
+
+
+def check_other_starts(start, starts):
+    for other in starts:
+        link = other.get("link")
+        if link and other["key"] == start["key"] and other["run"] != start["run"]:
+            if link.get("sentAt", 0) >= start["link"]["reading"]:
+                raise NotNow("read the plan again after its last start")
+
+
+def admit_lead(caller, call):
+    root = dispatch_root()
+    with closing(sqlite3.connect(root / "dispatch.lock", timeout=3)) as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+        path = root / "dispatch.json"
+        state = load(path)
+        start, = [s for s in state["starts"] if s["run"] == call["clientRequestId"]]
+        check_pin(caller)
+        request = reserved_call(start, caller, call)
+        check_other_starts(start, state["starts"])
+        def current_budget():
+            result = run(Path(HOME, ".local/share/blood/bin/pace-check"), "list", "--json", timeout=5, check=True)
+            check_budget(start, json.loads(result.stdout), time.time() * 1000)
+        current_budget()
+        pending = sum(1 for s in state["starts"] if s.get("link") and not s["id"])
+        route = placement(dict(request, remote=pending - 1, pretendFull=True))
+        current_budget()
+        check_pin(caller)
+        confirm_destination(start["link"], route, (root / "local-only").exists(), time.time() * 1000)
+        save_dispatch(root, state)
+
+
+def host_activity(db, since):
+    return db.execute("""SELECT provider_instance_id, coalesce(json_extract(payload_json,'$.modelSelection.model'),''),
+                        requested_at,completed_at FROM orchestration_v2_projection_runs
+                        WHERE completed_at>? OR completed_at IS NULL""", (since,)).fetchall()
 
 
 def pace(raw):
@@ -590,8 +820,39 @@ def reports():
         return int(ack_failed or bool(waiting))
 
 
+def there_answers(desktop, requests):
+    accepted = []
+    with closing(sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        for job, key in requests:
+            for sender, message in db.execute("""SELECT json_extract(payload_json,'$.linkedSender.threadId'),
+                    json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
+                    WHERE thread_id=? AND role='user' AND json_extract(payload_json,'$.linkedSender.environmentId')=?
+                    AND instr(json_extract(payload_json,'$.text'),?)>0""", (job, desktop, "Answer " + key + " card ")):
+                if sender and re.match(r"^Answer " + re.escape(key) + r" card (?:[0-9a-f]{32}|Main): .", message):
+                    accepted.append([job, key, sender])
+    return accepted
+
+
+def reconcile_answers(source, questions, target, folder, began):
+    host = linked_agent_host(for_reports=True)
+    requests = [(job, key) for (env, job), key, _, _ in questions if env == host]
+    if not requests:
+        return
+    desktop = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
+    if not desktop:
+        raise NotNow("missing desktop environment")
+    reply = on_agent_host(15, "there-answers", host, desktop, json.dumps(requests))
+    if reply["environmentId"] != host:
+        raise NotNow("answer host changed")
+    for (env, job), key, parent, _ in questions:
+        if env == host and any([job, key, sender] in reply["accepted"] for sender in (parent, target)):
+            identity = source.question_id((env, job), key, parent)
+            replace(folder / "answered" / identity, "")
+            log(began, "questions", outcome="answer-received", nonce=identity)
+
+
 def held_questions(db, source, target):
-    questions = list(source.open_linked_questions(db, target))
+    questions = list(source.open_linked_questions(db, target, STATE))
     if not questions:
         return {}
     pace, error = source.read_pace_check(str(Path(HOME, ".local/share/blood/bin/pace-check")))
@@ -606,7 +867,7 @@ def held_questions(db, source, target):
             continue
         if not all(source.THREAD_ID.fullmatch(value) for value in (environment, job, parent)):
             raise ValueError("invalid question route")
-        identity = hashlib.sha256(json.dumps([environment, job, key, parent]).encode()).hexdigest()
+        identity = source.question_id((environment, job), key, parent)
         pending[identity] = environment, job, key, parent, when
     return pending
 
@@ -659,6 +920,12 @@ def questions():
             target = Path(STATE, "coordinator-thread-id").read_text().strip()
             if not source.THREAD_ID.fullmatch(target):
                 raise NotNow("missing or invalid Coordinator thread")
+            unresolved = list(source.open_linked_questions(db, target, STATE))
+            if unresolved:
+                try:
+                    reconcile_answers(source, unresolved, target, folder, began)
+                except REPORT_ERRORS as error:
+                    log(began, "questions", outcome="answer-check-failed", reason=type(error).__name__)
             pending = held_questions(db, source, target)
             missing = 0
             for identity, question in pending.items():
@@ -676,6 +943,79 @@ def questions():
 
 
 def main(argv):
+    if len(argv) == 5 and argv[0] == "lead-notice":
+        try:
+            return int(not lead_notice(time.time(), *argv[1:]))
+        except REPORT_ERRORS:
+            return 1
+    if len(argv) == 3 and argv[0] == "clear-lead":
+        began = time.time()
+        try:
+            clear_lead(*argv[1:])
+        except REPORT_ERRORS as error:
+            log(began, "clear-lead", outcome="held", reason=type(error).__name__)
+            return 1
+        log(began, "clear-lead", outcome="cleared", item=argv[1], request=argv[2])
+        return 0
+    if len(argv) == 2 and argv[0] == "admit-lead":
+        began = time.time()
+        request = None
+        try:
+            call = json.load(sys.stdin)
+            request = call["clientRequestId"]
+            admit_lead(argv[1], call)
+        except REPORT_ERRORS as error:
+            log(began, "admit-lead", request=request, outcome="held", reason=str(error) if isinstance(error, NotNow) else type(error).__name__)
+            return 1
+        log(began, "admit-lead", request=request, outcome="admitted")
+        return 0
+    if len(argv) == 3 and argv[0] == "lead-activity":
+        began = time.time()
+        try:
+            if linked_agent_host(for_reports=True) != argv[1]:
+                raise NotNow("link changed")
+            answer = on_agent_host(12, "there-activity", *argv[1:])
+            if answer["environmentId"] != argv[1]:
+                raise NotNow("link changed")
+            print(json.dumps(answer["intervals"]))
+            return 0
+        except REPORT_ERRORS as error:
+            log(began, "lead-activity", outcome="unavailable", reason=type(error).__name__)
+            return 1
+    if len(argv) == 5 and argv[0] == "lead-rank":
+        began = time.time()
+        try:
+            _, target, item, rank, top = argv
+            if (not re.fullmatch(r"[A-Z][A-Z0-9]*-[0-9]+", item) or rank not in ("10", "20", "30", "40", "50")
+                    or top not in ("true", "false") or linked_agent_host(for_lead=True) != target):
+                raise ValueError
+            answer = on_agent_host(15, "there-lead-rank", target, item, rank, top)
+            if answer != {"environmentId": target, "item": item}:
+                raise ValueError
+        except REPORT_ERRORS as error:
+            log(began, "lead-rank", outcome="failed", item=item, environmentId=target, reason=type(error).__name__)
+            return 1
+        log(began, "lead-rank", outcome="marked", item=item, rank=rank, top=top)
+        return 0
+    if len(argv) == 2 and argv[0] == "placement":
+        began = time.time()
+        request = {}
+        try:
+            parsed = json.loads(argv[1])
+            if not isinstance(parsed, dict):
+                raise ValueError
+            request = parsed
+            answer = placement(request)
+        except REPORT_ERRORS as error:
+            answer = {"wait": str(error) if isinstance(error, NotNow) else type(error).__name__}
+            import traceback
+            frame = traceback.extract_tb(error.__traceback__)
+            step = next((f for f in reversed(frame) if f.filename == __file__), frame[-1])
+            log(began, "placement-error", item=request.get("item"), request=request.get("run"), step=step.name,
+                line=step.lineno, reading=Path(error.filename).name if isinstance(error, OSError) and error.filename else None)
+        log(began, "placement", item=request.get("item"), request=request.get("run"), **answer)
+        print(json.dumps(answer))
+        return 0
     if argv == ["questions"]:
         return questions()
     if argv == ["reports"]:
@@ -710,15 +1050,25 @@ def main(argv):
             return 1
         print(json.dumps(answer))
         return 0
-    if argv and argv[0] in ("there-apply", "there-look", "there-reports", "there-pace", "there-choose-release"):
+    if argv and argv[0] in ("there-answers", "there-activity", "there-lead-rank", "there-lead", "there-apply", "there-look", "there-reports", "there-pace", "there-choose-release"):
         print("started", flush=True)
         try:
-            if argv[0] in ("there-pace", "there-choose-release", "there-reports"):
+            if argv[0] in ("there-answers", "there-activity", "there-lead-rank", "there-lead", "there-pace", "there-choose-release", "there-reports"):
                 binary = os.path.join(HOME, ".local/share/blood/bin/pace-check")
                 environment = Path(HOME, ".t3/userdata/environment-id").read_text().strip()
                 if not environment or environment != argv[1]:
                     raise ValueError
-                if argv[0] == "there-reports":
+                if argv[0] == "there-activity":
+                    with closing(sqlite3.connect(Path(HOME, ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+                        answer = {"environmentId": environment, "intervals": host_activity(db, argv[2])}
+                elif argv[0] == "there-lead-rank":
+                    run(binary, "mark", "item:" + argv[2], "--rank", argv[3], *(["--top"] if argv[4] == "true" else []), check=True)
+                    answer = {"environmentId": environment, "item": argv[2]}
+                elif argv[0] == "there-lead":
+                    answer = {"environmentId": environment, **lead_target(json.loads(argv[2]))}
+                elif argv[0] == "there-answers":
+                    answer = {"environmentId": environment, "accepted": there_answers(argv[2], json.loads(argv[3]))}
+                elif argv[0] == "there-reports":
                     answer = {"environmentId": environment, "reports": there_reports(json.loads(argv[2]))}
                 elif argv[0] == "there-choose-release":
                     answer = {"environmentId": environment, "choice": json.loads(run(binary, "choose-release", argv[2], check=True).stdout)}
@@ -730,6 +1080,13 @@ def main(argv):
                 answer = there_look()
         except Exception as error:   # its kind only: its text can quote a file
             answer = {"error": type(error).__name__}
+            if argv[0] == "there-lead":
+                import traceback
+                frame = traceback.extract_tb(error.__traceback__)
+                step = next((f for f in reversed(frame) if f.filename == "<stdin>" and f.name != "load"), frame[-1])
+                if isinstance(error, OSError) and error.filename:
+                    answer["error"] += " reading " + Path(error.filename).name
+                answer["error"] += f" in {step.name} at line {step.lineno}"
         print(json.dumps(answer))
         return 0
     print(__doc__, file=sys.stderr)

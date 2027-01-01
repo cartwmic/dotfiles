@@ -72,3 +72,12 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
   }
   return groups;
 }
+
+export function linkedChild(db: DatabaseSync, parent: string, environment: string, request: string) {
+  const rows = db.prepare(`SELECT DISTINCT json_extract(payload_json,'$.remoteChild.threadId') AS child
+    FROM orchestration_v2_projection_subagents WHERE thread_id=? AND origin='app_owned'
+    AND json_extract(payload_json,'$.remoteChild.environmentId')=?
+    AND instr(json_extract(payload_json,'$.prompt'),?)>0`).all(parent, environment, "\nLaunch request: " + request + "\n");
+  const child = rows[0]?.child;
+  return rows.length === 1 && typeof child === "string" && child ? child : undefined;
+}

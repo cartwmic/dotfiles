@@ -1,19 +1,30 @@
 // Adapter shared by lead-next and the existing allowance scan. No worker or timer.
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, writeSync, unlinkSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type { SeatModels, LeadRotationEntry } from "../agent-harness/seats/load-seat-models.ts";
 import { loadSeatModels, reviewRule } from "../agent-harness/seats/load-seat-models.ts";
 import { appendWorkflowRow, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
-import { reviewBudgets, reviewPlan, reserveReviews, type Commitment, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
-import { recentTurns } from "./job-records.ts";
+import { awaitingReading, reviewBudgets, reviewPlan, reserveReviews, type Commitment, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
+import { linkedChild, recentTurns } from "./job-records.ts";
 import type { Judged } from "./allowances.ts";
 import type { HistoryLine } from "./burn-rate.ts";
 
 type Start = Commitment & {
   reviews?: string[];
+  link?: {
+    parent: string;
+    environmentId: string;
+    projectId: string;
+    briefHash: string;
+    call?: object;
+    notified?: boolean;
+    sentAt?: number;
+    reading: number;
+    admission?: object;
+  };
   pending?: boolean;
   run: string;
   kind: string;
@@ -76,12 +87,46 @@ export function refused({ code, timedOut, stderr }: { code: number; timedOut: bo
   );
 }
 
+function launchInstructions(start: Start) {
+  const { item, run, link } = start;
+  const { parent: caller, environmentId, call } = link!;
+  return [
+    "Use the same request with delegate_task from the original chat only. Check for an existing child before retrying and update the board.",
+    `If the reply is lost, match Launch request: ${run} in ${caller} to one child on ${environmentId}. Only that chat may retry the saved request on the same host.`,
+    "Read that child on that host with t3_thread_read. Verify its opening request and job. Stop on conflicting records. If the outcome stays unclear, check it manually. Do not start another copy.",
+    `Read plane-item show ${item} before and after each write. If still open and unassigned, move it to In Progress. Stop on a conflicting assignment.`,
+    `Add only missing comments: Given to: <confirmed child> and, after completion, Result ${run}: <child and verified final result>. If a write loses its reply, reread before doing anything else.`,
+    "Read the plan meter again before the next start.",
+    JSON.stringify(call),
+  ].join("\n");
+}
+
+async function hostActivity(sync: string, remote: Start[], first: number) {
+  const spans = new Map<string, { start: number; end: number }[]>();
+  if (!remote.length) return spans;
+  const host = remote[0]!.link!.environmentId;
+  const result = await runCommandResult(sync, ["lead-activity", host, new Date(first).toISOString()], { timeout: 20000 });
+  if (!result.code && !result.timedOut && remote.every(s => s.link!.environmentId === host)) {
+    for (const [provider, model, start, end] of JSON.parse(result.stdout)) {
+      const key = pool(provider, model);
+      if (!spans.has(key)) spans.set(key, []);
+      spans.get(key)!.push({ start: Date.parse(start), end: end ? Date.parse(end) : Infinity });
+    }
+  } else {
+    for (const s of remote) {
+      if (!spans.has(s.key)) spans.set(s.key, []);
+      spans.get(s.key)!.push({ start: s.link!.sentAt ?? Date.parse(s.at), end: Infinity });
+    }
+  }
+  return spans;
+}
+
 export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
   const dbFile = join(home, ".t3/userdata/statev2.sqlite");
   const lock = join(dir, "dispatch.lock");
   const file = join(dir, "dispatch.json");
   const utc = new Date(now).toISOString();
-  const run = randomUUID();
+  const run = (args[0] === "--start" ? "lead-next-" : "") + randomUUID();
   const log = jobLog(!!args.length, run, now);
   if (args[0] !== "--review" && existsSync(join(dir, "manual"))) return "Manual starts enabled";
   const defaults = join(home, ".local/share/agent-harness/seats/lead-defaults.json");
@@ -116,8 +161,63 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const first = history.reduce((min, h) => Math.min(min, Date.parse(h.at)), Infinity);
       state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
-      const measured = weekly
-        .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
+      const sync = join(home, ".local/bin/agent-host-sync");
+      const boardBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
+      async function assign(item: string, id: string) {
+        const moved = await runCommandResult(boardBin, ["transition", item, "--state", "In Progress", "--group", "started"], { timeout: 30000 });
+        const noted = await runCommandResult(boardBin, ["comment", item, "--text", "Given to: " + id], { timeout: 30000 });
+        const errors = [];
+        if (moved.code) errors.push("transition failed (exit " + moved.code + "): " + (moved.stderr || moved.stdout).trim());
+        if (noted.code) errors.push("comment failed (exit " + noted.code + "): " + (noted.stderr || noted.stdout).trim());
+        return errors.join("; ") || undefined;
+      }
+      const brief = args[0] === "--start" || args[0] === "--player" ? readFileSync(args[2]!, "utf8").trim() : "";
+      const briefHash = createHash("sha256").update(brief).digest("hex");
+      const caller = process.env.T3CODE_THREAD_ID;
+      const pin = join(home, ".local/state/agent-ops/coordinator-thread-id");
+      const coordinator = existsSync(pin) ? readFileSync(pin, "utf8").trim() : "";
+      const localOnly = join(dir, "local-only");
+      for (const s of state.starts) {
+        const link = s.link;
+        if (!link) continue;
+        if (!s.id) {
+          const child = linkedChild(db, link.parent, link.environmentId, s.run);
+          if (child) {
+            s.id = child;
+            s.at = utc;
+            s.reported = true;
+            delete link.call;
+            delete link.admission;
+            save();
+            log("started", { item: s.item, id: child, startRun: s.run, environmentId: link.environmentId, account: s.key });
+          } else if (!args.length && !link.notified && coordinator) {
+            const notice = await runCommandResult(sync, ["lead-notice", coordinator, s.item, s.run, link.environmentId], { timeout: 35000 });
+            link.notified = notice.code === 0;
+            save();
+            log("unconfirmed", { item: s.item, startRun: s.run, received: link.notified });
+          }
+        }
+        if (args[0] !== "--start" || args[1] !== s.item) continue;
+        if (s.id) {
+          if (link.briefHash === briefHash) return "Already started on agent-host. Check " + s.id + ". Do not start another copy.";
+          continue;
+        }
+        if (!caller || caller !== coordinator || caller !== link.parent || link.briefHash !== briefHash ||
+            !link.call || existsSync(localOnly))
+          return "Wait. The Coordinator must check the existing request " + s.run + ". Do not start another copy.";
+        const reading = weekly.find(a => account(a) === s.key)?.readingAt;
+        if (!reading) return "Wait for the original plan reading.";
+        link.reading = Date.parse(reading);
+        const notice = link.notified ? "" : "Unconfirmed start. Check the original chat and host before retrying.\n";
+        link.notified = true;
+        save();
+        log("retry", { item: s.item, startRun: s.run, environmentId: link.environmentId, notice: !!notice });
+        return notice + launchInstructions(s);
+      }
+      const remote = state.starts.filter(s => s.link);
+      const spans = await hostActivity(sync, remote, first);
+      const measured = weekly.map(a => forecast(a, groups.get(account(a)) ?? [], history, now, spans.get(account(a))));
+      const waiting = awaitingReading(remote, measured);
       const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
       async function readStops() {
         try {
@@ -134,7 +234,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           if (!parsed.off) {
             for (const p of parsed.paces) if (p.over_pace && p.plan) over.add(p.plan);
           }
-          return { stopped, over };
+          return { stopped, over, revision: parsed.revision, confirmed: parsed.agent_host === "confirmed" && parsed.revision === parsed.confirmed_revision };
         } catch { return null; }
       }
       function waitForStops(reason = "Wait. Cannot verify stops.") {
@@ -151,7 +251,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       // A launch sees a temporary reading. Only the scan that keeps that
       // reading can advance the account totals and settle a job.
       for (const s of args.length ? [] : state.starts) {
-        if (s.reported || !s.id) continue;
+        if (s.link || s.reported || !s.id) continue;
         // Save each observed charge once, before its reading ages out.
         const totals = (s.totals ??= {});
         const used = activity.filter((a) => a.turns.some((t) => t.id === s.id));
@@ -200,7 +300,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         CASE WHEN workflow='review' THEN json_extract(input_json,'$.notifyThreadId') END AS lead,
         json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
         FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?`).get(args[1]!);
-      const reviewers = measured.filter(m => !stoppedPlans.has(m.key) && seats.reviewers.some(r => r.instanceId === m.key));
+      const reviewers = measured.filter(m => !waiting.has(m.key) && !stoppedPlans.has(m.key) && seats.reviewers.some(r => r.instanceId === m.key));
       const panels = state.panels ??= {};
       const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?
         AND status NOT IN ('completed','failed','cancelled')`);
@@ -275,15 +375,16 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           otherPoints: a.other,
           unlabelled: outside.filter((j) => j.turn.kind === "other").length,
           measured: a.measured,
+          sharedPoints: a.sharedPoints,
         };
       });
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
-      const available = availableAccounts(accounts, state.starts);
+      const available = availableAccounts(accounts, state.starts.filter(s => !s.link));
       const usable = accounts.filter(a => a.usable);
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
       const isTopStart = args.includes("--top");
-      const canStart = (key: string) => !stoppedPlans.has(key) && (isTopStart || !overPacePlans.has(key));
+      const canStart = (key: string) => !waiting.has(key) && !stoppedPlans.has(key) && (isTopStart || !overPacePlans.has(key));
       const ready = available.filter(a => canStart(a.key) && choose([a], kind, plans));
       const launchable = usable.filter(a => {
         const quote = a.estimates[kind];
@@ -294,7 +395,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: overPacePlans.has(account(row)) || (!!a && a.recent > a.rate) });
       }
       if (args.length) {
-        const [, item, path, ...rest] = args;
+        const [, item, , ...rest] = args;
         let top = false;
         for (let i = 0; i < rest.length; i++) {
           if (rest[i] === "--top") {
@@ -303,7 +404,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             throw Error("Unknown option: " + rest[i]);
           }
         }
-        const brief = readFileSync(path!, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
         function wait(statuses: Status[] = []) {
@@ -311,6 +411,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             const key = pool(r.instanceId, r.model);
             const a = accounts.find((f) => f.key === key);
             const name = (roster.some(other => other !== r && other.name === r.name) ? r.name + " (" + r.model + ")" : r.name) + ": ";
+            if (waiting.has(key)) return name + "waiting for a newer plan reading";
             if (stoppedPlans.has(key)) return name + "stopped";
             if (!a) return name + (weekly.some((w) => account(w) === key) ? "no usage history yet" : "weekly reading failed");
             if (!(a.expires > now)) return name + "waiting for a fresh reset time";
@@ -391,7 +492,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
         const prior = state.starts.find(
-          (s) => s.item === item && s.kind === kind && (!s.id ||
+          (s) => s.item === item && s.kind === kind && !s.link && (!s.id ||
             (!ended.get(s.id) && ![...groups.values()].some((ts) => ts.some((t) => t.id === s.id && t.finished)))),
         );
         if (prior) {
@@ -402,7 +503,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           }
           return "Unconfirmed start. Check T3 for " + item + " before clearing its empty-id entry in " + file;
         }
-        const caller = process.env.T3CODE_THREAD_ID;
         if (!caller) throw Error("Start from the requesting T3 thread");
         const context = await runCommandResult(t3Bin(), ["thread", "show", caller, "--messages", "0", "--json"], { timeout: 30000 });
         if (context.code) throw Error("Cannot read the requesting thread");
@@ -413,17 +513,37 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { kind, item, reason: "renewal during lookup" });
           return "Wait for a fresh reading after renewal";
         }
-        const start = {
+        const start: Start = {
           run,
           key: pick.key,
           resetsAt: chosen.resetsAt,
           kind,
           at: new Date().toISOString(),
-          item,
+          item: item!,
           cost: pick.quote.cost,
           reviews: reviewAccounts,
           id: "",
         };
+        if (kind === "lead" && (existsSync(sync) || existsSync(join(home, ".config/agent-harness/agent-host-follow")))) {
+          const pending = state.starts.filter(s => !s.reported);
+          const request = {
+            caller, item, run, projectId: project, provider: selected.instanceId, model: selected.model, revision: status?.revision,
+            localOnly: existsSync(localOnly) || caller !== coordinator,
+            pretendFull: process.env.LEAD_NEXT_FULL_ONCE === item,
+            local: pending.filter(s => !s.link && (!s.id || ![...groups.values()].some(ts => ts.some(t => t.id === s.id)))).length,
+            remote: pending.filter(s => s.link && !s.id).length,
+          };
+          const probe = await runCommandResult(sync, ["placement", JSON.stringify(request)], { timeout: 60000 });
+          if (probe.code || probe.timedOut) return waitForStops("Wait. Cannot check memory.");
+          const route = JSON.parse(probe.stdout);
+          log("placement", { item, pretendFull: request.pretendFull, local: request.local, remote: request.remote, localOnly: request.localOnly, ...route });
+          if (route.destination === "agent-host" && !request.localOnly
+              && typeof route.environmentId === "string" && route.environmentId
+              && typeof route.projectId === "string" && route.projectId
+              && status?.confirmed && Number.isSafeInteger(status.revision)) {
+            start.link = { briefHash, reading: chosen.at, parent: caller, environmentId: route.environmentId, projectId: route.projectId, admission: { ...request, top, expires: Math.min(chosen.expires, ...measured.filter(m => reviewAccounts?.includes(m.key)).map(m => m.expires)) } };
+          } else if (route.destination !== "local") return waitForStops("Wait. " + (route.wait || "No confirmed destination."));
+        }
         const modelArgs = [
           "--provider",
           selected.instanceId,
@@ -446,16 +566,33 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           body;
         // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and
         // a rank-save failure stops before launching any worker (nothing running is ever cut).
-        const preMark = await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
+        const preMark = start.link
+          ? await runCommandResult(sync, ["lead-rank", start.link.environmentId, item!, String(rank), String(top)], { timeout: 30000 })
+          : await runCommandResult(paceBin, ["mark", `item:${item}`, "--rank", String(rank), ...(top ? ["--top"] : [])], { timeout: 15000 });
+        if (preMark.code) log("rank-failed", { item, startRun: run, environmentId: start.link?.environmentId, code: preMark.code });
         if (preMark.code) throw Error(`Failed to record pre-launch rank for ${item}: pace-check mark failed (exit ${preMark.code}): ${preMark.stderr.trim()}`);
         const latest = await readStops();
         if (!latest) return waitForStops();
         if (latest.stopped.has(pick.key) || reviewAccounts?.some(key => latest.stopped.has(key)))
           return waitForStops("Wait. A plan stopped during lookup.");
+        if (start.link && ((!top && latest.over.has(pick.key)) || !latest.confirmed || latest.revision !== status?.revision || existsSync(localOnly)
+            || Date.now() >= chosen.expires || measured.some(m => reviewAccounts?.includes(m.key) && Date.now() >= m.expires)))
+          return waitForStops("Wait. Admission changed during host lookup.");
         announce(start, selected.label, pick.quote.count, log);
         // Save before sending. A lost reply must not cause a duplicate start.
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);
+        if (start.link) {
+          const target = { environmentId: start.link.environmentId, projectId: start.link.projectId,
+            providerInstanceId: selected.instanceId, model: selected.model,
+            options: Object.fromEntries(selected.options.map(o => [o.id, o.value])) };
+          const task = text.replace("\nJob: " + item + "\n", "\nJob: " + item + "\nLaunch request: " + run + "\n");
+          delete start.reviews;
+          start.link.call = { clientRequestId: run, target, task, mode: "async" };
+          save();
+          log("reserved", { item, environmentId: target.environmentId, projectId: target.projectId });
+          return launchInstructions(start);
+        }
         save();
         const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });
         if (result.code) {
@@ -486,16 +623,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item!];
         const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
         if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
-        let planeWarning: string | undefined;
-        if (kind === "lead") {
-          const planeBin = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
-          const moved = await runCommandResult(planeBin, ["transition", item!, "--state", "In Progress", "--group", "started"], { timeout: 30000 });
-          const noted = await runCommandResult(planeBin, ["comment", item!, "--text", `Given to: ${start.id}`], { timeout: 30000 });
-          const planeErrors: string[] = [];
-          if (moved.code) planeErrors.push(`transition failed (exit ${moved.code}): ${(moved.stderr || moved.stdout).trim()}`);
-          if (noted.code) planeErrors.push(`comment failed (exit ${noted.code}): ${(noted.stderr || noted.stdout).trim()}`);
-          if (planeErrors.length) planeWarning = planeErrors.join("; ");
-        }
+        const planeWarning = kind === "lead" ? await assign(item!, start.id) : undefined;
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen), rank, top, ...(rankWarning ? { rankWarning } : {}), ...(planeWarning ? { planeWarning } : {}) });
         if (rankWarning || planeWarning) {
           const details = [rankWarning && `rank: ${rankWarning}`, planeWarning && `plane: ${planeWarning}`].filter(Boolean).join("; ");
