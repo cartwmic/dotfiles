@@ -724,9 +724,8 @@ def answer_lines(need, shot):
     owner = quote_shell(shot.get("owner_message") or "<messageId>")
     source = "From the posted question." if shot.get("owner_message") else f"From the check-in of {asked}."
     return mapping + ["", source + " Supply the owner's reply ID and add --reason-stdin for a note.",
-            "    decision-answer send --run %s --wait %s --number %d --owner-message %s --id %s --choice '<choice>'"
-            % (quote_shell(need["runId"]), quote_shell(need["name"]), need["n"], owner,
-               quote_shell("ans-" + need["runId"] + "-1"))]
+            "    decision-answer send --run %s --wait %s --number %d --owner-message %s --choice '<choice>'"
+            % (quote_shell(need["runId"]), quote_shell(need["name"]), need["n"], owner)]
 
 
 def clock(when):
@@ -2087,6 +2086,11 @@ def cards_json_cmd(now, row):
             cards[str(it["n"])] = rendered
         for fn in (it.get("folded_numbers") or []):
             cards[str(fn)] = rendered
+    # A routine guard read must not make every open card require a number.
+    headers = set(os.environ.get("MAIN_REPLY_HEADERS", "").split())
+    if headers and is_main_thread(row["thread"]):
+        guard.remember_questions(row["thread"], row["utc"],
+                                 [(it, cards[str(it["n"])]) for it in needs if str(it.get("n")) in headers])
     print(json.dumps({"cards": cards}, ensure_ascii=False))
     row.update(outcome="ok", count=len(cards))
     return 0
@@ -2397,6 +2401,7 @@ def main(argv=None):
         if args.owner_message:
             if args.item is None:
                 raise Failure("--owner-message requires --item")
+            row.update(number=args.item)
             try:
                 need = guard.checked_question(args.owner_message, args.item)
             except (OSError, ValueError) as error:

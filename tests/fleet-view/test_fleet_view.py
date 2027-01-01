@@ -9,6 +9,7 @@ import json
 import os
 import re
 import runpy
+import shlex
 import stat
 import subprocess
 import sys
@@ -251,7 +252,9 @@ class Text(unittest.TestCase):
 
     def test_an_answer_command_survives_a_quote_in_a_name(self):
         need = {"runId": "it's", "name": "a b", "reply_to": None, "n": 201}
-        self.assertIn("--run 'it'\\''s' --wait 'a b' --number 201", fleet_view.answer_lines(need, {"utc": NOW})[-1])
+        self.assertEqual(shlex.split(fleet_view.answer_lines(need, {"utc": NOW})[-1]),
+                         ["decision-answer", "send", "--run", "it's", "--wait", "a b", "--number", "201",
+                          "--owner-message", "<messageId>", "--choice", "<choice>"])
 
     def test_a_bad_open_items_file_is_rejected_whole(self):
         bad = {
@@ -464,7 +467,7 @@ class CheckIn(FleetCase):
         self.assertIn("From the check-in of 20:00.", text)
         self.assertIn("--owner-message '<messageId>'", text)
         self.assertEqual(self.rows()[-1]["item"], "r-pump")
-        self.assertIn("    decision-answer send --run 'r-pump' --wait 'decision' --number 201 --owner-message '<messageId>' --id 'ans-r-pump-1' --choice '<choice>'\n", text)
+        self.assertIn("    decision-answer send --run 'r-pump' --wait 'decision' --number 201 --owner-message '<messageId>' --choice '<choice>'\n", text)
         # With persistent fixed numbers starting at 201+, r-pump keeps #201 and newly added r-new gets #208
         self.assertIn("--run 'r-new' ", self.view("--item", "208", T3CODE_THREAD_ID="thread-other"))
         for n in ("0", "209"):

@@ -367,19 +367,109 @@ def answer_history():
     db.execute("""CREATE TABLE IF NOT EXISTS prepared (
         thread TEXT, number INTEGER, prepared_at TEXT, block TEXT, need TEXT)""")
     db.execute("CREATE INDEX IF NOT EXISTS by_question ON prepared(thread,number,prepared_at)")
+    db.execute("""CREATE TABLE IF NOT EXISTS numbered (
+        run TEXT, wait TEXT, number INTEGER, PRIMARY KEY(run,wait,number))""")
     return db
 
 
 def remember_questions(thread, timestamp, entries):
     """Keep each candidate separately. Printing a batch does not prove anyone saw it."""
     with closing(answer_history()) as db, db:
+        # A body expiring must not turn a numbered workflow into a direct one.
+        db.executemany("INSERT OR IGNORE INTO numbered VALUES (?,?,?)", [
+            (need["runId"], need["name"], need["n"]) for need, _ in entries
+        ])
+        db.execute("DELETE FROM prepared WHERE julianday(prepared_at)<julianday(?, '-30 days')", (timestamp,))
         db.executemany("INSERT INTO prepared VALUES (?,?,?,?,?)", [
             (thread, need["n"], timestamp, block.strip(), json.dumps(need))
             for need, block in entries
         ])
 
 
-def posted_question(messages, thread, owner_id, number, *, whole_list=False):
+# Question boundaries are independent of the prose Main adds between entries.
+_GROUP = re.compile(r"\b(?:yes to|approve) all\b", re.I)
+_HEADER = re.compile(r"(?m)^[ \t]*(?:\*\*\d+\. (?:Question|Request|Approval|Gate)\b|## \d+\.\s*$)")
+_SPOKEN = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+
+def _spoken(n):
+    if n < 20:
+        return _SPOKEN[n]
+    if n < 100:
+        return _TENS[n // 10 - 2] + (r"[ -]+" + _spoken(n % 10) if n % 10 else "")
+    if n < 1000:
+        return _spoken(n // 100) + r" hundred" + (r"(?: and)? " + _spoken(n % 100) if n % 100 else "")
+    return r"(?!)"
+
+
+def names_number(text, number):
+    clean = strip_non_card_numbers(text)
+    return bool(_expand_num_list(clean, {number}) or re.search(
+        rf"(?i)(?:^|[,;.?!]|\b(?:number|question|item|card|to|approve|except))\s*{_spoken(number)}\b", clean))
+
+
+def _matches_block(after, block, number):
+    # The reply guard also pastes a plain numbered heading above the full reader text.
+    if after.startswith(f"## {number}.\n"):
+        block = f"## {number}.\n" + owner_facing_card_text(block)
+    lines = [s.rstrip() for s in after.splitlines()]
+    expected = [s.rstrip() for s in block.splitlines()]
+    if lines[:len(expected)] != expected:
+        return False
+    # Prose between questions is free-form. A further option, even under a
+    # heading or separator, means the pasted choices differ.
+    tail = _HEADER.split("\n".join(lines[len(expected):]), maxsplit=1)[0]
+    return not re.search(r"(?im)^\s*(?:[-+*]\s+|\d+[.)]\s+|answers:|\*\*(?!(?:to answer|deadline|due):)[^*]+:\*\*)", tail)
+
+
+def complete_choices(need):
+    if need["is_gate"] or not need["readerText"]:
+        return True  # need_lines printed the authoritative answer list
+    options = re.findall(r"(?m)^- \*\*([^*]+):\*\* (.+)$", need["readerText"])
+    options = [(label, text) for label, text in options if label != "Advice"]
+    for choice in need["choices"]:
+        value = choice["value"]
+        if value in ("other", "dismissed"):
+            continue
+        label = {"approve": "Yes", "yes": "Yes", "reject": "No", "no": "No"}.get(value)
+        meaning = " ".join((choice.get("description") or "").split())
+        if not meaning:
+            return False
+        if choice.get("requireReason"):
+            meaning += " Give a reason."
+        hits = [pair for pair in options if pair[1] == meaning and (not label or label == pair[0])]
+        if len(hits) != 1:
+            return False
+        options.remove(hits[0])
+    return not options
+
+
+def group_choice(post, need, group):
+    key = need["identity"].get("card_key") or ""
+    if group.lower() == "approve all":
+        if not key.startswith("land-intent-"):
+            return None
+    else:
+        offers = re.findall(r"(?im)^[^\n]*?\byes to all\b[^\n\d]*(" + _NUM_LIST + r")", post)
+        if len(offers) != 1 or need["n"] not in _expand_num_list(offers[0], {need["n"]}):
+            return None
+    if key.startswith("land-override:"):
+        return None
+    choices = [c["value"] for c in need["choices"]
+               if c["value"] in ("approve", "yes") and not c.get("requireReason")]
+    return choices[0] if len(choices) == 1 else None
+
+
+def prepared_numbers(run, wait):
+    """Whether the direct command would bypass a prepared numbered question."""
+    if not (_state_dir() / "question-history" / "prepared.sqlite").exists():
+        return set()
+    with closing(answer_history()) as db:
+        return {n for n, in db.execute("SELECT number FROM numbered WHERE run=? AND wait=?", (run, wait))}
+
+
+def posted_question(messages, thread, owner_id, number, *, group=None, choice=None):
     """Only the last post of this number before the reply can authorize a send."""
     error = ValueError(f"Cannot match the full post for question {number}.")
     posts = messages.execute("""
@@ -390,29 +480,23 @@ def posted_question(messages, thread, owner_id, number, *, whole_list=False):
           AND post.role='assistant' AND julianday(post.created_at)<julianday(reply.created_at)
           AND instr(json_extract(post.payload_json, '$.text'), ?) > 0
         ORDER BY julianday(post.created_at) DESC, post.message_id DESC
-    """, (thread, owner_id, "" if whole_list else str(number)))
+    """, (thread, owner_id, "" if group else str(number)))
     for stamp, text in posts:
         markers = [m for m in _NUMBERED_LINE.finditer(text) if int(m[1]) == number]
         if not markers:
-            if whole_list and any(_WRITER_HEADER_RE.match(line.strip()) for line in text.splitlines()):
+            if group and _HEADER.search(text):
                 raise error
             continue
         if len(markers) != 1:
             raise error
         after = text[markers[0].start():].strip()
-        lines = [s.rstrip() for s in after.splitlines()]
         with closing(answer_history()) as history:
             rows = history.execute("""SELECT block,need FROM prepared
                 WHERE thread=? AND number=? AND julianday(prepared_at)<=julianday(?)
                 ORDER BY rowid DESC""", (thread, number, stamp))
             matched = None
             for block, raw in rows:
-                # Keep punctuation, labels and ordering. Markdown hard breaks may lose trailing spaces.
-                expected = [s.rstrip() for s in block.splitlines()]
-                if lines[:len(expected)] != expected:
-                    continue
-                rest = '\n'.join(lines[len(expected):]).strip()
-                if rest and not re.match(r"(?:\*\*\d+\. |#|\d+ more waiting\.|1 question without a card|\d+ questions without cards)", rest):
+                if not _matches_block(after, block, number):
                     continue
                 need = json.loads(raw)
                 if not need.get("identity") or (matched and matched["identity"] != need["identity"]):
@@ -420,11 +504,17 @@ def posted_question(messages, thread, owner_id, number, *, whole_list=False):
                 matched = need
         if not matched:
             raise error
+        if not complete_choices(matched):
+            raise ValueError("The displayed choices are incomplete or changed.")
+        if group:
+            allowed = group_choice(text, matched, group)
+            if not allowed or (choice is not None and choice != allowed):
+                raise ValueError("The group reply does not cover this answer.")
         return matched
     raise error
 
 
-def checked_question(owner_id, number):
+def checked_question(owner_id, number, choice=None):
     import runpy
     evidence = runpy.run_path(str(Path(__file__).with_name("land-evidence.py")))
     path = Path.home() / ".t3/userdata/statev2.sqlite"
@@ -433,18 +523,25 @@ def checked_question(owner_id, number):
         if not reply:
             raise ValueError("No matching owner message in Main.")
         # Main interprets the answer. A supplied number must still be one the owner named.
-        named = _expand_num_list(strip_non_card_numbers(reply), {number})
-        if not named and not re.fullmatch(r"\s*(?:yes to|approve) all[.!]?\s*", reply, re.I):
+        named = names_number(reply, number)
+        group = _GROUP.search(reply)
+        if group:
+            excluded = re.search(rf"\bexcept\s+({_NUM_LIST})", reply, re.I)
+            if excluded and names_number(excluded[1], number):
+                raise ValueError("The reply excludes that question.")
+        elif not named:
             raise ValueError("The reply does not name that question.")
-        return posted_question(messages, evidence["main_thread_id"](), owner_id, number, whole_list=not named)
+        return posted_question(messages, evidence["main_thread_id"](), owner_id, number,
+                               group=group[0] if group and not named else None, choice=choice)
 
 
-def load_rendered_cards() -> tuple[dict[int, str], str | None]:
+def load_rendered_cards(reply_text="") -> tuple[dict[int, str], str | None]:
     """Load all currently numbered open cards/gates/folded/undelivered questions in one `fleet-view --cards-json` call."""
     fv = os.environ.get("MAIN_REPLY_GUARD_FLEET_VIEW_BIN") or str(Path.home() / ".local/bin/fleet-view")
     try:
         res = subprocess.run(
             [fv, "--cards-json"],
+            env=dict(os.environ, MAIN_REPLY_HEADERS=" ".join(m[1] for m in _NUMBERED_LINE.finditer(reply_text))),
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
         )
         if res.returncode != 0:
@@ -504,7 +601,7 @@ def check_main_reply(
         "turn_key": turn_key,
         "is_retry": is_retry,
     }
-    rendered_cards, load_err = load_rendered_cards()
+    rendered_cards, load_err = load_rendered_cards(reply_text)
     if load_err:
         log_guard_event({
             **base_fields,

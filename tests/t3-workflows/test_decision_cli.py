@@ -258,13 +258,13 @@ class Answer(Base):
                         FLEET_VIEW_UNREAD_RESULTS="unused", FAKE_REPLY="Delivered.")
         (state / "check-ins").mkdir(parents=True)
         (state / "main-thread-id").write_text("main")
-        row = dict(runId="run-1", name="decision", kind="card", replyThreadId="recipient",
+        row = dict(runId="dec-run-1", name="decision", kind="card", replyThreadId="recipient",
                    askedAt="2025-12-29T00:00:00Z", question="Choose a home?", choices=[
                        dict(value="pick", description="Stay"), dict(value="move", description="Move"),
                        dict(value="both", description="Use both")])
 
-        def batch(entry):
-            need = dict(fv["need_of"](entry), n=206)
+        def batch(entry, paragraphs=None):
+            need = dict(fv["need_of"](entry, paragraphs), n=206)
             shot = dict(utc=self.env["FLEET_VIEW_NOW"], id="s", needs=[need])
             (state / "check-ins/main.json").write_text(json.dumps(shot))
             result = self.run_cmd(fleet, ["--batch", "1"], real=True)
@@ -280,7 +280,8 @@ class Answer(Base):
             self.open_items.write_text("#!/bin/sh\ncat <<'EOF'\n" + json.dumps([entry]) + "\nEOF\n")
 
         def send():
-            return self.send("--owner-message", "reply", "--number", "206", real=True)
+            return self.run_cmd(ANSWER, ["send", "--run", row["runId"], "--wait", "decision",
+                                         "--choice", "pick", "--owner-message", "reply", "--number", "206"], real=True)
 
         body = batch(row)
         live(row)
@@ -291,7 +292,27 @@ class Answer(Base):
                                        body + "\n- extra", body + "\n" + body]):
             post(text, minute)
             self.assertNotEqual(send().returncode, 0)
-        post("**205. Question**\nMissing choices.\n\n" + body, 4)
+        self.assertEqual(self.last()["number"], 206)
+        self.assertIn("Cannot match", self.last()["error"])
+        alternative = "## 206.\n" + fv["guard"].owner_facing_card_text(body)
+        self.assertTrue(fv["guard"]._matches_block(alternative, body, 206))
+        for ending in ("---", "Deadline tomorrow", "**To answer:** give the numbers.",
+                       'Reply "yes to all" for 205 and 206.'):
+            self.assertTrue(fv["guard"]._matches_block(body + "\n" + ending, body, 206), ending)
+        self.assertFalse(fv["guard"]._matches_block(body + "\n# More\n- extra", body, 206))
+        self.assertNotEqual(self.run_cmd(ANSWER, ["send", "--run", row["runId"], "--wait", "decision",
+                                                "--choice", "pick", "--id", "direct"], real=True).returncode, 0)
+        paragraph = ("**Choose a home?**\n\nContext.\n\n- **Pick:** Stay\n- **Move:** Move\n"
+                     "- **Both:** Use both\n- **Advice:** Stay\n\n[Full record](https://example.test)")
+        paragraphs = state / "card-paragraphs.json"
+        for minute, prepared in enumerate((paragraph.replace("- **Both:** Use both\n", ""), paragraph), 4):
+            saved = {row["runId"]: prepared}
+            post(batch(row, saved), minute)
+            paragraphs.write_text(json.dumps(saved if minute == 4 else {row["runId"]: paragraph.replace("Context", "Correction")}))
+            self.assertNotEqual(send().returncode, 0)
+            self.assertIn("incomplete" if minute == 4 else "changed", self.last()["error"])
+        paragraphs.unlink()
+        post("**205. Question**\nMissing choices.\n\n" + body + "\n\n**To answer:** give the numbers.", 6)
         self.assertNotEqual(self.send("--owner-message", "reply", "--number", "205", real=True).returncode, 0)
         for change in (dict(runId="another"), dict(name="gate"), dict(replyThreadId="other"),
                        dict(question="Changed?"), dict(choices=row["choices"][:-1]),
@@ -299,16 +320,50 @@ class Answer(Base):
             live(dict(row, **change))
             self.assertNotEqual(send().returncode, 0)
         self.assertFalse(self.calls.exists())
+        batch(dict(row, name="approve-plan", kind="gate", question="Approve the plan?"))
+        gate = self.run_cmd(ANSWER, ["send", "--run", row["runId"], "--wait", "approve-plan",
+                                     "--choice", "pick", "--id", "old-command"], real=True)
+        self.assertIn("numbered", gate.stderr)
+        self.assertFalse(self.calls.exists())
         live(row)
         self.env["FLEET_VIEW_NOW"] = "2025-12-31T13:00:00Z"
         batch(dict(row, runId="unposted", replyThreadId="other"))
         lookup = self.run_cmd(fleet, ["--item", "206", "--owner-message", "reply"], real=True)
-        self.assertIn("--run 'run-1'", lookup.stdout, lookup.stderr)
+        self.assertIn("--run 'dec-run-1'", lookup.stdout, lookup.stderr)
         self.assertIn("--number 206", lookup.stdout)
         for _ in range(2):
             result = send()
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([call["argv"][3] for call in self.t3_calls()], ["run-1"])
+        self.assertEqual([call["argv"][3] for call in self.t3_calls()], ["dec-run-1"])
+
+        import test_decision
+        test_decision.scenario("priority", "const numberedSignals=" + json.dumps(self.t3_calls()) + ";" + r"""
+fresh();
+const started = await sim.start('k1', base({replyThreadId:'recipient',decision:'Choose a home?',choices:['pick','move','both']}));
+for (const {argv} of numberedSignals) {
+  same(argv[3], started.runId, 'original run');
+  await sim.signal(argv[3], argv[5], argv[7], argv[8]);
+}
+same(toThread('recipient').map(c => c.stdin), ['Decision k1: pick.' + BY], 'one answer to original recipient');
+same(sim.questions('decision').length, 0, 'closed');
+""")
+
+    def test_group_and_spoken_answers(self):
+        import runpy
+        guard = runpy.run_path(str(ANSWER.with_name("executable_fleet-view")))["guard"]
+        for reply, n in [("Eleven, yes.", 11), ("number two, yes", 2), ("yes to 206", 206), ("approve 206", 206)]:
+            self.assertTrue(guard.names_number(reply, n))
+        self.owner_message("direct", text="yes, 2 weeks is fine")
+        self.assertEqual(self.send("--owner-message", "direct", env=self.replies("Delivered."), real=True).returncode, 0)
+        post = 'Reply "yes to all" for 69, 80 and 40.'
+        need = dict(identity={"card_key": "normal"}, n=80, choices=[dict(value="approve")])
+        self.assertEqual(guard.group_choice(post, need, "yes to all"), "approve")
+        self.assertIsNone(guard.group_choice(post, dict(need, n=70), "yes to all"))
+        self.assertIsNone(guard.group_choice(post, need, "approve all"))
+        need["identity"]["card_key"] = "land-intent-example"
+        self.assertEqual(guard.group_choice(post, need, "approve all"), "approve")
+        need["choices"][0]["requireReason"] = True
+        self.assertIsNone(guard.group_choice(post, need, "yes to all"))
 
     def test_approval_requires_its_message_before_sending(self):
         for choice in ("approve", "override"):
