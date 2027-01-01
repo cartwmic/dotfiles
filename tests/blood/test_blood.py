@@ -90,7 +90,7 @@ esac""")
 echo "$TODAY $4" >>"$HOME/deadlines"
 if [ "$OUTCOME" = stop ]; then kill -TERM "$SCHEDULER"; exit 143; fi
 if [ "$OUTCOME" = long ]; then touch "$HOME/finished"; exit 1; fi
-if [ "$OUTCOME" = busy ]; then echo backup >&2; exit 75; fi
+if [ "$OUTCOME" = busy ]; then echo "backup: mac-backup.service on $(uname -n)" >&2; exit 75; fi
 exit "$OUTCOME"''')
             exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
             manager = shutil.which("systemctl")
@@ -108,8 +108,9 @@ fi""")
             for slot in ("00:15", "02:25", "03:00", "05:00", "07:30"):
                 run("2027-01-03", slot)
             self.assertFalse((root / "calls").exists())
+            refusal = f"not run: backup: mac-backup.service on {os.uname().nodename}"
             for day, outcome in (("2027-01-03", "0"), ("2027-01-04", "1")):
-                self.assertIn("not run: backup", run(day, "05:15"))
+                self.assertIn(refusal, run(day, "05:15").splitlines())
                 log = run(day, "05:30", outcome, expected=int(outcome))
                 status = "pass" if outcome == "0" else "reported-failure"
                 self.assertIn(f"nightly date={day} slot=05:30 outcome={status}", log)
@@ -150,7 +151,7 @@ fi""")
             for slot in self.slots:
                 log = run("2027-07-04", slot)
                 self.assertIn(f"nightly Linux 2027-07-04 {slot} ", log)
-                self.assertIn("not run: backup", log)
+                self.assertIn(refusal, log.splitlines())
             self.assertEqual((root / "calls").read_text().splitlines(),
                              before + [f"2027-07-04 {slot}" for slot in self.slots])
             for record in (root / "deadlines").read_text().splitlines():

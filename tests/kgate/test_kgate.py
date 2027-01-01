@@ -8024,7 +8024,7 @@ esac
 """)
             for f in ("ssh", "systemctl"):
                 (root / f).chmod(0o755)
-            for backup, pods, reason in (("active", [], "backup"),
+            for backup, pods, reason in (("active", [], f"backup: mac-backup.service on {os.uname().nodename} at "),
                                           ("inactive", [{"status": {"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "Insufficient memory"}]}, "metadata": {"name": "other"}}], "pod waiting for room"),
                                           ("inactive", [], "fan command missing")):
                 env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", BACKUP=backup,
@@ -8163,7 +8163,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
         self.assertIsNone(self.room("40"))
         for value in (None, "41", "0", "NaN"):
             self.assertTrue(self.room(value))
-        self.assertTrue(self.room(backup="activating"))
+        self.assertEqual(self.room(backup="activating"), f"backup: mac-backup.service on {os.uname().nodename}")
         self.assertEqual(self.room(schedules=[]), "maintenance status missing")
         active = {"active": [{"name": "active"}]}
         self.assertIn("failover-check/active", self.room(schedules=[dict(self.failover, status=active)]))
