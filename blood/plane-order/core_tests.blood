@@ -176,18 +176,42 @@ test "the board shows what works, is held, waits or has not started" {
     room.group = "backlog"
     room.handoff = "Waits for: room on codex"
     let known: Vec<str> = ["Paused", "Paused by hand", "Paused: plan stopped", "Paused until there is room"]
-    let out = activity([waits, held.clone(), closed, fresh, same, works, idle, both, room], [paused("mcp:two", ["room"]), paused("one", ["by hand"]), paused("mcp:eight", ["by hand", "plan stopped"])], known)
+    let out = activity([waits, held.clone(), closed, fresh, same, works, idle, both, room], [paused("mcp:two", ["room"]), paused("one", ["by hand"]), paused("mcp:eight", ["by hand", "plan stopped"])], known, [])
     let text = ""
     for c in out { text.push("${c.key}=${std.text.join(c.labels, "+")};") }
     assert text == "A-1=Working now;A-5=;A-3=Waiting;A-2=Paused until there is room;A-6=;A-4=Not started;A-8=Paused by hand+Paused: plan stopped+Waiting;B-1=Waiting;"
     held.labels = ["Paused"]
-    assert activity([held.clone()], [paused("two", ["room"])], ["Paused", "Paused by hand"]).is_empty()
-    assert activity([held.clone()], [paused("two", ["something new"])], known).is_empty()
-    assert activity([held.clone()], [paused("two", ["by hand", "plan stopped"])], ["Paused", "Paused by hand"])[0].labels == ["Paused by hand", "Paused"]
-    assert activity([held.clone()], [paused("two", ["by hand", "room"])], known)[0].labels.len() == 2
+    assert activity([held.clone()], [paused("two", ["room"])], ["Paused", "Paused by hand"], []).is_empty()
+    assert activity([held.clone()], [paused("two", ["something new"])], known, []).is_empty()
+    assert activity([held.clone()], [paused("two", ["by hand", "plan stopped"])], ["Paused", "Paused by hand"], [])[0].labels == ["Paused by hand", "Paused"]
+    assert activity([held.clone()], [paused("two", ["by hand", "room"])], known, [])[0].labels.len() == 2
     held.lead = ""
     held.group = "backlog"
     held.workers = ["mcp:helper"]
-    assert activity([held.clone()], [paused("helper", ["room"])], known)[0].labels == ["Paused until there is room"]
-    assert activity([held], [], known)[0].labels.is_empty()
+    assert activity([held.clone()], [paused("helper", ["room"])], known, [])[0].labels == ["Paused until there is room"]
+    assert activity([held], [], known, [])[0].labels.is_empty()
+}
+
+test "the step follows the records, and the lower one in doubt" {
+    let counting = job("A-1", "low", "one")
+    counting.handoff = "Waits for: count: a week, until 2027-01-08"
+    let step = [Facts { key: "A-1" }, Facts { key: "A-1", requested: true }, Facts { key: "A-1", open: 1 }, Facts { key: "A-1", merged: 1 },
+        Facts { key: "A-1", merged: 2, live: 1, accounted: true }, Facts { key: "A-1", merged: 1, live: 1, open: 1, accounted: true },
+        Facts { key: "A-1", merged: 1, live: 1 }, Facts { key: "A-1", merged: 1, live: 1, accounted: true }]
+    let text = ""
+    for f in step { text.push(step_of(counting, f)[5..6]) }
+    assert text == "12334445"
+    assert step_of(job("A-1", "low", "one"), step[7]) == "Step 4: part live"
+}
+
+test "a job keeps its step when its records cannot be read, and only a started job has one" {
+    let known: Vec<str> = ["Step 1: just started", "Step 2: building", "Not started"]
+    let lead = job("A-1", "low", "one")
+    lead.labels = ["Step 2: building"]
+    assert activity([lead.clone()], [], known, []).is_empty()
+    assert activity([lead.clone()], [], known, [Facts { key: "A-1" }])[0].labels == ["Step 1: just started"]
+    assert activity([lead.clone()], [], known, [Facts { key: "A-1", open: 1 }])[0].labels.is_empty()
+    lead.lead = ""
+    lead.group = "backlog"
+    assert activity([lead], [], known, [Facts { key: "A-1" }])[0].labels == ["Not started"]
 }

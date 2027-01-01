@@ -5,6 +5,7 @@ priv const HELP: str = "usage: plane-order run | show | off | on\n\n  run    rea
 priv const BOARD: str = "AGENT"
 priv const QUICK_NS: u64 = 20_000_000_000
 priv const FULL_NS: u64 = 100_000_000_000
+priv const PROGRESS_NS: u64 = 40_000_000_000
 priv const LOCK_NS: i64 = 5_000_000_000
 
 @derive(std.Json)
@@ -238,6 +239,13 @@ priv fn save(p: Paths, state: State) needs { std.sys.Fs } fails { Bad } {
     write_private(p.state, "${std.json.encode(state)}\n")?
 }
 
+priv fn read_progress(p: Paths, jobs: [Job], run: str) -> Vec<Facts> needs { std.sys.Process } fails { Bad } {
+    let args: Vec<str> = ["progress", BOARD, "--reader-run", run.clone()]
+    for job in jobs { if is_started(job) { args.push("${job.key}=${job.updated_at}") } }
+    let raw = command(p.plane_item, args, PROGRESS_NS)?
+    try { std.json.decode<Vec<Facts>>(raw)? } catch { std.json.Bad { .. } => fail Bad { detail: "the progress is not readable" } }
+}
+
 priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
     let snapshot = read_or(p.ranks, "{}")
     let newest = command(p.plane_item, ["list", BOARD, "--newest", "--reader-run", row.action_id.clone()], QUICK_NS)?.trim().clone()
@@ -309,8 +317,10 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     state.read_at_ms = now_ms
     save(p, state)?
     row.paused = pace.paused.clone()
+    // The order is saved by now, so a slow answer here costs only the steps, which then stay as they are.
+    let facts = try { read_progress(p, jobs, row.action_id)? } catch { Bad { .. } => { row.failed.push("progress"); [] } }
     let changes: Vec<Activity> = []
-    for change in activity(jobs, pace.paused, board.label_names) {
+    for change in activity(jobs, pace.paused, board.label_names, facts) {
         if changes.len() < LABELS_AT_ONCE { changes.push(change.clone()) } else { row.labels_left += 1 }
     }
     row.labels = changes.clone()
@@ -318,6 +328,7 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         row.failed.push("activity labels")
         fail Bad { detail: "the order is current, but activity labels could not be written" }
     }
+    if row.failed.contains("progress") { fail Bad { detail: "the order is current, but the progress of the jobs could not be read" } }
     state.failing_since_ms = 0
     state.told_stale = false
     save(p, state)?
