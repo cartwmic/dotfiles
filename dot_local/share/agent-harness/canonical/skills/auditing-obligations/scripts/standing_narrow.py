@@ -352,9 +352,21 @@ def new_matching_card(words, target, open_cards, known_card_ids, matched_items=(
     return match_open_card(words, target, fresh, matched_items=matched_items)
 
 
+def card_score(card, words, items, *, withdrawn=False):
+    card_keys = card_keys_of(card)
+    keys = len(items & card_keys)
+    if withdrawn and items and card_keys and not keys:
+        return 0
+    overlap = len(words & set(tokenize(card_searchable_text(card))))
+    if not keys and overlap < (min(2, len(words)) or 1):
+        return 0
+    return keys * 5 + overlap
+
+
 def match_withdrawn_cards(words, target, withdrawn_cards, cached_cards=(), tracked_items=(), row_time=""):
     if not withdrawn_cards:
         return []
+    terms = set(tokenize(f"{words} {target}"))
     wanted_ids = set(cached_cards or ())
     wanted_items = set(tracked_items or ()) | set(ITEM_KEY_RE.findall(f"{words} {target}"))
     min_sec = (row_time or "")[:19]
@@ -366,21 +378,9 @@ def match_withdrawn_cards(words, target, withdrawn_cards, cached_cards=(), track
         ended = (card.get("completed_at") or card.get("started_at") or "")[:19]
         if min_sec and ended and ended < min_sec:
             continue
-        ckeys = card_keys_of(card)
-        if cid in wanted_ids or ckeys & wanted_items:
+        if cid in wanted_ids or card_score(card, terms, wanted_items, withdrawn=True):
             matched.append(card)
     return matched
-
-
-def format_withdrawn_cards(cards):
-    if not cards:
-        return ""
-    lines = []
-    for c in cards:
-        cid = card_id_of(c)
-        when = c.get("completed_at") or c.get("started_at") or ""
-        lines.append(f"[withdrawn card {cid} {when}]")
-    return "\n".join(lines)
 
 
 def status_versions(open_by_key, keys, end):
@@ -401,19 +401,13 @@ def match_open_card(words, target, open_cards, matched_items=()):
         return ""
     qset = set(tokenize(f"{words} {target}"))
     wanted_keys = set(ITEM_KEY_RE.findall(f"{words} {target}")) | set(matched_items)
-    min_overlap = min(2, len(qset)) if qset else 1
     best_score = 0
     best_text = ""
     for card in open_cards:
         full_text = card_searchable_text(card)
         if not full_text:
             continue
-        card_keys = card_keys_of(card)
-        key_overlap = len(wanted_keys & card_keys)
-        token_overlap = len(qset & set(tokenize(full_text))) if qset else 0
-        if key_overlap == 0 and token_overlap < min_overlap:
-            continue
-        score = key_overlap * 5 + token_overlap
+        score = card_score(card, qset, wanted_keys)
         if score > best_score:
             best_score = score
             cid = card_id_of(card)
@@ -684,11 +678,12 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             row["target"],
             withdrawn_cards,
             cached_cards=cached_cards,
-            tracked_items=tracked_items if cached else picked_items[:1],
+            tracked_items=watch_keys,
             row_time=row.get("time", ""),
         )
-        withdrawn_fp = ",".join(sorted(card_id_of(c) for c in matched_withdrawn))
-        withdrawn_text = format_withdrawn_cards(matched_withdrawn)
+        withdrawals = {card_id_of(c): c.get("completed_at") or c.get("started_at") or ""
+                       for c in matched_withdrawn}
+        withdrawn_fp = ",".join(sorted(withdrawals))
         versions = status_versions(open_by_key, watch_keys, end_iso)
         prior_versions = cached.get("status_versions", {}) if cached else {}
         status_since = {}
@@ -778,9 +773,8 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             "earlier_gaps": changed_after_scan,
             "stalled_items": stalled_items,
             "status_checked": versions,
-            "withdrawn_cards": withdrawn_text,
+            "withdrawn_cards": withdrawals,
             "status_since": status_since,
-            "withdrawn_ids": withdrawn_fp,
         })
 
     for row in register_rows:
@@ -834,12 +828,13 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         counts["rules_reopened"] += 1
         evaluate_row(row_copy, saved_thread, reopened_rule=True)
 
-    check_threads = {e["thread"] for e in to_check if e.get("thread") and e.get("thread") != "-"}
-    first = min(filter(None, (instant(e["row"].get("time")) for e in to_check)), default=None)
-    plan_answers = [
-        a for a in answers or ()
-        if a.get("thread_id") in check_threads and (not first or authors.parse(a["time"]) >= first)
-    ]
+    starts = {}
+    for entry in to_check:
+        tid, start = entry["thread"], instant(entry["row"].get("time"))
+        if tid and tid != "-" and start:
+            starts[tid] = min(start, starts.get(tid, start))
+    plan_answers = [a for a in answers or () if a.get("thread_id") in starts
+                    and authors.parse(a["time"]) >= starts[a["thread_id"]]]
 
     return {
         "cached_verdicts": cached_verdicts,
@@ -925,7 +920,7 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
             block.extend([
                 "",
                 "== WITHDRAWN QUESTION CARDS (NOT ANSWERED; NEVER DONE) ==",
-                item["withdrawn_cards"],
+                *(f"[withdrawn card {cid} {when}]" for cid, when in item["withdrawn_cards"].items()),
                 "See withdrawn_questions from prepare for context. Do not copy question text into evidence.",
             ])
         if item.get("status_since"):
@@ -1110,7 +1105,7 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         else:
             relevant_ans = entry["cache_relevant_answer"]
         stalled_fp = stall_mark(stalled_tracked, set(entry.get("earlier_gaps", {})).intersection(tracked_items))
-        withdrawn_fp = entry.get("withdrawn_ids", "")
+        withdrawn_fp = ",".join(sorted(entry.get("withdrawn_cards", {})))
         versions = {k: stamp for k, stamp in entry.get("status_checked", {}).items() if k in tracked_items}
         c_fp = status_mark(versions)
         cmark = content_mark(

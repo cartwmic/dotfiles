@@ -148,6 +148,25 @@ class PureNarrowCoreTest(unittest.TestCase):
         plan_c = sn.build_narrow_plan(reg, changed, [], [], cache1, "2030-05-01T14:00:00.000Z", thread_of=tmap)
         self.assertEqual(plan_c["to_check"][0]["status_since"], {"TASK-123": "2030-05-01T10:00:00.000Z"})
 
+    def test_word_only_withdrawal_between_checks_wakes_once(self):
+        rows = [make_reg_row("O1", "Approve daily exports", "Daily exports")]
+        board = [{"key": "TASK-7", "group": "started", "text": "Finished when: daily exports"}]
+        answer = [{"id": "O1", "verdict": "GATED", "item": "TASK-7", "evidence": "Exports pending"}]
+        first = "2030-05-01T10:00:00Z"
+        plan = sn.build_narrow_plan(rows, board, [], [], {}, first)
+        _, cache, _, errors = sn.merge_narrow_verdicts(plan, answer, board, {}, "1", first)
+        self.assertEqual(errors, [])
+        cards = [{"run_id": "brief", "started_at": "2030-05-01T10:10:00Z",
+                  "completed_at": "2030-05-01T10:15:00Z", "context": "Approve daily exports"}]
+        second = "2030-05-01T11:00:00Z"
+        self.assertEqual(sn.build_narrow_plan(rows, board, [], [], cache, second)["to_check"], [])
+        plan = sn.build_narrow_plan(rows, board, [], [], cache, second, withdrawn_cards=cards)
+        self.assertEqual(plan["to_check"][0]["withdrawn_cards"], {"brief": cards[0]["completed_at"]})
+        _, checked, _, errors = sn.merge_narrow_verdicts(plan, answer, board, cache, "2", second)
+        self.assertEqual(errors, [])
+        again = sn.build_narrow_plan(rows, board, [], [], checked, "2030-05-01T12:00:00Z", withdrawn_cards=cards)
+        self.assertEqual(again["to_check"], [])
+
     def test_open_followup_cannot_close_on_an_old_completed_task(self):
         row = make_reg_row("O1", "Extend TASK-1 with daily exports", "Daily exports")
         board = [{"key": "TASK-1", "group": "completed", "updated_at": "2030-04-01T10:00:00Z", "text": "Finished when: export"},
@@ -821,6 +840,8 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.board_data.write_text(json.dumps(data))
         self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
         self.add_card("gone", "2030-05-01T09:15:00.000Z", {"item": "TASK-7", "decision": "Approve daily reports?"}, status="cancelled")
+        self.add_card("brief", "2030-05-01T09:20:00.000Z", {"options": [{"label": "Send daily reports by email"}]}, status="cancelled")
+        self.add_card("other", "2030-05-01T09:21:00.000Z", {"item": "TASK-99", "context": "Send daily reports on another project"}, status="cancelled")
         self.add_card("waiting", "2030-05-01T09:25:00.000Z", {"item": "TASK-7", "decision": "Change the icon?"})
         run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3199", "--t3-home", str(self.t3), env=env)
         out = Path(json.loads(run.stdout)["out"])
@@ -828,10 +849,14 @@ class RealCallerJourneyTest(unittest.TestCase):
         (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
         prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
         self.assertEqual(prep.returncode, 0, prep.stderr)
-        self.assertEqual(json.loads(prep.stdout)["withdrawn_questions"], {"gone": "Approve daily reports?"})
+        questions = json.loads(prep.stdout)["withdrawn_questions"]
+        self.assertEqual(set(questions), {"gone", "brief"})
+        self.assertIn("Send daily reports by email", questions["brief"])
+        self.assertIn("withdrawn card brief", (out / "narrow/requests/O1.md").read_text())
         self.assertEqual(json.loads(prep.stdout)["status_comments"], {"TASK-7": [failure]})
         for path in [out / "narrow-plan.json", out / "narrow/requests/O1.md"]:
             self.assertNotIn("Approve daily reports?", path.read_text())
+            self.assertNotIn("Send daily reports by email", path.read_text())
             self.assertNotIn("First report failed", path.read_text())
         self.assertIn("withdrawn card gone", (out / "narrow/requests/O1.md").read_text())
         (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report."}) + "\n")
@@ -1058,6 +1083,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         (self.t3 / "workflows").mkdir(exist_ok=True)
         (self.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t-main"')
         self.add_msg("2030-05-01T09:00:00.000Z", "Ask every unresolved question", run="ask")
+        self.add_msg("2030-05-01T09:15:00.000Z", "Unrelated private itinerary", "t-main", "assistant", "agent")
         self.add_msg("2030-05-01T09:20:00.000Z", "Other details " * 150 + "Ask up to four questions.", "t-main", "assistant", "agent")
         result = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "1099", "--t3-home", str(self.t3), env=env)
         out = Path(json.loads(result.stdout.strip().splitlines()[-1])["out"])
@@ -1068,6 +1094,21 @@ class RealCallerJourneyTest(unittest.TestCase):
         found = stand("replies", "--out", str(out), "O1", env=env)
         self.assertEqual(found.returncode, 0, found.stderr)
         self.assertIn("Ask up to four questions.", found.stdout)
+        self.assertNotIn("Unrelated private itinerary", (out / "narrow-plan.json").read_text())
+        self.assertIn("Unrelated private itinerary", stand("replies", "--out", str(out), "O1", "--all", env=env).stdout)
+
+        task = (out / "narrow/TASK.md").read_text()
+        self.assertIn("Check the full report against each condition.", task)
+        self.assertIn("A delivered limit that contradicts the request is INCOMPLETE even with an active lead.", task)
+        (out / "narrow/judged.jsonl").write_text(json.dumps({
+            "id": "O1", "verdict": "INCOMPLETE", "evidence": "The four-question limit contradicts asking every question."
+        }) + "\n")
+        merged = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertEqual(merged.returncode, 0, merged.stderr)
+        self.assertEqual(stand("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z", env=env).returncode, 0)
+        notice, = tsv_rows(out / "NEW.tsv")
+        self.assertEqual(notice["verdict"], "PARTIAL")
+        self.assertIn("four-question limit", notice["evidence"])
 
     def test_search_buried_background_report_for_one_promise(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
