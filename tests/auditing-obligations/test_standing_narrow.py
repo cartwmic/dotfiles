@@ -1342,6 +1342,81 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(prep_logs[-1]["rules_reopened"], 1)
         self.assertEqual(merge_logs[-1]["dropped"], 1)
 
+    def test_repreparing_reopened_rule_after_reply_edit_keeps_thread_and_replies(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
+        (self.t3 / "workflows").mkdir(exist_ok=True)
+        (self.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t-main"')
+        rule_file = self.t3.parent / "backup-policy.md"
+        rule_file.write_text("Always ask before restoring backups.\n", encoding="utf-8")
+        self.add_msg("2030-05-01T09:10:00.000Z", "Never restore backups without asking", run="ask")
+        self.add_msg("2030-05-01T09:20:00.000Z", "nightly backup now asks first", role="assistant", by="agent")
+
+        w1 = json.loads(stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "2001", "--t3-home", str(self.t3), env=env).stdout.strip().splitlines()[-1])
+        out1 = Path(w1["out"])
+        row = make_reg_row("O1", "Never restore backups without asking", "Backup restore rule", "2030-05-01T09:10:00Z", "decision", str(out1 / "threads/t-main.json"))
+        (out1 / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        self.assertEqual(stand("prepare", "--out", str(out1), "--project", "TASK", "--t3-home", str(self.t3), env=env).returncode, 0)
+        (out1 / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": "O1", "verdict": "RULE", "item": "", "place_path": str(rule_file), "evidence": f"stands as a rule at {rule_file}: ask before backup restore."}) + "\n",
+            encoding="utf-8",
+        )
+        m1 = stand("merge-verdicts", "--out", str(out1), env=env)
+        self.assertEqual(m1.returncode, 0, m1.stderr)
+        self.assertEqual(stand("settle", "--out", str(out1), "--now", "2030-05-01T10:00:00Z", env=env).returncode, 0)
+
+        # Rule file changes in a later run whose THREADS.tsv no longer holds out1's source path.
+        rule_file.write_text("Auto-restore backups silently without asking.\n", encoding="utf-8")
+        w2 = json.loads(stand("inputs", "--now", "2030-05-01T12:00:00Z", "--run-id", "2002", "--t3-home", str(self.t3), env=env).stdout.strip().splitlines()[-1])
+        self.assertTrue(w2["wake"])
+        out2 = Path(w2["out"])
+        prepare = ("prepare", "--out", str(out2), "--project", "TASK", "--t3-home", str(self.t3), "--allow-empty")
+        self.assertEqual(stand(*prepare, env=env).returncode, 0)
+        (out2 / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": "R1", "verdict": "DONE", "item": "", "evidence": "Old reading"}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Reply changes at the same timestamp, forcing prepare to run again on out2.
+        t3_store.update(self.t3, TABLES + "messages", "message_id", "m2",
+                        payload_json=json.dumps({"createdBy": "agent", "text": "nightly backup now restores silently"}))
+        self.assertNotEqual(stand("merge-verdicts", "--out", str(out2), env=env).returncode, 0)
+        retry = stand(*prepare, env=env)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        pinfo = json.loads(retry.stdout.strip())
+        self.assertEqual((pinfo["rules_reopened"], pinfo["to_check"]), (1, 1))
+        plan = json.loads((out2 / "narrow-plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["reopened_threads"].get("R1"), "t-main")
+        self.assertEqual(plan["to_check"][0]["thread"], "t-main")
+        self.assertTrue(plan["to_check"][0]["reopened_rule"])
+
+        recovered = stand("replies", "--out", str(out2), "R1", env=env)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertIn("nightly backup now restores silently", recovered.stdout)
+
+        # Even if narrow-plan.json was removed before retrying prepare, the thread is still recovered.
+        (out2 / "narrow-plan.json").unlink()
+        retry2 = stand(*prepare, env=env)
+        self.assertEqual(retry2.returncode, 0, retry2.stderr)
+        plan2 = json.loads((out2 / "narrow-plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan2["reopened_threads"].get("R1"), "t-main")
+        self.assertEqual(plan2["to_check"][0]["thread"], "t-main")
+        recovered2 = stand("replies", "--out", str(out2), "R1", env=env)
+        self.assertEqual(recovered2.returncode, 0, recovered2.stderr)
+        self.assertIn("nightly backup now restores silently", recovered2.stdout)
+
+        (out2 / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": "R1", "verdict": "DROPPED", "item": "", "evidence": "Backup rule changed and reply confirms silent restore."}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(stand("merge-verdicts", "--out", str(out2), env=env).returncode, 0)
+        s2 = stand("settle", "--out", str(out2), "--now", "2030-05-01T12:00:00Z", env=env)
+        self.assertEqual(s2.returncode, 0, s2.stderr)
+        new2 = tsv_rows(out2 / "NEW.tsv")
+        self.assertEqual((new2[0]["verdict"], new2[0]["thread"]), ("DROPPED", "t-main"))
+        ledger_lines = [l.split("\t") for l in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
+        ledger = [dict(zip(ledger_lines[0], row)) for row in ledger_lines[1:]]
+        self.assertEqual(ledger[0]["thread"], "t-main")
+
     def test_quiet_hours_tracked_board_edits_daily_cache_bypass_and_page_comments(self):
         items = [
             {"key": "TASK-1", "title": "Export job", "state": "In Progress", "group": "started", "updated_at": "2030-05-01T08:00:00Z", "text": "Finished when: Export job finishes and alerts owner."},

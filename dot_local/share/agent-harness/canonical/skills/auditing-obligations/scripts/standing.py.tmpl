@@ -1313,18 +1313,43 @@ def read_place_digests(paths):
     return digests
 
 
-def resolve_row_threads(out, reg):
+def resolve_row_threads(out, reg, prev_cache=None, prev_plan=None):
     _, ledger = read_ledger()
     by_id = {r["id"]: r for r in ledger}
     resolve = make_resolver(out)
+    plan_threads = (prev_plan.get("reopened_threads") or {}) if isinstance(prev_plan, dict) else {}
     out_map = {}
+    fallback = {}
     for r in reg:
         led = by_id.get(r["id"])
         if led and led.get("thread") and led["thread"] != "-":
             out_map[r["id"]] = led["thread"]
+            continue
+        tid = resolve(r["source"])
+        if tid != "-":
+            out_map[r["id"]] = tid
+            continue
+        saved = plan_threads.get(r["id"], "")
+        if (not saved or saved == "-") and isinstance(prev_cache, dict):
+            wkey = standing_narrow.wish_key(r["words"], r["target"], r["time"], r.get("tag_id", ""))
+            cached = prev_cache.get(wkey)
+            if isinstance(cached, dict):
+                saved = cached.get("thread", "")
+            else:
+                hits = {
+                    entry.get("thread", "")
+                    for k, entry in prev_cache.items()
+                    if k != "_runs" and isinstance(entry, dict) and entry.get("thread")
+                    and standing_narrow.row_key(r, entry["thread"]) == k
+                }
+                if len(hits) == 1:
+                    saved = next(iter(hits))
+        if saved and saved != "-":
+            out_map[r["id"]] = saved
+            fallback[r["id"]] = saved
         else:
-            out_map[r["id"]] = resolve(r["source"])
-    return out_map
+            out_map[r["id"]] = "-"
+    return out_map, fallback
 
 
 def earliest_request_time(reg, end_iso):
@@ -1403,12 +1428,18 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
     end, run_id, today = check_fmt(win["end"]), win["run_id"], win["today"]
     withdrawn_cards = load_withdrawn_cards(a.t3_home, end)
     watchdog_status = load_watchdog_status(end, stats)
-    thread_map = resolve_row_threads(a.out, reg)
+    prev_plan = read_json_dict(os.path.join(a.out, "narrow-plan.json"))
+    same_run_plan = prev_plan if prev_plan.get("run_id") == run_id else None
+    reg_real = os.path.realpath(register_path)
+    prev_reg = os.path.realpath(same_run_plan.get("register_path") or os.path.join(a.out, "OBLIGATIONS.tsv")) if same_run_plan else ""
+    prev_reopened = set(same_run_plan.get("reopened_ids") or (same_run_plan.get("reopened_threads") or {}).keys()) if same_run_plan and reg_real == prev_reg else set()
+    base_reg = [r for r in reg if r["id"] not in prev_reopened] if prev_reopened else reg
     prev_cache = read_json_dict(verdict_cache_path())
-    answers, internal = plan_sources(a.t3_home, reg, thread_map, prev_cache, end, out=a.out)
+    thread_map, fallback_threads = resolve_row_threads(a.out, base_reg, prev_cache=prev_cache, prev_plan=same_run_plan)
+    answers, internal = plan_sources(a.t3_home, base_reg, thread_map, prev_cache, end, out=a.out)
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
     plan = standing_narrow.build_narrow_plan(
-        reg,
+        base_reg,
         board_items,
         open_cards,
         answers,
@@ -1423,8 +1454,8 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
     )
     updates = tracked_updates(plan["to_check"], end, stats)
     invalidate_judgments(a.out)
-    if plan["reopened_register_rows"]:
-        write_table(register_path, obligations.COLUMNS, reg + plan["reopened_register_rows"])
+    if plan["reopened_register_rows"] or len(base_reg) != len(reg):
+        write_table(register_path, obligations.COLUMNS, base_reg + plan["reopened_register_rows"])
 
     narrow_dir = os.path.join(a.out, "narrow")
     board_dir = os.path.join(narrow_dir, "board")
@@ -1435,15 +1466,18 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
             if existing.endswith(".md"):
                 os.unlink(os.path.join(folder, existing))
 
+    reopened_threads = {**fallback_threads, **plan["reopened_threads"]}
     write_json_atomic(os.path.join(a.out, "board-snapshot.json"), board_items)
     write_json_atomic(os.path.join(a.out, "narrow-plan.json"), {
         "run_id": run_id,
         "end": end,
         "today": today,
+        "register_path": reg_real,
         "counts": plan["counts"],
         "cached_verdicts": plan["cached_verdicts"],
         "to_check": plan["to_check"],
-        "reopened_threads": plan["reopened_threads"],
+        "reopened_ids": [r["id"] for r in plan["reopened_register_rows"]],
+        "reopened_threads": reopened_threads,
         "open_cards": open_cards,
         "watchdog_gaps": plan.get("watchdog_gaps", []),
         "t3_home": a.t3_home,
