@@ -1445,11 +1445,9 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
     elif same_run_plan is None and reg_real == default_reg:
         _, ledger_rows = read_ledger()
         ledger_ids = {r["id"] for r in ledger_rows}
-        resolve = make_resolver(a.out)
         prev_reopened = {
             r["id"] for r in reg
             if re.fullmatch(r"R\d+", r["id"]) and r["id"] not in ledger_ids
-            and resolve(r["source"]) == "-"
             and (cached_entry_for_row(r, prev_cache) or {}).get("verdict") == "RULE"
         }
     else:
@@ -1474,8 +1472,6 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
     )
     updates = tracked_updates(plan["to_check"], end, stats)
     invalidate_judgments(a.out)
-    if plan["reopened_register_rows"] or len(base_reg) != len(reg):
-        write_table(register_path, obligations.COLUMNS, base_reg + plan["reopened_register_rows"])
 
     narrow_dir = os.path.join(a.out, "narrow")
     board_dir = os.path.join(narrow_dir, "board")
@@ -1504,6 +1500,8 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
         "answers": [{**{k: v for k, v in reply.items() if k != "text"},
                      "digest": standing_narrow.sha256_hex(reply["text"])} for reply in plan["answers"]],
     })
+    if plan["reopened_register_rows"] or len(base_reg) != len(reg):
+        write_table(register_path, obligations.COLUMNS, base_reg + plan["reopened_register_rows"])
 
     task_path = ""
     if plan["to_check"]:

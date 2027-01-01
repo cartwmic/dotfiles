@@ -1393,20 +1393,35 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertIn("nightly backup now restores silently", recovered.stdout)
 
-        # Even if narrow-plan.json was removed before retrying prepare, the thread and reopened notice are still recovered.
-        (out2 / "narrow-plan.json").unlink()
-        retry2 = stand(*prepare, env=env)
-        self.assertEqual(retry2.returncode, 0, retry2.stderr)
-        pinfo2 = json.loads(retry2.stdout.strip())
-        self.assertEqual((pinfo2["rules_reopened"], pinfo2["to_check"]), (1, 1))
-        plan2 = json.loads((out2 / "narrow-plan.json").read_text(encoding="utf-8"))
-        self.assertEqual(plan2["reopened_threads"].get("R1"), "t-main")
-        self.assertEqual(plan2["to_check"][0]["thread"], "t-main")
-        self.assertTrue(plan2["to_check"][0]["reopened_rule"])
-        self.assertIn("REOPENED STANDING RULE", (out2 / "narrow" / "requests" / "R1.md").read_text(encoding="utf-8"))
-        recovered2 = stand("replies", "--out", str(out2), "R1", env=env)
-        self.assertEqual(recovered2.returncode, 0, recovered2.stderr)
-        self.assertIn("nightly backup now restores silently", recovered2.stdout)
+        # Even if narrow-plan.json was removed before retrying prepare (whether the reopened
+        # row's source is an old unmapped path or a relative path that still resolves in this
+        # run's THREADS.tsv), the thread and reopened notice are still recovered.
+        for source_override in (None, "threads/t-main.json"):
+            if source_override is not None:
+                (out2 / "threads").mkdir(exist_ok=True)
+                (out2 / "threads/t-main.json").write_text("{}", encoding="utf-8")
+                (out2 / "THREADS.tsv").write_text(
+                    "thread_id\tfile\n" f"t-main\t{out2 / 'threads/t-main.json'}\n",
+                    encoding="utf-8",
+                )
+                reg_text = (out2 / "OBLIGATIONS.tsv").read_text(encoding="utf-8")
+                (out2 / "OBLIGATIONS.tsv").write_text(
+                    reg_text.replace(str(out1 / "threads/t-main.json"), source_override),
+                    encoding="utf-8",
+                )
+            (out2 / "narrow-plan.json").unlink()
+            retry2 = stand(*prepare, env=env)
+            self.assertEqual(retry2.returncode, 0, retry2.stderr)
+            pinfo2 = json.loads(retry2.stdout.strip())
+            self.assertEqual((pinfo2["rules_reopened"], pinfo2["to_check"]), (1, 1))
+            plan2 = json.loads((out2 / "narrow-plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(plan2["reopened_threads"].get("R1"), "t-main")
+            self.assertEqual(plan2["to_check"][0]["thread"], "t-main")
+            self.assertTrue(plan2["to_check"][0]["reopened_rule"])
+            self.assertIn("REOPENED STANDING RULE", (out2 / "narrow" / "requests" / "R1.md").read_text(encoding="utf-8"))
+            recovered2 = stand("replies", "--out", str(out2), "R1", env=env)
+            self.assertEqual(recovered2.returncode, 0, recovered2.stderr)
+            self.assertIn("nightly backup now restores silently", recovered2.stdout)
 
         (out2 / "narrow" / "judged.jsonl").write_text(
             json.dumps({"id": "R1", "verdict": "DROPPED", "item": "", "evidence": "Backup rule changed and reply confirms silent restore."}) + "\n",
