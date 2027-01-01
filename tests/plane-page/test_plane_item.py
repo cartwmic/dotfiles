@@ -47,6 +47,8 @@ def items(count, state="s-todo"):
 
 
 class FakePlane(BaseHTTPRequestHandler):
+    counting = threading.Lock()
+
     def log_message(self, *args):
         pass
 
@@ -109,6 +111,11 @@ class FakePlane(BaseHTTPRequestHandler):
             state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": "s-todo", **body})
             return self.reply(201, state["items"][-1])
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/activities/"):
+            if "activities_left" in state:
+                with FakePlane.counting:
+                    state["activities_left"] -= 1
+                    if state["activities_left"] < 0:
+                        return self.reply(500, {})
             return self.reply(200, {"results": state.get("activities", [])})
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/comments/"):
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].split("/")[0]
@@ -246,6 +253,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_lead_uses_the_stored_chat_spelling_for_assignment_and_pass(self):
         store = Path(self.tmp.name) / ".t3"
+        self.ended_review(store)
         self.state.update(items=items(2, "s-prog"))
         for i, (chat, note) in enumerate([("one", "mcp:one"), ("mcp:two", "two")], 1):
             t3_store.add(store, "orchestration_v2_projection_threads", thread_id=chat, created_at="01",
@@ -278,6 +286,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_resumed_chat_uses_only_one_current_open_lead_note(self):
         store = Path(self.tmp.name) / ".t3"
+        self.ended_review(store)
         self.state.update(items=items(10, "s-prog"))
         self.state["items"][7]["state"] = "s-done"
         self.state["items"][8]["state"] = "s-gone"
@@ -329,6 +338,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_settled_chats_keep_their_open_ticket_and_closed_ones_do_not(self):
         store = Path(self.tmp.name) / ".t3"
+        self.ended_review(store)
         self.state.update(items=items(3, "s-prog"))
         self.state["items"][2]["state"] = "s-done"
         for chat, job, archived in [("lead", "WORK-1", None), ("helper", "WORK-1", None), ("gone", "WORK-2", "02"),
@@ -350,6 +360,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_order_follows_current_parent_until_helper_gets_its_own_job(self):
         store = Path(self.tmp.name) / ".t3"
+        self.ended_review(store)
         directory = Path(self.tmp.name) / "steward-checks/allowances"
         directory.mkdir(parents=True)
         (directory / "dispatch.json").write_text(json.dumps({"starts": [
@@ -406,77 +417,70 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(second["workers"], ["child", "loose", "player"])
         self.assertEqual(self.rows()[-1]["no_job"], [])
 
-    def test_activity_reads_live_sources_and_preserves_other_labels(self):
-        self.state.update(identifier="AGENT", items=items(2))
+    def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
+        self.state.update(identifier="AGENT", items=items(2, "s-prog"))
         names = ["Working now", "Paused", "Waiting", "Not started", "May pass the pace"]
         self.state["labels"] = [dict(name=n, id=str(i)) for i, n in enumerate(names)]
         item = self.state["items"][0]
-        item.update(labels=["4"], updated_at="01", state="s-prog")
-        self.state["comments"]["item-1"] = [dict(id="1", comment_html="<p>Given to: lead</p>", created_at="01"),
-            dict(id="2", comment_html="<p>Waits for: delivery: report, until 2026-01-01</p>", created_at="02")]
+        item.update(labels=["4"], updated_at="01")
+        self.state["comments"]["item-1"] = [dict(id="1", comment_html="<p>Given to: lead</p>", created_at="01")]
         root = Path(self.tmp.name)
         store = root / ".t3"
-        t3_store.add(store, "orchestration_v2_projection_runs", run_id="r", thread_id="lead", status="running", completed_at=None, payload_json='{"startedAt":"2026-12-31T01:00:00Z"}')
-        t3_store.add(store, "orchestration_v2_projection_run_attempts", run_id="r", attempt_id="a")
-        t3_store.add(store, "orchestration_v2_projection_provider_turns", run_attempt_id="a", provider_turn_id="turn")
-        t3_store.add(store, "workflow_runs", workflow="review", status="running", ended_at=None, input_json='{"repo":"x/y","pr":5}', run_id="w")
-        (root / "coordinator").mkdir()
-        (root / "coordinator/actions.jsonl").touch()
-        tool = root / "task-cost"
-        tool.write_text("#!/bin/sh\nprintf 'turn\\tAGENT-1\\twritten\\n'\n")
-        tool.chmod(0o755)
-        env = dict(self.env(), XDG_STATE_HOME=str(root), PATH=str(root)+":"+os.environ["PATH"])
-        def read():
-            return inproc.run(SCRIPT, "list", "AGENT", "--activity", "--json", env=env)
-        first = read()
-        self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertTrue(json.loads(first.stdout)[0]["working"])
-        tool.write_text("#!/bin/sh\nprintf 'turn\\tseveral jobs\\twritten\\n'\n")
-        notice = root / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
-        notice.parent.mkdir(parents=True)
-        notice.write_text("import sys\nopen(%r, 'a').write(sys.stdin.read())" % str(root / "warnings"))
-        result = inproc.run(SCRIPT, "list", "AGENT", "--activity", "--json", "--reader-run", "test", env=env)
-        self.assertFalse(json.loads(result.stdout)[0]["working"])
-        self.assertEqual((root / "warnings").read_text().count("lead"), 1)
-        tool.write_text("#!/bin/sh\nexit 1\n")
-        self.assertNotEqual(read().returncode, 0)
-        t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "r", status="completed")
-        quiet = json.loads(read().stdout)[0]
-        self.assertFalse(quiet["working"])
-        self.assertTrue(quiet["waiting"])
-        digest = "a"*64
-        (root/"coordinator/intents").mkdir(parents=True)
-        (root/"coordinator/intents"/(digest+".json")).write_text('{"plane":"Plane: AGENT-1"}')
-        (root/"coordinator/actions.jsonl").write_text(json.dumps(dict(action="review", stage="evidence", intent=digest, repo="x/y", pr=5)))
-        self.assertTrue(json.loads(read().stdout)[0]["working"])
+        for chat, parent in [("lead", None), ("helper", "lead")]:
+            t3_store.add(store, "orchestration_v2_projection_threads", thread_id=chat, created_at="01", title=chat, archived_at=None,
+                         deleted_at=None, payload_json=json.dumps(dict(settledAt="02", lineage=dict(parentThreadId=parent))))
+        t3_store.add(store, "orchestration_v2_projection_messages", thread_id="lead", message_id="m", created_at="01", role="user",
+                     payload_json=json.dumps(dict(createdBy="agent", text="Job: AGENT-1")))
+        for chat in ("lead", "helper"):
+            t3_store.add(store, "orchestration_v2_projection_runs", run_id=chat, thread_id=chat, status="completed", completed_at="01", payload_json="{}")
+        t3_store.add(store, "workflow_runs", workflow="review", status="waiting", ended_at=None, input_json='{"repo":"x/y","pr":5,"notifyThreadId":"mcp:lead"}', run_id="w")
+        intents = root / "coordinator/intents"
+        intents.mkdir(parents=True)
+        actions = intents.parent / "actions.jsonl"
+        actions.touch()
+        env = self.env(XDG_STATE_HOME=str(root), AGENT_COORDINATOR_THREAD_ID="co")
+        def working():
+            done = inproc.run(SCRIPT, "list", "AGENT", "--leads", "--assignments", "--json", env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return [r["working"] for r in json.loads(done.stdout)["jobs"]]
+        self.assertEqual(working(), [True, False])
+        (intents / ("a" * 64 + ".json")).write_text('{"plane":"Plane: AGENT-2"}')
+        actions.write_text(json.dumps(dict(action="review", stage="evidence", intent="a" * 64, repo="x/y", pr=5)) + "\n")
+        self.assertEqual(working(), [False, True], "a review stays with the ticket of its change")
         t3_store.finish_workflow(store, "w")
-        self.assertFalse(json.loads(read().stdout)[0]["working"])
+        self.assertEqual(working(), [False, False])
+        t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "helper", status="running", completed_at=None)
+        self.assertEqual(working(), [True, False])
+        t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "helper", status="completed", completed_at="03")
         if Path("/proc/self/stat").exists():
-            active = root / "kgate/active"
-            active.mkdir(parents=True)
-            record = active / "test.json"
             start = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
+            record = root / "kgate/active/test.json"
+            record.parent.mkdir(parents=True)
             record.write_text(json.dumps(dict(thread="mcp:lead", pid=os.getpid(), start=start)))
-            self.assertTrue(json.loads(read().stdout)[0]["working"])
+            self.assertEqual(working(), [True, False])
             record.unlink()
-            self.assertFalse(json.loads(read().stdout)[0]["working"])
-            wake = root / "run-and-wake"
-            wake.mkdir()
-            entry = dict(event="start", job="install", thread="mcp:lead", cmd=["dotfiles-apply", "--contains", "a"*40],
-                         pid=os.getpid(), pid_start=start)
-            log = wake / "log.jsonl"
+            log = root / "run-and-wake/log.jsonl"
+            log.parent.mkdir()
+            entry = dict(event="start", thread="mcp:lead", cmd=["dotfiles-apply"], pid=os.getpid(), pid_start=start)
             log.write_text(json.dumps(entry) + "\n")
-            self.assertTrue(json.loads(read().stdout)[0]["working"])
+            self.assertEqual(working(), [True, False])
+            log.write_text(json.dumps(dict(entry, cmd=["bash", "-c", "until kgate list; do :; done"])) + "\n")
+            self.assertEqual(working(), [False, False], "a waiting loop is no work")
             log.write_text(json.dumps(dict(entry, pid_start="0")) + "\n")
-            self.assertFalse(json.loads(read().stdout)[0]["working"])
+            self.assertEqual(working(), [False, False], "the number belongs to another process now")
         self.state.update(writer=self.log.with_name("plane-item.lock"), unprotected=[])
         def write(label):
-            return inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([dict(key="AGENT-1", label=label)]), env=env)
+            return inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([dict(key="AGENT-1", labels=[label])]), env=env)
         for label in names[:4]:
             self.assertEqual(write(label).returncode, 0)
             self.assertEqual(item["labels"], [str(names.index(label)), "4"])
         self.assertEqual(self.state["unprotected"], [])
         self.assertNotEqual(write(names[4]).returncode, 0)
+        gone = self.state["labels"].pop(1)
+        self.assertEqual(write(gone["name"]).returncode, 0)
+        self.assertEqual((item["labels"], self.rows()[-1]["missing_labels"]), (["4"], ["Paused"]))
+        self.state["labels"].insert(1, gone)
+        self.assertEqual(write(names[3]).returncode, 0)
         self.state["fail_patch"] = True
         self.assertNotEqual(write("Working now").returncode, 0)
         self.assertEqual(item["labels"], ["3", "4"])
@@ -512,9 +516,35 @@ class PlaneItemTests(unittest.TestCase):
         rows = read()
         self.assertEqual([key for key, row in rows.items() if "priority_history" in row], ["WORK-1"])
         self.assertEqual(rows["WORK-1"]["priority_history"]["events"], [{"at": "2027-01-02T10:00:00Z", "to": "high", "by": "owner"}])
+        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-02T11:00:00Z", "old_value": "none", "new_value": "low", "actor": "u-agents"}]
+        self.state["items"][0].update(created_at="2027-01-02T09:00:00Z", updated_at="2027-01-03T11:00:00Z")
+        self.assertEqual([e["by"] for e in read()["WORK-1"]["priority_history"]["events"]], ["agents"], "a ticket made without a priority holds no choice")
         self.state["members"] = []
         rows = read()
         self.assertEqual([key for key, row in rows.items() if row.get("history_failed")], ["WORK-1"], "one that cannot be read is said to be so, and the list still comes")
+
+    def test_a_read_cut_short_after_a_large_change_goes_on_where_it_stopped(self):
+        self.state.update(items=items(150, "s-prog"), page_size=200)
+        for item in self.state["items"]:
+            item.update(created_at="2026-12-01T10:00:00Z", created_by="u-owner", updated_at="2026-12-31T10:00:00Z")
+        self.state["activities"] = [{"field": "priority", "created_at": "2026-12-31T09:00:00Z", "old_value": "none", "new_value": "high", "actor": "u-owner"}]
+        def read():
+            self.state["requests"].clear()
+            done = self.run_script("list", "WORK", "--leads", "--json", "--priorities-since", "2026-12-31T00:00:00Z")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rows = json.loads(done.stdout)
+            asked = [str(r) for r in self.state["requests"]]
+            return sum("priority_history" in r for r in rows), sum("/activities/" in r for r in asked), sum("/comments/" in r for r in asked)
+        self.state["activities_left"] = 60
+        self.assertEqual(read()[0], 60)
+        del self.state["activities_left"]
+        self.assertEqual(read(), (150, 90, 0))
+        self.assertEqual(read(), (150, 0, 0))
+        self.state["items"][0]["updated_at"] = "2026-12-31T11:00:00Z"
+        self.assertEqual(read(), (150, 1, 1), "a changed ticket is read again")
+        self.state["items"][0]["updated_at"] = datetime.now(timezone.utc).isoformat()
+        read()
+        self.assertEqual(read(), (150, 1, 2), "a fresh change is not trusted yet")
 
     def test_putting_back_names_the_chat_that_changed_it(self):
         self.state["items"][0]["priority"] = "low"
@@ -620,6 +650,9 @@ class PlaneItemTests(unittest.TestCase):
         result = inproc.run(SCRIPT, "list", "WORK", "--newest", env=self.env())
         self.assertEqual((result.returncode, result.stdout), (0, "2026-12-09T10:00:00Z\n"), result.stderr)
         self.assertEqual(sum(path.endswith("/issues/") for _, path in self.state["requests"]), 1)
+
+    def ended_review(self, store):
+        t3_store.add(store, "workflow_runs", run_id="ended", workflow="review", status="completed", ended_at="01", input_json="{}")
 
     def env(self, **extra):
         env = {**self.reviewers.env, "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_address[1], "PLANE_API_KEY": KEY,

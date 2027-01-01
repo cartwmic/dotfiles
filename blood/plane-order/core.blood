@@ -14,6 +14,8 @@ pub struct Job {
     pub labels: Vec<str> = []
     pub lead: str = ""
     pub workers: Vec<str> = []
+    /// One of its chats has a turn, a test, a review or an installation running.
+    pub working: bool = false
     pub handoff: str = ""
     pub waits_for_owner: bool = false
     /// The item this job waits for is finished.
@@ -191,6 +193,55 @@ pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str) -> Vec<Ra
     out
 }
 
+@derive(std.Json)
+pub struct Activity { pub key: str, pub labels: Vec<str> }
+
+/// A large change is written over several minutes, so that it never fills a whole read.
+pub const LABELS_AT_ONCE: u64 = 20
+
+priv const ACTIVITY: [str; 4] = ["Working now", "Paused", "Waiting", "Not started"]
+
+priv fn is_activity(label: str) -> bool {
+    for known in ACTIVITY { if known == label { return true } }
+    false
+}
+
+priv fn holds(chats: [str], lead: str) -> bool {
+    if lead.is_empty() { return false }
+    for id in chats { if bare(id) == bare(lead) { return true } }
+    false
+}
+
+/// Everything that is true now. A job held while it waits shows both.
+priv fn activity_of(job: Job, held: [str]) -> Vec<str> {
+    if !is_open(job) { return [] }
+    if job.working { return ["Working now".clone()] }
+    let out: Vec<str> = []
+    if holds(held, job.lead) { out.push("Paused") }
+    if job.waits_for_owner || std.text.ascii_lower_str(job.handoff).starts_with("waits for:") { out.push("Waiting") }
+    if out.is_empty() && job.lead.is_empty() && (job.group == "backlog" || job.group == "unstarted") { out.push("Not started") }
+    out
+}
+
+priv fn bare(chat: str) -> str { if chat.starts_with("mcp:") { chat[4..chat.len()].clone() } else { chat.clone() } }
+
+/// The labels that differ from what the board shows. What works or stopped working comes first.
+pub fn activity(jobs: [Job], held: [str]) -> Vec<Activity> {
+    let first: Vec<Activity> = []
+    let rest: Vec<Activity> = []
+    for job in jobs {
+        let labels = activity_of(job, held)
+        let shown = job.labels.filter { s => is_activity(s) }
+        let same = shown.len() == labels.len()
+        for label in labels { if !shown.contains(label) { same = false } }
+        if same { continue }
+        let change = Activity { key: job.key.clone(), labels: labels.clone() }
+        if labels.contains("Working now") || shown.contains("Working now") { first.push(change) } else { rest.push(change) }
+    }
+    for change in rest { first.push(change.clone()) }
+    first
+}
+
 pub fn priorities(jobs: [Job]) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     for job in jobs { if is_open(job) { out.insert(job.key.clone(), job.priority.clone()) } }
@@ -259,6 +310,6 @@ pub fn judge(history: History, changed_at: str, now_ms: i64) -> Verdict {
     }
     if history.events.len() > 0 && history.events[history.events.len() - 1].to != history.priority && now_ms - ms(changed_at) < FULL_READ_MS { return .Unknown }
     let .Some(theirs) = owner else { return .Keep }
-    if theirs == "none" || theirs == history.priority { return .Keep }
+    if theirs == history.priority { return .Keep }
     if now_ms - last_ms < SETTLE_MS { .Wait(theirs) } else { .PutBack(theirs) }
 }

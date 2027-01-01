@@ -22,10 +22,23 @@ A manual hold belongs to one chat. Whoever placed it can run `pace-check release
 
 Agents use their own account. When an agent changes a priority the owner set, the reader uses the owner's choice and attempts to restore it in Plane. On success it leaves a comment and tells the chat that made the change when the call can be identified. If the write fails, the reader retries. The read warning does not cover a refused write. If the board still shows the wrong priority, check the logs below for a failed correction and tell the Coordinator which ticket needs attention. History before the separate agent account on 30 December 2026 at 17:48 UTC is excluded.
 
-For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD/MESSAGE`. Check that the owner named this ticket and priority before you cite the message. The command records the reference without verifying the words. If the owner clears a priority, ask the Coordinator before changing it. The reader can still replace a cleared priority. To put a job below Medium, choose Low.
+For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD/MESSAGE`. Check that the owner named this ticket and priority before you cite the message. The command records the reference without verifying the words. A cleared priority counts as the owner's choice too: the job stays last until the owner chooses again. Ask the Coordinator before changing it. A ticket that never had a priority holds no choice. To put a job below Medium, choose Low.
+
+## What the board shows
+
+Each minute the reader labels the open tickets. Agents and people do not set these by hand, because the next read puts them right.
+
+- **Working now**: one of its chats has a turn, a `kgate` test run or an installation running, or its change is in review or landing. Reminders and waiting loops do not count. A review counts for the ticket of its change, also when the chat has moved on.
+- **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. The board does not say yet which one it is or what ends it. Several holds can apply at once, and Paused stays until the last one is gone. `pace-check list --json` shows them all: by hand in `held_threads`, by a stopped plan in `stopped_threads` and `stopped_plans`, saved messages in `held`.
+- **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, a wait for room included. The note says what ends it. A ticket that waits for the owner counts too.
+- **Not started**: no lead, and the ticket is in the backlog or still to do.
+
+A ticket can be paused and waiting at once, and then it shows both labels. Both must end before it goes on. When the wait ends, the holds still apply.
+
+A started ticket without a label has an idle lead or no lead. A closed ticket has none. The reader writes at most 20 labels a minute, working jobs first, and always after the order. If labels cannot be written for 30 minutes, the Coordinator gets a warning. The order goes on. A label that does not exist in Plane is named in the log. Its tickets lose the label that no longer holds and get no new one. The agents' account cannot create labels.
 
 ## Check or stop the reader
 
-Run `plane-order show` for the current order and last successful read. Automatic activity labels stay paused until the separate activity update. Progress and automatic switching come later. The order alone does not start a job, lift a hold or show progress. Calling a review final gives it no special protection.
+Run `plane-order show` for the current order and last successful read. Progress and automatic switching come later. The order alone does not start a job, lift a hold or show progress. Calling a review final gives it no special protection.
 
 Run `plane-order off` to keep the last order and allow manual ranks again. Run `plane-order on` to resume. The timer writes the order to `~/.local/state/pace-check/ranks.json`. Match the action id in `~/.local/state/plane-order/log.jsonl` to `reader_run` in `~/.local/state/agent-harness/plane-item.jsonl` to see assignments, priority changes and failures.

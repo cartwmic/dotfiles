@@ -68,7 +68,7 @@ class PlaneOrder(unittest.TestCase):
         path = self.dir / "sent"
         return path.read_text() if path.exists() else ""
 
-    def test_assignments_refresh_without_label_writes_even_on_a_quiet_board(self):
+    def test_assignments_refresh_even_on_a_quiet_board(self):
         self.jobs[2].update(labels=["May pass the pace"], workers=["x", "y"])
         self.script("pace-check", 'echo \'{"held_threads":["x"],"stopped_threads":["y"],"ranks":[{"thread":"old"}]}\'')
         self.assertEqual(self.run_it().returncode, 0)
@@ -95,7 +95,6 @@ class PlaneOrder(unittest.TestCase):
             self.assertEqual(self.run_it().returncode, 0)
             self.assertEqual((self.dir / "alerts").read_text().count("mcp:b"), count)
         calls = (self.dir / "calls").read_text()
-        self.assertNotIn("activity", calls)
         for chat in ("x","y","old"):
             self.assertIn("--chat " + chat, calls)
         before = self.ranks.read_bytes()
@@ -104,6 +103,50 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.run_it().returncode, 1)
         self.assertFalse((self.dir / "changes").exists())
         self.assertEqual(before, self.ranks.read_bytes())
+
+    def test_a_large_label_change_is_written_in_parts_after_the_order(self):
+        self.jobs = [dict(key=f"JOB-{n}", group="started", priority="low", labels=[], lead=f"mcp:{n}", working=n == 150) for n in range(1, 151)]
+        client = (self.dir / "plane-item").read_text()
+        self.script("plane-item", client.split("\n", 2)[2].replace('case "$*" in', 'case "$*" in activity*) cp "$D/state/pace-check/ranks.json" "$D/then"; cat > "$D/written";;', 1))
+        self.script("pace-check", "echo '%s'" % json.dumps(dict(held_threads=[f"mcp:{n}" for n in range(1, 150)])))
+        written = []
+        self.jobs[149]["priority"] = "high"
+        def log():
+            return json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
+        for left in (130, 110, 90, 70, 50, 30, 10, 0):
+            self.assertEqual(self.run_it().returncode, 0)
+            part = json.loads((self.dir / "written").read_text())
+            self.assertEqual(json.loads((self.dir / "then").read_text())["entries"][0]["thread"], "mcp:150", "the order is there before the labels")
+            self.assertEqual((len(log()["labels"]), log()["labels_left"]), (len(part), left))
+            for change in part:
+                self.jobs[int(change["key"][4:]) - 1]["labels"] = change["labels"]
+            written += part
+        self.assertEqual(written[0], dict(key="JOB-150", labels=["Working now"]))
+        self.assertEqual(sorted(c["labels"][0] for c in written), ["Paused"] * 149 + ["Working now"])
+        pace = (self.dir / "pace-check").read_text()
+        for holds, chats in [(dict(held=[dict(thread="mcp:1", plan="codex")]), range(2, 150)), (dict(stopped_threads=["1"]), range(2, 150)), (dict(), range(1, 150))]:
+            (self.dir / "written").unlink(missing_ok=True)
+            self.script("pace-check", "echo '%s'" % json.dumps(dict(holds, held_threads=[f"mcp:{n}" for n in chats])))
+            self.assertEqual(self.run_it().returncode, 0)
+            self.assertFalse((self.dir / "written").exists(), "each kind of hold shows the same label")
+        (self.dir / "pace-check").write_text(pace)
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertFalse((self.dir / "written").exists(), "nothing changed, so nothing is written")
+        self.jobs[149].update(working=False)
+        self.jobs[0]["history_failed"] = True
+        self.newest = "2026-12-30T10:05:00Z"
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertFalse((self.dir / "written").exists(), "one ticket that cannot be read keeps back the labels of all")
+        self.jobs[0]["history_failed"] = False
+        self.jobs[149]["priority"] = "urgent"
+        self.newest = "2026-12-30T10:06:00Z"
+        self.script("plane-item", client.split("\n", 2)[2].replace('case "$*" in', 'case "$*" in activity*) exit 1;;', 1))
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertEqual(self.order()[0], "mcp:150", "a label that cannot be written does not hold up the order")
+        self.assertEqual(log()["failed"], ["activity labels"])
+        since = json.loads((self.dir / "state/plane-order/state.json").read_text())["failing_since_ms"]
+        self.run_it()
+        self.assertEqual(json.loads((self.dir / "state/plane-order/state.json").read_text())["failing_since_ms"], since, "a lasting fault reaches the 30 minute warning")
 
     def test_a_raised_job_goes_first_without_a_multi_job_notice(self):
         self.assertEqual(self.run_it().returncode, 0)
@@ -162,13 +205,11 @@ class PlaneOrder(unittest.TestCase):
         failed = self.run_it()
         self.assertEqual(self.ranks.read_bytes(), before)
         self.assertFalse(self.sent())
-        self.assertNotIn("activity AGENT", (self.dir / "calls").read_text())
         self.assertEqual(failed.returncode, 1)
         self.assertIn("JOB-3", failed.stderr)
         self.jobs[2]["history_failed"] = False
         self.assertEqual(self.run_it().returncode, 0)
         self.assertEqual(self.order()[0], "mcp:a")
-        self.assertNotIn("activity AGENT", (self.dir / "calls").read_text())
 
     def test_a_change_whose_history_cannot_be_read_waits(self):
         self.jobs[0]["priority"] = "urgent"

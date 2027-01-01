@@ -71,7 +71,7 @@ import argparse
 import fcntl
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import html
 import http.client
 import json
@@ -1164,25 +1164,46 @@ def release_answers(rows):
     return apply_delivered(rows, delivered)
 
 
-def read_handoffs(plane, project_id, rows, prior, entries=None, activity=False):
+def kept_read(entry, kind, read):
+    """One ticket's comments or history. Each answer is saved as it arrives, so a list that runs out of time goes on from there. A change in the last two minutes is read again: Plane writes its history a moment later."""
+    changed = str(entry.get("updated_at") or "")
+    if not changed or changed >= (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat():
+        return read()
+    path = log_path().parent / "plane-item-reads" / ("%s.%s.json" % (quote(entry["id"]), kind))
+    try:
+        saved = json.loads(path.read_text())
+        if saved["updated_at"] == changed:
+            return saved["found"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    found = list(read())
+    fresh = path.with_name("%s.%s" % (path.name, uuid.uuid4().hex))
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fresh.touch(mode=0o600)  # the comments are private
+        fresh.write_text(json.dumps({"updated_at": changed, "found": found}))
+        os.replace(fresh, path)
+    except OSError:
+        pass  # the next run reads it again
+    return found
+
+
+def read_handoffs(plane, project_id, rows, prior, entries=None):
     def read(row):
         cached = prior.get(row["key"], {})
-        if (not (activity and cached.get("released")) and row["updated_at"] and cached.get("updated_at") == row["updated_at"]
+        if (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
                 and cached.get("reader") == HANDOFF_READER and cached.get("key") == row["key"]
                 and isinstance(cached.get("request"), bool) and isinstance(cached.get("handoff"), str)
                 and cached.get("words") and "lead" in cached and "wake_id" in cached):
             return cached.copy()
         entry = entries[row["key"]] if entries is not None else plane.lookup(row["key"])[1]
-        comments = plane.comments(project_id, entry["id"])
+        comments = kept_read(entry, "comments", lambda: plane.comments(project_id, entry["id"]))
         fields = handoff_fields(entry.get("description_html"), comments)
         return {**fields, "reader": HANDOFF_READER, "key": row["key"],
                 "updated_at": row["updated_at"], "created_at": row["created_at"]}
 
     with ThreadPoolExecutor(5) as pool:
         out = list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
-    if activity:
-        for entry in out:
-            entry["waiting"] = entry["handoff"].startswith("Waits for:")
     return release_answers(out)
 
 
@@ -1270,7 +1291,7 @@ def assign_chats(rows, chats, extra):
     launches = {s["id"]: s for s in starts if s.get("id") and s.get("kind") in ("lead", "player")}
     tickets = {r["key"]: r for r in rows if r["group"] not in ("completed", "cancelled")}
     for row in tickets.values():
-        row["workers"] = []
+        row.update(workers=[], working=False)
     coordinator = os.environ.get("AGENT_COORDINATOR_THREAD_ID")
     if not coordinator:
         coordinator = (root / "agent-ops/coordinator-thread-id").read_text().strip()
@@ -1290,6 +1311,15 @@ def assign_chats(rows, chats, extra):
             running.add(thread)
             if not scheduled:
                 ordinary.add(thread)
+        reviews = [json.loads(raw) for raw, in conn.execute("""SELECT input_json FROM workflow_runs
+            WHERE ended_at IS NULL AND workflow IN ('review','land') AND status IN ('running','waiting')""")]
+        changes = {(r.get("repo"), n): r.get("notifyThreadId") for r in reviews for n in r.get("prs") or [r.get("pr")]}
+        reviewed = reviewed_tickets(root, changes)
+        for key in reviewed.values():
+            if key in tickets:
+                tickets[key]["working"] = True
+        busy = running | {t for t in linked_processes(root) if t}
+        busy |= {t for change, t in changes.items() if t and reviewed.get(change) not in tickets}
         names = {}
         def stored_name(thread):
             if thread and thread not in names:
@@ -1306,7 +1336,8 @@ def assign_chats(rows, chats, extra):
             row["lead"] = stored_name(row.get("lead", "").rstrip(",.;)"))
             if row["lead"]:
                 board_leads.setdefault(row["lead"], []).append(row["key"])
-        selected = {stored_name(t) for t in set(chats) | running} | board_leads.keys() | launches.keys()
+        busy = {stored_name(t) for t in busy}
+        selected = {stored_name(t) for t in chats} | busy | board_leads.keys() | launches.keys()
         records = {}
         def lookup(thread, seen=()):
             if not thread or thread in seen:
@@ -1342,10 +1373,10 @@ def assign_chats(rows, chats, extra):
                 continue
             key = lookup(thread)
             meta, _ = records[thread]
-            if thread in coordinators or (meta and (meta[2] == "Main" or (thread not in running and any(meta[3:5])))):
+            if thread in coordinators or (meta and (meta[2] == "Main" or (thread not in busy and any(meta[3:5])))):
                 continue
             if key not in tickets:
-                if meta and meta[5] and thread not in running:
+                if meta and meta[5] and thread not in busy:
                     continue
                 title = (meta[2] or "") if meta else ""
                 if ((thread in running and thread not in ordinary)
@@ -1355,6 +1386,7 @@ def assign_chats(rows, chats, extra):
                 unassigned.append(thread)
                 continue
             row = tickets[key]
+            row["working"] = row["working"] or thread in busy
             if thread != row["lead"]:
                 row["workers"].append(thread)
             links.append([thread, key])
@@ -1362,39 +1394,28 @@ def assign_chats(rows, chats, extra):
     for row in tickets.values():
         if assigned.get(row["lead"]) != row["key"]:
             row["lead"] = ""
-    extra.update(no_job=unassigned, assignments=links)
+    extra.update(no_job=unassigned, assignments=links, working=[k for k, r in tickets.items() if r["working"]])
     return {"jobs": rows, "no_job": unassigned}
 
 
-def running_work():
-    store = Path.home() / ".t3/userdata/statev2.sqlite"
-    with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
-        turns = db.execute("""
-            SELECT r.thread_id,t.provider_turn_id,substr(json_extract(r.payload_json,'$.startedAt'),1,10)
-            FROM orchestration_v2_projection_runs r
-            JOIN orchestration_v2_projection_run_attempts a USING(run_id)
-            JOIN orchestration_v2_projection_provider_turns t ON t.run_attempt_id=a.attempt_id
-            WHERE r.status IN ('queued','preparing','starting','running','waiting')
-              AND r.status='running' AND r.completed_at IS NULL""").fetchall()
-        workflows = db.execute("""SELECT input_json FROM workflow_runs WHERE ended_at IS NULL
-            AND workflow IN ('review','land') AND status IN ('running','waiting')""").fetchall()
-    jobs = {}
-    if turns:
-        today = datetime.now(timezone.utc).date().isoformat()
-        since = min([today] + [day for _, _, day in turns if day])
-        result = subprocess.run(["task-cost", "--turns", "--since", since, "--until", today],
-                                capture_output=True, text=True, timeout=60, check=True)
-        jobs = dict(line.split("\t")[:2] for line in result.stdout.splitlines())
-    return turns, jobs, workflows
+def is_alive(pid, start):
+    """Whether this is still the same process: a number can be given to another one later."""
+    try:
+        fields = (Path("/proc") / str(int(pid)) / "stat").read_text().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return fields[0] != "Z" and fields[19] == str(start)
 
 
 def linked_processes(root):
+    """The chats whose test or installation still runs on this computer. `kgate` records each run itself, also one inside a script. Other background commands are mostly reminders and waiting loops, which are no work."""
     for path in (root / "kgate/active").glob("*.json"):
         try:
             entry = json.loads(path.read_text())
         except FileNotFoundError:
             continue
-        yield entry["pid"], entry["start"], entry.get("thread")
+        if is_alive(entry["pid"], entry["start"]):
+            yield entry.get("thread")
     log = root / "run-and-wake/log.jsonl"
     if log.exists():
         with log.open("rb") as stream:
@@ -1403,68 +1424,28 @@ def linked_processes(root):
                     continue
                 entry = json.loads(line)
                 cmd = entry.get("cmd")
-                if (entry.get("event") == "start" and entry.get("pid") and cmd
-                        and Path(cmd[0]).name in ("dotfiles-apply", "kgate")):
-                    yield entry["pid"], entry.get("pid_start"), entry.get("thread")
+                if (entry.get("event") == "start" and entry.get("pid") and cmd and Path(cmd[0]).name in ("dotfiles-apply", "kgate")
+                        and is_alive(entry["pid"], entry.get("pid_start"))):
+                    yield entry.get("thread")
 
 
-def active_jobs(rows, work, extra, notify):
-    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    turns, jobs, workflows = work
-    leads = {}
-    keys = set()
-    for row in rows:
-        if row["group"] not in ("completed", "cancelled"):
-            keys.add(row["key"])
-            if row.get("lead"):
-                for alias in thread_aliases(row["lead"].rstrip(",.;)")):
-                    leads.setdefault(alias, set()).add(row["key"])
-    active, unknown = set(), set()
-    for thread, turn, _ in turns:
-        key = jobs.get(turn)
-        if key in keys:
-            active.add(key)
-        elif key in ("all tasks", "checks"):
-            continue
-        elif key in (None, "no record") and len(leads.get(thread, ())) == 1:
-            active.update(leads[thread])
-        else:
-            unknown.add(thread)
-    for pid, start, thread in linked_processes(root):
-        try:
-            proc = Path("/proc") / str(int(pid)) / "stat"
-            fields = proc.read_text().rsplit(")", 1)[1].split()
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        if fields[0] != "Z" and fields[19] == str(start):
-            if len(leads.get(thread, ())) == 1:
-                active.update(leads[thread])
-            elif thread:
-                unknown.add(thread)
-    changes = set()
-    for raw, in workflows:
-        data = json.loads(raw)
-        changes.update((data["repo"], n) for n in data.get("prs", [data.get("pr")]))
+def reviewed_tickets(root, changes):
+    """The ticket of each of these (repository, number) changes, from the request its last review read."""
+    found = {}
     if changes:
         with (root / "coordinator/actions.jsonl").open("rb") as stream:
             for line in stream:
                 if b'"evidence"' not in line:
                     continue
                 event = json.loads(line)
-                digest = event.get("intent") or ""
-                if (event.get("action") == "review" and event.get("stage") == "evidence"
-                        and (event["repo"], event["pr"]) in changes and re.fullmatch("[0-9a-f]{64}", digest)):
-                    intent = root / "coordinator/intents" / (digest + ".json")
-                    active.add(json.loads(intent.read_text())["plane"].removeprefix("Plane: ").strip())
-    for row in rows:
-        row["working"] = row["key"] in active
-    extra["unlinked"] = sorted(unknown)
-    if unknown and notify:
-        notice = Path.home() / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
-        extra["notice_exit"] = subprocess.run([sys.executable, "-IB", str(notice), "coordinator", "routine", "--replace", "unlinked-active-chats"],
-                       input="No single board job for these active chats: " + ", ".join(sorted(unknown)),
-                       text=True, capture_output=True, timeout=20).returncode
-
+                change = event.get("repo"), event.get("pr")
+                if event.get("action") == "review" and change in changes and re.fullmatch("[0-9a-f]{64}", event.get("intent") or ""):
+                    found[change] = event["intent"]
+    out = {}
+    for change, digest in found.items():
+        with suppress(OSError, ValueError, KeyError):
+            out[change] = json.loads((root / "coordinator/intents" / (digest + ".json")).read_text())["plane"].removeprefix("Plane: ").strip()
+    return out
 
 def write_activity(plane, project, changes, extra):
     project_id = plane.project(project)
@@ -1472,18 +1453,20 @@ def write_activity(plane, project, changes, extra):
     labels = {r["name"]: r["id"] for r in plane.labels(project_id) if r["name"] in names}
     closed = {s["id"] for s in plane.states(project_id) if s["group"] in ("completed", "cancelled")}
     extra["requested"], extra["changed"] = changes, []
-    if set(labels) != names or any(not ITEM.fullmatch(c["key"]) or not c["key"].startswith(project + "-")
-                                  or c["label"] not in names | {""} for c in changes):
+    extra["missing_labels"] = sorted(names - set(labels))
+    if any(not ITEM.fullmatch(c["key"]) or not c["key"].startswith(project + "-")
+                                  or not set(c["labels"]) <= names for c in changes):
         raise Failure("unrecognised ticket or activity label")
+    # A label that Plane does not have yet stops nothing. The log names it, and what no longer holds still goes.
     def write(change):
-        key, label = change["key"], change["label"]
+        key = change["key"]
         found, item = plane.lookup(key)
         if found != project_id or "labels" not in item:
             raise Failure("cannot confirm project and labels for " + key)
         old = {v["id"] if isinstance(v, dict) else v for v in item["labels"]}
         new = old.difference(labels.values())
-        if label and not item.get("completed_at") and item["state"] not in closed:
-            new.add(labels[label])
+        if not item.get("completed_at") and item["state"] not in closed:
+            new.update(labels[name] for name in change["labels"] if name in labels)
         if new != old:
             plane.change(project_id, item["id"], {"labels": sorted(new)})
             extra["changed"].append(key)
@@ -1516,12 +1499,13 @@ def agents_ids(plane, project_id):
 
 def priority_events(plane, project_id, item, agents):
     """The item's priority and who set each earlier one, oldest first. `by` is "agents" only for the agents' own account; what that account sets on the owner's word counts as the owner's."""
-    changes = sorted((e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"), key=lambda e: str(e.get("created_at")))
+    changes = sorted((e for e in kept_read(item, "history", lambda: [e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"])), key=lambda e: str(e.get("created_at")))
     now = item.get("priority") or "none"
     first = (changes[0].get("old_value") or "none") if changes else now
-    events = [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
+    # A ticket that starts without a priority holds no choice. One that is cleared later does.
+    events = [] if first == "none" else [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
     events += [{"at": str(e.get("created_at")), "to": e.get("new_value") or "none", "by": "agents" if e.get("actor") in agents else "owner"} for e in changes]
-    for note in plane.comments(project_id, item["id"]):
+    for note in kept_read(item, "comments", lambda: plane.comments(project_id, item["id"])):
         word = OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", note.get("comment_html") or "")))
         if word:
             events.append({"at": str(note.get("created_at") or ""), "to": word[1] or word[2], "by": "owner"})
@@ -1621,7 +1605,7 @@ def put_back(plane, item_ref, priority, wrong):
     return who_set_priority(item_ref, item["id"], wrong, at) if at else []
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, activity=False):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -1636,14 +1620,11 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
     rows = []
     for entry in sorted(entries, key=lambda e: (e.get("sequence_id") is None, e.get("sequence_id") or 0)):
         state = state_by_id.get(entry.get("state"), {})
-        if activity and state.get("group") in ("completed", "cancelled"):
-            rows.append({"key": f"{project.upper()}-{entry['sequence_id']}", "group": state["group"],
-                         "labels": [label_by_id.get(v, "") if isinstance(v, str) else v.get("name", "") for v in entry.get("labels") or []]})
-            continue
         if wanted_state is not None and entry.get("state") != wanted_state and not (leads and state.get("group") in ("started", "completed")) and not (include_backlog and state.get("group") == "backlog"):
             continue
         if leads and state.get("group") == "completed":
-            rows.append({"key": "%s-%s" % (project.upper(), entry["sequence_id"]), "group": "completed"})
+            rows.append({"key": "%s-%s" % (project.upper(), entry["sequence_id"]), "group": "completed",
+                         "labels": [label_by_id.get(v, "") if isinstance(v, str) else v.get("name", "") for v in entry.get("labels") or []]})
             continue
         raw_labels = entry.get("labels") if isinstance(entry.get("labels"), list) else []
         resolved = []
@@ -1675,9 +1656,7 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
             cached = {}
         active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
         external = {}
-        for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key, activity), strict=True):
-            if activity:
-                row["waiting"] = info["waiting"]
+        for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key), strict=True):
             row["handoff"] = info["handoff"]
             row["lead"] = info.get("lead", "")
             if info.get("owner_released"):
@@ -1905,7 +1884,6 @@ def parser():
     p.add_argument("--comments-since", metavar="DAY", help="return the items changed since YYYY-MM-DD with their text and comments as JSON in one pass")
     p.add_argument("--priorities-since", metavar="TIME", help="for plane-order: with --json, add who set the priority to each open item changed since this UTC time")
     p.add_argument("--reader-run")
-    p.add_argument("--activity", action="store_true", help="include current work facts for the board timer")
     p = sub.add_parser("activity", help="set only activity labels from the board timer on stdin")
     p.add_argument("item", metavar="project")
     p.add_argument("--reader-run")
@@ -1946,8 +1924,8 @@ def main(argv=None):
         elif args.command == "list":
             if not re.fullmatch(PROJECT, args.item):
                 raise Usage("project must be an identifier such as WORK, not %r" % args.item)
-            if args.assignments and (not args.leads or not args.json or args.activity):
-                raise Usage("--assignments needs --leads --json without --activity")
+            if args.assignments and (not args.leads or not args.json):
+                raise Usage("--assignments needs --leads --json")
             if args.include_backlog and not args.leads:
                 raise Usage("--include-backlog needs --leads")
             if args.state is not None and not args.state.strip():
@@ -1989,13 +1967,9 @@ def main(argv=None):
                 return 0
             if args.snapshot or args.comments_since:
                 args.json = True
-            with ThreadPoolExecutor(1) as pool:
-                work = pool.submit(running_work) if args.activity else None
-                rows = list_items(plane, args.item, args.state, prior, leads=args.leads or args.activity, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, activity=args.activity)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
-            if args.activity and not any(row.get("history_failed") for row in rows):
-                active_jobs(rows, work.result(), extra, args.reader_run)
             extra["released"] = [row["key"] for row in rows if row.get("released")]
             if args.json:
                 if args.assignments:
@@ -2041,13 +2015,6 @@ def main(argv=None):
                 print("Added to the closing text. Send these lines up, so that the owner sees them:\n" + "\n".join(added))
         log(args, started, outcome, None, extra)
         return 0
-    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
-        if args.command != "activity" and not getattr(args, "activity", False):
-            raise
-        source = Path(exc.filename).name if isinstance(exc, OSError) and exc.filename else ""
-        if isinstance(exc, subprocess.SubprocessError):
-            source = "task-cost" if "task-cost" in getattr(exc, "cmd", ()) else "notice delivery"
-        error, code = "activity failed (" + type(exc).__name__ + ") " + source, 1
     except Usage as exc:
         error, code = str(exc), 2
     except NotFound as exc:
