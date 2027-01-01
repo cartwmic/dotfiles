@@ -32,7 +32,7 @@ Each minute the reader labels the open tickets. Agents and people do not set the
 - **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. Without a lead, its other chats count. The ticket names each hold. Plain **Paused** stands in for a hold whose label does not exist in Plane yet:
   - **Paused until there is room**: the pace holds it until its plan has room.
   - **Paused by hand**: somebody held this chat.
-  - **Paused: plan stopped**: a stop of a whole plan holds it.
+  - **Paused: plan stopped**: a stop of a whole plan holds it, or that stop has ended and left this chat waiting for its own release.
 
   Several holds can apply at once, and the ticket stays paused until the last one is gone. A lack of room shows only once no other hold is left. Before you release anything, look at `pace-check list --json` and follow [allowance-warning.md](allowance-warning.md).
 - **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, also when the note names room on a plan. The note says what ends it. A ticket that waits for the owner counts too.
