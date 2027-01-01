@@ -5748,10 +5748,15 @@ def idle_run(node, sensor, deadline, log):
     """Ask the worker to drain its journal before closing the stream."""
     cluster = Cluster(HOSTS, KEY)
     child = None
+    stops = []
+    old = {s: signal.signal(s, lambda number, frame: stops.append(number))
+           for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN}
     try:
         cluster.pick()
-        while True:
+        while not stops:
             reason = idle_room(cluster, sensor, node, starting=child is None)
+            if stops:
+                break
             if child and child.poll() is not None:
                 return idle_result(child.returncode, log)
             remaining = int(deadline - time.time())
@@ -5763,6 +5768,8 @@ def idle_run(node, sensor, deadline, log):
             if child is None:
                 child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--node", node, "--wait", str(remaining),
                                           "--", "scripts/ci-linux.sh"], stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, KGATE_IDLE_UNTIL=str(deadline)))
+                if stops:
+                    break
             try:
                 return idle_result(child.wait(timeout=min(3, remaining)), log)
             except subprocess.TimeoutExpired:
@@ -5786,6 +5793,8 @@ def idle_run(node, sensor, deadline, log):
                     child.terminate()
                     child.wait()
         cluster.close()
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
     return idle_interruption_result(log)
 
 

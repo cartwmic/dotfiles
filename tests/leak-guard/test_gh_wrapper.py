@@ -595,6 +595,31 @@ class WrapperText(Decisions):
         self.assertEqual(self.decide("pr", "comment", url, "-R", "someone/other", "-b", "x", repo="someone/other")[0], "pr comment")     # a guarded URL beats -R in gh
         self.assertEqual(self.decide("pr", "comment", "https://github.com/someone/other/pull/3", "-R", GUARDED, "-b", "x", repo="someone/other")[0], "pr comment")
 
+    def test_stop_during_gh_launch(self):
+        from procscan import stop_at_launch
+        (self.realbin / "gh").write_text(f"""#!{sys.executable}
+import os, signal, sys
+if sys.argv[1:3] == ["alias", "list"]:
+    sys.exit(0)
+def stop(*_):
+    with open(os.path.join(os.environ["FAKE"], "received"), "w") as out:
+        print(os.getpid(), file=out)
+    sys.exit(143)
+signal.signal(signal.SIGTERM, stop)
+signal.alarm(5)
+os.kill(os.getpid(), signal.SIGSTOP)
+signal.pause()
+""")
+        hook = stop_at_launch(self.tmp, self.realbin / "gh", first_arg="pr", wait_for_stop=True)
+        done = subprocess.run([str(self.wbin / "gh"), "pr", "comment", "5", "--body-file", "-"],
+                              cwd=self.guarded_cwd, env=self.env(hook),
+                              input=CLEAN, capture_output=True, text=True, timeout=20)
+        self.assertEqual(done.returncode, 143, done.stderr)
+        pid = int((self.tmp / "launch-hook/pid").read_text())
+        self.assertEqual(int((self.fake / "received").read_text()), pid)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     @pruned
     def test_a_gh_killed_by_a_signal_exits_as_a_shell_reports_it(self):
         self.use_process_fake()
