@@ -154,6 +154,18 @@ class PureNarrowCoreTest(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(rows[0]["verdict"], "GATED")
 
+    def test_a_stalled_task_mentioned_for_context_does_not_override_the_task_doing_the_work(self):
+        row = make_reg_row("O1", "Count a local build after fifteen minutes", "Local builds count")
+        board = [{"key": key, "group": "started", "title": "Local builds", "text": "Finished when: Local builds count"}
+                 for key in ("TASK-1", "TASK-2")]
+        end = "2030-05-01T12:00:00Z"
+        plan = sn.build_narrow_plan([row], board, [], [], {}, end, watchdog_status={"gaps": ["TASK-2"]})
+        judged = [{"id": "O1", "verdict": "GATED", "item": "TASK-1",
+                   "evidence": "TASK-1 owns local builds. The wider speed investigation TASK-2 is stalled."}]
+        result, _, _, errors = sn.merge_narrow_verdicts(plan, judged, board, {}, "1", end)
+        self.assertEqual(errors, [])
+        self.assertEqual(result[0]["verdict"], "GATED")
+
     def test_another_question_on_the_same_item_does_not_hide_a_withdrawal(self):
         board = [{"key": "TASK-7", "group": "started", "text": "Finished when: daily exports"}]
         row = make_reg_row("O1", "Daily exports TASK-7", "Daily exports")

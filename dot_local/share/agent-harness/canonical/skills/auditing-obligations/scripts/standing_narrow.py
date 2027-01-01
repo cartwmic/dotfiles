@@ -1096,7 +1096,9 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
                 nv = "GATED"
                 judged["evidence"] = "board coverage only: " + judged["evidence"]
         stalled_tracked = [k for k in tracked_items if k in watchdog_gaps]
-        if (nv == "GATED" or (nv == "RULE" and not p_digest)) and stalled_tracked and not bound_card_fp:
+        responsible = judged["item"]
+        stalled = responsible in watchdog_gaps if responsible in open_by_key else bool(stalled_tracked)
+        if (nv == "GATED" or (nv == "RULE" and not p_digest)) and stalled and not bound_card_fp:
             nv = "INCOMPLETE"
             judged["evidence"] = "stalled (no active lead or valid wait): " + judged["evidence"]
         if promise and entry.get("correction"):
