@@ -94,6 +94,18 @@ def _write_exe(path: Path, body: str) -> Path:
 
 
 class MainReplyGuardPureTests(unittest.TestCase):
+    def test_identity_and_visible_options(self):
+        row = dict(runId="r", name="decision", replyThreadId="recipient", question="Stay?",
+                   choices=[dict(value="approve", description="Stay."), dict(value="reject", description="Move.")])
+        self.assertEqual(g.answer_identity(row), g.answer_identity(dict(row, age=2)))
+        for change in (dict(replyThreadId="elsewhere"), dict(name="gate"), dict(choices=row["choices"][:1])):
+            self.assertNotEqual(g.answer_identity(row), g.answer_identity(dict(row, **change)))
+        body = "- **Yes:** Stay.\n- **No:** Move."
+        need = dict(row, is_gate=False, readerText=body)
+        self.assertTrue(g.complete_choices(need))
+        for changed in (body.splitlines()[0], body.replace("Stay.", "Leave."), body.replace("No:", "Yes:")):
+            self.assertFalse(g.complete_choices(dict(need, readerText=changed)))
+
     def test_step_numbers_do_not_name_questions_by_a_shared_word(self) -> None:
         cards = {
             2: "**2. Question**\nGet a phone notice when a question is waiting\nMore details",

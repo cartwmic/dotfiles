@@ -4,11 +4,12 @@
     decision-answer list [--has-key KEY]
         Print the open decision cards, one numbered item each: key, question, recommendation, choices, links, runId and name.
         "Nothing is open." when there are none. With --has-key, say whether a card with that key is open.
-    decision-answer send --run RUN --wait NAME --id ID --choice CHOICE [--reason-stdin] [--owner-message ID]
+    decision-answer send --run RUN --wait NAME [--id ID] --choice CHOICE [--reason-stdin] [--owner-message ID] [--number N]
         Answer a card (or a Coordinator gate) with `t3 workflow signal`. The reason comes only from stdin, never from the command line,
         and one trailing newline is dropped. --owner-message is the id of Michael's own chat message that carries a relayed approval
         (his messageId from t3_thread_read). It goes into the answer as "ownerMessage" and T3 keeps it with the answer, so the
-        obligation kernel can check who typed the approval and when. Pass it only for an approval he typed or sent by voice; never invent one.
+        obligation kernel can check who typed the approval and when. Use --number and --owner-message together for every numbered answer.
+        The command checks the post and open question and derives a stable signal id for retries.
 
 Exit codes: 0 ok (listed, open, or delivered), 1 cli-error or input-refused, 2 not-open (--has-key), 3 kept-not-delivered (T3 kept the
 answer: no run waits on that --wait name), 64 usage-error.
@@ -17,6 +18,7 @@ agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the rea
 (message:mcp:client%3A<sign-in>:...) it says "owner's assistant" in place of the sign-in; T3 gets the full id.
 """
 import argparse
+from contextlib import closing
 import datetime
 import json
 import os
@@ -28,6 +30,9 @@ import subprocess
 import sys
 import time
 import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "share/agent-harness/workflow_clients"))
+import main_reply_guard as guard
 
 EXIT_OK, EXIT_ERROR, EXIT_NOT_OPEN, EXIT_KEPT, EXIT_USAGE = 0, 1, 2, 3, 64
 PROG = "decision-answer"
@@ -115,8 +120,10 @@ def build_parser():
     listing.add_argument("--has-key", dest="has_key", metavar="KEY", help="exit 0 if a card with this key is open, 2 if not")
     send = commands.add_parser("send", help="answer a card through t3 workflow signal",
                                epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for flag in ("--run", "--wait", "--id", "--choice"):
+    send.add_argument("--id", help="required for direct answers")
+    for flag in ("--run", "--wait", "--choice"):
         send.add_argument(flag, required=True)
+    send.add_argument("--number", type=int, help="number from the question actually posted in Main")
     send.add_argument("--reason-stdin", dest="reason_stdin", action="store_true", help="read the reason from stdin")
     send.add_argument("--owner-message", dest="owner_message", default=None, metavar="ID",
                       help="the id of Michael's chat message that relays this approval (kept in the answer)")
@@ -258,25 +265,48 @@ def do_list(call, args):
     return call.finish(EXIT_OK, "ok")
 
 
-def check_owner_message(mid):
+def check_owner_message(mid, numbers):
     evidence = Path(__file__).resolve().parents[1] / "share/agent-harness/workflow_clients/land-evidence.py"
     store = Path.home() / ".t3/userdata/statev2.sqlite"
     try:
-        lookup = runpy.run_path(str(evidence))["owner_message"]
+        source = runpy.run_path(str(evidence))
         with sqlite3.connect(store.as_uri() + "?mode=ro", uri=True) as db:
-            if not lookup(db, mid, "now"):
+            reply = source["owner_message"](db, mid, "now")
+            if not reply:
                 return "No matching owner message in Main. Copy only the messageId into --owner-message, without a timestamp."
+            if numbers and guard.posted_before(db, source["main_thread_id"](), mid, numbers):
+                return "This question was numbered. Use --number and --owner-message."
+            if re.search(
+                r"(?im)(?:^|[,;]|\b(?:question|item|number|card|approve|yes to|no to)\s+)\s*#?\d+\b|"
+                r"\b(?:yes to|approve) all\b|\bnumber [a-z]+,?\s+(?:yes|no)\b",
+                guard.strip_non_card_numbers(reply),
+            ):
+                return "Use --number for a numbered reply or a reply to all."
     except (OSError, ValueError, sqlite3.Error):
         return "Cannot check --owner-message. Check the local T3 store and Main workflow, then retry."
 
 
 def do_send(call, args):
+    if args.number is None and not args.id:
+        return usage(call, "A direct answer requires --id")
     if args.wait == "decision" and args.choice in ("approve", "override") and args.owner_message is None:
         return usage(call, "For approval, supply --owner-message with the original messageId from Main")
+    if args.number is not None and (args.number < 1 or not args.owner_message):
+        return usage(call, "A numbered answer needs a positive --number and --owner-message")
     if args.owner_message is not None and not args.owner_message.strip():
         return usage(call, "--owner-message needs the message id, not an empty value")
-    if args.owner_message is not None:
-        error = check_owner_message(args.owner_message)
+    if args.number is None:
+        call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id)
+        try:
+            numbers = guard.prepared_numbers(args.run, args.wait)
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError):
+            return fail(call, "Cannot verify the numbered question history.")
+        call.rec.update(numbers=sorted(numbers))
+        error = None
+        if args.owner_message:
+            error = check_owner_message(args.owner_message, numbers)
+        elif numbers:
+            error = "This question was numbered. Use --number and --owner-message."
         if error:
             call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, error=error)
             print(error, file=sys.stderr)
@@ -284,6 +314,58 @@ def do_send(call, args):
     reason = read_reason() if args.reason_stdin else None
     call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, choice=args.choice, has_reason=reason is not None,
                     owner_message=args.owner_message and re.sub(r"^(message:mcp:client%3A)[^:]+", r"\1owner's assistant", args.owner_message))
+    if args.number is not None:
+        try:
+            call.rec.update(number=args.number)
+            return send_numbered(call, args, reason)
+        except (KeyError, TypeError, OSError, ValueError, sqlite3.Error) as error:
+            call.rec.update(error=str(error) if type(error) is ValueError else type(error).__name__)
+            print(f"Question {args.number}: {error} Ask again for this item only.", file=sys.stderr)
+            return call.finish(EXIT_ERROR, "input-refused")
+    return deliver(call, args, reason)
+
+
+def send_numbered(call, args, reason):
+    """Serialize duplicate replies and keep the same T3 identity across lost acknowledgements."""
+    need = guard.checked_question(args.owner_message, args.number, args.choice)
+    if (need["runId"], need["name"]) != (args.run, args.wait) or need["reply_to"] is not None:
+        raise ValueError("The posted question has a different destination.")
+    selected = [c for c in need["choices"] if c["value"] == args.choice]
+    if len(selected) != 1:
+        raise ValueError("Choose one of the posted options.")
+    if selected[0].get("requireReason") and not (reason or "").strip():
+        raise ValueError("This answer needs a reason.")
+    args.id = "ans-" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
+        [args.run, args.wait, args.owner_message])).hex
+    call.rec.update(number=args.number, signal_id=args.id)
+    with closing(guard.answer_history()) as history, history:
+        history.execute("CREATE TABLE IF NOT EXISTS delivered (id TEXT PRIMARY KEY, choice TEXT)")
+        history.execute("BEGIN IMMEDIATE")
+        prior = history.execute("SELECT choice FROM delivered WHERE id=?", (args.id,)).fetchone()
+        if prior:
+            if prior[0] != args.choice:
+                raise ValueError("A different choice already reached this question.")
+            print("Already delivered.")
+            return call.finish(EXIT_OK, "ok")
+        helper = Path(__file__).resolve().with_name(Path(__file__).resolve().name.replace("decision-answer", "fleet-view"))
+        fleet = runpy.run_path(str(helper))
+        entries = fleet["read_entries"]()["entries"]
+        current = [e for e in entries or [] if (e.get("runId"), e.get("name")) == (args.run, args.wait)]
+        if len(current) != 1 or guard.answer_identity(current[0]) != need["identity"]:
+            raise ValueError("The question, choices or recipient changed or cannot be verified.")
+        try:
+            fresh = fleet["need_of"](current[0], fleet["read_card_paragraphs"]())
+        except fleet["Failure"] as error:
+            raise ValueError("Cannot verify the current wording.") from error
+        if any(fresh[k] != need[k] for k in ("readerText", "background", "reply_to")):
+            raise ValueError("The displayed question changed.")
+        code = deliver(call, args, reason)
+        if code == EXIT_OK:
+            history.execute("INSERT INTO delivered VALUES (?,?)", (args.id, args.choice))
+        return code
+
+
+def deliver(call, args, reason):
     code, out, err = run_t3(["workflow", "signal", "--run", args.run, "--wait", args.wait, "--id", args.id,
                              signal_value(args.choice, reason, args.owner_message)])
     call.rec["t3_exit"] = code

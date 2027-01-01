@@ -42,6 +42,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
 try:
+    import main_reply_guard as guard
     import fleet_sources as fs
     import card_story
     import item_context as ic
@@ -385,6 +386,7 @@ def need_of(row, paragraphs=None):
         if note and note.strip() and note.strip() not in stories:
             stories.append(note.strip())
     return {
+        "identity": guard.answer_identity(row),
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
         "urgent": any(c.get("urgent") for c in [row, *(row.get("folded_cards") or [])] if isinstance(c, dict)),
@@ -719,9 +721,11 @@ def answer_lines(need, shot):
             reason = " (needs a reason)" if choice.get("requireReason") else ""
             description = flat(choice.get("description") or "")
             mapping.append("- " + (label + " → " if label else "") + value + reason + (": " + description if description else ""))
-    return mapping + ["", "From the check-in of %s. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:" % asked, "",
-            "For an approval or override on a decision card, append --owner-message '<messageId>' from the owner's reply in Main.",
-            "    decision-answer send --run %s --wait %s --id ans-%s-<n> --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), need["runId"])]
+    owner = quote_shell(shot.get("owner_message") or "<messageId>")
+    source = "From the posted question." if shot.get("owner_message") else f"From the check-in of {asked}."
+    return mapping + ["", source + " Supply the owner's reply ID and add --reason-stdin for a note.",
+            "    decision-answer send --run %s --wait %s --number %d --owner-message %s --choice '<choice>'"
+            % (quote_shell(need["runId"]), quote_shell(need["name"]), need["n"], owner)]
 
 
 def clock(when):
@@ -1950,10 +1954,15 @@ def shown_questions(args, row):
         row.update(shown=sorted(shown), deadlines={str(n): fs.utc_stamp(t) for n, t in deadlines.items()})
         lines = []
     linked_count = 0 if args.clarify else shot.get("linked_count", 0)
+    prepared = []
     for question in selected:
         if lines:
             lines.append("")
-        lines.extend(need_lines(question, fs.parse_time(shot["utc"]), expand_cached=True, for_reader=True))
+        block = need_lines(question, fs.parse_time(shot["utc"]), expand_cached=True, for_reader=True)
+        prepared.append((question, markdown(block)))
+        lines.extend(block)
+    if prepared and is_main_thread(row["thread"]):
+        guard.remember_questions(row["thread"], row["utc"], prepared)
     if remaining:
         lines.extend(["", f"{remaining} more waiting. Say “next” or “all” to see them."])
     if linked_count:
@@ -2059,7 +2068,10 @@ def card_cmd(now, row, n):
         open_nums = ", ".join(str(it.get("n")) for it in needs if it.get("n") is not None)
         print("fleet-view: no open question with fixed number %d (open: %s)." % (n, open_nums or "none"), file=sys.stderr)
         return 2
-    print_lines(need_lines(target, now, expand_cached=True))
+    block = need_lines(target, now, expand_cached=True)
+    if is_main_thread(row["thread"]):
+        guard.remember_questions(row["thread"], row["utc"], [(target, markdown(block))])
+    print_lines(block)
     row.update(outcome="ok", item=target["runId"])
     return 0
 
@@ -2074,6 +2086,11 @@ def cards_json_cmd(now, row):
             cards[str(it["n"])] = rendered
         for fn in (it.get("folded_numbers") or []):
             cards[str(fn)] = rendered
+    # A routine guard read must not make every open card require a number.
+    headers = set(os.environ.get("MAIN_REPLY_HEADERS", "").split())
+    if headers and is_main_thread(row["thread"]):
+        guard.remember_questions(row["thread"], row["utc"],
+                                 [(it, cards[str(it["n"])]) for it in needs if str(it.get("n")) in headers])
     print(json.dumps({"cards": cards}, ensure_ascii=False))
     row.update(outcome="ok", count=len(cards))
     return 0
@@ -2344,6 +2361,7 @@ def main(argv=None):
     parser.add_argument("--due", action="append", default=[], metavar="N=ISO_TIME", help="current deadline for a question in --batch")
     parser.add_argument("--shown", type=int, nargs="+", default=[], help="fixed question numbers already posted in this catch-up")
     mode.add_argument("--questions-only", dest="mode", action="store_const", const="questions-only", help="refresh questions without replacing the numbered unread results")
+    parser.add_argument("--owner-message", help="with --item, look up the post before this Main reply")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
     mode.add_argument("--card", type=int, metavar="N", help="print open question N finished (story, choices, advice) under its fixed number, ready to paste")
     mode.add_argument("--cards-json", dest="mode", action="store_const", const="cards-json", help="print all currently numbered open questions as JSON in one pass")
@@ -2380,6 +2398,17 @@ def main(argv=None):
             return finish(check_in(now, row, None, questions_only=True))
         if args.mode == "cards-json":
             return finish(cards_json_cmd(now, row))
+        if args.owner_message:
+            if args.item is None:
+                raise Failure("--owner-message requires --item")
+            row.update(number=args.item)
+            try:
+                need = guard.checked_question(args.owner_message, args.item)
+            except (OSError, ValueError) as error:
+                raise Failure(str(error)) from error
+            print_lines(need_lines(need, now, expand_cached=True, for_reader=True)
+                        + answer_lines(need, {"utc": row["utc"], "owner_message": args.owner_message}))
+            return finish(0, outcome="ok", item=need["runId"])
         if args.item is not None:
             return finish(item(now, row, args.item))
         if args.chat_for:

@@ -553,6 +553,24 @@ class JourneyAndParityTests(unittest.TestCase):
         path.write_text(json.dumps(store, indent=2) + "\n", encoding="utf-8")
         path.chmod(0o600)
 
+    def test_clearing_after_preview_keeps_unlisted_exceptions_and_new_versions(self):
+        for name, runner in self.runners():
+            with self.subTest(name=name):
+                st = self.tmp / f"unread-{name}.json"
+                self._seed_store(st)
+                shown = self.run_cli(runner, ["render", "--since", "2026-12-25T08:30:00Z", "--save-shown"], state=st)
+                self.assertEqual(shown.returncode, 0, shown.stderr)
+                store = json.loads(st.read_text())
+                self.assertEqual(store["last_shown"]["thread-main"]["ids"], ["m-0004", "m-0002"])
+                changed = next(it for it in store["items"] if it["id"] == "m-0004")
+                changed.update(updated_at="2026-12-26T08:04:00Z", result="New version")
+                st.write_text(json.dumps(store))
+                preview = self.run_cli(runner, ["show", "--all"], state=st)
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                seen = self.run_cli(runner, ["seen", "all", "--except", "2", "--owner-message", "owner-except-2"], state=st)
+                self.assertEqual(seen.returncode, 0, seen.stderr)
+                self.assertEqual([it["status"] for it in json.loads(st.read_text())["items"]], ["unread"] * 4)
+
     def test_full_journey_and_byte_for_byte_parity_including_wal_live_writer(self):
         add_msg(self.t3_home, "owner-wal-live", "thread-main", "user", "2026-12-26T08:09:00Z", "seen 1", "user")
         wal_writer = sqlite3.connect(str(self.db))

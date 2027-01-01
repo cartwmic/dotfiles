@@ -1,20 +1,29 @@
 """Plain-code (no-model) guard ensuring every Main reply that mentions an open decision/gate number includes its finished text.
 
-Personal profile only. Called from `agent-check stop` (shared by Claude Code, Antigravity, Codex, Cursor, and Pi)
+Personal profile only. Stores prepared questions for fleet-view and verifies numbered replies for decision-answer.
+Called from `agent-check stop` (shared by Claude Code, Antigravity, Codex, Cursor, and Pi)
 ONLY when the active thread is Main. Never calls an AI model. Logs every check as one JSON line to
 `<state>/agent-harness/main-reply-guard.jsonl`.
 """
 from __future__ import annotations
 
 import datetime
-from itertools import pairwise
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+import runpy
 import subprocess
 import time
 import uuid
+from contextlib import closing
+from itertools import pairwise
+
+if __package__:
+    from .card_story import CHOICE_LABELS, numbers_path
+else:
+    from card_story import CHOICE_LABELS, numbers_path
 
 # Patterns that look like numbers in prose/markdown/links but are NOT open decision card numbers.
 _URL_OR_CODE_RE = re.compile(
@@ -349,12 +358,248 @@ def is_main_thread(thread_id: str | None = None, state_dir: Path | None = None) 
     return bool(tid) and tid == main_thread_id(state_dir)
 
 
-def load_rendered_cards() -> tuple[dict[int, str], str | None]:
+def answer_identity(row):
+    """Everything that can change the meaning or destination of a workflow answer."""
+    return {key: row.get(key) for key in (
+        "runId", "name", "kind", "card_key", "askedAt", "thread", "replyThreadId",
+        "question", "readerText", "choices", "links", "intent", "missing", "folded_cards",
+    )}
+
+
+def answer_history():
+    folder = _state_dir() / "question-history"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = sqlite3.connect(folder / "prepared.sqlite")
+    db.execute("""CREATE TABLE IF NOT EXISTS prepared (
+        thread TEXT, number INTEGER, prepared_at TEXT, block TEXT, need TEXT)""")
+    db.execute("CREATE INDEX IF NOT EXISTS by_question ON prepared(thread,number,prepared_at)")
+    db.execute("""CREATE TABLE IF NOT EXISTS numbered (
+        run TEXT, wait TEXT, number INTEGER, PRIMARY KEY(run,wait,number))""")
+    return db
+
+
+def remember_questions(thread, timestamp, entries):
+    """Keep each candidate separately. Printing a batch does not prove anyone saw it."""
+    with closing(answer_history()) as db, db:
+        # A body expiring must not turn a numbered workflow into a direct one.
+        db.executemany("INSERT OR IGNORE INTO numbered VALUES (?,?,?)", [
+            (need["runId"], need["name"], need["n"]) for need, _ in entries
+        ])
+        db.execute("DELETE FROM prepared WHERE julianday(prepared_at)<julianday(?, '-30 days')", (timestamp,))
+        db.executemany("INSERT INTO prepared VALUES (?,?,?,?,?)", [
+            (thread, need["n"], timestamp, block.strip(), json.dumps(need))
+            for need, block in entries
+        ])
+
+
+# Question boundaries are independent of the prose Main adds between entries.
+_GROUP = re.compile(r"^\s*(yes to all|approve all)(?=\s*(?:$|[.,;!]|except\b))", re.I)
+_OFFER = re.compile(
+    rf"""\byes to all\b["”’'*\s]*?(?:covers?|for|means|applies to|takes my advice on|:)[ \t:*]*(?:only[ \t]+)?({_NUM_LIST})""", re.I)
+_RESULTS = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}\s+)?(?:\*\*)?(?:\d+\.\s+)?"
+    r"(?:unread results(?: and answers)?|in flight|finished since I last heard|waiting)"
+    r"(?:[.:]|\*\*|\s*$|\s+[(—–-])")
+_HEADER = re.compile(r"(?m)^[ \t]*(?:\*\*\d+\. (?:Question|Request|Approval|Gate)\b|## \d+\.\s*$)")
+_SPOKEN = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+
+def _spoken(n):
+    if n < 20:
+        return _SPOKEN[n] + (r"(?! hundred)" if n < 10 else "")
+    if n < 100:
+        return _TENS[n // 10 - 2] + (r"[ -]+" + _spoken(n % 10) if n % 10 else r"(?![ -]+(?:" + "|".join(_SPOKEN[1:10]) + r")\b)")
+    if n < 1000:
+        return _SPOKEN[n // 100] + r" hundred" + (r"(?: and)? " + _spoken(n % 100) if n % 100 else "")
+    return r"(?!)"
+
+
+def names_number(text, number):
+    clean = strip_non_card_numbers(text)
+    return bool(_expand_num_list(clean, {number}) or re.search(
+        rf"(?i)(?:^|[,;.?!]|\b(?:number|question|item|card|to|approve|except))\s*{_spoken(number)}\b", clean))
+
+
+def _matches_block(after, block, number):
+    # The reply guard also pastes a plain numbered heading above the full reader text.
+    if after.startswith(f"## {number}.\n"):
+        block = f"## {number}.\n" + owner_facing_card_text(block)
+    lines = [s.rstrip() for s in after.splitlines()]
+    expected = [s.rstrip() for s in block.splitlines()]
+    if lines[:len(expected)] != expected:
+        return False
+    # Prose between questions is free-form. A further option, even under a
+    # heading or separator, means the pasted choices differ.
+    tail = _HEADER.split(question_part("\n".join(lines[len(expected):])), maxsplit=1)[0]
+    return not re.search(r"(?im)^\s*(?:[-+*]\s+|\d+[.)]\s+|answers:|\*\*(?!(?:to answer|deadline|due):)[^*]+:\*\*)", tail)
+
+
+def complete_choices(need):
+    if need["is_gate"] or not need["readerText"]:
+        return True  # need_lines printed the authoritative answer list
+    options = re.findall(r"(?m)^- \*\*([^*]+):\*\* (.+)$", need["readerText"])
+    options = [(label, text) for label, text in options if label != "Advice"]
+    for choice in need["choices"]:
+        value = choice["value"]
+        if value in ("other", "dismissed"):
+            continue
+        label = CHOICE_LABELS.get(value)
+        meaning = " ".join((choice.get("description") or "").split())
+        if not meaning:
+            return False
+        if choice.get("requireReason"):
+            meaning += " Give a reason."
+        hits = [pair for pair in options if pair[1] == meaning and (not label or label == pair[0])]
+        if len(hits) != 1:
+            return False
+        options.remove(hits[0])
+    return not options
+
+
+def group_choice(post, need, group):
+    key = need["identity"].get("card_key") or ""
+    if group.lower() == "approve all":
+        if not key.startswith("land-intent-"):
+            return None
+    else:
+        # An example of correcting an answer is not another offer.
+        offers = _OFFER.findall(post)
+        if not offers or not all(_expand_num_list(offer, {need["n"]}) for offer in offers):
+            return None
+    if key.startswith("land-override:"):
+        return None
+    choices = [c["value"] for c in need["choices"]
+               if c["value"] in ("approve", "yes") and not c.get("requireReason")]
+    return choices[0] if len(choices) == 1 else None
+
+
+def prepared_numbers(run, wait):
+    """The fixed run number predates the prepared archive, including for gates."""
+    numbers = set()
+    path = numbers_path(_state_dir())
+    if path.exists():
+        number = json.loads(path.read_text())["by_run"].get(run)
+        if number is not None:
+            numbers.add(int(number))
+    if (_state_dir() / "question-history" / "prepared.sqlite").exists():
+        with closing(answer_history()) as db:
+            numbers.update(n for n, in db.execute("SELECT number FROM numbered WHERE run=? AND wait=?", (run, wait)))
+    return numbers
+
+
+def prior_posts(messages, thread, owner_id, contains=""):
+    return messages.execute("""
+        SELECT post.created_at, json_extract(post.payload_json, '$.text')
+        FROM orchestration_v2_projection_messages post
+        JOIN orchestration_v2_projection_messages reply ON reply.thread_id=post.thread_id
+        WHERE reply.thread_id=? AND reply.message_id=? AND reply.role='user'
+          AND post.role='assistant' AND julianday(post.created_at)<julianday(reply.created_at)
+          AND instr(json_extract(post.payload_json, '$.text'), ?) > 0
+        ORDER BY julianday(post.created_at) DESC, post.message_id DESC
+    """, (thread, owner_id, contains))
+
+
+def question_part(text):
+    return _RESULTS.split(text, maxsplit=1)[0]
+
+
+def posted_before(messages, thread, owner_id, numbers):
+    return any(int(m[1]) in numbers for _, text in prior_posts(messages, thread, owner_id)
+               for m in _NUMBERED_LINE.finditer(question_part(text)))
+
+
+def addressed_by_words(text, reply, number):
+    """Only the immediately preceding list can supply an implicit number."""
+    headers = list(_HEADER.finditer(text))
+    if not headers or re.search(r"\b(?:yes to|approve) all\b", reply, re.I):
+        return False
+    if re.search(r"\b\d+\b", strip_non_card_numbers(reply)):
+        return False
+    words = set(_subject_words(reply))
+    hits = []
+    for i, header in enumerate(headers):
+        n = int(re.search(r"\d+", header[0])[0])
+        block = text[header.start():headers[i+1].start() if i+1 < len(headers) else None]
+        title = block.split("\n", 1)[-1].strip().split("\n", 1)[0]
+        if words.intersection(_subject_words(title)):
+            hits.append(n)
+    if hits:
+        return hits == [number]
+    return len(headers) == 1 and int(re.search(r"\d+", headers[0][0])[0]) == number and bool(re.fullmatch(
+        r"\s*(?:yes(?:,?\s+let['’]s go with your advice)?|no|merge anyway|approve|reject)[.!]?\s*", reply, re.I))
+
+
+def posted_question(messages, thread, owner_id, number, *, group=None, choice=None, implicit=None):
+    """Only the last post of this number before the reply can authorize a send."""
+    error = ValueError(f"Cannot match the full post for question {number}.")
+    posts = prior_posts(messages, thread, owner_id, "" if group or implicit else str(number))
+    for stamp, text in posts:
+        text = question_part(text)
+        if implicit and not addressed_by_words(text, implicit, number):
+            raise error
+        markers = [m for m in _NUMBERED_LINE.finditer(text) if int(m[1]) == number]
+        if not markers:
+            if implicit or (group and _HEADER.search(text)):
+                raise error
+            continue
+        if len(markers) != 1:
+            raise error
+        after = text[markers[0].start():].strip()
+        with closing(answer_history()) as history:
+            rows = history.execute("""SELECT block,need FROM prepared
+                WHERE thread=? AND number=? AND julianday(prepared_at)<=julianday(?)
+                ORDER BY rowid DESC""", (thread, number, stamp))
+            matched = None
+            for block, raw in rows:
+                if not _matches_block(after, block, number):
+                    continue
+                need = json.loads(raw)
+                if not need.get("identity") or (matched and matched["identity"] != need["identity"]):
+                    raise error
+                matched = need
+        if not matched:
+            raise error
+        if not complete_choices(matched):
+            raise ValueError("The displayed choices are incomplete or changed.")
+        if group:
+            allowed = group_choice(text, matched, group)
+            if not allowed or (choice is not None and choice != allowed):
+                raise ValueError("The group reply does not cover this answer.")
+        return matched
+    raise error
+
+
+def checked_question(owner_id, number, choice=None):
+    evidence = runpy.run_path(str(Path(__file__).with_name("land-evidence.py")))
+    path = Path.home() / ".t3/userdata/statev2.sqlite"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as messages:
+        reply = evidence["owner_message"](messages, owner_id, "now")
+        if not reply:
+            raise ValueError("No matching owner message in Main.")
+        # Main interprets the answer. A supplied number must still be one the owner named.
+        named = names_number(reply, number)
+        group = _GROUP.search(reply)
+        if group:
+            if re.search(r"\b(?:did not|didn['’]t|do not|don['’]t|not all|correction|retract|cancel|I meant)\b", reply, re.I):
+                raise ValueError("Cannot confirm a group answer.")
+            excluded = re.search(rf"\bexcept\s+({_NUM_LIST})", reply, re.I)
+            if excluded and names_number(excluded[1], number):
+                raise ValueError("The reply excludes that question.")
+        elif re.search(r"\b(?:yes to|approve) all\b", reply, re.I):
+            raise ValueError("Cannot confirm a group answer.")
+        return posted_question(messages, evidence["main_thread_id"](), owner_id, number,
+                               group=group[1] if group and not named else None, choice=choice,
+                               implicit=reply if not named and not group else None)
+
+
+def load_rendered_cards(reply_text="") -> tuple[dict[int, str], str | None]:
     """Load all currently numbered open cards/gates/folded/undelivered questions in one `fleet-view --cards-json` call."""
     fv = os.environ.get("MAIN_REPLY_GUARD_FLEET_VIEW_BIN") or str(Path.home() / ".local/bin/fleet-view")
     try:
         res = subprocess.run(
             [fv, "--cards-json"],
+            env=dict(os.environ, MAIN_REPLY_HEADERS=" ".join(m[1] for m in _NUMBERED_LINE.finditer(reply_text))),
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
         )
         if res.returncode != 0:
@@ -414,7 +659,7 @@ def check_main_reply(
         "turn_key": turn_key,
         "is_retry": is_retry,
     }
-    rendered_cards, load_err = load_rendered_cards()
+    rendered_cards, load_err = load_rendered_cards(reply_text)
     if load_err:
         log_guard_event({
             **base_fields,
