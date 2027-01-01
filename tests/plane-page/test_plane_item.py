@@ -327,6 +327,27 @@ class PlaneItemTests(unittest.TestCase):
                         payload_json=json.dumps(dict(scheduledTaskId="daily", text="Check progress")))
         self.assertEqual(read()[1], ["closed", "loose", "mcp:legacy", "old"])
 
+    def test_settled_chats_keep_their_open_ticket_and_closed_ones_do_not(self):
+        store = Path(self.tmp.name) / ".t3"
+        self.state.update(items=items(3, "s-prog"))
+        self.state["items"][2]["state"] = "s-done"
+        for chat, job, archived in [("lead", "WORK-1", None), ("helper", "WORK-1", None), ("gone", "WORK-2", "02"),
+                                    ("finished", "WORK-3", None), ("loose", "none", None)]:
+            t3_store.add(store, "orchestration_v2_projection_threads", thread_id=chat, created_at="01", title=chat,
+                         archived_at=archived, deleted_at=None, payload_json=json.dumps(dict(settledAt="02")))
+            t3_store.add(store, "orchestration_v2_projection_messages", thread_id=chat, message_id=chat, created_at="01",
+                         role="user", payload_json=json.dumps(dict(createdBy="agent", text=f"Job: {job}")))
+            t3_store.add(store, "orchestration_v2_projection_runs", thread_id=chat, status="completed", completed_at="01", payload_json="{}")
+        for item, chat in [(1, "lead"), (2, "gone"), (3, "finished")]:
+            self.state["comments"][f"item-{item}"] = [dict(id="1", created_at="01", comment_html=f"Given to: {chat}")]
+        result = self.run_script("list", "WORK", "--leads", "--json", "--assignments", "--chat", "helper", "--chat", "loose",
+                                 XDG_STATE_HOME=self.tmp.name, AGENT_COORDINATOR_THREAD_ID="co")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        board = json.loads(result.stdout)
+        jobs = {r["key"]: (r["lead"], r["workers"]) for r in board["jobs"] if r["key"] != "WORK-3"}
+        self.assertEqual(jobs, {"WORK-1": ("lead", ["helper"]), "WORK-2": ("", [])})
+        self.assertEqual(board["no_job"], [])
+
     def test_order_follows_current_parent_until_helper_gets_its_own_job(self):
         store = Path(self.tmp.name) / ".t3"
         directory = Path(self.tmp.name) / "steward-checks/allowances"

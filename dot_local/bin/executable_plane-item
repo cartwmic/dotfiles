@@ -1342,9 +1342,11 @@ def assign_chats(rows, chats, extra):
                 continue
             key = lookup(thread)
             meta, _ = records[thread]
-            if thread in coordinators or (meta and (meta[2] == "Main" or (thread not in running and any(meta[3:6])))):
+            if thread in coordinators or (meta and (meta[2] == "Main" or (thread not in running and any(meta[3:5])))):
                 continue
             if key not in tickets:
+                if meta and meta[5] and thread not in running:
+                    continue
                 title = (meta[2] or "") if meta else ""
                 if ((thread in running and thread not in ordinary)
                         or thread.startswith(("workflow:", "thread:subagent:")) or (meta and meta[6])
