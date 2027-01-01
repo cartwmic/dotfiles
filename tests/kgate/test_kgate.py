@@ -7747,10 +7747,14 @@ case "$last" in
       *) echo '{"items":[{"spec":{"nodeName":"other"}}]}' ;;
     esac ;;
   *'get pods'*)
-    if test -e "$HOME/started"; then
+    if test -e "$HOME/started" && { test ! -e "$HOME/after-start" || test -e "$HOME/latch-read"; }; then
       echo '{"items":[{"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable","message":"Insufficient cpu"}]},"metadata":{"name":"ordinary"}}]}'
     else echo '{"items":[{"status":{"phase":"Running"},"spec":{"nodeName":"node"},"metadata":{"name":"here"}},{"status":{"phase":"Running"},"spec":{"nodeName":"other"},"metadata":{"name":"there"}}]}'; fi ;;
-  *'get cronjobs -A -o json'*) echo "$SCHEDULE" ;;
+  *'get cronjobs -A -o json'*)
+    if test -e "$HOME/started" && test -e "$HOME/after-start"; then
+      touch "$HOME/latch-read"
+      cat "$HOME/after-start"
+    else echo "$SCHEDULE"; fi ;;
   *'get jobs -n rustic -o json'*) cat "$HOME/active" ;;
   *'get --raw'*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
   *'get namespace '*) touch "$HOME/started"; exec cat "$HOME/block" ;;
@@ -7786,12 +7790,28 @@ esac
                 env["LOOKUP"] = f"{ns} -l job-name=running"
                 self.assertIn(f"maintenance or backup: {ns}/running on here", attempt().stderr)
                 self.assertFalse((root / "started").exists())
+            latch = {"metadata": {"namespace": "rustic", "name": "rustic-backup",
+                                  "annotations": {"backup.cartwmic.com/stop-latched": "true"}},
+                     "spec": {"suspend": True}}
+            held = json.dumps({"items": [failover, latch]})
+            reason = "backup stop latched: rustic/rustic-backup on cluster"
+            env["SCHEDULE"] = held
+            self.assertIn(reason, attempt().stderr)
+            self.assertFalse((root / "started").exists())
+            sample = "rustic-sample-restore-29980080"
+            restore = {"metadata": {"namespace": "rustic", "name": "rustic-sample-restore", "uid": "restore"},
+                       "status": {"active": [{"name": sample}]}}
+            env["SCHEDULE"] = json.dumps({"items": [failover, restore]})
+            env["LOOKUP"] = "rustic -l job-name=" + sample
+            self.assertIn(f"maintenance or backup: rustic/{sample} on here", attempt().stderr)
+            self.assertFalse((root / "started").exists())
             ordinary = {"metadata": {"namespace": "other", "name": "ordinary"}, "status": {"active": [{"name": "running"}]}}
             env["SCHEDULE"] = json.dumps({"items": [failover, ordinary]})
-            active.write_text(json.dumps({"items": [{"metadata": {"name": "manual"}, "status": {"active": 1}}]}))
-            env["LOOKUP"] = "rustic -l job-name=manual"
-            self.assertIn("maintenance or backup: rustic/manual on here", attempt().stderr)
-            self.assertFalse((root / "started").exists())
+            for name in ("manual", "rustic-omarchy-sample-manual-20270101"):
+                active.write_text(json.dumps({"items": [{"metadata": {"name": name}, "status": {"active": 1}}]}))
+                env["LOOKUP"] = "rustic -l job-name=" + name
+                self.assertIn(f"maintenance or backup: rustic/{name} on here", attempt().stderr)
+                self.assertFalse((root / "started").exists())
             self.assertEqual(log.read_text(), "")
             active.write_text(json.dumps({"items": []}))
             from procscan import stop_at_launch
@@ -7820,13 +7840,16 @@ esac
             monitor = {"metadata": {"namespace": "rustic", "name": owner["name"], "uid": owner["uid"]},
                        "status": {"active": [{"name": "probe"}]}}
             probe = {"metadata": {"name": "probe", "ownerReferences": [owner]}, "status": {"active": 1}}
-            for schedule, jobs in ((ordinary, []), (monitor, [probe])):
-                with self.subTest(schedule=schedule["metadata"]["name"]):
+            waiting = "pod waiting for room"
+            for schedule, jobs, stop in ((ordinary, [], waiting), (monitor, [probe], waiting), (monitor, [probe], reason)):
+                with self.subTest(schedule=schedule["metadata"]["name"], stop=stop):
+                    if stop == reason:
+                        (root / "after-start").write_text(held)
                     env["SCHEDULE"] = json.dumps({"items": [failover, schedule]})
                     active.write_text(json.dumps({"items": jobs}))
                     result = attempt()
                     self.assertTrue((root / "started").exists(), result.stderr)
-                    self.assertIn("pod waiting for room", result.stderr)
+                    self.assertIn(stop, result.stderr)
                     self.assertIn("SIGTERM", log.read_text())
                     self.assertTrue((root / "request").exists())
                     (root / "started").unlink()
