@@ -1151,6 +1151,24 @@ def load_waiting_cards(t3_home, end_iso):
     return cards
 
 
+def merge_question_task(key):
+    """A merge question names its approved request, or a change whose reviews do. That request names the task."""
+    if not str(key).startswith("land-"):
+        return ""
+    state = Path(os.environ.get("COORDINATOR_STATE_DIR") or Path.home() / ".local/state/coordinator")
+    digest = re.search(r"[0-9a-f]{64}", key)
+    change = re.match(r"land-finding-([\w.-]+)/([\w.-]+)#(\d+)", key)
+    try:
+        if not digest and change:
+            reviews = sorted((state / "reviews" / "-".join(change.groups())).glob("*.json"), key=lambda f: int(f.stem), reverse=True)
+            digest = next(filter(None, (re.search(r'(?<="intent":")[0-9a-f]{64}', f.read_text(encoding="utf-8")) for f in reviews)), None)
+        request = json.loads((state / "intents" / f"{digest[0]}.json").read_text(encoding="utf-8")) if digest else {}
+        task = standing_narrow.ITEM_KEY_RE.search(str(request.get("plane", "")))
+    except (OSError, ValueError):
+        return ""
+    return task[1] if task else ""
+
+
 def load_withdrawn_cards(t3_home, end_iso):
     db = open_store(t3_home)
     try:
@@ -1185,6 +1203,8 @@ def load_withdrawn_cards(t3_home, end_iso):
             payload = {}
         card = decision_card(run_id, started_at, title, subject_key, payload)
         card["completed_at"] = ended_at or ""
+        if not standing_narrow.card_keys_of(card):
+            card["item"] = merge_question_task(payload.get("key", "")) or card["item"]
         if standing_narrow.card_searchable_text(card):
             cards.append(card)
     return cards

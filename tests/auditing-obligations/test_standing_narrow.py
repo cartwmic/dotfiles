@@ -881,6 +881,37 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertIn("\ttracked\t", (STATE / "standing/open.tsv").read_text())
         self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
 
+    def test_a_withdrawn_merge_question_reaches_the_request_of_its_task_in_other_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state, digest = Path(tmp), "a" * 64
+            (state / "intents").mkdir()
+            (state / "intents" / f"{digest}.json").write_text(json.dumps({"plane": "Plane: TASK-7"}))
+            reviews = state / "reviews" / "owner-some-repo-12"
+            reviews.mkdir(parents=True)
+            (reviews / "1.json").write_text('{"type":"lock"}')
+            (reviews / "2.json").write_text(json.dumps({"round": {"intent": digest}}, separators=(",", ":")))
+            for run_id, key in {
+                "finding": "land-finding-owner/some-repo#12-4-astra-3-2030-05-01T09:20:00Z",
+                "fits": f"land-fits-{digest}-owner/some-repo#12-4-astra-fits",
+                "unknown": "land-finding-owner/some-repo#99-1-astra-1-2030-05-01T09:20:00Z",
+            }.items():
+                self.add_card(run_id, "2030-05-01T09:20:00.000Z", {"key": key, "decision": "Accept this cut?"}, status="cancelled")
+            env = {"COORDINATOR_STATE_DIR": tmp, "STANDING_PLANE_ITEM_BIN": self.make_fake_plane([
+                {"key": key, "title": title, "group": "started", "state": "In Progress",
+                 "updated_at": "2030-05-01T09:00:00Z", "text": "Finished when: it is there."} for key, title in (("TASK-7", "Send reports"), ("TASK-8", "Shorter hedge"))])}
+            self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
+            run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3201", "--t3-home", str(self.t3), env=env)
+            out = Path(json.loads(run.stdout)["out"])
+            # The second request shares two words with the question but belongs to another task. Only a question without a known task matches by words.
+            rows = [make_reg_row(rid, words, words, "2030-05-01T09:00:00Z", "ask", str(out / "threads/t-main.json"))
+                    for rid, words in (("O1", "Send daily reports TASK-7"), ("O2", "Accept the hedge cut TASK-8"))]
+            (out / "OBLIGATIONS.tsv").write_text("\n".join(["\t".join(obligations.COLUMNS), *("\t".join(r[c] for c in obligations.COLUMNS) for r in rows)]) + "\n")
+            prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+            self.assertEqual(prep.returncode, 0, prep.stderr)
+            self.assertEqual(set(json.loads(prep.stdout)["withdrawn_questions"]), {"finding", "fits", "unknown"})
+            matched = {e["id"]: set(e["withdrawn_cards"]) for e in json.loads((out / "narrow-plan.json").read_text())["to_check"]}
+            self.assertEqual(matched, {"O1": {"finding", "fits"}, "O2": {"unknown"}})
+
     def test_a_request_judged_before_its_comments_stays_refused_after_later_rows_are_added(self):
         items = [{"key": f"TASK-{n}", "title": name, "group": "started", "state": "In Progress",
                   "updated_at": "2030-05-01T09:35:00Z", "text": f"Finished when: {name} every day."}
