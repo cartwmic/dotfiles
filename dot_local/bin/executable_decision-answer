@@ -155,9 +155,11 @@ def dig(obj, *path):
     return obj
 
 
-def shown(value):
+def shown(value, *, exact=False):
     """One field as text, or "(none)" when it is absent, blank or not text."""
-    return value.strip() if isinstance(value, str) and value.strip() else "(none)"
+    if not isinstance(value, str) or not value.strip():
+        return "(none)"
+    return value if exact else value.strip()
 
 
 def choice_line(choice):
@@ -185,7 +187,7 @@ def link_line(link):
 def format_card(number, card):
     data = dig(card, "request", "data")
     data = data if isinstance(data, dict) else {}
-    lines = ["%d. %s: %s" % (number, shown(data.get("key")), shown(data.get("decision"))),
+    lines = ["%d. %s: %s" % (number, shown(data.get("key"), exact=True), shown(data.get("decision"), exact=True)),
              "   Recommendation: %s" % shown(data.get("recommendation"))]
     missing = data.get("missing")
     if isinstance(missing, str) and missing.strip():

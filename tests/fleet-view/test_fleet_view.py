@@ -483,6 +483,13 @@ class CheckIn(FleetCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("decision-answer send", result.stdout)
 
+        self.oi["json"] = {"exit": 1, "stderr": "lookup unavailable"}
+        result = self.run_view("--item", "201")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lookup unavailable", result.stderr)
+        self.assertIn("lookup unavailable", json.loads(self.log.read_text().splitlines()[-1])["error"])
+        self.assertNotIn("decision-answer send", result.stdout)
+
     def test_a_number_means_the_list_that_was_shown_also_after_a_new_question(self):
         self.busy_day()
         self.view()

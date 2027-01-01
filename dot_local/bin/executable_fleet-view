@@ -1982,9 +1982,10 @@ def item(now, row, n):
               else "fleet-view: nothing waited for an answer in the check-in shown in this thread.", file=sys.stderr)
         return 2
     if "answer_target" not in need and need.get("reply_to") is None:
-        # Older check-ins saved the destination but not the exact card key.
-        # Keep their numbering and wording. Never take a replacement by position.
-        candidates = [entry for entry in read_entries()["entries"] or []
+        read = read_entries()
+        if read["json_error"]:
+            raise Failure("Cannot look up the original question. " + read["json_error"])
+        candidates = [entry for entry in read["entries"]
                       if (entry.get("runId"), entry.get("name")) == (need["runId"], need["name"])]
         if len(candidates) != 1:
             raise Failure("Cannot verify the original question. Check it again before answering.")

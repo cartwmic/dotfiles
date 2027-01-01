@@ -164,6 +164,39 @@ class Answer(Base):
         self.assertFalse(matches([spaced], "run-1", "other", "k1 "))
         self.assertFalse(matches([spaced, dict(spaced, runId="other")], "run-1", "decision", "Same?"))
 
+        for wait in ("approve-plan", "approve-merge"):
+            gate = dict(runId="run-2", name=wait, request={"title": "Ready? "})
+            self.assertTrue(matches([gate], "run-2", wait, "Ready? "))
+            self.assertFalse(matches([gate], "run-2", wait, "Ready?"))
+            self.assertFalse(matches([gate], "run-1", wait, "Ready? "))
+            self.assertFalse(matches([gate], "run-2", "decision", "Ready? "))
+            self.assertFalse(matches([gate, dict(gate, runId="other")], "run-2", wait, "Ready? "))
+
+    def test_retry_with_the_listed_key_delivers_the_original_note_once(self):
+        card = dict(CARD, request={"data": dict(CARD["request"]["data"], key="k1 ", decision=" Keep it? ")})
+        other = dict(CARD, runId="run-2", request={"data": {"key": "k2", "decision": "Other?"}})
+        rows = json.dumps([card, other])
+        listed = self.run_cmd(ANSWER, ["list"], env=self.replies(rows), real=True)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        key, question = listed.stdout.splitlines()[0].removeprefix("1. ").split(": ", 1)
+        self.assertEqual((key, question), ("k1 ", " Keep it? "))
+        note = "Keep the current checks.\nDon't change the Mac."
+        def reply(run, attempt, *target):
+            return self.run_cmd(ANSWER, ["send", "--run", run, "--wait", "decision", "--id", attempt,
+                                "--choice", "pick", "--reason-stdin", *target], stdin=note + "\n", real=True,
+                                env={"TARGETS": rows, "FAKE_REPLY": "Delivered."})
+
+        self.assertEqual(reply("run-2", "wrong", "--question", key).returncode, 1)
+        self.assertFalse(self.signals())
+        self.assertEqual(reply("run-1", "old").returncode, 64)
+        self.assertFalse(self.signals())
+        sent = reply("run-1", "correct", "--question", key)
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        self.assertEqual(len(self.signals()), 1)
+        argv = self.signals()[0]["argv"]
+        self.assertEqual(argv[:8], ["workflow", "signal", "--run", "run-1", "--wait", "decision", "--id", "correct"])
+        self.assertEqual(json.loads(argv[8]), {"choice": "pick", "reason": note})
+
     def test_check_the_intended_question_before_signalling(self):
         second = dict(CARD, runId="run-2", request={"data": {"key": "k2", "decision": "Other?"}})
         gate = dict(runId="run-3", name="approve-plan", request={"title": "Plan?"})

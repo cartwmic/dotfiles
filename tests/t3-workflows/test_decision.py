@@ -137,7 +137,6 @@ const runRuleCommandStatus = (command, refuse = false) => {
   const got = fs.readFileSync(rlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   if (command.startsWith('decision-answer send')) {
     same(got.shift(), ['workflow','questions','--json'], 'check target before signal');
-    if (refuse === 'questions') same(got.length, 0, 'failed lookup sends nothing');
   }
   if (got.length !== (refuse === 'questions' ? 0 : 1)) fail(`the command called t3 ${got.length} times: ${command.slice(0, 200)} STDERR ${res.stderr} STATUS ${res.status}`);
   const open = /STILL-OPEN:(\d+)\s*$/.exec(res.stdout || '');
