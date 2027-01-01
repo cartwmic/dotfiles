@@ -7741,15 +7741,13 @@ class IdleTest(unittest.TestCase):
 for last do :; done
 case "$last" in
   *'get resourcequotas'*) echo '{"items":[]}' ;;
+  *'get pods -n '*) echo '{"items":[{"spec":{"nodeName":"here"}}]}' ;;
   *'get pods'*)
     if test -e "$HOME/started"; then
       echo '{"items":[{"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable","message":"Insufficient cpu"}]},"metadata":{"name":"ordinary"}}]}'
     else echo '{"items":[{"status":{"phase":"Running"},"spec":{"nodeName":"node"},"metadata":{"name":"here"}},{"status":{"phase":"Running"},"spec":{"nodeName":"other"},"metadata":{"name":"there"}}]}'; fi ;;
-  *'get cronjobs'*) test "${last%"$SCHEDULES"}" != "$last" || exit 2
-    echo 'failover-check failover-check '
-    echo "$SCHEDULE" ;;
-  *'get jobs'*) test "${last%"$JOBS"}" != "$last" || exit 2
-    cat "$HOME/active" ;;
+  *'get cronjobs -A -o json'*) echo "$SCHEDULE" ;;
+  *'get jobs -n rustic -o json'*) cat "$HOME/active" ;;
   *'get --raw'*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
   *'get namespace '*) touch "$HOME/started"; exec cat "$HOME/block" ;;
   *'touch /out/nightly-stop'*) touch "$HOME/request"; exit 1 ;;
@@ -7760,11 +7758,7 @@ esac
                 (root / f).chmod(0o755)
             env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", PATH=tmp + ":" + os.environ["PATH"])
             log = root / "job.log"
-            env["SCHEDULES"] = shlex.join([
-                "get", "cronjobs", "-A", "-o",
-                r"jsonpath={range .items[*]}{.metadata.namespace}{' '}{.metadata.name}{' '}{.status.active[*].name}{'\n'}{end}"])
-            env["JOBS"] = shlex.join(["get", "jobs", "-n", "rustic", "-o",
-                                      r"jsonpath={range .items[*]}{.status.active}{'\n'}{end}"])
+            failover = {"metadata": {"name": "failover-check", "namespace": "ops"}}
             def attempt():
                 result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(int(time.time()) + 600), log],
                                         env=env, cwd=repo, capture_output=True, text=True, timeout=30)
@@ -7772,7 +7766,7 @@ esac
                 return result
 
             active = root / "active"
-            active.write_text("0\n")
+            active.write_text(json.dumps({"items": []}))
             job = "kgate-123-45"
             for folder in ("active", "queue"):
                 (root / "kgate" / folder).mkdir(parents=True)
@@ -7782,22 +7776,23 @@ esac
             ticket.write_text(json.dumps(dict(entry, quota="shared")))
             self.assertIn("waiting for quota", attempt().stderr)
             ticket.unlink()
-            for schedule in ("rustic manual-copy running", "db hourly-backup running", "ops failover-check running"):
-                env["SCHEDULE"] = schedule
-                self.assertIn("maintenance or backup", attempt().stderr)
+            for ns, name in (("rustic", "manual-copy"), ("db", "hourly-backup"), ("ops", "failover-check")):
+                task = {"metadata": {"namespace": ns, "name": name, "uid": "id"}, "status": {"active": [{"name": "running"}]}}
+                env["SCHEDULE"] = json.dumps({"items": [failover, task]})
+                self.assertIn(f"maintenance or backup: {ns}/running on here", attempt().stderr)
                 self.assertFalse((root / "started").exists())
-            env["SCHEDULE"] = "other ordinary running"
-            active.write_text("0\n1\n")
-            self.assertIn("maintenance or backup", attempt().stderr)
+            env["SCHEDULE"] = json.dumps({"items": [failover]})
+            active.write_text(json.dumps({"items": [{"metadata": {"name": "manual"}, "status": {"active": 1}}]}))
+            self.assertIn("maintenance or backup: rustic/manual on here", attempt().stderr)
             self.assertFalse((root / "started").exists())
             self.assertEqual(log.read_text(), "")
-            active.write_text("0\n")
+            active.write_text(json.dumps({"items": []}))
             from procscan import stop_at_launch
             for sig in (signal.SIGTERM, signal.SIGINT):
                 with self.subTest(sig=sig):
                     case = root / sig.name
                     case.mkdir()
-                    (case / "active").write_text("0\n")
+                    (case / "active").write_text(json.dumps({"items": []}))
                     os.mkfifo(case / "block")
                     hook = stop_at_launch(case, sys.executable, first_arg=os.path.abspath(SCRIPT), sig=sig)
                     pid = case / "launch-hook/pid"
@@ -7969,8 +7964,8 @@ for last do :; done
 case "$last" in
   *'get resourcequotas'*) echo '{"items":[]}' ;;
   *'get pods'*) echo "$PODS" ;;
-  *'get cronjobs'*) echo 'failover-check failover-check ' ;;
-  *'get jobs'*) ;;
+  *'get cronjobs'*) echo '{"items":[{"metadata":{"name":"failover-check","namespace":"ops"}}]}' ;;
+  *'get jobs'*) echo '{"items":[]}' ;;
   *'get --raw'*ipmi_fancontrol_target_pwm*ipmi_fancontrol_manual*node_textfile_mtime_seconds*host*) echo '{"data":{"result":[]}}' ;;
   *) exit 2 ;;
 esac
@@ -8092,7 +8087,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertEqual(set(records), {"Node first failure", "Node still waiting"})
             self.assertEqual(records["Node still waiting"], "running load the profile")
 
-    def room(self, fan="20", backup="inactive", pods=(), schedules=b"failover-check failover-check ", quotas=()):
+    def room(self, fan="20", backup="inactive", pods=(), schedules=None, quotas=()):
         cluster = mock.Mock()
         def read(args, timeout):
             if args[1] == "nodes":
@@ -8101,9 +8096,9 @@ for case in ('test_failure', 'test_a', 'test_b'):
             if args[1] == "resourcequotas":
                 return subprocess.CompletedProcess(args, 0, json.dumps({"items": list(quotas)}))
             if args[1] == "cronjobs":
-                return subprocess.CompletedProcess(args, 0, schedules)
+                return subprocess.CompletedProcess(args, 0, json.dumps({"items": schedules if schedules is not None else [self.failover]}))
             if args[1] == "jobs":
-                return subprocess.CompletedProcess(args, 0, b"")
+                return subprocess.CompletedProcess(args, 0, b'{"items":[]}')
             payload = ({"items": list(pods)} if args[1] == "pods" else
                        {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}})
             return subprocess.CompletedProcess(args, 0, json.dumps(payload))
@@ -8117,8 +8112,34 @@ for case in ('test_failure', 'test_a', 'test_b'):
         for value in (None, "41", "0", "NaN"):
             self.assertTrue(self.room(value))
         self.assertTrue(self.room(backup="activating"))
-        for jobs in (b"", b"failover-check failover-check active", b"failover-check failover-check \ndb db-backup active"):
-            self.assertTrue(self.room(schedules=jobs))
+        self.assertEqual(self.room(schedules=[]), "maintenance status missing")
+
+    failover = {"metadata": {"namespace": "ops", "name": "failover-check"}}
+
+    def test_only_the_exact_monitor_owner_is_exempt_and_its_stop_still_blocks(self):
+        meta = {"namespace": "rustic", "name": "rustic-stop-guard", "uid": "live"}
+        monitor = {"metadata": meta, "status": {"active": [{"name": "probe"}]}}
+        ref = dict(kind="CronJob", name=meta["name"], uid="live", controller=True)
+        job = {"metadata": {"name": "probe", "ownerReferences": [ref]}, "status": {"active": 1}}
+        tasks = {"cronjobs": [self.failover, monitor], "jobs": [job], "pods": [{"spec": {"nodeName": "west"}}]}
+        def reason():
+            return K.idle_maintenance(lambda args: {"items": tasks[args[0]]})
+        self.assertIsNone(reason())
+        for field, wrong in (("uid", "old"), ("name", "rustic-stop-guard-other"), ("controller", False)):
+            original = ref[field]
+            ref[field] = wrong
+            self.assertIn("rustic/probe on west", reason())
+            ref[field] = original
+        job["metadata"] = {"name": "rustic-stop-guard-manual"}
+        self.assertIn("rustic-stop-guard-manual on west", reason())
+        tasks["jobs"] = []
+        restore = {"metadata": dict(meta, name="rustic-sample-restore"), "status": {"active": [{"name": "sample"}]}}
+        tasks["cronjobs"].append(restore)
+        self.assertIn("sample on west", reason())
+        restore["status"] = {}
+        restore["spec"] = {"suspend": True}
+        restore["metadata"]["annotations"] = {"backup.cartwmic.com/stop-latched": "true"}
+        self.assertIn("stop latched", reason())
 
     @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
     def test_waiting_command_takes_the_slot_released_by_the_night_worker(self):
