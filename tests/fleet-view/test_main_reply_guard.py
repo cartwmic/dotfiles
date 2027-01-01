@@ -115,6 +115,17 @@ class MainReplyGuardPureTests(unittest.TestCase):
             with self.subTest(reply=reply):
                 self.assertEqual(g.find_missing_cards(reply, cards)[1], [])
 
+    def test_known_false_alarms_for_plain_counts_and_vote_tallies(self) -> None:
+        cards = {233: "**233. Question**\nShould the budget trial continue?",
+                 263: "**263. Question**\nShould reviewers read the whole change?"}
+        for reply, missing in (
+            ("We counted 263 and then 233. The cost was $32,263 on 2027-01-08, up 233%.", [233, 263]),
+            ("We need 32,263 in all. We need 233 more.", [233]),
+            ("We saw 233 yes votes and 263 no votes.", [233, 263]),
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(g.find_missing_cards(reply, cards)[1], missing)
+
     def test_named_questions_still_need_their_text_among_counts(self) -> None:
         cards = {201: "**201. Question**\nMay the repair that lets us pause jobs run now?\nYes or no.",
                  233: "**233. Question**\nShould the budget trial continue?\nYes or no."}
