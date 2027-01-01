@@ -111,7 +111,7 @@ class PureNarrowCoreTest(unittest.TestCase):
         scan = {"gaps": ["TASK-123"], "utc": "2030-05-01T12:01:00Z"}
         handoff = sn.build_narrow_plan(reg, reassigned, [], [], cache1, "2030-05-01T12:03:00Z", thread_of=tmap, watchdog_status=scan)
         request = sn.render_narrow_bundle(handoff["to_check"], reassigned, "/tmp/b", "3", "2030-05-01T12:03:00Z")["request_files"]["O1"]
-        self.assertIn("Check status comments for TASK-123: run python3 -I <skill>/scripts/standing.py comments --out /tmp O1", request)
+        self.assertIn("Check status comments for TASK-123: run python3 -I <skill>/scripts/standing.py comments --out /tmp TASK-123 (each shared task only needs one check per run)", request)
         self.assertEqual(handoff["to_check"][0]["status_since"]["TASK-123"], "2030-05-01T10:00:00.000Z")
         result, after, _, errors = sn.merge_narrow_verdicts(
             handoff, [{"id": "O1", "verdict": "GATED", "item": "TASK-123", "evidence": "New lead assigned at 12:02 and work resumed."}],
@@ -855,7 +855,12 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertIn("withdrawn card brief", (out / "narrow/requests/O1.md").read_text())
         self.assertEqual(json.loads(prep.stdout)["status_lookups"], 1)
         self.assertNotIn("First report failed", prep.stdout)
-        shown = stand("comments", "--out", str(out), "O1", env=env)
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report."}) + "\n")
+        # Merging before checking required status comments is refused.
+        refused = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("TASK-7", refused.stderr)
+        shown = stand("comments", "--out", str(out), "TASK-7", env=env)
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertEqual([json.loads(line) for line in shown.stdout.splitlines()], [{"task": "TASK-7", **failure}])
         for path in [out / "narrow-plan.json", out / "narrow/requests/O1.md"]:
@@ -1521,15 +1526,19 @@ class RealCallerJourneyTest(unittest.TestCase):
         prep_ok = stand(*args, env=env)
         self.assertEqual(prep_ok.returncode, 0, prep_ok.stderr)
         self.assertEqual(json.loads(prep_ok.stdout)["status_lookups"], 1)
-        self.assertNotEqual(stand("comments", "--out", str(out), "F20300501-1", env=env).returncode, 0)
+        self.assertNotEqual(stand("comments", "--out", str(out), "TASK-1", env=env).returncode, 0)
+        # A failed comments lookup does not unlock merge-verdicts.
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "F20300501-1", "verdict": "GATED", "item": "TASK-1", "evidence": "Still open"}) + "\n")
+        self.assertNotEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
         comments = [{"created_at": f"2030-05-02T10:{minute}:00Z", "text": text}
                     for minute, text in [("20", "details " * 110 + "missing receipt"), ("21", "note"), ("22", "handoff"), ("55", "future")]]
         self.board_data.write_text(json.dumps({"items": updated, "show": {"comments": comments}}))
-        read = stand("comments", "--out", str(out), "F20300501-1", env=env)
+        read = stand("comments", "--out", str(out), "TASK-1", env=env)
         self.assertEqual(read.returncode, 0, read.stderr)
         self.assertEqual([json.loads(line) for line in read.stdout.splitlines()], [{"task": "TASK-1", **c} for c in comments[:3]])
         self.assertFalse(any("missing receipt" in path.read_text() for path in out.rglob("*") if path.is_file()))
         self.assertEqual(log_rows("standing-comments")[-1]["status_comments"], 3)
+        self.assertEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
 
         items_edited = [dict(it) for it in items]
         items_edited[0]["text"] = "Finished when: Export job runs silently without alerting owner."

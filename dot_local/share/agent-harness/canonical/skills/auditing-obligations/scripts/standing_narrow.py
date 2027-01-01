@@ -923,9 +923,11 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
                 "See withdrawn_questions from prepare for context. Do not copy question text into evidence.",
             ])
         if item.get("status_since"):
+            keys = sorted(item["status_since"])
             block.append(
-                "Check status comments for " + ", ".join(item["status_since"])
-                + f": run python3 -I <skill>/scripts/standing.py comments --out {os.path.dirname(bundle_dir)} {item['id']}"
+                "Check status comments for " + ", ".join(keys)
+                + f": run python3 -I <skill>/scripts/standing.py comments --out {os.path.dirname(bundle_dir)} {' '.join(keys)}"
+                + " (each shared task only needs one check per run)"
             )
         request_files[item["id"]] = "\n".join(block) + "\n"
 

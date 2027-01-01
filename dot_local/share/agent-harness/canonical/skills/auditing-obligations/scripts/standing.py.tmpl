@@ -9,7 +9,7 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
        standing.py earlier --out OUT SOURCE NUMBER TERM [--before ID]
        standing.py replies --out OUT ID [--all]
-       standing.py comments --out OUT ID
+       standing.py comments --out OUT KEY [KEY ...]
        standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
 {{ end }}       standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
@@ -1419,6 +1419,7 @@ def invalidate_judgments(out):
     # A retry can reuse every request ID and reply timestamp with different text.
     root = Path(out)
     (root / "narrow" / "judged.jsonl").unlink(missing_ok=True)
+    (root / "narrow" / "comments-read.json").unlink(missing_ok=True)
     pending = root / "pending-verdict-cache.json"
     if pending.exists():
         (root / "VERDICTS.tsv").unlink(missing_ok=True)
@@ -1581,13 +1582,24 @@ def cmd_replies(a, stats):
 
 def cmd_comments(a, stats):
     plan = read_json_dict(os.path.join(a.out, "narrow-plan.json"))
-    if "to_check" not in plan or plan.get("run_id") != read_window(a.out)["run_id"]:
+    run_id = read_window(a.out)["run_id"]
+    if "to_check" not in plan or plan.get("run_id") != run_id:
         raise Refused("no current plan, run prepare before judging")
-    entry = next((e for e in plan["to_check"] if e["id"] == a.id), None)
-    if not entry:
-        raise Refused("choose a request from the current task")
-    updates = tracked_updates([entry], plan["end"], stats)
-    stats.update(run_id=plan["run_id"], request_id=a.id)
+    since_by_key = {}
+    for entry in plan["to_check"]:
+        for key, start in (entry.get("status_since") or {}).items():
+            since_by_key[key] = min(since_by_key.get(key, start), start)
+    requested = list(dict.fromkeys(a.keys))
+    unknown = [k for k in requested if k not in since_by_key]
+    if unknown:
+        raise Refused(f"choose task keys from the current status lookups (unknown: {', '.join(unknown)})")
+    updates = tracked_updates([{"status_since": {k: since_by_key[k] for k in requested}}], plan["end"], stats)
+    read_path = os.path.join(a.out, "narrow", "comments-read.json")
+    os.makedirs(os.path.dirname(read_path), exist_ok=True)
+    prev = read_json_dict(read_path)
+    seen = set(prev.get("keys") or ()) if prev.get("run_id") == run_id else set()
+    write_json_atomic(read_path, {"run_id": run_id, "keys": sorted(seen | set(updates))})
+    stats.update(run_id=run_id, tasks=len(requested))
     for key in sorted(updates):
         for comment in updates[key]:
             print(json.dumps({"task": key, "created_at": comment["created_at"], "text": comment["text"]}, ensure_ascii=False))
@@ -1614,6 +1626,13 @@ def cmd_merge_verdicts(a, stats):
         plan["answers"] = read_reply_snapshot(plan, a.out)
     judged_records = []
     if plan["to_check"]:
+        required_comments = sorted({k for entry in plan["to_check"] for k in (entry.get("status_since") or ())})
+        if required_comments:
+            seen = read_json_dict(os.path.join(a.out, "narrow", "comments-read.json"))
+            read_keys = set(seen.get("keys") or ()) if seen.get("run_id") == run_id else set()
+            missing = [k for k in required_comments if k not in read_keys]
+            if missing:
+                return refuse(stats, f"status comments not checked for {', '.join(missing)}; run `standing.py comments --out {a.out} {' '.join(missing)}`")
         judged_path = a.judged or os.path.join(a.out, "narrow", "judged.jsonl")
         if not os.path.isfile(judged_path):
             return refuse(stats, f"missing judged file {judged_path}")
@@ -1744,7 +1763,7 @@ def cli(argv, stats):
     p.add_argument("--all", action="store_true")
     p = sub.add_parser("comments")
     p.add_argument("--out", required=True)
-    p.add_argument("id")
+    p.add_argument("keys", nargs="+")
     p = sub.add_parser("merge-verdicts")
     p.add_argument("--out", required=True)
     p.add_argument("--judged")
