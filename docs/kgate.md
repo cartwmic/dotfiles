@@ -711,8 +711,8 @@ The `kgate` binary lands on both desktop profiles. The homelab host file (`~/.co
 
 ## Overnight Linux checks
 
-On the personal Linux desktop, `nightly-full-check.timer` tries every five
-minutes from 05:17 to 07:12 Pacific every morning, including Sundays, until one
+On the personal Linux desktop, `nightly-full-check.timer` tries every fifteen
+minutes from 05:15 to 07:15 Pacific every morning, including Sundays, until one
 run completes for the day. The service journal
 records a skipped slot as `not run` with the reason. A missed slot stays missed. A run still in progress
 occupies the next slot. Once a run finishes (pass or reported failure), later
@@ -725,7 +725,9 @@ The runner skips a slot during the desktop backup, active cluster backups
 (including restores and manual jobs in `rustic`, except the safety monitor),
 or the weekly failover check. A latched backup stop blocks the run. The journal
 names the blocking job and its machine when known. If no check finishes, the
-Coordinator gets one notice after the last attempt. Ordinary tests can run alongside it. It
+Coordinator gets one notice after the last attempt. If the last slot is missed
+or delivery fails, the next invocation picks up the outstanding notice.
+Ordinary tests can run alongside it. It
 checks again during the run and yields when a test needs space on its
 machine. A split worker that must use a different machine does not count.
 The guard leaves one shared slot and enough CPU quota for one job on the

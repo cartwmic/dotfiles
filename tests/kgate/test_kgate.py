@@ -7781,7 +7781,8 @@ esac
                 env["SCHEDULE"] = json.dumps({"items": [failover, task]})
                 self.assertIn(f"maintenance or backup: {ns}/running on here", attempt().stderr)
                 self.assertFalse((root / "started").exists())
-            env["SCHEDULE"] = json.dumps({"items": [failover]})
+            ordinary = {"metadata": {"namespace": "other", "name": "ordinary"}, "status": {"active": [{"name": "running"}]}}
+            env["SCHEDULE"] = json.dumps({"items": [failover, ordinary]})
             active.write_text(json.dumps({"items": [{"metadata": {"name": "manual"}, "status": {"active": 1}}]}))
             self.assertIn("maintenance or backup: rustic/manual on here", attempt().stderr)
             self.assertFalse((root / "started").exists())
@@ -8132,6 +8133,13 @@ for case in ('test_failure', 'test_a', 'test_b'):
             ref[field] = original
         job["metadata"] = {"name": "rustic-stop-guard-manual"}
         self.assertIn("rustic-stop-guard-manual on west", reason())
+        job["metadata"] = {"name": "rustic-omarchy-sample-manual-20270101"}
+        self.assertIn("rustic-omarchy-sample-manual-20270101 on west", reason())
+        def missing_node(args):
+            if args[0] == "pods":
+                raise subprocess.TimeoutExpired("get pods", 5)
+            return {"items": tasks[args[0]]}
+        self.assertIn("rustic-omarchy-sample-manual-20270101 on node unknown", K.idle_maintenance(missing_node))
         tasks["jobs"] = []
         restore = {"metadata": dict(meta, name="rustic-sample-restore"), "status": {"active": [{"name": "sample"}]}}
         tasks["cronjobs"].append(restore)
