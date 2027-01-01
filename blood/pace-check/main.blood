@@ -123,6 +123,7 @@ pub struct ListReport {
     pub confirmed_revision: u64 = 0
     pub held_threads: Vec<str> = []
     pub stopped_threads: Vec<str> = []
+    pub paused: Vec<PausedChat> = []
     pub utc: str
     pub off: bool = false
     pub stopped_plans: Vec<StoppedPlan> = []
@@ -2927,7 +2928,7 @@ priv fn cmd_list(paths: Paths, as_json: bool, now: std.time.Timestamp) -> u8 nee
         else if queue.revision == 0 { "no requests" }
         else { "confirmed" }
     if as_json {
-        let rep = ListReport { utc, off, agent_host, revision: queue.revision, confirmed_revision: queue.confirmed_revision, held_threads: queue.held_threads, stopped_threads: stopped_chat_ids(queue), stopped_plans: effective_stops(queue), paces, ranks: ranks.entries, held: queue.held, unranked }
+        let rep = ListReport { utc, off, agent_host, revision: queue.revision, confirmed_revision: queue.confirmed_revision, held_threads: queue.held_threads, stopped_threads: stopped_chat_ids(queue), paused: paused_chats(queue), stopped_plans: effective_stops(queue), paces, ranks: ranks.entries, held: queue.held, unranked }
         let _ = try { std.sys.Stdio.write_out("${std.json.encode(rep)}\n")?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
