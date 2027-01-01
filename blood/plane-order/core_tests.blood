@@ -97,7 +97,7 @@ test "only a priority the owner set is put back, and only after an agent changed
     assert verdict("low", [agent.clone()]) == "keep"
     assert verdict("low", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "low", "owner")]) == "keep"
     assert verdict("urgent", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "urgent", "agents")]) == "keep"
-    assert verdict("low", [event("2026-12-30T10:00:00Z", "none", "owner"), agent.clone()]) == "keep"
+    assert verdict("low", [event("2026-12-30T10:00:00Z", "none", "owner"), agent.clone()]) == "back none"
     assert verdict("low", [theirs, event("2026-12-30T11:59:55Z", "low", "agents")]) == "wait urgent"
 }
 
@@ -168,8 +168,13 @@ test "the board shows what works, is held, waits or has not started" {
     let same = job("A-7", "low", "seven")
     same.working = true
     same.labels = ["Working now"]
-    let out = activity([waits, held, closed, fresh, same, works, idle], ["mcp:two", "one"])
+    let stopped = job("A-8", "low", "eight")
+    let by_hand = job("A-9", "low", "mcp:nine")
+    let room = job("B-1", "low", "")
+    room.group = "backlog"
+    room.handoff = "Waits for: room on codex"
+    let out = activity([waits, held, closed, fresh, same, works, idle, stopped, by_hand, room], Holds { room: ["mcp:two", "one", "nine"], by_hand: ["nine", "eight"], stopped: ["mcp:eight"] })
     let text = ""
     for c in out { text.push("${c.key}=${c.label};") }
-    assert text == "A-1=Working now;A-5=;A-3=Waiting;A-2=Paused;A-6=;A-4=Not started;"
+    assert text == "A-1=Working now;A-5=;A-3=Waiting;A-2=Paused until there is room;A-6=;A-4=Not started;A-8=Paused: plan stopped;A-9=Paused by hand;B-1=Waiting;"
 }

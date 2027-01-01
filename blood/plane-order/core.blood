@@ -199,13 +199,33 @@ pub struct Activity { pub key: str, pub label: str }
 /// A large change is written over several minutes, so that it never fills a whole read.
 pub const LABELS_AT_ONCE: u64 = 20
 
-priv fn is_activity(label: str) -> bool { label == "Working now" || label == "Paused" || label == "Waiting" || label == "Not started" }
+priv const ACTIVITY: [str; 6] = ["Working now", "Paused until there is room", "Paused by hand", "Paused: plan stopped", "Waiting", "Not started"]
 
-priv fn activity_of(job: Job, held: Set<str>) -> str {
+priv fn is_activity(label: str) -> bool {
+    for known in ACTIVITY { if known == label { return true } }
+    false
+}
+
+/// The chats that may not go on now, by what ends it.
+pub struct Holds {
+    pub room: Vec<str> = []
+    pub by_hand: Vec<str> = []
+    pub stopped: Vec<str> = []
+}
+
+priv fn holds(chats: [str], lead: str) -> bool {
+    if lead.is_empty() { return false }
+    for id in chats { if bare(id) == bare(lead) { return true } }
+    false
+}
+
+priv fn activity_of(job: Job, held: Holds) -> str {
     if !is_open(job) { return "" }
     if job.working { return "Working now" }
-    if held.contains(bare(job.lead)) { return "Paused" }
-    if is_paused(job) { return "Waiting" }
+    if holds(held.stopped, job.lead) { return "Paused: plan stopped" }
+    if holds(held.by_hand, job.lead) { return "Paused by hand" }
+    if holds(held.room, job.lead) { return "Paused until there is room" }
+    if job.waits_for_owner || std.text.ascii_lower_str(job.handoff).starts_with("waits for:") { return "Waiting" }
     if job.lead.is_empty() && (job.group == "backlog" || job.group == "unstarted") { return "Not started" }
     ""
 }
@@ -213,9 +233,7 @@ priv fn activity_of(job: Job, held: Set<str>) -> str {
 priv fn bare(chat: str) -> str { if chat.starts_with("mcp:") { chat[4..chat.len()].clone() } else { chat.clone() } }
 
 /// The labels that differ from what the board shows. What works or stopped working comes first.
-pub fn activity(jobs: [Job], held_chats: [str]) -> Vec<Activity> {
-    let held: Set<str> = Set.new()
-    for id in held_chats { if !id.is_empty() { let _ = held.insert(bare(id)) } }
+pub fn activity(jobs: [Job], held: Holds) -> Vec<Activity> {
     let first: Vec<Activity> = []
     let rest: Vec<Activity> = []
     for job in jobs {
@@ -297,6 +315,6 @@ pub fn judge(history: History, changed_at: str, now_ms: i64) -> Verdict {
     }
     if history.events.len() > 0 && history.events[history.events.len() - 1].to != history.priority && now_ms - ms(changed_at) < FULL_READ_MS { return .Unknown }
     let .Some(theirs) = owner else { return .Keep }
-    if theirs == "none" || theirs == history.priority { return .Keep }
+    if theirs == history.priority { return .Keep }
     if now_ms - last_ms < SETTLE_MS { .Wait(theirs) } else { .PutBack(theirs) }
 }

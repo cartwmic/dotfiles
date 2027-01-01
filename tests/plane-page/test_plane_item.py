@@ -419,7 +419,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
         self.state.update(identifier="AGENT", items=items(2, "s-prog"))
-        names = ["Working now", "Paused", "Waiting", "Not started", "May pass the pace"]
+        names = ["Working now", "Paused until there is room", "Waiting", "Not started", "May pass the pace", "Paused by hand", "Paused: plan stopped"]
         self.state["labels"] = [dict(name=n, id=str(i)) for i, n in enumerate(names)]
         item = self.state["items"][0]
         item.update(labels=["4"], updated_at="01")
@@ -433,13 +433,20 @@ class PlaneItemTests(unittest.TestCase):
                      payload_json=json.dumps(dict(createdBy="agent", text="Job: AGENT-1")))
         for chat in ("lead", "helper"):
             t3_store.add(store, "orchestration_v2_projection_runs", run_id=chat, thread_id=chat, status="completed", completed_at="01", payload_json="{}")
-        t3_store.add(store, "workflow_runs", workflow="review", status="waiting", ended_at=None, input_json='{"notifyThreadId":"mcp:lead"}', run_id="w")
+        t3_store.add(store, "workflow_runs", workflow="review", status="waiting", ended_at=None, input_json='{"repo":"x/y","pr":5,"notifyThreadId":"mcp:lead"}', run_id="w")
+        intents = root / "coordinator/intents"
+        intents.mkdir(parents=True)
+        actions = intents.parent / "actions.jsonl"
+        actions.touch()
         env = self.env(XDG_STATE_HOME=str(root), AGENT_COORDINATOR_THREAD_ID="co")
         def working():
             done = inproc.run(SCRIPT, "list", "AGENT", "--leads", "--assignments", "--json", env=env)
             self.assertEqual(done.returncode, 0, done.stderr)
             return [r["working"] for r in json.loads(done.stdout)["jobs"]]
         self.assertEqual(working(), [True, False])
+        (intents / ("a" * 64 + ".json")).write_text('{"plane":"Plane: AGENT-2"}')
+        actions.write_text(json.dumps(dict(action="review", stage="evidence", intent="a" * 64, repo="x/y", pr=5)) + "\n")
+        self.assertEqual(working(), [False, True], "a review stays with the ticket of its change")
         t3_store.finish_workflow(store, "w")
         self.assertEqual(working(), [False, False])
         t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "helper", status="running", completed_at=None)
@@ -457,6 +464,8 @@ class PlaneItemTests(unittest.TestCase):
             entry = dict(event="start", thread="mcp:lead", cmd=["dotfiles-apply"], pid=os.getpid(), pid_start=start)
             log.write_text(json.dumps(entry) + "\n")
             self.assertEqual(working(), [True, False])
+            log.write_text(json.dumps(dict(entry, cmd=["bash", "-c", "until kgate list; do sleep 60; done"])) + "\n")
+            self.assertEqual(working(), [False, False], "a waiting loop is no work")
             log.write_text(json.dumps(dict(entry, pid_start="0")) + "\n")
             self.assertEqual(working(), [False, False], "the number belongs to another process now")
         self.state.update(writer=self.log.with_name("plane-item.lock"), unprotected=[])
@@ -502,6 +511,9 @@ class PlaneItemTests(unittest.TestCase):
         rows = read()
         self.assertEqual([key for key, row in rows.items() if "priority_history" in row], ["WORK-1"])
         self.assertEqual(rows["WORK-1"]["priority_history"]["events"], [{"at": "2027-01-02T10:00:00Z", "to": "high", "by": "owner"}])
+        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-02T11:00:00Z", "old_value": "none", "new_value": "low", "actor": "u-agents"}]
+        self.state["items"][0].update(created_at="2027-01-02T09:00:00Z", updated_at="2027-01-03T11:00:00Z")
+        self.assertEqual([e["by"] for e in read()["WORK-1"]["priority_history"]["events"]], ["agents"], "a ticket made without a priority holds no choice")
         self.state["members"] = []
         rows = read()
         self.assertEqual([key for key, row in rows.items() if row.get("history_failed")], ["WORK-1"], "one that cannot be read is said to be so, and the list still comes")

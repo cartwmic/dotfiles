@@ -107,24 +107,30 @@ class PlaneOrder(unittest.TestCase):
     def test_a_large_label_change_is_written_in_parts_after_the_order(self):
         self.jobs = [dict(key=f"JOB-{n}", group="started", priority="low", labels=[], lead=f"mcp:{n}", working=n == 150) for n in range(1, 151)]
         client = (self.dir / "plane-item").read_text()
-        self.script("plane-item", client.split("\n", 2)[2].replace('case "$*" in', 'case "$*" in activity*) cat > "$D/written";;', 1))
+        self.script("plane-item", client.split("\n", 2)[2].replace('case "$*" in', 'case "$*" in activity*) cp "$D/state/pace-check/ranks.json" "$D/then"; cat > "$D/written";;', 1))
         self.script("pace-check", "echo '%s'" % json.dumps(dict(held_threads=[f"mcp:{n}" for n in range(1, 150)])))
         written = []
+        self.jobs[149]["priority"] = "high"
         def log():
             return json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
         for left in (130, 110, 90, 70, 50, 30, 10, 0):
             self.assertEqual(self.run_it().returncode, 0)
             part = json.loads((self.dir / "written").read_text())
+            self.assertEqual(json.loads((self.dir / "then").read_text())["entries"][0]["thread"], "mcp:150", "the order is there before the labels")
             self.assertEqual((len(log()["labels"]), log()["labels_left"]), (len(part), left))
             for change in part:
                 self.jobs[int(change["key"][4:]) - 1]["labels"] = [change["label"]]
             written += part
         self.assertEqual(written[0], dict(key="JOB-150", label="Working now"))
-        self.assertEqual(sorted(c["label"] for c in written), ["Paused"] * 149 + ["Working now"])
+        self.assertEqual(sorted(c["label"] for c in written), ["Paused by hand"] * 149 + ["Working now"])
         (self.dir / "written").unlink()
         self.assertEqual(self.run_it().returncode, 0)
         self.assertFalse((self.dir / "written").exists(), "nothing changed, so nothing is written")
-        self.jobs[149].update(working=False, priority="urgent")
+        self.jobs[149].update(working=False, history_failed=True)
+        self.newest = "2026-12-30T10:05:00Z"
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertFalse((self.dir / "written").exists(), "a read that failed publishes nothing")
+        self.jobs[149].update(history_failed=False, priority="urgent")
         self.newest = "2026-12-30T10:06:00Z"
         self.script("plane-item", client.split("\n", 2)[2].replace('case "$*" in', 'case "$*" in activity*) exit 1;;', 1))
         self.assertEqual(self.run_it().returncode, 1)

@@ -71,7 +71,7 @@ import argparse
 import fcntl
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import html
 import http.client
 import json
@@ -1311,9 +1311,15 @@ def assign_chats(rows, chats, extra):
             running.add(thread)
             if not scheduled:
                 ordinary.add(thread)
-        reviews = conn.execute("""SELECT json_extract(input_json,'$.notifyThreadId') FROM workflow_runs
-            WHERE ended_at IS NULL AND workflow IN ('review','land') AND status IN ('running','waiting')""")
-        busy = running | {t for t, in reviews if t} | {t for t in linked_processes(root) if t}
+        reviews = [json.loads(raw) for raw, in conn.execute("""SELECT input_json FROM workflow_runs
+            WHERE ended_at IS NULL AND workflow IN ('review','land') AND status IN ('running','waiting')""")]
+        changes = {(r.get("repo"), n): r.get("notifyThreadId") for r in reviews for n in r.get("prs") or [r.get("pr")]}
+        reviewed = reviewed_tickets(root, changes)
+        for key in reviewed.values():
+            if key in tickets:
+                tickets[key]["working"] = True
+        busy = running | {t for t in linked_processes(root) if t}
+        busy |= {t for change, t in changes.items() if t and reviewed.get(change) not in tickets}
         names = {}
         def stored_name(thread):
             if thread and thread not in names:
@@ -1402,7 +1408,7 @@ def is_alive(pid, start):
 
 
 def linked_processes(root):
-    """The chats whose test or installation still runs on this computer."""
+    """The chats whose test or installation still runs on this computer. `kgate` records each run itself, also one inside a script. Other background commands are mostly reminders and waiting loops, which are no work."""
     for path in (root / "kgate/active").glob("*.json"):
         try:
             entry = json.loads(path.read_text())
@@ -1418,15 +1424,32 @@ def linked_processes(root):
                     continue
                 entry = json.loads(line)
                 cmd = entry.get("cmd")
-                if (entry.get("event") == "start" and entry.get("pid") and cmd
-                        and Path(cmd[0]).name in ("dotfiles-apply", "kgate")):
-                    if is_alive(entry["pid"], entry.get("pid_start")):
-                        yield entry.get("thread")
+                if (entry.get("event") == "start" and entry.get("pid") and cmd and Path(cmd[0]).name in ("dotfiles-apply", "kgate")
+                        and is_alive(entry["pid"], entry.get("pid_start"))):
+                    yield entry.get("thread")
 
+
+def reviewed_tickets(root, changes):
+    """The ticket of each of these (repository, number) changes, from the request its last review read."""
+    found = {}
+    if changes:
+        with (root / "coordinator/actions.jsonl").open("rb") as stream:
+            for line in stream:
+                if b'"evidence"' not in line:
+                    continue
+                event = json.loads(line)
+                change = event.get("repo"), event.get("pr")
+                if event.get("action") == "review" and change in changes and re.fullmatch("[0-9a-f]{64}", event.get("intent") or ""):
+                    found[change] = event["intent"]
+    out = {}
+    for change, digest in found.items():
+        with suppress(OSError, ValueError, KeyError):
+            out[change] = json.loads((root / "coordinator/intents" / (digest + ".json")).read_text())["plane"].removeprefix("Plane: ").strip()
+    return out
 
 def write_activity(plane, project, changes, extra):
     project_id = plane.project(project)
-    names = {"Working now", "Paused", "Waiting", "Not started"}
+    names = {"Working now", "Paused until there is room", "Paused by hand", "Paused: plan stopped", "Waiting", "Not started"}
     labels = {r["name"]: r["id"] for r in plane.labels(project_id) if r["name"] in names}
     closed = {s["id"] for s in plane.states(project_id) if s["group"] in ("completed", "cancelled")}
     extra["requested"], extra["changed"] = changes, []
@@ -1477,7 +1500,8 @@ def priority_events(plane, project_id, item, agents):
     changes = sorted((e for e in kept_read(item, "history", lambda: [e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"])), key=lambda e: str(e.get("created_at")))
     now = item.get("priority") or "none"
     first = (changes[0].get("old_value") or "none") if changes else now
-    events = [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
+    # A ticket that starts without a priority holds no choice. One that is cleared later does.
+    events = [] if first == "none" else [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
     events += [{"at": str(e.get("created_at")), "to": e.get("new_value") or "none", "by": "agents" if e.get("actor") in agents else "owner"} for e in changes]
     for note in kept_read(item, "comments", lambda: plane.comments(project_id, item["id"])):
         word = OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", note.get("comment_html") or "")))
