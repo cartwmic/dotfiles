@@ -69,7 +69,7 @@ _PHRASE_RE = re.compile(
     re.I,
 )
 _WAITING_RE = re.compile(
-    rf"\b(?:need|waiting\s+on)\s+({_NUM_LIST})(?=[ \t]*(?:$|[.!?;:]|from\s+you\b))",
+    rf"\b(?:need|waiting\s+on)\s+({_NUM_LIST})(?=[ \t]*(?:$|[.!?;:]|(?:from|before|after|for|until|so|first)\b|to\s+(?!\d)))",
     re.I | re.M,
 )
 _HASH_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
@@ -79,14 +79,15 @@ _SUBJECT_RE = re.compile(
 )
 _IS_YES_RE = re.compile(r"\b(?:is|are)\s+#?(\d+)\s+a\s+(?:yes|no)\b", re.I)
 _QUOTED_CMD_RE = re.compile(
-    r"""["']([^"'\n]{1,200})["']""",
+    r"""["'“‘]([^"'”’\n]{1,200})["'”’]|\*\*([^*\n]{1,200})\*\*""",
 )
 _CMD_PAIR_RE = re.compile(
     r"\b(\d+)\s+(?:yes|no|block|approve|reject|done|cannot|skip|rule[- ]only|round[- ]two[- ]complete|only[- ]one|no[- ]change|repairs[- ]only|final[- ]read)\b",
     re.I,
 )
+_ANSWER_PROMPT_RE = re.compile(r"\b(?:reply|say|send|type|answer|choose|enter|mean)\s*(?:with\s+)?[:：]?\s*$", re.I)
 _HEADING_RE = re.compile(r"(?m)^(?:#{1,4}\s+(?:(?:Card|Question|Item|#)\s*)?(\d+)[.,):\s]|\s*[-*]\s+\*\*(\d+)[:.)])")
-_LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:\*\*)?(\d+)([.:)]|\s+[—–-])(?:\*\*)?\s+(.*)$")
+_LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?(\d+)(?:\*\*)?(?:[.:)]|\s+[—–-])(?:\*\*)?\s+(.*)$")
 _EXPLICIT_CARD_LABEL_RE = re.compile(r"^(?:\*\*)?(?:Question|Card|Request|Approval|Gate)\b", re.I)
 _STOPWORDS = frozenset({
     "about", "after", "again", "against", "already", "also", "always", "another", "answer", "answers",
@@ -155,12 +156,23 @@ def _expand_num_list(snippet: str, allowed: set[int]) -> set[int]:
     return out
 
 
-def strip_non_card_numbers(text: str) -> str:
-    """Remove URLs, code spans, timestamps, dates, percentages, ratios, PR/ticket refs, and unit quantities."""
-    s = _URL_OR_CODE_RE.sub(" ", text)
-    for pat in (_ISO_DATE_RE, _TIME_RE, _PCT_RE, _DECIMAL_RE, _CURRENCY_RE, _TICKET_RE, _PR_OR_ISSUE_RE, _RATIO_RE, _DATE_MD_RE, _UNIT_RE):
+def _reference_text(text: str) -> str:
+    """Remove non-question numbers, keeping inline answer commands."""
+    def strip_code(match: re.Match[str]) -> str:
+        token = match[0]
+        if token.startswith("`") and _CMD_PAIR_RE.fullmatch(token[1:-1].strip()):
+            return '"' + token[1:-1] + '"'
+        return " "
+
+    s = _URL_OR_CODE_RE.sub(strip_code, text)
+    for pat in (_ISO_DATE_RE, _TIME_RE, _PCT_RE, _DECIMAL_RE, _CURRENCY_RE, _TICKET_RE, _PR_OR_ISSUE_RE, _RATIO_RE, _DATE_MD_RE):
         s = pat.sub(" ", s)
-    return s
+    # Only explicit question lists make "201,202" two references.
+    s = re.sub(
+        rf"\b(?:questions|cards|decisions)\s*:?\s*{_NUM_LIST}",
+        lambda m: m[0].replace(",", ", "), s, flags=re.I,
+    )
+    return re.sub(r"(?<![#\w])\d{1,3}(?:,\d{3})+\b", "quantity", s)
 
 
 def _named_numbers(
@@ -169,12 +181,7 @@ def _named_numbers(
     rendered_cards: dict[int, str] | None = None,
 ) -> set[int]:
     named: set[int] = set()
-    # An explicit label can introduce a compact list ("Questions 201,202").
-    # Elsewhere keep thousands together so neither half can be a reference.
-    for m in _LABEL_RE.finditer(cleaned):
-        named |= _expand_num_list(m[1], open_numbers)
-    cleaned = re.sub(r"(?<![#\w])\d{1,3}(?:,\d{3})+\b", "quantity", cleaned)
-    for pat in (_PHRASE_RE, _WAITING_RE, _SUBJECT_RE):
+    for pat in (_LABEL_RE, _PHRASE_RE, _WAITING_RE, _SUBJECT_RE):
         for m in pat.finditer(cleaned):
             named |= _expand_num_list(m.group(1), open_numbers)
     for m in _HASH_RE.finditer(cleaned):
@@ -185,17 +192,12 @@ def _named_numbers(
         n = int(m.group(1))
         if n in open_numbers:
             named.add(n)
-    for m in _QUOTED_CMD_RE.finditer(cleaned):
-        for pm in _CMD_PAIR_RE.finditer(m.group(1)):
-            n = int(pm.group(1))
-            if n in open_numbers:
-                named.add(n)
     for m in _HEADING_RE.finditer(cleaned):
         n = int(m.group(1) or m.group(2))
         if n in open_numbers:
             line = cleaned[m.start():].splitlines()[0].strip()
             section = re.fullmatch(r"#{1,4}\s+\d+[.):]\s+(.+)", line)
-            if section and rendered_cards and n in rendered_cards:
+            if n < 201 and section and rendered_cards and n in rendered_cards:
                 if not _names_card(section[1], rendered_cards[n]):
                     continue
             named.add(n)
@@ -207,7 +209,7 @@ def _named_numbers(
             n = int(m.group(1))
             if n not in open_numbers or n not in rendered_cards:
                 continue
-            if (n >= 201 and m[2] == ".") or _names_card(m[3], rendered_cards[n]):
+            if n >= 201 or _names_card(m[2], rendered_cards[n]):
                 named.add(n)
     return named
 
@@ -230,8 +232,16 @@ def extract_open_numbers_with_ambiguous(
     """Return `(referenced, ambiguous_low)` open card numbers in `reply_text`."""
     if not reply_text or not open_numbers:
         return [], []
-    cleaned = strip_non_card_numbers(reply_text)
+    text = _reference_text(reply_text)
+    # "201 block" is an answer command, but "201 blocks" is a quantity.
+    cleaned = _UNIT_RE.sub(" ", text)
     named = _named_numbers(cleaned, open_numbers, rendered_cards)
+    for m in _CMD_PAIR_RE.finditer(text):
+        if _ANSWER_PROMPT_RE.search(text, 0, m.start()):
+            named.add(int(m[1]))
+    for m in _QUOTED_CMD_RE.finditer(text):
+        named.update(int(pair[1]) for pair in _CMD_PAIR_RE.finditer(m[1] or m[2]))
+    named.intersection_update(open_numbers)
     low = {n for n in open_numbers if n < 201}
     return sorted(named), sorted(_expand_num_list(cleaned, low) - named)
 

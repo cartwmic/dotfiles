@@ -107,6 +107,11 @@ class MainReplyGuardPureTests(unittest.TestCase):
             "The team is waiting on 263 submissions.",
             "We need 32,263. Of those, 32,263 are ready.",
             "All except 32,263 passed.",
+            "Items: 32,263. The number 32,263. Requests: 32,263.",
+            "## 32,263 in all",
+            "We saw 233 yes votes and 263 no votes.",
+            "See `example 233 yes` or https://example.org/233",
+            "We need 233 to 263 more submissions.",
         ):
             with self.subTest(reply=reply):
                 self.assertEqual(g.find_missing_cards(reply, cards)[1], [])
@@ -124,6 +129,16 @@ class MainReplyGuardPureTests(unittest.TestCase):
             ("233. Budget trial", [233]),
             ("233: Budget trial", [233]),
             ("Decision 233 needs your answer.", [233]),
+            ("Did you mean **233 yes** or “201 no”?", [201, 233]),
+            ("Reply `233 approve` or `201 block`.", [201, 233]),
+            ("Reply 233 yes to continue.", [233]),
+            ("Say 233 approve.", [233]),
+            ("Reply 233 block.", [233]),
+            ("- 233: Budget trial", [233]),
+            ("**233** — Budget trial", [233]),
+            ("## 233. Follow-up", [233]),
+            ("Still waiting on 201 before merging.", [201]),
+            ("We still need 201 to proceed.", [201]),
         ):
             with self.subTest(reply=reply):
                 self.assertEqual(g.find_missing_cards(reply, cards)[1], expected)
