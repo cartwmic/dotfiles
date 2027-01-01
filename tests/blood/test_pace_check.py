@@ -1396,14 +1396,14 @@ print(json.dumps({'structuredContent': out}))
                 # A model that uses a tool anyway is stopped before its next step.
                 steps(("USER_INPUT", recorded(release)), ("SYSTEM_MESSAGE", "note: " + note), ("GENERIC", "tool result"))
                 answer, outcome = hook(release, step=1)
-                self.assertEqual((answer["terminationBehavior"], outcome), ("terminate", "blocked-tool-after-wake-answer"))
+                self.assertEqual((answer["terminationBehavior"], outcome), ("terminate", "blocked-step-after-wake-answer"))
                 # A turn that was already running when the hold came is not cut by this.
                 steps(("USER_INPUT", recorded(release)), ("GENERIC", "tool result"))
                 self.assertEqual(hook(release, step=1)[0], {})
                 # The release brings the other order and the finished work, each once, and never the old order.
                 self.assertEqual(self.run_cli(*resume).returncode, 0)
                 body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
-                self.assertEqual([body.count(part) for part in ("other order", "finished while this chat was held", release)], [1, 1, 0])
+                self.assertEqual([body.count(part) for part in ("other order", "do every message that you answered only with \"held\"", release)], [1, 1, 0])
                 turn(f"resume-{number}", body, 40 + number)
                 steps(("USER_INPUT", recorded(wrapper + body)))
                 self.assertEqual(hook(wrapper + body), ({}, "pass-release"))

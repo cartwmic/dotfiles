@@ -1457,7 +1457,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         std.sys.Fs.Lock.release(move lk_stop)
         let disobeys = start_blocked(q_stop, plan, thread_id) && worked_after_wake_refusal(read_tail(payload.transcript_path, WORKFLOWS_TAIL_BYTES) ?? "")
         if disobeys {
-            let row = simple_log(utc, "hook", "blocked-tool-after-wake-answer", timer.elapsed_ms())
+            let row = simple_log(utc, "hook", "blocked-step-after-wake-answer", timer.elapsed_ms())
             row.thread = .Some(thread_id.clone())
             append_log(paths, row)
         }
@@ -1500,7 +1500,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 let noted = true
                 if !thread_id.is_empty() && !thread_id.starts_with("thread:subagent:") {
                     let no_message = LatestMessage { message_id: "", text: "", sender_thread: "", created_by: "", is_scheduled: false, attachments_json: "" }
-                    let note = "Background work of this chat finished while this chat was held. Read its result and continue."
+                    let note = "Background work of this chat finished while this chat was held. Read its result, do every message that you answered only with \"held\", and continue."
                     noted = save_held_message(paths, mut q_stop, thread_id, harness, plan, utc, now_ms, note, no_message, coord_id, "wake").is_some()
                 }
                 std.sys.Fs.Lock.release(move lk_stop)
