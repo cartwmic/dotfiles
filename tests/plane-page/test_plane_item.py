@@ -267,6 +267,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         board = json.loads(result.stdout)
         self.assertEqual([(r["lead"], r["workers"]) for r in board["jobs"]], [("one", []), ("mcp:two", [])])
+        self.assertEqual(board["label_names"], sorted(label["name"] for label in self.state["labels"]))
         self.assertEqual(board["no_job"], [])
 
     def test_assignment_read_errors_are_logged_with_the_reader(self):
@@ -419,7 +420,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
         self.state.update(identifier="AGENT", items=items(2, "s-prog"))
-        names = ["Working now", "Paused", "Waiting", "Not started", "May pass the pace"]
+        names = ["Working now", "Paused", "Waiting", "Not started", "May pass the pace", "Paused by hand", "Paused: plan stopped", "Paused until there is room"]
         self.state["labels"] = [dict(name=n, id=str(i)) for i, n in enumerate(names)]
         item = self.state["items"][0]
         item.update(labels=["4"], updated_at="01")
@@ -471,9 +472,9 @@ class PlaneItemTests(unittest.TestCase):
         self.state.update(writer=self.log.with_name("plane-item.lock"), unprotected=[])
         def write(label):
             return inproc.run(SCRIPT, "activity", "AGENT", input=json.dumps([dict(key="AGENT-1", labels=[label])]), env=env)
-        for label in names[:4]:
+        for label in [n for n in names if n != "May pass the pace"]:
             self.assertEqual(write(label).returncode, 0)
-            self.assertEqual(item["labels"], [str(names.index(label)), "4"])
+            self.assertEqual(item["labels"], sorted([str(names.index(label)), "4"]))
         self.assertEqual(self.state["unprotected"], [])
         self.assertNotEqual(write(names[4]).returncode, 0)
         gone = self.state["labels"].pop(1)

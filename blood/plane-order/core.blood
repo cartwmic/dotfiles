@@ -199,38 +199,63 @@ pub struct Activity { pub key: str, pub labels: Vec<str> }
 /// A large change is written over several minutes, so that it never fills a whole read.
 pub const LABELS_AT_ONCE: u64 = 20
 
-priv const ACTIVITY: [str; 4] = ["Working now", "Paused", "Waiting", "Not started"]
+priv const ACTIVITY: [str; 7] = ["Working now", "Paused", "Paused by hand", "Paused: plan stopped", "Paused until there is room", "Waiting", "Not started"]
+
+/// What `pace-check` says about a chat that may not go on now.
+@derive(std.Json)
+pub struct PausedChat {
+    pub thread: str = ""
+    pub reasons: Vec<str> = []
+}
 
 priv fn is_activity(label: str) -> bool {
     for known in ACTIVITY { if known == label { return true } }
     false
 }
 
-priv fn holds(chats: [str], lead: str) -> bool {
-    if lead.is_empty() { return false }
-    for id in chats { if bare(id) == bare(lead) { return true } }
-    false
+/// The label of each reason. Plain Paused stands in while Plane lacks the label, or for a reason this program does not know.
+priv fn pause_labels(reasons: [str], known: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for reason in reasons {
+        let named = match reason {
+            "by hand" => "Paused by hand"
+            "plan stopped" => "Paused: plan stopped"
+            "room" => "Paused until there is room"
+            _ => ""
+        }
+        let label = if known.contains(named) { named } else { "Paused" }
+        if !out.contains(label) { out.push(label.clone()) }
+    }
+    if out.is_empty() { return ["Paused".clone()] }
+    out
 }
 
 /// Everything that is true now. A job held while it waits shows both.
-priv fn activity_of(job: Job, held: [str]) -> Vec<str> {
+priv fn activity_of(job: Job, paused: [PausedChat], known: Vec<str>) -> Vec<str> {
     if !is_open(job) { return [] }
     if job.working { return ["Working now".clone()] }
     let out: Vec<str> = []
-    if holds(held, job.lead) { out.push("Paused") }
+    // Without a lead, its other chats are all that can carry the job on.
+    let chats: Vec<str> = job.workers.clone()
+    if !job.lead.is_empty() { chats = [job.lead.clone()] }
+    for chat in paused {
+        if (chats.any { id => bare(id) == bare(chat.thread) }) {
+            for label in pause_labels(chat.reasons, known) { if !out.contains(label) { out.push(label.clone()) } }
+        }
+    }
     if job.waits_for_owner || std.text.ascii_lower_str(job.handoff).starts_with("waits for:") { out.push("Waiting") }
-    if out.is_empty() && job.lead.is_empty() && (job.group == "backlog" || job.group == "unstarted") { out.push("Not started") }
+    if out.is_empty() && chats.is_empty() && (job.group == "backlog" || job.group == "unstarted") { out.push("Not started") }
     out
 }
 
 priv fn bare(chat: str) -> str { if chat.starts_with("mcp:") { chat[4..chat.len()].clone() } else { chat.clone() } }
 
 /// The labels that differ from what the board shows. What works or stopped working comes first.
-pub fn activity(jobs: [Job], held: [str]) -> Vec<Activity> {
+pub fn activity(jobs: [Job], paused: [PausedChat], known: Vec<str>) -> Vec<Activity> {
     let first: Vec<Activity> = []
     let rest: Vec<Activity> = []
     for job in jobs {
-        let labels = activity_of(job, held)
+        let labels = activity_of(job, paused, known)
         let shown = job.labels.filter { s => is_activity(s) }
         let same = shown.len() == labels.len()
         for label in labels { if !shown.contains(label) { same = false } }

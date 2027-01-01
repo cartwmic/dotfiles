@@ -612,3 +612,20 @@ test "only the complete recorded release after inline context is unwrapped" {
     assert release_after_context("$input extra", body) == "$input extra"
     assert release_after_context("Quote: $body", body) == "Quote: $body"
 }
+
+priv fn held_on(id: str, plan: str) -> HeldChat { HeldChat { thread: id.clone(), plan: plan.clone(), harness: "antigravity", held_since: "t", held_since_ms: 1 } }
+
+test "each paused chat names what must end, for both Google plans and for a hold by hand with a saved message" {
+    let q = HoldQueue {
+        held_threads: ["hand", "both", "silent"],
+        held: [held_on("gemini", "antigravity"), held_on("other", "antigravity/Claude and GPT"), held_on("hand", "codex"), held_on("both", "antigravity"), held_on("room", "codex"), held_on("moved", "codex")],
+        stopped_plans: [StoppedPlan { plan: "antigravity", stopped_at: "t", threads: ["moved"] }],
+    }
+    let text = ""
+    for p in paused_chats(q) { text.push("${p.thread}=${std.text.join(p.reasons, "+")};") }
+    assert text == "hand=by hand;both=by hand+plan stopped;silent=by hand;moved=plan stopped;gemini=plan stopped;other=room;room=room;"
+    q.stopped_plans = []
+    assert paused_chats(q)[1].reasons == ["by hand"]
+    q.ranked_waiters = ["room"]
+    for p in paused_chats(q) { if p.thread == "room" { assert p.reasons == ["plan stopped"] } }
+}

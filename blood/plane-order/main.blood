@@ -24,6 +24,8 @@ priv struct LogRow {
     @std.Json(omit_empty: true)
     pub labels: Vec<Activity> = []
     pub labels_left: u64 = 0
+    @std.Json(omit_empty: true)
+    pub paused: Vec<PausedChat> = []
     pub failed: Vec<str> = []
     @std.Json(omit_empty: true)
     pub error: Option<str> = .None
@@ -39,6 +41,7 @@ priv struct PaceList {
     pub held: Vec<OpenLead> = []
     pub held_threads: Vec<str> = []
     pub stopped_threads: Vec<str> = []
+    pub paused: Vec<PausedChat> = []
 }
 
 priv struct Paths {
@@ -115,6 +118,8 @@ priv fn command(program: str, args: [str], limit_ns: u64) -> str needs { std.sys
 priv struct Board {
     pub jobs: Vec<Job>
     pub no_job: Vec<str>
+    /// The labels Plane has now.
+    pub label_names: Vec<str> = []
 }
 
 priv fn read_jobs(p: Paths, checked: str, full: bool, run: str, pace: PaceList) -> Board needs { std.sys.Process } fails { Bad } {
@@ -303,11 +308,9 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     state.unsent = waiting
     state.read_at_ms = now_ms
     save(p, state)?
-    let held = pace.held_threads.clone()
-    for id in pace.stopped_threads { held.push(id.clone()) }
-    for h in pace.held { held.push(h.thread.clone()) }
+    row.paused = pace.paused.clone()
     let changes: Vec<Activity> = []
-    for change in activity(jobs, held) {
+    for change in activity(jobs, pace.paused, board.label_names) {
         if changes.len() < LABELS_AT_ONCE { changes.push(change.clone()) } else { row.labels_left += 1 }
     }
     row.labels = changes.clone()

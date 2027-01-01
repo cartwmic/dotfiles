@@ -1449,7 +1449,7 @@ def reviewed_tickets(root, changes):
 
 def write_activity(plane, project, changes, extra):
     project_id = plane.project(project)
-    names = {"Working now", "Paused", "Waiting", "Not started"}
+    names = {"Working now", "Paused", "Paused by hand", "Paused: plan stopped", "Paused until there is room", "Waiting", "Not started"}
     labels = {r["name"]: r["id"] for r in plane.labels(project_id) if r["name"] in names}
     closed = {s["id"] for s in plane.states(project_id) if s["group"] in ("completed", "cancelled")}
     extra["requested"], extra["changed"] = changes, []
@@ -1605,7 +1605,7 @@ def put_back(plane, item_ref, priority, wrong):
     return who_set_priority(item_ref, item["id"], wrong, at) if at else []
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, label_names=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -1617,6 +1617,8 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
     wanted_state = plane.state(states, state_name)["id"] if state_name else None
     state_by_id = {s.get("id"): s for s in states if isinstance(s, dict)}
     label_by_id = {lb.get("id"): str(lb.get("name") or "") for lb in labels if isinstance(lb, dict) and lb.get("id")}
+    if label_names is not None:
+        label_names.extend(sorted(label_by_id.values()))
     rows = []
     for entry in sorted(entries, key=lambda e: (e.get("sequence_id") is None, e.get("sequence_id") or 0)):
         state = state_by_id.get(entry.get("state"), {})
@@ -1967,14 +1969,15 @@ def main(argv=None):
                 return 0
             if args.snapshot or args.comments_since:
                 args.json = True
-            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since)
+            label_names = []
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, label_names=label_names)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
             extra["released"] = [row["key"] for row in rows if row.get("released")]
             if args.json:
                 if args.assignments:
                     try:
-                        rows = assign_chats(rows, args.chat, extra)
+                        rows = {**assign_chats(rows, args.chat, extra), "label_names": label_names}
                     except sqlite3.Error as exc:
                         raise Failure(f"Cannot read chat database ({getattr(exc, 'sqlite_errorname', type(exc).__name__)})") from exc
                     except OSError as exc:
