@@ -62,7 +62,7 @@ def gate_entry(run_id, name, title, mover="owner", asked="2026-12-08T18:00:00Z",
 
 
 def card_entry(run_id, title, item=None, links=(), recommendation=None, asked="2026-12-08T18:00:00Z"):
-    return {"key": "%s:card" % run_id, "card_key": "key-" + run_id, "kind": "card", "mover": "card", "pageBacked": False, "item": item, "question": title,
+    return {"key": "%s:card" % run_id, "kind": "card", "mover": "card", "pageBacked": False, "item": item, "question": title,
             "choices": [{"value": "yes"}, {"value": "no", "requireReason": True}], "links": [{"label": "L", "url": u} for u in links],
             "recommendation": recommendation, "also_recommended": [], "folded_cards": [], "runId": run_id, "name": "decision", "askedAt": asked,
             "thread": None, "complete": True}
@@ -458,7 +458,6 @@ class CheckIn(FleetCase):
 
     def test_missing_card_key_never_generates_an_answer_command(self):
         entry = card_entry("missing", "Keep it?")
-        del entry["card_key"]
         self.oi["json"]["stdout"] = json.dumps([entry])
         self.view()
         result = self.view("--item", "201")
@@ -487,7 +486,7 @@ class CheckIn(FleetCase):
     def test_a_number_means_the_list_that_was_shown_also_after_a_new_question(self):
         self.busy_day()
         self.view()
-        new = card_entry("r-new", "new: Call the plumber?", recommendation="Yes: it leaks.", asked="2026-12-01T09:00:00Z")
+        new = dict(card_entry("r-new", "new: Call the plumber?", recommendation="Yes: it leaks.", asked="2026-12-01T09:00:00Z"), card_key="new")
         self.oi["json"]["stdout"] = json.dumps([new] + json.loads(self.oi["json"]["stdout"]))
         self.assertIn("Call the plumber?", self.view(T3CODE_THREAD_ID="thread-other"))
         text = self.view("--item", "201")
@@ -1348,7 +1347,7 @@ sys.exit(0)
         self.say("18:00", "status?", "owner")
         self.view(HOME=self.home(), FLEET_VIEW_NOW=hours_ago(2))
         self.say("18:01", "The fence is painted.")
-        self.oi["json"]["stdout"] = json.dumps([card_entry("second", "shed: Paint the shed?")])
+        self.oi["json"]["stdout"] = json.dumps([dict(card_entry("second", "shed: Paint the shed?"), card_key="shed")])
         self.say("19:59", "catch me up", "owner")
         text = self.view("--with-chat", HOME=self.home())
         self.assertIn("Is the well safe?", text)
@@ -1528,7 +1527,7 @@ The owner, 8 December 19:59:
         lines = ["1. The beds are watered at seven.", "2. The pump stops by itself."]
         self.oi["json"]["stdout"] = json.dumps(
             [request_entry("r-q%d" % n, lines, recommendation="Yes: the tank is full.") for n in range(9)]
-            + [card_entry("r-key", "key: Bring the shed key? It is with you.", recommendation="Bring it on Friday.")])
+            + [dict(card_entry("r-key", "key: Bring the shed key? It is with you.", recommendation="Bring it on Friday."), card_key="key")])
         self.say("19:59", "catch me up", "owner")
         text = self.material()
         self.assertIn("# Waits for the owner: 10\n", text)
@@ -2271,7 +2270,7 @@ class InFlightCLI(FleetCase):
         cs.assign_card_numbers(self.state, ["run-2"])  # run-1 closed, run-2 keeps fixed number 202
         self.oi["json"]["stdout"] = json.dumps([
             dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
-                 item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
+                 card_key="backup-window", item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
         ])
         pc = self.dir / "ok-pace-card-cli.py"
         pc.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'paces': [], 'held': []}))\n", encoding="utf-8")
@@ -2314,7 +2313,7 @@ class InFlightCLI(FleetCase):
         self.oi["json"]["stderr"] = ""
         self.oi["json"]["stdout"] = json.dumps([
             dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
-                 item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
+                 card_key="backup-window", item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
         ])
         r_retired = self.run_view("--card", "201", **extra_env)
         self.assertEqual(r_retired.returncode, 2)
