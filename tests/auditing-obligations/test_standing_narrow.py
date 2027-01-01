@@ -101,6 +101,23 @@ class PureNarrowCoreTest(unittest.TestCase):
         self.assertEqual(v_stalled[0]["verdict"], "PARTIAL")
         self.assertIn("stalled (no active lead or valid wait):", v_stalled[0]["evidence"])
 
+        reassigned = [dict(board[0], updated_at="2030-05-01T12:02:00Z")]
+        scan = {"gaps": ["TASK-123"], "utc": "2030-05-01T12:01:00Z"}
+        handoff = sn.build_narrow_plan(reg, reassigned, [], [], cache1, "2030-05-01T12:03:00Z", thread_of=tmap, watchdog_status=scan)
+        request = sn.render_narrow_bundle(handoff["to_check"], reassigned, "/tmp/b", "3", "2030-05-01T12:03:00Z")["request_files"]["O1"]
+        self.assertIn(scan["utc"], request)
+        self.assertEqual(handoff["to_check"][0]["status_since"]["TASK-123"], "2030-05-01T10:00:00.000Z")
+        result, after, _, errors = sn.merge_narrow_verdicts(
+            handoff, [{"id": "O1", "verdict": "GATED", "item": "TASK-123", "evidence": "New lead assigned at 12:02 and work resumed."}],
+            reassigned, cache1, "3", "2030-05-01T12:03:00Z")
+        self.assertEqual(errors, [])
+        self.assertEqual(result[0]["verdict"], "GATED")
+        repeated = sn.build_narrow_plan(reg, reassigned, [], [], after, "2030-05-01T12:03:30Z", thread_of=tmap, watchdog_status=scan)
+        self.assertEqual(repeated["counts"]["cache_hits"], 1)
+        next_scan = dict(scan, utc="2030-05-01T12:04:00Z")
+        again = sn.build_narrow_plan(reg, reassigned, [], [], after, "2030-05-01T12:05:00Z", thread_of=tmap, watchdog_status=next_scan)
+        self.assertEqual(again["to_check"][0]["stalled_items"], ["TASK-123"])
+
         withdrawn = [
             {"run_id": "old-card-before", "started_at": "2030-04-29T00:00:00Z", "completed_at": "2030-04-29T01:00:00Z", "item": "TASK-123", "title": "old card"},
             {"run_id": "later-card", "started_at": "2030-05-01T09:10:00Z", "completed_at": "2030-05-01T09:30:00Z", "item": "TASK-123", "title": "reminder vote"},

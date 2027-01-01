@@ -1194,7 +1194,7 @@ def load_watchdog_status(end_iso, stats):
     except OSError as exc:
         stats["watchdog_error"] = type(exc).__name__
     stats["watchdog_scan"] = latest.get("utc", "missing")
-    return {"gaps": latest.get("gaps", [])}
+    return {"gaps": latest.get("gaps", []), "utc": latest.get("utc")}
 
 
 def tracked_updates(entries, end, stats):
