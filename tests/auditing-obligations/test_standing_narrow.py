@@ -881,15 +881,34 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertIn("\ttracked\t", (STATE / "standing/open.tsv").read_text())
         self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
 
+    def test_a_tracked_request_with_a_clock_time_but_no_date_is_still_checked(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
+            "key": "TASK-7", "title": "Send reports", "group": "started", "state": "In Progress",
+            "updated_at": "2030-05-01T09:35:00Z", "text": "Finished when: reports are sent."}])}
+        data = json.loads(self.board_data.read_text())
+        data["show"] = {"comments": [{"created_at": "2030-05-01T09:35:00Z", "text": "First report failed"}]}
+        self.board_data.write_text(json.dumps(data))
+        self.add_card("gone", "2030-05-01T09:15:00.000Z", {"item": "TASK-7", "decision": "Approve?"}, status="cancelled")
+        self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
+        run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3202", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(run.stdout)["out"])
+        row = make_reg_row("O1", "Send daily reports TASK-7", "Daily reports", "09:00:00.000Z", "ask", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertEqual(set(json.loads(prep.stdout)["withdrawn_questions"]), {"gone"})
+        shown = stand("comments", "--out", str(out), "TASK-7", env=env)
+        self.assertIn("First report failed", shown.stdout, shown.stderr)
+
     def test_a_withdrawn_merge_question_reaches_the_request_of_its_task_in_other_words(self):
         with tempfile.TemporaryDirectory() as tmp:
             state, digest = Path(tmp), "a" * 64
             (state / "intents").mkdir()
-            (state / "intents" / f"{digest}.json").write_text(json.dumps({"plane": "Plane: TASK-7"}))
+            (state / "intents" / f"{digest}.json").write_text(json.dumps({"plane": "Plane: TASK-7 PRIVATE-REQUEST", "lines": ["PRIVATE-REQUEST"]}))
             reviews = state / "reviews" / "owner-some-repo-12"
             reviews.mkdir(parents=True)
             (reviews / "1.json").write_text('{"type":"lock"}')
-            (reviews / "2.json").write_text(json.dumps({"round": {"intent": digest}}, separators=(",", ":")))
+            (reviews / "2.json").write_text(json.dumps({"round": {"intent": digest, "finding": "PRIVATE-REVIEW"}}, separators=(",", ":")))
             for run_id, key in {
                 "finding": "land-finding-owner/some-repo#12-4-astra-3-2030-05-01T09:20:00Z",
                 "fits": f"land-fits-{digest}-owner/some-repo#12-4-astra-fits",
@@ -911,6 +930,12 @@ class RealCallerJourneyTest(unittest.TestCase):
             self.assertEqual(set(json.loads(prep.stdout)["withdrawn_questions"]), {"finding", "fits", "unknown"})
             matched = {e["id"]: set(e["withdrawn_cards"]) for e in json.loads((out / "narrow-plan.json").read_text())["to_check"]}
             self.assertEqual(matched, {"O1": {"finding", "fits"}, "O2": {"unknown"}})
+            # The program reads both records, but only the task number may reach the reader or a saved file.
+            self.assertIn("TASK-7", json.loads(prep.stdout)["withdrawn_questions"]["finding"])
+            shown = [run.stdout, run.stderr, prep.stdout, prep.stderr, *(f.read_text() for f in STATE.rglob("*") if f.is_file())]
+            self.assertTrue(any("== WITHDRAWN QUESTION CARDS" in text for text in shown))
+            for text in shown:
+                self.assertNotIn("PRIVATE-RE", text)
 
     def test_a_request_judged_before_its_comments_stays_refused_after_later_rows_are_added(self):
         items = [{"key": f"TASK-{n}", "title": name, "group": "started", "state": "In Progress",

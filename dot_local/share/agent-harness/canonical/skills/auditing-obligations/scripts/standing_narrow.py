@@ -369,7 +369,7 @@ def match_withdrawn_cards(words, target, withdrawn_cards, cached_cards=(), track
     terms = set(tokenize(f"{words} {target}"))
     wanted_ids = set(cached_cards or ())
     wanted_items = set(tracked_items or ()) | set(ITEM_KEY_RE.findall(f"{words} {target}"))
-    min_sec = (row_time or "")[:19]
+    min_sec = row_time[:19] if instant(row_time) else ""
     matched = []
     for card in withdrawn_cards:
         cid = card_id_of(card)
@@ -690,7 +690,8 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         for key, version in versions.items():
             if version == prior_versions.get(key):
                 continue
-            start = (cached.get("checked_at") if key in prior_versions else None) or row["time"]
+            # Some saved rows have a clock time without a date. Read every comment once instead of missing one.
+            start = (cached.get("checked_at") if key in prior_versions else None) or (row["time"] if instant(row["time"]) else "1970-01-01T00:00:00Z")
             if instant(version) >= instant(start):
                 status_since[key] = start
         for key in changed_after_scan:
