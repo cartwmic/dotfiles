@@ -159,6 +159,34 @@ class FileStateAdapter:
                 pass
             raise
 
+    def is_coordinator(self, thread: str) -> bool:
+        coordinator = os.environ.get("AGENT_COORDINATOR_THREAD_ID")
+        if not coordinator:
+            try:
+                coordinator = (self.state_dir / "coordinator-thread-id").read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                return False
+        return bool(thread) and thread == coordinator.strip()
+
+    def set_reply_split(self, enabled: bool) -> None:
+        path = default_routing_path()
+        if path.is_symlink():
+            raise ValueError("Edit the routing file at its original path")
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys,
+                              parse_constant=_no_nonfinite)
+            parse_routing_config(data)
+        else:
+            data = routing_config_to_dict(load_routing_config())
+        split = {"main": "count", "coordinator": "once"}
+        if "reply_chats" in data and data["reply_chats"] != split:
+            raise ValueError("Custom reply_chats found. Edit those settings directly.")
+        if enabled:
+            data["reply_chats"] = split
+        elif data.pop("reply_chats", None) is None:
+            return
+        self._write_json(path, data, mode=path.stat().st_mode & 0o777 if path.exists() else 0o600)
+
     def _stored_mode(self, data: Dict, rule: str) -> object:
         """The mode saved for `rule`, else the one saved under its old name (a rename must not undo a kill switch)."""
         raw = data.get(rule)
@@ -260,24 +288,23 @@ def _classify_thread_skip(conn: sqlite3.Connection, thread_id: str, seen: set[st
     return None
 
 
-def stop_seat_skip(thread_id: Optional[str], *, session_id: Optional[str] = None) -> Optional[str]:
-    """Return 'skipped-reviewer' for T3 reviewer threads; None otherwise."""
+def stop_thread(thread_id: Optional[str], session_id: Optional[str]) -> Tuple[str, Optional[str]]:
     tid = (thread_id or "").strip()
     sid = (session_id or "").strip()
     if not tid and not sid:
-        return None
+        return tid, None
     db = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata/statev2.sqlite"
     if not db.is_file():
-        return None
+        return tid, None
     try:
         with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
             if not tid:
                 tid = _resolve_session_thread_id(conn, sid)
                 if not tid:
-                    return None
-            return _classify_thread_skip(conn, tid, set())
+                    return tid, None
+            return tid, _classify_thread_skip(conn, tid, set())
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
-        return None
+        return tid, None
 
 
 class JsonlLogAdapter:

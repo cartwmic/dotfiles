@@ -14,6 +14,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "dot_local/share/agent-harness/workflow_clients"))
 import main_reply_guard as g  # noqa: E402
+sys.path.insert(0, str(REPO / "tests/support"))
+import t3_store  # noqa: E402
 
 
 CARD_201_RENDERED = """**201. Question, 2 days old**
@@ -331,6 +333,43 @@ sys.exit(1)
             timeout=20,
             check=False,
         )
+
+    def test_main_silent_claims_still_requires_full_decision_text(self):
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            env, _ = self._make_env(td)
+            config = json.loads((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text())
+            config["reply_chats"] = {"main": "count", "coordinator": "once"}
+            route = td / "routing.json"
+            route.write_text(json.dumps(config))
+            env["AGENT_CHECK_ROUTING_FILE"] = str(route)
+            result = self._run_agent_check_stop(env, {"session_id": "s1", "last_assistant_message": "Question 201 is open."})
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("## 201.", result.stderr)
+
+    def test_native_main_session_requires_decision_text_on_first_stop_and_logs_retry(self):
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            env, log = self._make_env(td)
+            env.pop("T3CODE_THREAD_ID", None)
+            home = td / "t3"
+            env["T3CODE_HOME"] = str(home)
+            t3_store.add(home, "orchestration_v2_projection_provider_threads",
+                         provider_thread_id="provider-main", thread_id="main-tid-123", driver="codex",
+                         provider_instance_id="codex", updated_at="2026-12-29T00:00:00Z",
+                         payload_json=json.dumps({"nativeThreadRef": {"nativeId": "native-main"}}))
+            config = json.loads((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text())
+            config["reply_chats"] = {"main": "count", "coordinator": "once"}
+            route = td / "routing.json"
+            route.write_text(json.dumps(config))
+            env["AGENT_CHECK_ROUTING_FILE"] = str(route)
+            payload = {"session_id": "native-main", "last_assistant_message": "Question 201 is open."}
+            result = self._run_agent_check_stop(env, payload)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("## 201.", result.stderr)
+            retry = self._run_agent_check_stop(env, {**payload, "stop_hook_active": True})
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "retry-still-missing")
 
     def test_agent_check_stop_refuses_incomplete_passes_corrected_retry_and_matches_cursor_regex(self) -> None:
         spec = importlib.util.spec_from_file_location(

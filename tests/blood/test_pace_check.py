@@ -976,6 +976,64 @@ class PaceCheckCli(unittest.TestCase):
         self._add_thread("main-thread-1", "codex", "gpt", "Renamed main", seat="Main")
         self._add_thread("coord-thread-1", "codex", "gpt", "Renamed coordinator", seat="Coordinator")
 
+    def test_reply_context_is_private_to_the_two_chats_and_first_invocation(self):
+        route = self.dir / "routing.json"
+        expected = 'Check this turn’s result before saying approved, installed, live or running. A send shows delivery only.\nGive the period, scope and exclusions for totals. Confirm the disk or account measured.\nCall a cause or saving proven only after a test or comparison.\nCheck the board for an owner and trigger before promising what happens next.'
+
+        def start(thread, harness="codex", step=0):
+            result = self.run_cli("hook", harness, stdin=json.dumps({
+                "invocationNum": step, "lastUserInput": "hello", "prompt": "hello",
+            }), extra_env={"T3CODE_THREAD_ID": thread, "AGENT_CHECK_ROUTING_FILE": str(route)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout or "{}")
+
+        def switch(action):
+            result = subprocess.run([sys.executable, "-IB", str(REPO / "dot_local/bin/executable_agent-check"), "replies", action],
+                                    capture_output=True, text=True, timeout=15,
+                                    env=self.cli_env(extra_env={"AGENT_CHECK_ROUTING_FILE": str(route),
+                                                                "AGENT_OPS_STATE_DIR": str(self.dir / "agent-ops")}))
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        original = (REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text()
+        self.assertEqual(start("main-thread-1"), {})
+        route.write_text("{")
+        self.assertEqual(start("coord-thread-1"), {})
+        route.write_text(original)
+        switch("split")
+        self.assertEqual(start("main-thread-1", "antigravity", 1), {})
+        self.assertEqual(start("ordinary-thread"), {})
+        for thread in ("main-thread-1", "coord-thread-1"):
+            for harness in ("claude", "codex"):
+                self.assertEqual(start(thread, harness), {"hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit", "additionalContext": expected,
+                }})
+            self.assertEqual(start(thread, "antigravity"), {"terminationBehavior": "", "injectSteps": [
+                {"systemMessage": {"systemMessage": expected}},
+            ]})
+        switch("undo")
+        self.assertEqual(json.loads(route.read_text()), json.loads(original))
+        self.assertEqual(start("main-thread-1"), {})
+        self.assertEqual(start("coord-thread-1", "antigravity"), {})
+
+    def test_reminder_log_matches_the_turn_without_logging_prompt_text(self):
+        route = self.dir / "routing.json"
+        route.write_text(json.dumps({"reply_chats": {"main": "count"}}))
+        thread = "main-thread-1"
+        for n in range(3):
+            prompt = f"private request {n}"
+            if n < 2:
+                t3_store.add(self.t3_home, "orchestration_v2_projection_messages",
+                             message_id=f"turn-{n}", thread_id=thread, role="user",
+                             created_at=f"2026-12-28T05:0{n}:00Z", payload_json=json.dumps({"text": prompt}))
+            result = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": prompt}),
+                                  extra_env={"T3CODE_THREAD_ID": thread, "AGENT_CHECK_ROUTING_FILE": str(route)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+        log = (self.state_dir / "log.jsonl").read_text()
+        self.assertNotIn("private request", log)
+        rows = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual([(r.get("thread"), r.get("message_id")) for r in rows if r["action"] == "reply-reminders"],
+                         [(thread, "turn-0"), (thread, "turn-1"), (thread, None)])
+
     def test_stop_validates_protected_chats_before_writing(self):
         self.protected_chats()
         self._add_thread("settled", "codex", "gpt", "Coordinator", settled_at="2026-12-28T03:00:00Z")

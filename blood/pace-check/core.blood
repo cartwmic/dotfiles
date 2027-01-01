@@ -753,6 +753,10 @@ pub fn format_carryover_context(chat: HeldChat) -> str {
     out
 }
 
+pub fn reply_reminders() -> str {
+    "Check this turn’s result before saying approved, installed, live or running. A send shows delivery only.\nGive the period, scope and exclusions for totals. Confirm the disk or account measured.\nCall a cause or saving proven only after a test or comparison.\nCheck the board for an owner and trigger before promising what happens next."
+}
+
 pub fn format_hook_pass_with_context(harness: str, context: str) -> str {
     if context.is_empty() { return format_hook_output(harness, .None) }
     let encoded = std.json.encode(context)
