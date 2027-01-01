@@ -13,11 +13,17 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import runpy
 import subprocess
 import time
 import uuid
 from contextlib import closing
 from itertools import pairwise
+
+if __package__:
+    from .card_story import CHOICE_LABELS, numbers_path
+else:
+    from card_story import CHOICE_LABELS, numbers_path
 
 # Patterns that look like numbers in prose/markdown/links but are NOT open decision card numbers.
 _URL_OR_CODE_RE = re.compile(
@@ -387,7 +393,13 @@ def remember_questions(thread, timestamp, entries):
 
 
 # Question boundaries are independent of the prose Main adds between entries.
-_GROUP = re.compile(r"\b(?:yes to|approve) all\b", re.I)
+_GROUP = re.compile(r"^\s*(yes to all|approve all)(?=\s*(?:$|[.,;!]|except\b))", re.I)
+_OFFER = re.compile(
+    rf"""\byes to all\b["”’'*\s]*?(?:covers?|for|means|applies to|takes my advice on|:)[ \t:*]*(?:only[ \t]+)?({_NUM_LIST})""", re.I)
+_RESULTS = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}\s+)?(?:\*\*)?(?:\d+\.\s+)?"
+    r"(?:unread results(?: and answers)?|in flight|finished since I last heard|waiting)"
+    r"(?:[.:]|\*\*|\s*$|\s+[(—–-])")
 _HEADER = re.compile(r"(?m)^[ \t]*(?:\*\*\d+\. (?:Question|Request|Approval|Gate)\b|## \d+\.\s*$)")
 _SPOKEN = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
 _TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
@@ -395,11 +407,11 @@ _TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
 
 def _spoken(n):
     if n < 20:
-        return _SPOKEN[n]
+        return _SPOKEN[n] + (r"(?! hundred)" if n < 10 else "")
     if n < 100:
-        return _TENS[n // 10 - 2] + (r"[ -]+" + _spoken(n % 10) if n % 10 else "")
+        return _TENS[n // 10 - 2] + (r"[ -]+" + _spoken(n % 10) if n % 10 else r"(?![ -]+(?:" + "|".join(_SPOKEN[1:10]) + r")\b)")
     if n < 1000:
-        return _spoken(n // 100) + r" hundred" + (r"(?: and)? " + _spoken(n % 100) if n % 100 else "")
+        return _SPOKEN[n // 100] + r" hundred" + (r"(?: and)? " + _spoken(n % 100) if n % 100 else "")
     return r"(?!)"
 
 
@@ -419,7 +431,7 @@ def _matches_block(after, block, number):
         return False
     # Prose between questions is free-form. A further option, even under a
     # heading or separator, means the pasted choices differ.
-    tail = _HEADER.split("\n".join(lines[len(expected):]), maxsplit=1)[0]
+    tail = _HEADER.split(question_part("\n".join(lines[len(expected):])), maxsplit=1)[0]
     return not re.search(r"(?im)^\s*(?:[-+*]\s+|\d+[.)]\s+|answers:|\*\*(?!(?:to answer|deadline|due):)[^*]+:\*\*)", tail)
 
 
@@ -432,7 +444,7 @@ def complete_choices(need):
         value = choice["value"]
         if value in ("other", "dismissed"):
             continue
-        label = {"approve": "Yes", "yes": "Yes", "reject": "No", "no": "No"}.get(value)
+        label = CHOICE_LABELS.get(value)
         meaning = " ".join((choice.get("description") or "").split())
         if not meaning:
             return False
@@ -451,8 +463,9 @@ def group_choice(post, need, group):
         if not key.startswith("land-intent-"):
             return None
     else:
-        offers = re.findall(r"(?im)^[^\n]*?\byes to all\b[^\n\d]*(" + _NUM_LIST + r")", post)
-        if len(offers) != 1 or need["n"] not in _expand_num_list(offers[0], {need["n"]}):
+        # An example of correcting an answer is not another offer.
+        offers = _OFFER.findall(post)
+        if not offers or not all(_expand_num_list(offer, {need["n"]}) for offer in offers):
             return None
     if key.startswith("land-override:"):
         return None
@@ -462,17 +475,21 @@ def group_choice(post, need, group):
 
 
 def prepared_numbers(run, wait):
-    """Whether the direct command would bypass a prepared numbered question."""
-    if not (_state_dir() / "question-history" / "prepared.sqlite").exists():
-        return set()
-    with closing(answer_history()) as db:
-        return {n for n, in db.execute("SELECT number FROM numbered WHERE run=? AND wait=?", (run, wait))}
+    """The fixed run number predates the prepared archive, including for gates."""
+    numbers = set()
+    path = numbers_path(_state_dir())
+    if path.exists():
+        number = json.loads(path.read_text())["by_run"].get(run)
+        if number is not None:
+            numbers.add(int(number))
+    if (_state_dir() / "question-history" / "prepared.sqlite").exists():
+        with closing(answer_history()) as db:
+            numbers.update(n for n, in db.execute("SELECT number FROM numbered WHERE run=? AND wait=?", (run, wait)))
+    return numbers
 
 
-def posted_question(messages, thread, owner_id, number, *, group=None, choice=None):
-    """Only the last post of this number before the reply can authorize a send."""
-    error = ValueError(f"Cannot match the full post for question {number}.")
-    posts = messages.execute("""
+def prior_posts(messages, thread, owner_id, contains=""):
+    return messages.execute("""
         SELECT post.created_at, json_extract(post.payload_json, '$.text')
         FROM orchestration_v2_projection_messages post
         JOIN orchestration_v2_projection_messages reply ON reply.thread_id=post.thread_id
@@ -480,11 +497,50 @@ def posted_question(messages, thread, owner_id, number, *, group=None, choice=No
           AND post.role='assistant' AND julianday(post.created_at)<julianday(reply.created_at)
           AND instr(json_extract(post.payload_json, '$.text'), ?) > 0
         ORDER BY julianday(post.created_at) DESC, post.message_id DESC
-    """, (thread, owner_id, "" if group else str(number)))
+    """, (thread, owner_id, contains))
+
+
+def question_part(text):
+    return _RESULTS.split(text, maxsplit=1)[0]
+
+
+def posted_before(messages, thread, owner_id, numbers):
+    return any(int(m[1]) in numbers for _, text in prior_posts(messages, thread, owner_id)
+               for m in _NUMBERED_LINE.finditer(question_part(text)))
+
+
+def addressed_by_words(text, reply, number):
+    """Only the immediately preceding list can supply an implicit number."""
+    headers = list(_HEADER.finditer(text))
+    if not headers or re.search(r"\b(?:yes to|approve) all\b", reply, re.I):
+        return False
+    if re.search(r"\b\d+\b", strip_non_card_numbers(reply)):
+        return False
+    words = set(_subject_words(reply))
+    hits = []
+    for i, header in enumerate(headers):
+        n = int(re.search(r"\d+", header[0])[0])
+        block = text[header.start():headers[i+1].start() if i+1 < len(headers) else None]
+        title = block.split("\n", 1)[-1].strip().split("\n", 1)[0]
+        if words.intersection(_subject_words(title)):
+            hits.append(n)
+    if hits:
+        return hits == [number]
+    return len(headers) == 1 and int(re.search(r"\d+", headers[0][0])[0]) == number and bool(re.fullmatch(
+        r"\s*(?:yes(?:,?\s+let['’]s go with your advice)?|no|merge anyway|approve|reject)[.!]?\s*", reply, re.I))
+
+
+def posted_question(messages, thread, owner_id, number, *, group=None, choice=None, implicit=None):
+    """Only the last post of this number before the reply can authorize a send."""
+    error = ValueError(f"Cannot match the full post for question {number}.")
+    posts = prior_posts(messages, thread, owner_id, "" if group or implicit else str(number))
     for stamp, text in posts:
+        text = question_part(text)
+        if implicit and not addressed_by_words(text, implicit, number):
+            raise error
         markers = [m for m in _NUMBERED_LINE.finditer(text) if int(m[1]) == number]
         if not markers:
-            if group and _HEADER.search(text):
+            if implicit or (group and _HEADER.search(text)):
                 raise error
             continue
         if len(markers) != 1:
@@ -515,7 +571,6 @@ def posted_question(messages, thread, owner_id, number, *, group=None, choice=No
 
 
 def checked_question(owner_id, number, choice=None):
-    import runpy
     evidence = runpy.run_path(str(Path(__file__).with_name("land-evidence.py")))
     path = Path.home() / ".t3/userdata/statev2.sqlite"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as messages:
@@ -526,13 +581,16 @@ def checked_question(owner_id, number, choice=None):
         named = names_number(reply, number)
         group = _GROUP.search(reply)
         if group:
+            if re.search(r"\b(?:did not|didn['’]t|do not|don['’]t|not all|correction|retract|cancel|I meant)\b", reply, re.I):
+                raise ValueError("Cannot confirm a group answer.")
             excluded = re.search(rf"\bexcept\s+({_NUM_LIST})", reply, re.I)
             if excluded and names_number(excluded[1], number):
                 raise ValueError("The reply excludes that question.")
-        elif not named:
-            raise ValueError("The reply does not name that question.")
+        elif re.search(r"\b(?:yes to|approve) all\b", reply, re.I):
+            raise ValueError("Cannot confirm a group answer.")
         return posted_question(messages, evidence["main_thread_id"](), owner_id, number,
-                               group=group[0] if group and not named else None, choice=choice)
+                               group=group[1] if group and not named else None, choice=choice,
+                               implicit=reply if not named and not group else None)
 
 
 def load_rendered_cards(reply_text="") -> tuple[dict[int, str], str | None]:

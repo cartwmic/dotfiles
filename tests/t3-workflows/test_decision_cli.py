@@ -348,6 +348,73 @@ same(toThread('recipient').map(c => c.stdin), ['Decision k1: pick.' + BY], 'one 
 same(sim.questions('decision').length, 0, 'closed');
 """)
 
+    def test_prior_posts_decide_between_direct_and_numbered_routes(self):
+        import runpy
+        fleet = ANSWER.with_name("executable_fleet-view")
+        fv = runpy.run_path(str(fleet))
+        self.owner_message("before", text="Yes, use the keyboard.")
+        state = self.tmp / "ops"
+        self.env.update(T3CODE_THREAD_ID="main", FLEET_VIEW_STATE=str(state),
+                        FLEET_VIEW_NOW="2025-12-30T00:00:00Z", FLEET_VIEW_OPEN_ITEMS=str(self.open_items),
+                        FAKE_REPLY="Delivered.")
+        (state / "check-ins").mkdir(parents=True)
+        (state / "main-thread-id").write_text("main")
+        (state / "card-numbers.json").write_text(json.dumps({"by_run": {"run-1": 206}}))
+        for wait in ("decision", "approve-plan"):
+            old = self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", wait,
+                                        "--choice", "pick", "--id", "old"], real=True)
+            self.assertNotEqual(old.returncode, 0)
+            self.assertEqual((self.last()["run_id"], self.last()["wait"], self.last()["numbers"]),
+                             ("run-1", wait, [206]))
+            self.assertIn("numbered", self.last()["error"])
+        self.assertFalse(self.calls.exists())
+        rows = [dict(runId=f"run-{i}", name="decision", kind="card", replyThreadId=f"desk-{i}",
+                     askedAt="2025-12-29T00:00:00Z", question=q, card_key=f"land-intent-{i}",
+                     choices=[dict(value="approve", description="Apply."), dict(value="reject", description="Leave.")])
+                for i, q in enumerate(("Enable keyboard shortcuts?", "Make text readable?"), 1)]
+        self.open_items.write_text("#!/bin/sh\ncat <<'EOF'\n" + json.dumps(rows) + "\nEOF\n")
+        shot = dict(utc=self.env["FLEET_VIEW_NOW"], id="s", needs=[
+            dict(fv["need_of"](row), n=n) for n, row in enumerate(rows, 206)])
+        (state / "check-ins/main.json").write_text(json.dumps(shot))
+        batch = self.run_cmd(fleet, ["--batch", "2"], real=True)
+        self.assertEqual(batch.returncode, 0, batch.stderr)
+        before = self.send("--owner-message", "before", choice="approve", real=True)
+        self.assertEqual(before.returncode, 0, before.stderr)
+
+        def post(text, minute):
+            t3_store.add(self.tmp / ".t3", "orchestration_v2_projection_messages",
+                         message_id=f"post-{minute}", thread_id="main", role="assistant",
+                         created_at=f"2025-12-31T12:{minute:02}:00Z", payload_json=json.dumps({"text": text}))
+
+        def attempt(mid, reply, n, ok):
+            self.owner_message(mid, text=reply)
+            lookup = self.run_cmd(fleet, ["--item", str(n), "--owner-message", mid], real=True)
+            self.assertEqual(lookup.returncode == 0, ok, (mid, lookup.stderr))
+            result = self.run_cmd(ANSWER, ["send", "--run", f"run-{n-205}", "--wait", "decision",
+                                          "--number", str(n), "--owner-message", mid, "--choice", "approve"], real=True)
+            self.assertEqual(result.returncode == 0, ok, (mid, result.stderr))
+
+        post('"Yes to all" covers 206 and 207.\n' + batch.stdout +
+             '\nReply "yes to all", or for example "yes to all, 40 no, 97 yes".\n'
+             '# Unread results and answers\n1. Finished.\n- **Backups:** Done.\n207. Another result.', 1)
+        attempt("denial", "I did not say yes to all.", 206, False)
+        attempt("correction", "Don't approve all, I meant one.", 207, False)
+        attempt("retracted", "Yes to all, no, I did not mean that.", 206, False)
+        attempt("ambiguous", "Yes", 206, False)
+        attempt("wrong", "keyboard, yes", 207, False)
+        attempt("subject", "keyboard, yes", 206, True)
+        attempt("subject2", "readable yes", 207, True)
+        attempt("group", "Yes to all.", 207, True)
+        attempt("followup", "Yes to all. Things not merging, why?", 207, True)
+        attempt("except", "Yes to all except 206", 206, False)
+        attempt("last", "207 yes", 207, True)
+        self.assertNotEqual(self.send("--owner-message", "subject", choice="approve", real=True).returncode, 0)
+        one = self.run_cmd(fleet, ["--clarify", "206"], real=True)
+        post(one.stdout, 2)
+        attempt("plain", "yes, let's go with your advice", 206, True)
+        attempt("spoken", "yes", 206, True)
+        self.assertEqual(len(self.t3_calls()), 8)
+
     def test_group_and_spoken_answers(self):
         import runpy
         guard = runpy.run_path(str(ANSWER.with_name("executable_fleet-view")))["guard"]
@@ -359,6 +426,11 @@ same(sim.questions('decision').length, 0, 'closed');
         need = dict(identity={"card_key": "normal"}, n=80, choices=[dict(value="approve")])
         self.assertEqual(guard.group_choice(post, need, "yes to all"), "approve")
         self.assertIsNone(guard.group_choice(post, dict(need, n=70), "yes to all"))
+        ranged = '**"Yes to all"** takes my advice on 69, 78–82 and 90.\nReply "yes to all, 40 no".'
+        self.assertEqual(guard.group_choice(ranged, need, "yes to all"), "approve")
+        self.assertIsNone(guard.group_choice(ranged, dict(need, n=40), "yes to all"))
+        self.assertTrue(guard.addressed_by_words("**206. Question**\nMerge?", "merge anyway", 206))
+        self.assertFalse(guard.names_number("Two hundred and four, no", 2))
         self.assertIsNone(guard.group_choice(post, need, "approve all"))
         need["identity"]["card_key"] = "land-intent-example"
         self.assertEqual(guard.group_choice(post, need, "approve all"), "approve")
