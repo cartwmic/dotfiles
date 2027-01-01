@@ -1229,6 +1229,143 @@ def with_comments(plane, project_id, rows, entries, since):
     return [row for _, _, row in done]
 
 
+def assignment_key(value):
+    return canonical(value) if value and ITEM.fullmatch(value) else value
+
+
+def job_assignment(start, messages, parent, coordinators, assigning=None, board_leads=()):
+    start = assignment_key(start)
+    parent = assignment_key(parent)
+    _, author, sender, text = messages[0] if messages else ("", None, None, "")
+    sources = set(coordinators)
+    header = text.split("\n\n", 1)[0].splitlines()
+    launch = author == "agent" and header and header[0].startswith(("Seat: ", "Job: ", "Board item: "))
+    brief = next((assignment_key(line[5:].strip()) for line in header if line.startswith("Job: ")), None) if launch else None
+    if assigning:
+        sources.update(thread_aliases(assigning))
+    elif author == "agent" and sender and (launch or parent):
+        sources.update(thread_aliases(sender))
+    key = start or brief or parent
+    if not key and brief is None and len(board_leads) == 1:
+        key = board_leads[0]
+    if start and brief and start != brief:
+        key = None
+    for _, author, sender, text in messages[1:]:
+        if author == "agent" and sender in sources and text.startswith("Job: "):
+            move = text.split("\n", 1)[0][5:].strip()
+            if move == "none" or ITEM.fullmatch(move):
+                key = assignment_key(move)
+    return key if key and ITEM.fullmatch(key) else None
+
+
+def assign_chats(rows, chats, extra):
+    """Read launch records and explicit changes. A worker can share rank, never the lead's pass."""
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    try:
+        starts = json.loads((root / "steward-checks/allowances/dispatch.json").read_text())["starts"]
+    except FileNotFoundError:
+        starts = []
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise Failure(f"Cannot read dispatch.json ({type(exc).__name__})") from exc
+    launches = {s["id"]: s for s in starts if s.get("id") and s.get("kind") in ("lead", "player")}
+    tickets = {r["key"]: r for r in rows if r["group"] not in ("completed", "cancelled")}
+    for row in tickets.values():
+        row["workers"] = []
+    coordinator = os.environ.get("AGENT_COORDINATOR_THREAD_ID")
+    if not coordinator:
+        coordinator = (root / "agent-ops/coordinator-thread-id").read_text().strip()
+    coordinators = thread_aliases(coordinator)
+    db = Path.home() / ".t3/userdata/statev2.sqlite"
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        running = set()
+        ordinary = set()
+        for thread, scheduled in conn.execute("""
+            SELECT r.thread_id, m.message_id LIKE 'scheduled-task-message:%'
+                   OR json_extract(m.payload_json,'$.scheduledTaskId') IS NOT NULL
+            FROM orchestration_v2_projection_runs r
+            LEFT JOIN orchestration_v2_projection_messages m
+              ON m.message_id=json_extract(r.payload_json,'$.userMessageId') AND m.thread_id=r.thread_id
+            WHERE r.status='running' AND r.completed_at IS NULL"""):
+            running.add(thread)
+            if not scheduled:
+                ordinary.add(thread)
+        names = {}
+        def stored_name(thread):
+            if thread and thread not in names:
+                aliases = sorted(thread_aliases(thread))
+                found = conn.execute("""
+                    SELECT thread_id FROM orchestration_v2_projection_threads
+                    WHERE thread_id IN (?, ?) ORDER BY thread_id=? DESC LIMIT 1""", (*aliases, thread)).fetchone()
+                names[thread] = found[0] if found else thread
+            return names.get(thread, thread)
+
+        launches = {stored_name(t): start for t, start in launches.items()}
+        board_leads = {}
+        for row in tickets.values():
+            row["lead"] = stored_name(row.get("lead", "").rstrip(",.;)"))
+            if row["lead"]:
+                board_leads.setdefault(row["lead"], []).append(row["key"])
+        selected = {stored_name(t) for t in set(chats) | running} | board_leads.keys() | launches.keys()
+        records = {}
+        def lookup(thread, seen=()):
+            if not thread or thread in seen:
+                return None
+            if thread not in records:
+                meta = conn.execute("""
+                    SELECT created_at,json_extract(payload_json,'$.lineage.parentThreadId'),title,
+                           archived_at,deleted_at,json_extract(payload_json,'$.settledAt'),
+                           json_extract(payload_json,'$.workflowRun') IS NOT NULL OR
+                           json_extract(payload_json,'$.scheduledTaskId') IS NOT NULL
+                    FROM orchestration_v2_projection_threads WHERE thread_id=?""", (thread,)).fetchone()
+                messages = conn.execute("""
+                    SELECT created_at,json_extract(payload_json,'$.createdBy'),
+                           json_extract(payload_json,'$.senderThreadId'),json_extract(payload_json,'$.text')
+                    FROM orchestration_v2_projection_messages
+                    WHERE thread_id=? AND role='user' AND (message_id=(
+                        SELECT message_id FROM orchestration_v2_projection_messages
+                        WHERE thread_id=? AND role='user' ORDER BY created_at,message_id LIMIT 1)
+                        OR (json_extract(payload_json,'$.senderThreadId') IS NOT NULL
+                            AND substr(json_extract(payload_json,'$.text'),1,5)='Job: '))
+                    ORDER BY created_at,message_id""", (thread,thread)).fetchall()
+                records[thread] = meta, messages
+            meta, messages = records[thread]
+            parent = lookup(stored_name(meta[1]), (*seen, thread)) if meta and meta[1] else None
+            start = launches.get(thread, {})
+            candidates = board_leads.get(thread, ()) if meta else ()
+            return job_assignment(start.get("item"), messages, parent, coordinators,
+                                  start.get("caller") or (meta and meta[1]), candidates)
+
+        unassigned, links = [], []
+        for thread in sorted(selected):
+            if not thread or thread.startswith("item:"):
+                continue
+            key = lookup(thread)
+            meta, _ = records[thread]
+            if thread in coordinators or (meta and (meta[2] == "Main" or (thread not in running and any(meta[3:5])))):
+                continue
+            if key not in tickets:
+                if meta and meta[5] and thread not in running:
+                    continue
+                title = (meta[2] or "") if meta else ""
+                if ((thread in running and thread not in ordinary)
+                        or thread.startswith(("workflow:", "thread:subagent:")) or (meta and meta[6])
+                        or title in ("Coordinator", "Homelab") or title.startswith("Homelab Lead:")):
+                    continue
+                unassigned.append(thread)
+                continue
+            row = tickets[key]
+            if thread != row["lead"]:
+                row["workers"].append(thread)
+            links.append([thread, key])
+    assigned = dict(links)
+    for row in tickets.values():
+        if assigned.get(row["lead"]) != row["key"]:
+            row["lead"] = ""
+    extra.update(no_job=unassigned, assignments=links)
+    return {"jobs": rows, "no_job": unassigned}
+
+
 def running_work():
     store = Path.home() / ".t3/userdata/statev2.sqlite"
     with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
@@ -1758,6 +1895,8 @@ def parser():
     p.add_argument("item", metavar="project", help="the project's identifier, for example AGENT")
     p.add_argument("--state", help='filter to one state name (case-insensitive), for example "Todo"')
     p.add_argument("--json", action="store_true", help="print items as a JSON array")
+    p.add_argument("--assignments", action="store_true", help="resolve each chat from its launch and explicit handovers")
+    p.add_argument("--chat", action="append", default=[])
     p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
     p.add_argument("--include-backlog", action="store_true", help="include backlog rows for the lead summary")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
@@ -1774,6 +1913,7 @@ def parser():
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--set", choices=PRIORITIES, help="set it because the owner said so; needs --said")
     p.add_argument("--said", action="append", help="the owner's message, t3:<thread_id>/<message_id>, or 'off-t3: <where>'")
+    p.add_argument("--reader-run")
     p.add_argument("--put-back", choices=PRIORITIES, help="for plane-order: set the owner's priority again and print the chats that had changed it")
     p.add_argument("--from", dest="wrong", choices=PRIORITIES, help="for plane-order: the priority that is put back; with another one now, nothing is written")
     p = sub.add_parser("comment", help="add one comment to the item")
@@ -1806,6 +1946,8 @@ def main(argv=None):
         elif args.command == "list":
             if not re.fullmatch(PROJECT, args.item):
                 raise Usage("project must be an identifier such as WORK, not %r" % args.item)
+            if args.assignments and (not args.leads or not args.json or args.activity):
+                raise Usage("--assignments needs --leads --json without --activity")
             if args.include_backlog and not args.leads:
                 raise Usage("--include-backlog needs --leads")
             if args.state is not None and not args.state.strip():
@@ -1856,6 +1998,13 @@ def main(argv=None):
                 active_jobs(rows, work.result(), extra, args.reader_run)
             extra["released"] = [row["key"] for row in rows if row.get("released")]
             if args.json:
+                if args.assignments:
+                    try:
+                        rows = assign_chats(rows, args.chat, extra)
+                    except sqlite3.Error as exc:
+                        raise Failure(f"Cannot read chat database ({getattr(exc, 'sqlite_errorname', type(exc).__name__)})") from exc
+                    except OSError as exc:
+                        raise Failure(f"Cannot read assignment source ({type(exc).__name__})") from exc
                 print(json.dumps(rows))
             else:
                 for row in rows:
