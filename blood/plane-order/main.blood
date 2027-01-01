@@ -31,7 +31,9 @@ priv struct LogRow {
 }
 
 @derive(std.Json)
-priv struct OpenLead { pub thread: str = "" }
+priv struct OpenLead { pub thread: str = "", pub plan: str = "" }
+@derive(std.Json)
+priv struct StoppedPlan { pub plan: str = "" }
 @derive(std.Json)
 priv struct PaceList {
     pub ranks: Vec<OpenLead> = []
@@ -39,6 +41,7 @@ priv struct PaceList {
     pub held: Vec<OpenLead> = []
     pub held_threads: Vec<str> = []
     pub stopped_threads: Vec<str> = []
+    pub stopped_plans: Vec<StoppedPlan> = []
 }
 
 priv struct Paths {
@@ -304,7 +307,12 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     state.read_at_ms = now_ms
     save(p, state)?
     let held = Holds { by_hand: pace.held_threads.clone(), stopped: pace.stopped_threads.clone() }
-    for h in pace.held { held.room.push(h.thread.clone()) }
+    for h in pace.held {
+        held.room.push(h.thread.clone())
+        for stop in pace.stopped_plans {
+            if h.plan == stop.plan || h.plan.starts_with("${stop.plan}/") { held.stopped.push(h.thread.clone()) }
+        }
+    }
     let changes: Vec<Activity> = []
     for change in activity(jobs, held) {
         if changes.len() < LABELS_AT_ONCE { changes.push(change.clone()) } else { row.labels_left += 1 }
