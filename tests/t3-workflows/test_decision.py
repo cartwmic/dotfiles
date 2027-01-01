@@ -112,7 +112,7 @@ fs.writeFileSync(openItemsStub, "#!/bin/sh\necho '{}'\n", { mode: 0o755 });
 fs.writeFileSync(path.join(rdir, 't3'), `#!${process.execPath}
 const a = process.argv.slice(2);
 require('fs').appendFileSync(${JSON.stringify(rlog)}, JSON.stringify(a) + '\\n');
-if (process.env.RULE_T3_EXIT === '1') { process.stderr.write('t3: refused\\n'); process.exit(1); }   // RULE_T3_EXIT=1 plays T3 refusing the command
+if (process.env.RULE_T3_EXIT === a[1]) { process.stderr.write('t3: refused\\n'); process.exit(1); }   // RULE_T3_EXIT=1 plays T3 refusing the command
 if (a[1] === 'start') process.stdout.write(JSON.stringify({ run: { id: 'run-k', status: 'waiting', endedAt: null }, steps: [] }) + '\\n');
 else if (a[1] === 'questions') process.stdout.write(JSON.stringify([
   {runId:'run-x',name:'decision',request:{data:{key:'k1'}}},
@@ -129,7 +129,7 @@ fs.writeFileSync(path.join(rdir, 'shartifact-publish'), '#!/bin/sh\ncat >/dev/nu
 const runRuleCommandStatus = (command, refuse = false) => {
   fs.writeFileSync(rlog, '');
   const before = strays();
-  const env = { ...process.env, STEWARD_HOSTNAME: "omarchy", PATH: `${rdir}:${process.env.PATH}`, SEAT_MODELS_BIN: '/bin/false', RULE_T3_EXIT: refuse ? '1' : '0', DECISION_T3_BIN: path.join(rdir, 't3'), OPEN_ITEMS_BIN: openItemsStub, DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
+  const env = { ...process.env, STEWARD_HOSTNAME: "omarchy", PATH: `${rdir}:${process.env.PATH}`, SEAT_MODELS_BIN: '/bin/false', RULE_T3_EXIT: refuse || '', DECISION_T3_BIN: path.join(rdir, 't3'), OPEN_ITEMS_BIN: openItemsStub, DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
   delete env.T3CODE_CLI_PATH;
   const res = require('node:child_process').spawnSync('bash', ['-c', `${command}\necho "STILL-OPEN:$?"`], { encoding: 'utf8', env });
   const after = strays();
@@ -137,9 +137,9 @@ const runRuleCommandStatus = (command, refuse = false) => {
   const got = fs.readFileSync(rlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   if (command.startsWith('decision-answer send')) {
     same(got.shift(), ['workflow','questions','--json'], 'check target before signal');
-    if (refuse) same(got.length, 0, 'failed lookup sends nothing');
+    if (refuse === 'questions') same(got.length, 0, 'failed lookup sends nothing');
   }
-  if (got.length !== (refuse && command.startsWith('decision-answer send') ? 0 : 1)) fail(`the command called t3 ${got.length} times: ${command.slice(0, 200)} STDERR ${res.stderr} STATUS ${res.status}`);
+  if (got.length !== (refuse === 'questions' ? 0 : 1)) fail(`the command called t3 ${got.length} times: ${command.slice(0, 200)} STDERR ${res.stderr} STATUS ${res.status}`);
   const open = /STILL-OPEN:(\d+)\s*$/.exec(res.stdout || '');
   if (!open) fail(`the command closed the shell it ran in (no STILL-OPEN after it): ${JSON.stringify(res.stdout)}`);
   return { status: Number(open[1]), argv: got[0] };
@@ -732,8 +732,12 @@ const refusals = [
   ['decision-answer gate', `${fill(c.gate, { title: 'Plan?', 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
 ];
 for (const [what, cmd] of refusals) {
-  const r = runRuleCommandStatus(cmd, true);
-  same(r.status, 1, `${what}: a refusing t3 gives a non-zero exit`);
+  const steps = cmd.startsWith('decision-answer send') ? ['questions', 'signal'] : ['start'];
+  for (const step of steps) {
+    const r = runRuleCommandStatus(cmd, step);
+    same(r.status, 1, what + ': refusal at ' + step);
+    if (step === 'signal') same(r.argv[1], 'signal', 'the lookup succeeded before the refusal');
+  }
 }
 """)
 

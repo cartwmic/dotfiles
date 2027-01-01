@@ -62,7 +62,7 @@ def gate_entry(run_id, name, title, mover="owner", asked="2026-12-08T18:00:00Z",
 
 
 def card_entry(run_id, title, item=None, links=(), recommendation=None, asked="2026-12-08T18:00:00Z"):
-    return {"key": "%s:card" % run_id, "kind": "card", "mover": "card", "pageBacked": False, "item": item, "question": title,
+    return {"key": "%s:card" % run_id, "card_key": "key-" + run_id, "kind": "card", "mover": "card", "pageBacked": False, "item": item, "question": title,
             "choices": [{"value": "yes"}, {"value": "no", "requireReason": True}], "links": [{"label": "L", "url": u} for u in links],
             "recommendation": recommendation, "also_recommended": [], "folded_cards": [], "runId": run_id, "name": "decision", "askedAt": asked,
             "thread": None, "complete": True}
@@ -455,6 +455,34 @@ class CheckIn(FleetCase):
             result = self.run_view(*invalid)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(result.stdout)
+
+    def test_missing_card_key_never_generates_an_answer_command(self):
+        entry = card_entry("missing", "Keep it?")
+        del entry["card_key"]
+        self.oi["json"]["stdout"] = json.dumps([entry])
+        self.view()
+        result = self.view("--item", "201")
+        self.assertIn("No verified target", result)
+        self.assertNotIn("decision-answer send", result)
+
+    def test_old_check_in_recovers_exact_key_without_renumbering(self):
+        original = dict(card_entry("saved", "Keep it?"), card_key="key with space ")
+        self.oi["json"]["stdout"] = json.dumps([original])
+        self.view()
+        file = next((self.state / "check-ins").glob("*.json"))
+        shot = json.loads(file.read_text())
+        del shot["needs"][0]["answer_target"]
+        file.write_text(json.dumps(shot))
+        self.oi["json"]["stdout"] = json.dumps([dict(original, runId="new", card_key="other"), original])
+        command = shlex.split(self.view("--item", "201").splitlines()[-1])
+        self.assertEqual(command[command.index("--run")+1], "saved")
+        self.assertEqual(command[command.index("--question")+1], "key with space ")
+        self.assertEqual(json.loads(file.read_text()), shot)
+        for entries in ([], [dict(original, question="Changed?")], [original, original]):
+            self.oi["json"]["stdout"] = json.dumps(entries)
+            result = self.run_view("--item", "201")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("decision-answer send", result.stdout)
 
     def test_a_number_means_the_list_that_was_shown_also_after_a_new_question(self):
         self.busy_day()

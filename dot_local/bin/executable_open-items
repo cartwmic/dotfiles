@@ -259,7 +259,7 @@ def entry(question, table):
     missing = data.get("missing")
     missing_text = missing.strip() if isinstance(missing, str) and missing.strip() else None
     card_key = data.get("key")
-    card_key_text = card_key.strip() if isinstance(card_key, str) and card_key.strip() else None
+    card_key_text = card_key if isinstance(card_key, str) and card_key.strip() else None
     intent_data = data.get("intent") if isinstance(data.get("intent"), dict) else None
     also = []
     if kind == "gate":

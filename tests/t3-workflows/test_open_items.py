@@ -152,6 +152,10 @@ class Listing(OpenItems):
         row = self.log_rows()[-1]
         self.assertEqual((row["outcome"], row["exit"], row["failed_step"]), ("usage-error", 64, "usage"))
 
+    def test_key_survives_listing_exactly(self):
+        self.fixture_with(all_items=[card("key ", "Keep it?")])
+        self.assertEqual(json.loads(self.run_open_items(args=["--json"]).stdout)[0]["card_key"], "key ")
+
     def test_a_runid_and_name_from_json_answer_through_decision_answer_send(self):
         plan = gate("approve-plan-o1", "run-plan-7", "Plan round two?", PLAN_CHOICES)
         merge = gate("approve-merge", "run-merge-9", "Merge?", MERGE_CHOICES)

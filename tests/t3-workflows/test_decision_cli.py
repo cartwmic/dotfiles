@@ -153,6 +153,17 @@ class Answer(Base):
     def signals(self):
         return [c for c in self.t3_calls() if c["argv"][:2] == ["workflow", "signal"]]
 
+    def test_exact_question_match(self):
+        import runpy
+        matches = runpy.run_path(str(ANSWER))["matches_question"]
+        spaced = dict(CARD, request={"data": {"key": "k1 ", "decision": "Same?"}})
+        self.assertTrue(matches([spaced], "run-1", "decision", "k1 "))
+        self.assertTrue(matches([spaced], "run-1", "decision", "Same?"))
+        self.assertFalse(matches([spaced], "run-1", "decision", "k1"))
+        self.assertFalse(matches([spaced], "other", "decision", "k1 "))
+        self.assertFalse(matches([spaced], "run-1", "other", "k1 "))
+        self.assertFalse(matches([spaced, dict(spaced, runId="other")], "run-1", "decision", "Same?"))
+
     def test_check_the_intended_question_before_signalling(self):
         second = dict(CARD, runId="run-2", request={"data": {"key": "k2", "decision": "Other?"}})
         gate = dict(runId="run-3", name="approve-plan", request={"title": "Plan?"})
@@ -165,14 +176,16 @@ class Answer(Base):
 
         old = attempt("run-1", None)
         self.assertIn("Pass --question", old.stderr)
+        self.assertIn("Pass --question", self.last()["error"])
         self.assertNotEqual(old.returncode, 0)
         self.assertFalse(self.t3_calls())
         for run, target, wait in [("run-2", "k1", "decision"), ("run-2", "Merge PR 12?", "decision"),
                                   ("run-1", " k1", "decision"), ("run-1", "k1", "other"),
                                   ("run-3", "k1", "approve-plan"), ("run-1", "", "decision")]:
             self.assertNotEqual(attempt(run, target, wait).returncode, 0)
-        for rows in ([], [CARD, dict(CARD, runId="other")], {}, [None]):
+        for rows in ([], [CARD, dict(CARD, runId="other")], [None], {}):
             self.assertNotEqual(attempt("run-1", "k1", rows=rows).returncode, 0)
+        self.assertEqual(self.last()["error"], "Invalid question list")
         self.assertFalse(self.signals())
         for run, target, wait in [("run-1", "k1", "decision"), ("run-1", "Merge PR 12?", "decision"),
                                   ("run-3", "Plan?", "approve-plan")]:

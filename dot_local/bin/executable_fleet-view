@@ -720,7 +720,9 @@ def answer_lines(need, shot):
             reason = " (needs a reason)" if choice.get("requireReason") else ""
             description = flat(choice.get("description") or "")
             mapping.append("- " + (label + " → " if label else "") + value + reason + (": " + description if description else ""))
-    target = need.get("answer_target") or "<copy exact card key or gate title>"
+    target = need.get("answer_target")
+    if not target:
+        return mapping + ["", "No verified target. Check the original question again before answering."]
     return mapping + ["", "From the check-in of %s. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:" % asked, "",
             "For an approval or override on a decision card, append --owner-message '<messageId>' from the owner's reply in Main.",
             "    decision-answer send --run %s --wait %s --question %s --id %s --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), quote_shell(target), quote_shell("ans-" + need["runId"] + "-<n>"))]
@@ -1979,6 +1981,18 @@ def item(now, row, n):
         print("fleet-view: no open item %d in the check-in shown in this thread (open: %s)." % (n, ", ".join(nums)) if nums
               else "fleet-view: nothing waited for an answer in the check-in shown in this thread.", file=sys.stderr)
         return 2
+    if "answer_target" not in need and need.get("reply_to") is None:
+        # Older check-ins saved the destination but not the exact card key.
+        # Keep their numbering and wording. Never take a replacement by position.
+        candidates = [entry for entry in read_entries()["entries"] or []
+                      if (entry.get("runId"), entry.get("name")) == (need["runId"], need["name"])]
+        if len(candidates) != 1:
+            raise Failure("Cannot verify the original question. Check it again before answering.")
+        current = need_of(candidates[0], read_card_paragraphs())
+        if not current["answer_target"] or any(current.get(k) != need.get(k) for k in
+                ("askedAt", "question", "choices", "readerText", "is_gate", "reply_thread_id")):
+            raise Failure("The original question changed. Check it again before answering.")
+        need = dict(need, answer_target=current["answer_target"])
     print_lines(need_lines(need, now, expand_cached=True) + answer_lines(need, shot))
     row.update(outcome="ok", item=need["runId"])
     return 0

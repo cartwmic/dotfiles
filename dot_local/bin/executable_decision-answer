@@ -291,7 +291,8 @@ def matches_question(questions, run, wait, expected):
 def do_send(call, args):
     call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id)
     if not (args.question or "").strip():
-        return usage(call, "Pass --question with the exact card key or decision text, or the exact gate title.")
+        call.rec["error"] = "Pass --question with the exact card key or decision text, or the exact gate title."
+        return usage(call, call.rec["error"])
     if args.wait == "decision" and args.choice in ("approve", "override") and args.owner_message is None:
         return usage(call, "For approval, supply --owner-message with the original messageId from Main")
     if args.owner_message is not None and not args.owner_message.strip():
@@ -299,12 +300,13 @@ def do_send(call, args):
     if args.owner_message is not None:
         error = check_owner_message(args.owner_message)
         if error:
-            call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, error=error)
+            call.rec["error"] = error
             print(error, file=sys.stderr)
             return call.finish(EXIT_ERROR, "input-refused")
     code, out, _ = run_t3(["workflow", "questions", "--json"])
     questions = parse_cards(out) if code == 0 else None
     if questions is None:
+        call.rec.update(t3_exit=code, error="Question lookup failed" if code != 0 else "Invalid question list")
         return fail(call, "Cannot read the open questions. Nothing was sent.")
     if not matches_question(questions, args.run, args.wait, args.question):
         error = ("The question does not uniquely match this open run and wait. "
@@ -313,7 +315,7 @@ def do_send(call, args):
         print(error, file=sys.stderr)
         return call.finish(EXIT_ERROR, "input-refused")
     reason = read_reason() if args.reason_stdin else None
-    call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, choice=args.choice, has_reason=reason is not None,
+    call.rec.update(choice=args.choice, has_reason=reason is not None,
                     owner_message=args.owner_message and re.sub(r"^(message:mcp:client%3A)[^:]+", r"\1owner's assistant", args.owner_message))
     code, out, err = run_t3(["workflow", "signal", "--run", args.run, "--wait", args.wait, "--id", args.id,
                              signal_value(args.choice, reason, args.owner_message)])
