@@ -30,9 +30,9 @@ ITEM_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 FINISH_HEAD_RE = re.compile(r"(?im)^(?:finished when|done when)\b")
 STOP_HEAD_RE = re.compile(r"(?im)^(who does it|start from|limits|said|elsewhere|comments|state|priority|created|updated|request)\s*[:\n]")
 QUOTE_LINE_RE = re.compile(r"^\s*>")
-# The most one run reads: a long run makes a reader skim. What is left over stays due for the next run.
-FIRST_READINGS_PER_RUN = 40
-PARTS_PER_RUN = 30
+# The most one reader gets: a longer task makes it skim. A large hour is split over several readers.
+REQUESTS_PER_READER = 40
+PARTS_PER_READER = 30
 NARROW_VERDICTS = frozenset({"RULE", "DONE", "GATED", "INCOMPLETE", "DROPPED", "UNVERIFIED"})
 TO_LEDGER_VERDICT = {
     "RULE": "DONE",
@@ -428,32 +428,32 @@ def earliest_starts(entries):
     return since
 
 
-def left_for_later(to_check, read_comments, cards):
-    """The requests that do not fit into this run. New requests and reopened rules never wait. Then come requests that
-    changed since their last full reading, then those from before comments were read, the longest waiting first."""
-    due = sorted((e for e in to_check if e["waits_since"] is not None), key=lambda e: e["waits_since"])
-    changed = [e for e in due if e["waits_since"][0] == 0]
-    never_read = [e for e in due if e["waits_since"][0] == 1]
-    taken, later = [e for e in to_check if e["waits_since"] is None], never_read[FIRST_READINGS_PER_RUN:]
-    never_read = never_read[:FIRST_READINGS_PER_RUN]
-    comments = {}
+def split_into_shares(to_check, read_comments, cards):
+    """Number the share of each request, so that no reader gets more than it can read. Requests of one task stay together,
+    and so do tasks of one chat, because a contradiction shows only side by side. The longest unread share comes first."""
+    groups = {}
+    for entry in to_check:
+        groups.setdefault((entry["thread"], entry["primary_item"] or next(iter(entry["picked_items"]), "")), []).append(entry)
+    comments = read_comments(earliest_starts(to_check)) if read_comments else {}
 
-    def fits(entries, following):
-        # A lookup takes seconds and most first runs are full after a few tasks, so eight are looked up together and only when needed.
-        if read_comments and any(key not in comments for key in earliest_starts(entries)):
-            missing = [key for key in earliest_starts([*entries, *following]) if key not in comments]
-            needed = sum(key not in comments for key in earliest_starts(entries))
-            comments.update(read_comments({key: "1970-01-01T00:00:00Z" for key in missing[:max(8, needed)]}))
-        return text_parts(entries, comments, cards) <= PARTS_PER_RUN
+    def fits(entries):
+        return len(entries) <= REQUESTS_PER_READER and text_parts(entries, comments, cards) <= PARTS_PER_READER
 
-    for group in (changed, never_read):
-        # The first of each group always goes through, so a long request or a busy hour cannot block the others for good.
-        n = 1
-        while n < len(group) and fits([*taken, *group[:n + 1]], group[n + 1:]):
-            n += 1
-        taken += group[:n]
-        later += group[n:]
-    return later
+    shares = []
+    for _, group in sorted(groups.items()):
+        if shares and fits(shares[-1] + group):
+            shares[-1] += group
+            continue
+        shares.append([])
+        for entry in group:
+            if shares[-1] and not fits([*shares[-1], entry]):
+                shares.append([])
+            shares[-1].append(entry)
+    shares.sort(key=lambda share: min(entry["last_read"] for entry in share))
+    for number, share in enumerate(shares, 1):
+        for entry in share:
+            entry["share"] = number
+    return len(shares)
 
 
 def question_numbers(to_check):
@@ -683,14 +683,10 @@ def prune_verdict_cache(cache, ledger_rows):
     return kept
 
 
-def waits_since(cached, row):
-    """Sorts changed requests by their last reading, and behind them the never fully read ones by their own time.
-    None never waits: a new request has no saved verdict, and a saved DONE would close a changed request unread."""
-    if not cached or TO_LEDGER_VERDICT.get(cached.get("verdict"), "DONE") == "DONE":
-        return None
-    if "status_versions" in cached:
-        return [0, cached.get("checked_at") or judged_time(cached)]
-    return [1, row["time"] if instant(row["time"]) else ""]
+def date_passed(cached, end_iso):
+    """The date the last reader noted for this request, once it has passed unread."""
+    due = cached.get("due_at") or ""
+    return due if due and instant(cached.get("checked_at")) and instant(cached["checked_at"]) < instant(due) <= instant(end_iso) else ""
 
 
 def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cache, end_iso, thread_of=None, place_digests=None, today="", internal_promises=None, watchdog_status=None, withdrawn_cards=None, read_comments=None):
@@ -790,6 +786,9 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         place_path = cached.get("place_path", "") if cached else ""
         p_digest = place_digests.get(place_path, "") if place_path else ""
         day_salt = gated_day_salt(cached.get("verdict", ""), tracked_items, bound_card_fp, day_key) if cached else ""
+        passed = date_passed(cached, end_iso) if cached else ""
+        if passed:
+            day_salt += f" date passed {passed}"
         watch_keys = tracked_items if cached else picked_items
         changed_after_scan = [k for k in watch_keys if k in newer]
         stalled_items = [k for k in watch_keys if k in watchdog_gaps and k not in newer]
@@ -895,7 +894,8 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             "status_checked": versions,
             "withdrawn_cards": withdrawals,
             "status_since": status_since,
-            "waits_since": None if reopened_rule else waits_since(cached, row),
+            "last_read": (cached.get("checked_at") or judged_time(cached)) if cached else "",
+            "date_passed": passed,
         })
 
     for row in register_rows:
@@ -949,18 +949,7 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         counts["rules_reopened"] += 1
         evaluate_row(row_copy, saved_thread, reopened_rule=True)
 
-    # Those left for later keep their old saved entry, so they stay due until they have been read.
-    waiting = left_for_later(to_check, read_comments, {card_id_of(c): c for c in withdrawn_cards})
-    for entry in waiting:
-        to_check.remove(entry)
-        cached = prev_cache[entry["wish_key"]]
-        ledger_v = TO_LEDGER_VERDICT.get(cached["verdict"], cached["verdict"])
-        probed = ledger_v in obligations.NEEDS_PROBE
-        read_at = cached.get("checked_at") or judged_time(cached) or end_iso
-        cached_verdicts.append({"id": entry["id"], "verdict": ledger_v, "probe": "standing-narrow-cache" if probed else "",
-                                "probed_at": read_at if probed else "", "evidence": cached["evidence"]})
-    counts["to_check"] -= len(waiting)
-    counts["not_read_yet"] = len(waiting)
+    counts["readers"] = split_into_shares(to_check, read_comments, {card_id_of(c): c for c in withdrawn_cards})
 
     starts = {}
     for entry in to_check:
@@ -982,7 +971,8 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
     }
 
 
-def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
+def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso, share=1):
+    out = f"--out {os.path.dirname(bundle_dir)} --share {share}"
     open_by_key = open_board_map(board_items)
     closed_by_key = closed_board_map(board_items)
     uniq_items = sorted({k for r in to_check for k in r["picked_items"] if k in open_by_key})
@@ -1048,6 +1038,8 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
             "== LATEST DIRECT ANSWERS TO THE OWNER IN THIS THREAD ==",
             "\n\n".join(item["direct_answers"]) if item["direct_answers"] else "(none)",
         ])
+        if item.get("date_passed"):
+            block.append(f"DATE PASSED: an earlier reader noted {item['date_passed']} as the date for this request. If nothing shows it was kept or moved, it is not GATED.")
         if item.get("stalled_items"):
             block.append("No active lead or valid wait at the last scan: " + ", ".join(item["stalled_items"])
                          + ". The watchdog reports this separately. Only report a missing part of the request.")
@@ -1056,26 +1048,26 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
                 "",
                 "== WITHDRAWN QUESTION CARDS (NOT ANSWERED; NEVER DONE) ==",
                 *(f"[question {numbers[cid]}: withdrawn card {cid} {when}]" for cid, when in item["withdrawn_cards"].items()),
-                f"Run python3 -I <skill>/scripts/standing.py questions --out {os.path.dirname(bundle_dir)} once per run for what each asked and what became of it. Copy its receipt into this request's `receipts` as `questions`. Add --full NUMBER for the whole text and choices of one question when its short line could matter here. Do not copy question text into evidence.",
+                f"Run python3 -I <skill>/scripts/standing.py questions {out} once for what each asked and what became of it. Copy its receipt into this request's `receipts` as `questions`. Add --full NUMBER for the whole text and choices of one question when its short line could matter here. Do not copy question text into evidence.",
             ])
         if item.get("status_since"):
             keys = sorted(item["status_since"])
             block.append(
                 "Check status comments for " + ", ".join(keys)
-                + f": run python3 -I <skill>/scripts/standing.py comments --out {os.path.dirname(bundle_dir)} {' '.join(keys)}"
-                + ". Read them before judging, then copy each task's receipt into this request's `receipts`. A shared task needs one check per run."
+                + f": run python3 -I <skill>/scripts/standing.py comments {out} {' '.join(keys)}"
+                + ". Read them before judging, then copy each task's receipt into this request's `receipts`. A shared task needs one check."
             )
         request_files[item["id"]] = "\n".join(block) + "\n"
 
     req_dir = f"{bundle_dir}/requests"
     board_dir = f"{bundle_dir}/board"
-    judged_path = f"{bundle_dir}/judged.jsonl"
+    judged_path = f"{bundle_dir}/judged-{share}.jsonl"
     ids = [r["id"] for r in to_check]
 
     task_md = "\n".join([
-        f"Check {len(to_check)} uncached requests for run {run_id} (strictly as of {end_iso}).",
+        f"Share {share}: check these {len(to_check)} uncached requests for run {run_id} (strictly as of {end_iso}).",
         "",
-        f"Read each request file separately in {req_dir}/ ({', '.join(f'{i}.md' for i in ids)}) and only its matched board descriptions in {board_dir}/ ({len(uniq_items)} open items, comments stripped).",
+        f"Read each request file in full, in pieces when your program would cut it, never an extract or only what changed, in {req_dir}/ ({', '.join(f'{i}.md' for i in ids)}) and only its matched board descriptions in {board_dir}/ ({len(uniq_items)} open items, comments stripped).",
         "Judge each request on its own evidence against what its matching open board task promises (Finished when lines, plus newest status comments when shown for a matched item) and direct answers in the same thread.",
         f"Read the short answers first. When delivery is in doubt or a later report may conflict with a request, run python3 -I <skill>/scripts/standing.py replies --out {os.path.dirname(bundle_dir)} ID for complete later replies sharing words in this conversation, including background reports. Use --all to search other wording. Check the full report against each condition. A delivered limit that contradicts the request is INCOMPLETE even with an active lead. Treat matches as leads only.",
         "For a promise that remains open, name what is missing. Label a task alone, even a completed one, as board coverage only. A promise to change behavior needs actual follow-through. Distinguish a promise to measure from a promise to report the result. A recorded measurement can fulfill the former.",
@@ -1094,7 +1086,7 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
         "- UNVERIFIED: Cannot tell from the record whether a material part is covered.",
         "",
         f"Write {len(to_check)} JSON lines (one per ID in order: {', '.join(ids)}) to {judged_path}:",
-        '{"id":"<exact id>","verdict":"RULE|DONE|GATED|INCOMPLETE|DROPPED|UNVERIFIED","item":"PROJ-NNN or empty string","place_path":"optional live rule file path for RULE","owner_withdrew":false,"reply_at":"timestamp of the direct answer or delivered promise (use file time when untimed)","reply_line":"integer transcript line when shown, or empty string","live_result":"or observed result with source","receipts":{"PROJ-NNN":"receipt printed after the comments of that task, for every task the request file names for status comments","questions":"receipt of the questions, when the request file names withdrawn questions"},"evidence":"at most 45 words naming exact item/card/file/timestamp"}',
+        '{"id":"<exact id>","verdict":"RULE|DONE|GATED|INCOMPLETE|DROPPED|UNVERIFIED","item":"PROJ-NNN or empty string","place_path":"optional live rule file path for RULE","owner_withdrew":false,"reply_at":"timestamp of the direct answer or delivered promise (use file time when untimed)","reply_line":"integer transcript line when shown, or empty string","live_result":"or observed result with source","due_at":"UTC timestamp like 2030-01-31T20:00:00Z when a date or hour was promised or is waited for and it is still open, or empty string","receipts":{"PROJ-NNN":"receipt printed after the comments of that task, for every task the request file names for status comments","questions":"receipt of the questions, when the request file names withdrawn questions"},"evidence":"at most 45 words naming exact item/card/file/timestamp"}',
         "",
     ])
     return {"request_files": request_files, "task_md": task_md, "board_files": board_files, "ids": ids}
@@ -1112,6 +1104,23 @@ def parse_reply_line(raw):
         if text.isdigit():
             return int(text), True
     return None, False
+
+
+def keep_unread(plan, unread, run_id):
+    """Take requests without a usable verdict out of the plan. Each keeps its last verdict and its old saved entry, so it is due again next hour."""
+    rows = []
+    for entry in plan["to_check"]:
+        if entry["id"] not in unread:
+            continue
+        verdict = TO_LEDGER_VERDICT.get(entry["prior_verdict"], "DONE")
+        evidence = entry["prior_evidence"]
+        if verdict == "DONE" and not entry["reopened_rule"]:
+            # Nothing may be closed on a verdict from before the change.
+            verdict, evidence = "GATED", f"Not read yet, no reader returned it in run {run_id}."
+        probed = verdict in obligations.NEEDS_PROBE
+        rows.append({"id": entry["id"], "verdict": verdict, "probe": "standing-narrow-cache" if probed else "",
+                     "probed_at": entry["last_read"] or plan["end"] if probed else "", "evidence": evidence})
+    return {**plan, "to_check": [e for e in plan["to_check"] if e["id"] not in unread], "cached_verdicts": plan["cached_verdicts"] + rows}
 
 
 def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id, probed_at, place_digests=None, today=""):
@@ -1140,7 +1149,10 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         if not evidence:
             problems.append(f"{rid}: empty evidence")
             continue
-        judged_by_id[rid] = {"owner_withdrew": rec.get("owner_withdrew") is True, "reply_at": rec.get("reply_at"), "reply_line": rec.get("reply_line"), "live_result": rec.get("live_result"), "id": rid, "verdict": verdict, "item": item, "place_path": place_path, "evidence": evidence}
+        if str(rec.get("due_at") or "").strip() and not instant(str(rec["due_at"]).strip()):
+            problems.append(f"{rid}: due_at is not a UTC timestamp")
+            continue
+        judged_by_id[rid] = {"owner_withdrew": rec.get("owner_withdrew") is True, "reply_at": rec.get("reply_at"), "reply_line": rec.get("reply_line"), "live_result": rec.get("live_result"), "due_at": str(rec.get("due_at") or "").strip(), "id": rid, "verdict": verdict, "item": item, "place_path": place_path, "evidence": evidence}
 
     expected_ids = {r["id"] for r in plan["to_check"]}
     for rid in sorted(expected_ids - set(judged_by_id)):
@@ -1270,6 +1282,7 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
         updated_cache[entry["wish_key"]] = {
             "ledger_verdict": ledger_v,
             "checked_at": probed_at,
+            "due_at": judged["due_at"] if ledger_v != "DONE" else "",
             "status_versions": versions,
             "reply_mark": relevant_ans if promise else "",
             "primary_item": new_primary,

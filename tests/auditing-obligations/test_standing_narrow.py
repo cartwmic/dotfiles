@@ -111,7 +111,7 @@ class PureNarrowCoreTest(unittest.TestCase):
         scan = {"gaps": ["TASK-123"], "utc": "2030-05-01T12:01:00Z"}
         handoff = sn.build_narrow_plan(reg, reassigned, [], [], cache1, "2030-05-01T12:03:00Z", thread_of=tmap, watchdog_status=scan)
         request = sn.render_narrow_bundle(handoff["to_check"], reassigned, "/tmp/b", "3", "2030-05-01T12:03:00Z")["request_files"]["O1"]
-        self.assertIn("Check status comments for TASK-123: run python3 -I <skill>/scripts/standing.py comments --out /tmp TASK-123. Read them before judging, then copy each task's receipt", request)
+        self.assertIn("Check status comments for TASK-123: run python3 -I <skill>/scripts/standing.py comments --out /tmp --share 1 TASK-123. Read them before judging, then copy each task's receipt", request)
         self.assertEqual(handoff["to_check"][0]["status_since"]["TASK-123"], "2030-05-01T10:00:00.000Z")
         result, after, _, errors = sn.merge_narrow_verdicts(
             handoff, [{"id": "O1", "verdict": "GATED", "item": "TASK-123", "evidence": "New lead assigned at 12:02 and work resumed."}],
@@ -777,74 +777,56 @@ class PureNarrowCoreTest(unittest.TestCase):
     def test_tag_id_keys_cache_directly_for_shared_message_tags(self):
         self.assertEqual(sn.wish_key("a", "b", "2030-05-01T09:00:00Z", tag_id="tag-42"), "tag:tag-42")
 
-    def test_the_first_full_reading_of_old_requests_is_spread_and_the_rest_stay_due(self):
-        board = [{"key": "TASK-7", "title": "Reports", "group": "started", "state": "In Progress",
-                  "updated_at": "2030-05-01T09:00:00Z", "text": "Finished when: reports are sent."}]
-        rows = [make_reg_row(f"O{n}", f"Send report {n} TASK-7", "Reports", time_str=f"2030-04-{28 - n % 28:02}T{n % 24:02}:00:00Z", rtype="ask") for n in range(100)]
-        old = {sn.row_key(r, ""): {"verdict": "INCOMPLETE", "evidence": f"old {r['id']}", "mark": "old", "tracked_items": ["TASK-7"],
-                                   "judged_run": "1903838400000", "row": r} for r in rows[:90]}
-        cache, read, dates = dict(old), set(), []
-        for hour, left in ((10, 50), (11, 10), (12, 0)):
-            plan = sn.build_narrow_plan(rows, board, [], [], cache, f"2030-05-01T{hour}:00:00Z", today="2030-05-01")
-            now = {e["id"]: e["row"]["time"] for e in plan["to_check"]}
-            self.assertEqual(plan["counts"]["not_read_yet"], left)
-            self.assertEqual(plan["counts"]["to_check"], len(now))
-            self.assertEqual(len(plan["cached_verdicts"]) + len(now), 100)
-            if hour == 10:
-                self.assertLessEqual({f"O{n}" for n in range(90, 100)}, set(now))
-                waiting = next(v for v in plan["cached_verdicts"] if v["id"] not in now)
-                self.assertEqual((waiting["verdict"], waiting["probed_at"]), ("PARTIAL", "2030-05-01T04:00:00Z"))
-            dates.append([t for i, t in now.items() if i not in read and i in {r["id"] for r in rows[:90]}])
-            read |= set(now)
-            judged = [{"id": i, "verdict": "GATED", "item": "TASK-7", "evidence": "TASK-7 is open."} for i in now]
-            _, cache, _, problems = sn.merge_narrow_verdicts(plan, judged, board, cache, str(hour), f"2030-05-01T{hour}:00:00Z", today="2030-05-01")
-            self.assertEqual(problems, [])
-            for key, entry in old.items():
-                if entry["row"]["id"] not in read:
-                    self.assertEqual(cache[key], entry)
-        self.assertEqual(len(read), 100)
-        self.assertLessEqual(max(dates[0]), min(dates[1]))
-        self.assertLessEqual(max(dates[1]), min(dates[2]))
-
-
-    def test_one_run_reads_at_most_thirty_parts_and_what_is_left_stays_due(self):
+    def test_a_large_hour_is_split_over_readers_by_requests_and_by_text(self):
         board = [{"key": f"TASK-{n}", "title": "Reports", "group": "started", "state": "In Progress",
-                  "updated_at": "2030-05-01T09:00:00Z", "text": "Finished when: reports are sent."} for n in range(20)]
-        rows = [make_reg_row(f"O{n}", f"Send it TASK-{n}", "Mail", time_str=f"2030-04-{n + 1:02}T09:00:00Z", rtype="ask") for n in range(20)]
-        # Five parts for each task, forty for the last one.
-        comments = {f"TASK-{n}": [{"created_at": "2030-05-01T08:00:00Z", "text": "x" * 1400}] * (200 if n == 19 else 25) for n in range(20)}
-        old = {"verdict": "INCOMPLETE", "evidence": "old", "mark": "old", "judged_run": "1903838400000"}
-        cache = {sn.row_key(r, ""): {**old, "row": r, "tracked_items": [f"TASK-{n}"]} for n, r in enumerate(rows[:19])}
-        # TASK-18 was read in full before and has changed since. TASK-19 is new.
-        cache[sn.row_key(rows[18], "")].update(status_versions={"TASK-18": "2030-04-30T00:00:00Z"}, checked_at="2030-04-30T00:00:00Z")
-        runs, asked = [], []
+                  "updated_at": "2030-05-01T09:00:00Z", "text": "Finished when: reports are sent."} for n in range(1, 31)]
+        # Ninety requests on one task without much text, then one on each of 29 tasks with five parts of comments, forty for the last.
+        rows = [make_reg_row(f"O{n}", f"Send report {n} TASK-1", "Reports", time_str="2030-04-02T09:00:00Z", rtype="ask") for n in range(90)]
+        rows += [make_reg_row(f"P{n}", f"Send it TASK-{n}", "Mail", time_str="2030-04-02T09:00:00Z", rtype="ask") for n in range(2, 31)]
+        comments = {f"TASK-{n}": [{"created_at": "2030-05-01T08:00:00Z", "text": "x" * 1400}] * (1 if n == 1 else 200 if n == 30 else 25) for n in range(1, 31)}
+        oldest = {"verdict": "INCOMPLETE", "evidence": "old", "mark": "old", "checked_at": "2030-04-03T09:00:00Z"}
+        cache = {sn.row_key(r, ""): {**oldest, "row": r, "tracked_items": ["TASK-" + r["id"][1:]], "checked_at": "2030-04-04T09:00:00Z" if r["id"] != "P20" else "2030-04-03T09:00:00Z"} for r in rows[90:]}
+        cache.update({sn.row_key(r, ""): {**oldest, "row": r, "tracked_items": ["TASK-1"], "checked_at": "2030-04-05T09:00:00Z"} for r in rows[:90]})
+        plan = sn.build_narrow_plan(rows, board, [], [], cache, "2030-05-01T10:00:00Z", today="2030-05-01", read_comments=lambda since: {k: comments[k] for k in since})
+        shares = {}
+        for e in plan["to_check"]:
+            shares.setdefault(e["share"], []).append(e)
+        self.assertEqual(sorted(e["id"] for share in shares.values() for e in share), sorted(r["id"] for r in rows))
+        self.assertEqual(plan["counts"]["readers"], len(shares))
+        for share in shares.values():
+            self.assertLessEqual(len(share), 40)
+            self.assertTrue(sn.text_parts(share, comments, {}) <= 30 or len(share) == 1)
+        # The one that waited longest is in the first share, the forty parts have a reader of their own.
+        self.assertIn("P20", {e["id"] for e in shares[1]})
+        self.assertIn(["P30"], [[e["id"] for e in share] for share in shares.values()])
 
-        def read_comments(since):
-            asked.append(set(since))
-            return {k: comments[k] for k in since}
-
-        for hour in range(10, 20):
-            plan = sn.build_narrow_plan(rows, board, [], [], cache, f"2030-05-01T{hour}:00:00Z", today="2030-05-01", read_comments=read_comments)
-            now = [e["id"] for e in plan["to_check"]]
-            if not now:
-                break
-            runs.append(now)
-            self.assertEqual(plan["counts"]["not_read_yet"], 20 - len(now) - sum(map(len, runs[:-1])))
-            judged = [{"id": i, "verdict": "GATED", "item": "TASK-" + i[1:], "evidence": "It is open."} for i in now]
-            _, cache, _, problems = sn.merge_narrow_verdicts(plan, judged, board, cache, str(hour), f"2030-05-01T{hour}:00:00Z", today="2030-05-01")
+    def test_a_noted_date_brings_the_request_back_once_when_it_has_passed(self):
+        board = [{"key": "TASK-7", "title": "Reports", "group": "started", "state": "In Progress", "updated_at": "2030-05-01T07:00:00Z", "text": "Finished when: reports are sent."}]
+        rows = [make_reg_row("O1", "Send the report by noon TASK-7", "Reports", time_str="2030-05-01T08:00:00Z", rtype="promise")]
+        cache, seen = {}, []
+        for end in ("2030-05-01T10:00:00Z", "2030-05-01T11:00:00Z", "2030-05-01T12:30:00Z", "2030-05-01T13:30:00Z"):
+            plan = sn.build_narrow_plan(rows, board, [], [], cache, end, today="2030-05-01")
+            seen.append([e["date_passed"] for e in plan["to_check"]])
+            judged = [{"id": e["id"], "verdict": "GATED", "item": "TASK-7", "evidence": "TASK-7 is open.", "due_at": "2030-05-01T12:00:00Z"} for e in plan["to_check"]]
+            _, cache, _, problems = sn.merge_narrow_verdicts(plan, judged, board, cache, end[11:13], end, today="2030-05-01")
             self.assertEqual(problems, [])
-        # The new one is above the limit alone. The changed one and the oldest still go through with it.
-        self.assertEqual(sorted(runs[0]), ["O0", "O18", "O19"])
-        self.assertEqual(runs[1:], [[f"O{n}" for n in range(a, min(a + 6, 18))] for a in (1, 7, 13)])
-        # A saved "done" would close a changed request unread, so such a request is read at once.
-        done = {**cache, sn.row_key(rows[17], ""): {**old, "verdict": "DONE", "row": rows[17], "tracked_items": ["TASK-17"]},
-                sn.row_key(rows[16], ""): {**old, "row": rows[16], "tracked_items": ["TASK-16"]}, sn.row_key(rows[15], ""): {**old, "row": rows[15], "tracked_items": ["TASK-15"]}}
-        comments["TASK-17"] = comments["TASK-19"]
-        plan = sn.build_narrow_plan(rows, board, [], [], done, "2030-05-01T20:00:00Z", today="2030-05-01", read_comments=read_comments)
-        self.assertEqual(sorted(e["id"] for e in plan["to_check"]), ["O15", "O17"])
-        # Eight tasks are looked up together, and no more once the run is full.
-        self.assertEqual(asked[0], {"TASK-18", "TASK-19", *(f"TASK-{n}" for n in range(6))})
-        self.assertEqual(len([keys for keys in asked if "TASK-19" in keys]), 1)
+        self.assertEqual(seen, [[""], [], ["2030-05-01T12:00:00Z"], []])
+        _, _, _, problems = sn.merge_narrow_verdicts(sn.build_narrow_plan(rows, board, [], [], {}, end), [{"id": "O1", "verdict": "GATED", "evidence": "open", "due_at": "noon"}], board, {}, "1", end)
+        self.assertIn("due_at", problems[0])
+
+    def test_what_no_reader_returned_keeps_its_old_entry_and_is_never_closed(self):
+        board = [{"key": "TASK-7", "title": "Reports", "group": "started", "state": "In Progress", "updated_at": "2030-05-01T09:00:00Z", "text": "Finished when: reports are sent."}]
+        rows = [make_reg_row(f"O{n}", f"Send report {n} TASK-7", "Reports", time_str="2030-04-02T09:00:00Z", rtype="ask") for n in range(4)]
+        old = {sn.row_key(rows[n], ""): {"verdict": v, "evidence": f"old {n}", "mark": "old", "tracked_items": ["TASK-7"], "checked_at": "2030-04-03T09:00:00Z", "row": rows[n]} for n, v in ((1, "INCOMPLETE"), (2, "DONE"))}
+        plan = sn.build_narrow_plan(rows, board, [], [], old, "2030-05-01T10:00:00Z", today="2030-05-01")
+        kept = sn.keep_unread(plan, {"O1", "O2", "O3"}, "55")
+        verdicts, cache, _, problems = sn.merge_narrow_verdicts(kept, [{"id": "O0", "verdict": "GATED", "item": "TASK-7", "evidence": "TASK-7 is open."}], board, old, "55", "2030-05-01T10:00:00Z")
+        self.assertEqual(problems, [])
+        self.assertEqual({v["id"]: v["verdict"] for v in verdicts}, {"O0": "GATED", "O1": "PARTIAL", "O2": "GATED", "O3": "GATED"})
+        self.assertEqual({v["id"]: v["evidence"][:8] for v in verdicts if v["id"] != "O0"}, {"O1": "old 1", "O2": "Not read", "O3": "Not read"})
+        self.assertEqual({k: cache[k] for k in old}, old)
+        again = sn.build_narrow_plan(rows, board, [], [], cache, "2030-05-01T11:00:00Z", today="2030-05-01")
+        self.assertEqual([e["id"] for e in again["to_check"]], ["O1", "O2", "O3"])
 
 
 class RealCallerJourneyTest(unittest.TestCase):
@@ -886,7 +868,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         )
 
     def make_fake_plane(self, items):
-        self.board_data.write_text(json.dumps({"items": items}), encoding="utf-8")
+        self.board_data.write_text(json.dumps({"items": items, "show": {"comments": []}}), encoding="utf-8")
         script = self.bin_dir / "plane-item"
         script.write_text(
             f"#!{sys.executable}\n"
@@ -1011,6 +993,53 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertTrue(all(q["text"].startswith("Question ") and "choice" not in json.dumps(q) for q in questions))
         self.assertEqual(merge({"TASK-7": comment_receipt, "questions": question_receipt}).returncode, 0)
         self.assertNotEqual(stand("comments", "--out", str(out), "TASK-7", "--after", "wrong", env=env).returncode, 0)
+
+    def test_two_readers_are_accounted_for_and_a_lost_share_comes_back(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
+            "key": "TASK-7", "title": "Send reports", "group": "started", "state": "In Progress",
+            "updated_at": "2030-05-01T09:35:00Z", "text": "Finished when: reports are sent."}])}
+        self.board_data.write_text(json.dumps({**json.loads(self.board_data.read_text()), "show": {"comments": [{"created_at": "2030-05-01T09:35:00Z", "text": "First report failed"}]}}))
+        self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
+        out = Path(json.loads(stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3204", "--t3-home", str(self.t3), env=env).stdout)["out"])
+        rows = [make_reg_row(f"O{n}", f"Send report {n} TASK-7", "Daily reports", "2030-05-01T09:00:00Z", "ask", str(out / "threads/t-main.json")) for n in range(1, 51)]
+        (out / "OBLIGATIONS.tsv").write_text("\n".join("\t".join(r) for r in [obligations.COLUMNS, *([row[c] for c in obligations.COLUMNS] for row in rows)]) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertEqual([Path(p).name for p in json.loads(prep.stdout)["tasks"]], ["TASK-1.md", "TASK-2.md"])
+        share = {e["id"]: e["share"] for e in json.loads((out / "narrow-plan.json").read_text())["to_check"]}
+        self.assertEqual(sorted(share.values()), [1] * 40 + [2] * 10)
+        self.assertNotEqual(stand("comments", "--out", str(out), "TASK-7", env=env).returncode, 0)
+        receipts = [json.loads(stand("comments", "--out", str(out), "--share", n, "TASK-7", env=env).stdout.splitlines()[-1])["receipt"] for n in "12"]
+        self.assertNotEqual(*receipts)
+
+        def judge(number, ids, receipt):
+            (out / f"narrow/judged-{number}.jsonl").write_text("".join(json.dumps({"id": i, "verdict": "GATED", "item": "TASK-7", "evidence": "TASK-7 is open.", "receipts": {"TASK-7": receipt}}) + "\n" for i in ids))
+
+        def merge(*more):
+            return stand("merge-verdicts", "--out", str(out), *more, env=env)
+
+        first, second = ([i for i in share if share[i] == n] for n in (1, 2))
+        judge(1, first, receipts[0])
+        lost = merge()
+        self.assertNotEqual(lost.returncode, 0)
+        self.assertIn("10 request(s) without a verdict", lost.stderr)
+        self.assertIn(f"share 2 {second[0]}: TASK-7", lost.stderr)
+        judge(2, second, receipts[0])
+        self.assertIn("10 request(s)", merge().stderr)
+        judge(2, [*second, first[0]], receipts[1])
+        self.assertIn("belongs to share 1", merge().stderr)
+        judge(2, second[:-1], receipts[1])
+        with (out / "narrow/judged-2.jsonl").open("a") as f:
+            f.write("{broken\n")
+        self.assertIn("invalid JSON", merge().stderr)
+        left = merge("--leave-unread")
+        self.assertEqual(left.returncode, 0, left.stderr)
+        self.assertIn("50 due, 1 of them not read", left.stdout)
+        self.assertEqual(stand("settle", "--out", str(out), env=env).returncode, 0)
+        ledger = (STATE / "standing/open.tsv").read_text()
+        self.assertEqual((ledger.count("\ttracked\t"), ledger.count("Not read yet")), (50, 1))
+        wake = json.loads(stand("inputs", "--now", "2030-05-01T11:00:00Z", "--run-id", "3205", "--t3-home", str(self.t3), env=env).stdout)
+        self.assertTrue(wake["wake"])
 
     def test_a_tracked_request_with_a_clock_time_but_no_date_is_still_checked(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
@@ -1384,7 +1413,7 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertNotIn("Unrelated private itinerary", (out / "narrow-plan.json").read_text())
         self.assertIn("Unrelated private itinerary", stand("replies", "--out", str(out), "O1", "--all", env=env).stdout)
 
-        task = (out / "narrow/TASK.md").read_text()
+        task = (out / "narrow/TASK-1.md").read_text()
         self.assertIn("Check the full report against each condition.", task)
         self.assertIn("A delivered limit that contradicts the request is INCOMPLETE even with an active lead.", task)
         (out / "narrow/judged.jsonl").write_text(json.dumps({
@@ -1429,7 +1458,7 @@ class RealCallerJourneyTest(unittest.TestCase):
             self.assertNotIn(excluded, found.stdout)
         self.assertIn("Sunny", stand("replies", "--out", str(out), "O1", "--all", env=env).stdout)
         self.assertNotEqual(stand("replies", "--out", str(out), "O2", env=env).returncode, 0)
-        task = (out / "narrow/TASK.md").read_text()
+        task = (out / "narrow/TASK-1.md").read_text()
         self.assertIn("board coverage only", task)
         self.assertIn("replies --out", task)
 

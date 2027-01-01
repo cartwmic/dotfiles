@@ -1240,7 +1240,7 @@ def load_watchdog_status(end_iso, stats):
     return {"gaps": latest.get("gaps", []), "utc": latest.get("utc")}
 
 
-def tracked_updates(since, end, stats):
+def tracked_updates(since, end, stats, sizes_only=False):
     updates = {}
     stats["status_lookups"] = len(since)
     if not since:
@@ -1262,6 +1262,8 @@ def tracked_updates(since, end, stats):
                          if start_dt <= parse(c["created_at"]) < end_dt]
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             stats["status_failed"] = key
+            if sizes_only:
+                return key, []  # the reader of this task finds the same fault and its requests stay unread
             raise Refused(f"could not read status comments for {key}: {type(exc).__name__}") from exc
 
     items = sorted(since.items())
@@ -1461,7 +1463,8 @@ def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today, 
 def invalidate_judgments(out):
     # A retry can reuse every request ID and reply timestamp with different text.
     root = Path(out)
-    (root / "narrow" / "judged.jsonl").unlink(missing_ok=True)
+    for judged in (root / "narrow").glob("judged*.jsonl"):
+        judged.unlink(missing_ok=True)
     (root / "narrow" / "comments-read.json").unlink(missing_ok=True)
     pending = root / "pending-verdict-cache.json"
     if pending.exists():
@@ -1527,7 +1530,7 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
         internal_promises=internal,
         watchdog_status=watchdog_status,
         withdrawn_cards=withdrawn_cards,
-        read_comments=lambda since: tracked_updates(since, end, stats),
+        read_comments=lambda since: tracked_updates(since, end, stats, sizes_only=True),
     )
     status_lookups = len({key for entry in plan["to_check"] for key in entry["status_since"]})
     invalidate_judgments(a.out)
@@ -1562,17 +1565,19 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
     if plan["reopened_register_rows"] or len(base_reg) != len(reg):
         write_table(register_path, obligations.COLUMNS, base_reg + plan["reopened_register_rows"])
 
-    task_path = ""
-    if plan["to_check"]:
-        bundle = standing_narrow.render_narrow_bundle(plan["to_check"], board_items, narrow_dir, run_id, end)
+    for old in Path(narrow_dir).glob("TASK*.md"):
+        old.unlink()
+    tasks = []
+    for share in range(1, plan["counts"]["readers"] + 1):
+        bundle = standing_narrow.render_narrow_bundle([e for e in plan["to_check"] if e["share"] == share], board_items, narrow_dir, run_id, end, share)
         for key, content in bundle["board_files"].items():
             with open(os.path.join(board_dir, f"{key}.md"), "w", encoding="utf-8") as f:
                 f.write(content)
         for rid, content in bundle["request_files"].items():
             with open(os.path.join(req_dir, f"{rid}.md"), "w", encoding="utf-8") as f:
                 f.write(content)
-        task_path = os.path.join(narrow_dir, "TASK.md")
-        with open(task_path, "w", encoding="utf-8") as f:
+        tasks.append(os.path.join(narrow_dir, f"TASK-{share}.md"))
+        with open(tasks[-1], "w", encoding="utf-8") as f:
             f.write(bundle["task_md"])
 
     stats.update(
@@ -1582,7 +1587,7 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
         status_lookups=status_lookups,
         **plan["counts"],
     )
-    print(json.dumps({**plan["counts"], "board_items": len(board_items), "task": task_path,
+    print(json.dumps({**plan["counts"], "board_items": len(board_items), "tasks": tasks,
                       "status_lookups": status_lookups, "withdrawn_questions": len(standing_narrow.question_numbers(plan["to_check"]))}))
     return 0
 
@@ -1634,26 +1639,31 @@ def show_part(head, parts, after):
     return {next(iter(head.values())): values[n]} if last else {}
 
 
-def save_receipts(out, run_id, receipts):
+def save_receipts(out, run_id, share, receipts):
     sys.stdout.flush()
     read_path = os.path.join(out, "narrow", "comments-read.json")
     os.makedirs(os.path.dirname(read_path), exist_ok=True)
     with locked():
         prev = read_json_dict(read_path)
         seen = prev.get("receipts") or {} if prev.get("run_id") == run_id else {}
-        write_json_atomic(read_path, {"run_id": run_id, "receipts": {**seen, **receipts}})
+        write_json_atomic(read_path, {"run_id": run_id, "receipts": {**seen, **{f"{share}/{key}": value for key, value in receipts.items()}}})
 
 
-def current_plan(out):
+def current_plan(out, share):
+    """The plan of this run with the requests of one reader."""
     plan = read_json_dict(os.path.join(out, "narrow-plan.json"))
     run_id = read_window(out)["run_id"]
     if "to_check" not in plan or plan.get("run_id") != run_id:
         raise Refused("no current plan, run prepare before judging")
-    return plan, run_id
+    shares = {entry["share"] for entry in plan["to_check"]}
+    if share is None and len(shares) > 1:
+        raise Refused("name your share with --share, its number is in the name of the TASK file")
+    plan["to_check"] = [entry for entry in plan["to_check"] if share in (None, entry["share"])]
+    return plan, run_id, share or 1
 
 
 def cmd_questions(a, stats):
-    plan, run_id = current_plan(a.out)
+    plan, run_id, share = current_plan(a.out, a.share)
     numbers = standing_narrow.question_numbers(plan["to_check"])
     cards = {numbers[cid]: card for card in load_withdrawn_cards(a.t3_home, plan["end"])
              if (cid := standing_narrow.card_id_of(card)) in numbers}
@@ -1664,15 +1674,15 @@ def cmd_questions(a, stats):
         if a.full not in cards:
             raise Refused(f"choose a question number from 1 to {len(cards)}")
         name = f"question {a.full}"
-        show_part({"text_of": name}, standing_narrow.in_parts(run_id, name, [{"text": standing_narrow.card_searchable_text(cards[a.full])}]), a.after)
+        show_part({"text_of": name}, standing_narrow.in_parts(f"{run_id}/{share}", name, [{"text": standing_narrow.card_searchable_text(cards[a.full])}]), a.after)
         return 0
-    parts = standing_narrow.in_parts(run_id, "questions", [standing_narrow.question_row(n, cards[n]) for n in sorted(cards)])
-    save_receipts(a.out, run_id, show_part({"list": "questions"}, parts, a.after))
+    parts = standing_narrow.in_parts(f"{run_id}/{share}", "questions", [standing_narrow.question_row(n, cards[n]) for n in sorted(cards)])
+    save_receipts(a.out, run_id, share, show_part({"list": "questions"}, parts, a.after))
     return 0
 
 
 def cmd_comments(a, stats):
-    plan, run_id = current_plan(a.out)
+    plan, run_id, share = current_plan(a.out, a.share)
     since_by_key = standing_narrow.earliest_starts(plan["to_check"])
     requested = list(dict.fromkeys(a.keys))
     if a.after and len(requested) > 1:
@@ -1684,7 +1694,7 @@ def cmd_comments(a, stats):
     updates = tracked_updates({k: since_by_key[k] for k in requested}, plan["end"], stats)
     receipts, size, left = {}, 0, []
     for key in sorted(updates):
-        parts = standing_narrow.in_parts(run_id, key, [{"task": key, **comment} for comment in updates[key]])
+        parts = standing_narrow.in_parts(f"{run_id}/{share}", key, [{"task": key, **comment} for comment in updates[key]])
         length = sum(len(line.encode()) + 1 for line in parts[0][0]) + 200
         if left or (size and size + length > standing_narrow.PART_BYTES):
             left.append(key)
@@ -1693,7 +1703,7 @@ def cmd_comments(a, stats):
         receipts.update(show_part({"task": key, "comments": len(updates[key])}, parts, a.after))
     if left:
         print(json.dumps({"not_printed": left}))
-    save_receipts(a.out, run_id, receipts)
+    save_receipts(a.out, run_id, share, receipts)
     return 0
 
 
@@ -1715,25 +1725,36 @@ def cmd_merge_verdicts(a, stats):
 
     if "answers" in plan:
         plan["answers"] = read_reply_snapshot(plan, a.out)
-    judged_records = []
+    judged_records, total_due = [], len(plan["to_check"])
     if plan["to_check"]:
-        judged_path = a.judged or os.path.join(a.out, "narrow", "judged.jsonl")
-        if not os.path.isfile(judged_path):
-            return refuse(stats, f"missing judged file {judged_path}")
-        if a.judged and os.stat(judged_path).st_mtime_ns < os.stat(plan_path).st_mtime_ns:
+        # Each reader writes its own file. What no reader returned in full is named, so that it can be given out again.
+        if a.judged and not os.path.isfile(a.judged):
+            return refuse(stats, f"missing judged file {a.judged}")
+        paths = [a.judged] if a.judged else sorted(Path(a.out, "narrow").glob("judged*.jsonl"))
+        if not paths and not a.leave_unread:
+            return refuse(stats, f"no judged file in {a.out}/narrow")
+        if a.judged and os.stat(a.judged).st_mtime_ns < os.stat(plan_path).st_mtime_ns:
             return refuse(stats, "the judgment predates preparation, judge the current requests again")
-        with open(judged_path, encoding="utf-8") as f:
-            for lineno, line in enumerate(f, 1):
-                stripped = line.strip()
-                if not stripped:
+        share_of = {entry["id"]: entry["share"] for entry in plan["to_check"]}
+        damaged = []
+        for path in paths:
+            number = re.fullmatch(r"judged-(\d+)\.jsonl", os.path.basename(path))
+            for lineno, line in enumerate(Path(path).read_text(encoding="utf-8").split("\n"), 1):
+                if not line.strip():
                     continue
                 try:
-                    rec = json.loads(stripped)
+                    rec = json.loads(line)
                 except ValueError as e:
-                    return refuse(stats, f"{judged_path} line {lineno}: invalid JSON ({e})")
+                    damaged.append(f"{path} line {lineno}: invalid JSON ({e})")
+                    continue
                 if not isinstance(rec, dict):
-                    return refuse(stats, f"{judged_path} line {lineno}: expected JSON object")
-                judged_records.append(rec)
+                    damaged.append(f"{path} line {lineno}: expected JSON object")
+                elif number and share_of.get(str(rec.get("id")), int(number[1])) != int(number[1]):
+                    damaged.append(f"{path} line {lineno}: {rec.get('id')} belongs to share {share_of[str(rec.get('id'))]}")
+                else:
+                    judged_records.append(rec)
+        if damaged and not a.leave_unread:
+            return refuse(stats, "; ".join(damaged[:8]))
         # The reader learns a receipt only from the comments output, so each row proves its own order.
         seen = read_json_dict(os.path.join(a.out, "narrow", "comments-read.json"))
         receipts = seen.get("receipts") or {} if seen.get("run_id") == run_id else {}
@@ -1742,28 +1763,40 @@ def cmd_merge_verdicts(a, stats):
         for entry in plan["to_check"]:
             row_receipts = given.get(entry["id"])
             row_receipts = row_receipts if isinstance(row_receipts, dict) else {}
-            keys = [k for k in [*(entry.get("status_since") or ()), *(["questions"] if entry.get("withdrawn_cards") else [])] if not receipts.get(k) or row_receipts.get(k) != receipts[k]]
-            if keys:
+            keys = [k for k in [*(entry.get("status_since") or ()), *(["questions"] if entry.get("withdrawn_cards") else [])]
+                    if not receipts.get(f"{entry['share']}/{k}") or row_receipts.get(k) != receipts[f"{entry['share']}/{k}"]]
+            if keys or entry["id"] not in given:
                 unread[entry["id"]] = sorted(keys)
-        if unread:
+        if unread and not a.leave_unread:
             stats["unread"] = len(unread)
-            shown = "; ".join(f"{rid}: {', '.join(keys)}" for rid, keys in list(unread.items())[:8])
-            return refuse(stats, f"{len(unread)} request(s) judged without the receipt of their status comments or questions ({shown}). Run `standing.py comments --out {a.out} KEY ...` or `standing.py questions --out {a.out}` to the last part, judge those requests again and copy each receipt into `receipts`")
+            shown = "; ".join(f"share {share_of[rid]} {rid}: {', '.join(keys) or 'no verdict'}" for rid, keys in list(unread.items())[:8])
+            return refuse(stats, f"{len(unread)} request(s) without a verdict or without the receipt of their status comments or questions ({shown}). Have those shares read again: `standing.py comments` or `standing.py questions` with --out and --share to the last part, then judge and copy each receipt into `receipts`. After one more try use --leave-unread, they come back next hour")
+        if a.leave_unread:
+            plan = standing_narrow.keep_unread(plan, set(unread), run_id)
+            left = {entry["id"] for entry in plan["to_check"]}
+            judged_records = [rec for rec in judged_records if str(rec.get("id")) in left]
+    stats["unread"] = 0
 
     probed_at = fmt(parse(a.now).replace(microsecond=0)) if a.now else end
     place_paths = {str(r.get("place_path", "")).strip() for r in judged_records if r.get("place_path")}
     with locked():
         prev_cache = read_json_dict(verdict_cache_path())
-        verdict_rows, updated_cache, tally, problems = standing_narrow.merge_narrow_verdicts(
-            plan,
-            judged_records,
-            board_items,
-            prev_cache,
-            run_id,
-            probed_at,
-            place_digests=read_place_digests(place_paths),
-            today=plan.get("today") or today,
-        )
+        while True:
+            verdict_rows, updated_cache, tally, problems = standing_narrow.merge_narrow_verdicts(
+                plan,
+                judged_records,
+                board_items,
+                prev_cache,
+                run_id,
+                probed_at,
+                place_digests=read_place_digests(place_paths),
+                today=plan.get("today") or today,
+            )
+            bad = {entry["id"] for entry in plan["to_check"]} & {p.split(":")[0] for p in problems}
+            if not (a.leave_unread and bad):
+                break
+            plan = standing_narrow.keep_unread(plan, bad, run_id)
+            judged_records = [rec for rec in judged_records if str(rec.get("id")) not in bad]
         if problems:
             return refuse(stats, "; ".join(problems[:8]))
         write_table(os.path.join(a.out, "VERDICTS.tsv"), obligations.VERDICT_COLUMNS, verdict_rows)
@@ -1772,10 +1805,11 @@ def cmd_merge_verdicts(a, stats):
     stats.update(
         cached=len(plan["cached_verdicts"]),
         judged=len(plan["to_check"]),
+        not_read=total_due - len(plan["to_check"]),
         total=len(verdict_rows),
         **{k.lower(): v for k, v in tally.items()},
     )
-    print(f"merged {len(verdict_rows)} verdicts ({len(plan['cached_verdicts'])} cached, {len(plan['to_check'])} judged)")
+    print(f"merged {len(verdict_rows)} verdicts ({len(verdict_rows) - total_due} cached, {total_due} due, {total_due - len(plan['to_check'])} of them not read)")
     return 0
 {{ end }}
 
@@ -1864,15 +1898,18 @@ def cli(argv, stats):
     p = sub.add_parser("comments")
     p.add_argument("--out", required=True)
     p.add_argument("keys", nargs="+")
+    p.add_argument("--share", type=int)
     p.add_argument("--after")
     p = sub.add_parser("questions")
     p.add_argument("--out", required=True)
     p.add_argument("--full", type=int)
+    p.add_argument("--share", type=int)
     p.add_argument("--after")
     p.add_argument("--t3-home")
     p = sub.add_parser("merge-verdicts")
     p.add_argument("--out", required=True)
     p.add_argument("--judged")
+    p.add_argument("--leave-unread", action="store_true")
     p.add_argument("--now")
 {{ end }}    p = sub.add_parser("ack")
     p.add_argument("--run-id", required=True)
