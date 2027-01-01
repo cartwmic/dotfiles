@@ -419,7 +419,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
         self.state.update(identifier="AGENT", items=items(2, "s-prog"))
-        names = ["Working now", "Paused until there is room", "Waiting", "Not started", "May pass the pace", "Paused by hand", "Paused: plan stopped"]
+        names = ["Working now", "Paused", "Waiting", "Not started", "May pass the pace"]
         self.state["labels"] = [dict(name=n, id=str(i)) for i, n in enumerate(names)]
         item = self.state["items"][0]
         item.update(labels=["4"], updated_at="01")
@@ -476,10 +476,10 @@ class PlaneItemTests(unittest.TestCase):
             self.assertEqual(item["labels"], [str(names.index(label)), "4"])
         self.assertEqual(self.state["unprotected"], [])
         self.assertNotEqual(write(names[4]).returncode, 0)
-        gone = self.state["labels"].pop(5)
+        gone = self.state["labels"].pop(1)
         self.assertEqual(write(gone["name"]).returncode, 0)
-        self.assertEqual((item["labels"], self.rows()[-1]["missing_labels"]), (["4"], ["Paused by hand"]))
-        self.state["labels"].append(gone)
+        self.assertEqual((item["labels"], self.rows()[-1]["missing_labels"]), (["4"], ["Paused"]))
+        self.state["labels"].insert(1, gone)
         self.assertEqual(write(names[3]).returncode, 0)
         self.state["fail_patch"] = True
         self.assertNotEqual(write("Working now").returncode, 0)

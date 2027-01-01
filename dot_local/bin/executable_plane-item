@@ -1449,7 +1449,7 @@ def reviewed_tickets(root, changes):
 
 def write_activity(plane, project, changes, extra):
     project_id = plane.project(project)
-    names = {"Working now", "Paused until there is room", "Paused by hand", "Paused: plan stopped", "Waiting", "Not started"}
+    names = {"Working now", "Paused", "Waiting", "Not started"}
     labels = {r["name"]: r["id"] for r in plane.labels(project_id) if r["name"] in names}
     closed = {s["id"] for s in plane.states(project_id) if s["group"] in ("completed", "cancelled")}
     extra["requested"], extra["changed"] = changes, []

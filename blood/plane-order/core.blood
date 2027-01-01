@@ -199,18 +199,11 @@ pub struct Activity { pub key: str, pub labels: Vec<str> }
 /// A large change is written over several minutes, so that it never fills a whole read.
 pub const LABELS_AT_ONCE: u64 = 20
 
-priv const ACTIVITY: [str; 6] = ["Working now", "Paused until there is room", "Paused by hand", "Paused: plan stopped", "Waiting", "Not started"]
+priv const ACTIVITY: [str; 4] = ["Working now", "Paused", "Waiting", "Not started"]
 
 priv fn is_activity(label: str) -> bool {
     for known in ACTIVITY { if known == label { return true } }
     false
-}
-
-/// The chats that may not go on now, by what ends it.
-pub struct Holds {
-    pub room: Vec<str> = []
-    pub by_hand: Vec<str> = []
-    pub stopped: Vec<str> = []
 }
 
 priv fn holds(chats: [str], lead: str) -> bool {
@@ -219,14 +212,12 @@ priv fn holds(chats: [str], lead: str) -> bool {
     false
 }
 
-/// Everything that is true now. A job held twice, or held while it waits, names each thing that must end.
-priv fn activity_of(job: Job, held: Holds) -> Vec<str> {
+/// Everything that is true now. A job held while it waits shows both.
+priv fn activity_of(job: Job, held: [str]) -> Vec<str> {
     if !is_open(job) { return [] }
     if job.working { return ["Working now".clone()] }
     let out: Vec<str> = []
-    if holds(held.stopped, job.lead) { out.push("Paused: plan stopped") }
-    if holds(held.by_hand, job.lead) { out.push("Paused by hand") }
-    if holds(held.room, job.lead) { out.push("Paused until there is room") }
+    if holds(held, job.lead) { out.push("Paused") }
     if job.waits_for_owner || std.text.ascii_lower_str(job.handoff).starts_with("waits for:") { out.push("Waiting") }
     if out.is_empty() && job.lead.is_empty() && (job.group == "backlog" || job.group == "unstarted") { out.push("Not started") }
     out
@@ -235,7 +226,7 @@ priv fn activity_of(job: Job, held: Holds) -> Vec<str> {
 priv fn bare(chat: str) -> str { if chat.starts_with("mcp:") { chat[4..chat.len()].clone() } else { chat.clone() } }
 
 /// The labels that differ from what the board shows. What works or stopped working comes first.
-pub fn activity(jobs: [Job], held: Holds) -> Vec<Activity> {
+pub fn activity(jobs: [Job], held: [str]) -> Vec<Activity> {
     let first: Vec<Activity> = []
     let rest: Vec<Activity> = []
     for job in jobs {

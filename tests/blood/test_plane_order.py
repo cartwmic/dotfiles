@@ -122,15 +122,14 @@ class PlaneOrder(unittest.TestCase):
                 self.jobs[int(change["key"][4:]) - 1]["labels"] = change["labels"]
             written += part
         self.assertEqual(written[0], dict(key="JOB-150", labels=["Working now"]))
-        self.assertEqual(sorted(c["labels"][0] for c in written), ["Paused by hand"] * 149 + ["Working now"])
-        both = [[dict(thread=t, plan=p)] for t, p in [("mcp:1", "codex"), ("mcp:1", "codex/other"), ("mcp:1", "codexy")]]
+        self.assertEqual(sorted(c["labels"][0] for c in written), ["Paused"] * 149 + ["Working now"])
         pace = (self.dir / "pace-check").read_text()
-        for held, labels in zip(both, [["Paused: plan stopped", "Paused until there is room"]] * 2 + [["Paused until there is room"]]):
-            self.script("pace-check", "echo '%s'" % json.dumps(dict(held=held, stopped_plans=[dict(plan="codex")], held_threads=[f"mcp:{n}" for n in range(2, 150)])))
+        for holds, chats in [(dict(held=[dict(thread="mcp:1", plan="codex")]), range(2, 150)), (dict(stopped_threads=["1"]), range(2, 150)), (dict(), range(1, 150))]:
+            (self.dir / "written").unlink(missing_ok=True)
+            self.script("pace-check", "echo '%s'" % json.dumps(dict(holds, held_threads=[f"mcp:{n}" for n in chats])))
             self.assertEqual(self.run_it().returncode, 0)
-            self.assertEqual(json.loads((self.dir / "written").read_text()), [dict(key="JOB-1", labels=labels)])
+            self.assertFalse((self.dir / "written").exists(), "each kind of hold shows the same label")
         (self.dir / "pace-check").write_text(pace)
-        (self.dir / "written").unlink()
         self.assertEqual(self.run_it().returncode, 0)
         self.assertFalse((self.dir / "written").exists(), "nothing changed, so nothing is written")
         self.jobs[149].update(working=False)

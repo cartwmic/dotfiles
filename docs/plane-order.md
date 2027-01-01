@@ -29,13 +29,11 @@ For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD
 Each minute the reader labels the open tickets. Agents and people do not set these by hand, because the next read puts them right.
 
 - **Working now**: one of its chats has a turn, a `kgate` test run or an installation running, or its change is in review or landing. Reminders and waiting loops do not count. A review counts for the ticket of its change, also when the chat has moved on.
-- **Paused until there is room**: nothing runs, and the pace holds its lead. It goes on by itself when the plan has room, in the order of priority.
-- **Paused by hand**: somebody held its lead. It goes on when that hold is released.
-- **Paused: plan stopped**: the plan of its lead is stopped. It goes on when the stop is lifted.
+- **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. The board does not say yet which one it is or what ends it. `pace-check list` shows the holds.
 - **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, a wait for room included. The note says what ends it. A ticket that waits for the owner counts too.
 - **Not started**: no lead, and the ticket is in the backlog or still to do.
 
-A paused ticket shows every reason that holds it. All of them must end before it goes on.
+A ticket can be paused and waiting at once. Both must end before it goes on.
 
 A started ticket without a label has a lead whose chat is idle. A closed ticket has none. The reader writes at most 20 labels a minute, working jobs first, and always after the order. If labels cannot be written for 30 minutes, the Coordinator gets a warning. The order goes on. A label that does not exist in Plane is named in the log. Its tickets lose the label that no longer holds and get no new one. The agents' account cannot create labels.
 
