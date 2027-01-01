@@ -452,7 +452,9 @@ for (const [draft, removals] of cases) {
   if (!pointer.startsWith('2026-01-02 ')) fail('dated pointer missing');
   const marks = matches.map(({clause}) => ({clause, proposal: 'retire backups', decision: pointer}));
   same(script.journal['log-flagged'].matched, marks, 'dated marks stay in the private run');
-  const matcher = filtered.calls.find(c => c.name === 'match-proposals');
+  const matcherCalls = filtered.calls.filter(c => c.name === 'match-proposals');
+  same(matcherCalls.length, 1, 'scheduled daily run makes exactly one match-proposals call');
+  const matcher = matcherCalls[0];
   if (!matcher || matcher.opts.environment || !matcher.opts.brief.endsWith(numbered.brief) || !matcher.opts.brief.includes('2026-01-02 Keep backups.')) fail('match one finished report locally with dated decisions');
   if (filtered.calls.some(c => c.opts.brief.includes('unrelated private entry') || (c !== matcher && c.opts.brief.includes('Keep backups.')))) fail('private record leaked');
   const expected = body => removals.reduce((result, cut) => result.replace(cut, ''), body);
@@ -461,6 +463,15 @@ for (const [draft, removals] of cases) {
   const appended = filtered.rows.slice(original.rows.length).filter(row => row.outcome === 'flagged');
   same(appended.map(row => row.detail), [expectedBody], 'one complete filtered report appended to the log');
   same(sends().at(-1).stdin, expected(delivered), 'no other changes in delivery');
+  const savedJournal = { ...script.journal };
+  delete savedJournal['deliver-coordinator'];
+  script.replayJournal = savedJournal;
+  script.agentReplay = { ...script.agentOutcomes };
+  const resumed = await report(true, "same-run");
+  script.replayJournal = null;
+  script.agentReplay = null;
+  same(resumed.calls.filter(c => c.name === 'match-proposals' && !c.replayed).length, 0, 'resumed run makes no second match-proposals call');
+  same(resumed.summary, expectedBody, 'resumed run preserves the filtered report');
 }
 script.fails = name => name === 'match-proposals' ? 'offline' : null;
 const offline = await report(true);
@@ -528,6 +539,15 @@ r = await tryOut(REPORT);
 same([r.outcome, r.rows[0].outcome, r.rows[0].detail, read(page)], ['healthy', 'precheck-wake', page, 'page\n'], 'the row names the page file and the try-out wakes the daily retro model');
 if (!read(args).endsWith(` --no-publish --state-dir ${path.dirname(page)}\nweek.json\n`)) fail(`not published, and it has the saved weeks: ${read(args)}`);
 same(fs.readdirSync(realState), ['snapshots'], 'the real folder stays as it is');
+// a try-out with a finding and dated decisions present never reads the decision list or makes the extra call
+const decisionsFile = path.join(os.homedir(), '.local/share/coordinator-workspace/owner-calls.md');
+fs.mkdirSync(path.dirname(decisionsFile), { recursive: true });
+fs.writeFileSync(decisionsFile, '  Daily decision 2026-01-02 Keep backups.\n');
+r = await tryOut(REPORT, 'Three faults.\nFix: retry, and retire backups.');
+same([r.outcome, r.calls.some(c => c.name === 'match-proposals'), 'daily-decisions' in script.journal], ['flagged', false, false], 'try-out with finding and dated decisions makes no match-proposals call and does not read decisions');
+if (!r.rows.some(row => row.outcome === 'flagged' && row.proposals_unchecked === 'try-out skipped matching')) fail(`try-out log must note matching was left out: ${JSON.stringify(r.rows)}`);
+if (!r.summary.includes('proposal matching was left out') || !r.summary.includes('retire backups')) fail(`try-out result must preserve finding and note matching was left out: ${r.summary}`);
+fs.rmSync(decisionsFile, { force: true });
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('published', 'echo https://shartifacts.example/a/1');
 same((await tryOut(REPORT)).outcome, 'precheck-failed', 'a report that did publish is no good try-out');
 

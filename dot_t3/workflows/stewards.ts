@@ -1522,9 +1522,9 @@ for (const spec of STEWARDS) {
         const { head, rest } = firstTwoLines(found);
         let reply = ownReport ? [head, ownReport.top, rest, ownReport.rest].filter(Boolean).join("\n") : found;
         let matched: { proposal: string; decision: string; clause: number }[] | undefined;
-        let unchecked = "reader unavailable";
+        let unchecked = tryOut ? "try-out skipped matching" : "reader unavailable";
         const daily = spec.precheck?.kind === "mistakes-report";
-        if (daily && reportModel) {
+        if (daily && !tryOut && reportModel) {
           // Journal only dated references. Never pair a replayed selection with a changed decision.
           const answers = dailyDecisions();
           const refs = answers?.map(line => line.slice(0, 10) + " " + createHash("sha256").update(line).digest("hex")) ?? [];
@@ -1562,7 +1562,7 @@ for (const spec of STEWARDS) {
             return matched ? { ok: true, matched } : { ok: true };
           }),
         );
-        if (tryOut) return { outcome: "flagged", summary: summaryOf(reply) };
+        if (tryOut) return { outcome: "flagged", summary: daily ? `${summaryOf(reply)}\n\n(Try-out: proposal matching was left out.)` : summaryOf(reply) };
         // `deliver: "coordinator"`: one plain message to the Coordinator thread. The send and the ack are two journaled steps, so a replay after a crash between them runs only the ack and never sends twice.
         // A failed send returns directly: `end()` would send a second notice to the thread whose send just failed (the watchdog alerts on the `-failed` outcome).
         if (spec.deliver === "coordinator") {
