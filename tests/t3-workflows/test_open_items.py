@@ -59,6 +59,9 @@ fx = json.load(open(os.environ["FAKE_T3_FIXTURE"], encoding="utf-8"))
 if os.environ.get("FAKE_T3_LOG"):
     with open(os.environ["FAKE_T3_LOG"], "a", encoding="utf-8") as handle:
         handle.write(json.dumps(args) + "\n")
+if args == ["workflow", "questions", "--json"]:
+    print(json.dumps(fx["all"]))
+    sys.exit(0)
 if args[:2] == ["workflow", "signal"]:
     sys.stdout.write(fx.get("signal_reply", "Delivered.") + "\n")
     sys.exit(0)
@@ -164,7 +167,7 @@ class Listing(OpenItems):
             run_id, name = footers[index]
             with self.subTest(choice=choice):
                 self.t3_log.unlink(missing_ok=True)
-                cmd = [sys.executable, str(DECISION_ANSWER), "send", "--run", run_id, "--wait", name, "--id", "ans-%s-1" % run_id, "--choice", choice]
+                cmd = [sys.executable, str(DECISION_ANSWER), "send", "--run", run_id, "--wait", name, "--question", listed[index]["question"], "--id", "ans-%s-1" % run_id, "--choice", choice]
                 if reason is not None:
                     cmd.append("--reason-stdin")
                 env = dict(os.environ, DECISION_T3_BIN=str(t3_signal), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
