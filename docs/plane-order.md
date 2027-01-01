@@ -35,7 +35,7 @@ Each minute the reader gives an open ticket one label. Agents and people do not 
 - **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, a wait for room included. The note says what ends it. A ticket that waits for the owner counts too.
 - **Not started**: no lead, and the ticket is in the backlog or still to do.
 
-A started ticket without a label has a lead whose chat is idle. A closed ticket has none. The reader writes at most 20 labels a minute, working jobs first, and always after the order. If labels cannot be written for 30 minutes, the Coordinator gets a warning. The order goes on.
+A started ticket without a label has a lead whose chat is idle. A closed ticket has none. The reader writes at most 20 labels a minute, working jobs first, and always after the order. If labels cannot be written for 30 minutes, the Coordinator gets a warning. The order goes on. A label that does not exist in Plane is named in the log, and its tickets stay as they are. The agents' account cannot create labels.
 
 ## Check or stop the reader
 

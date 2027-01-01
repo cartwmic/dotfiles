@@ -476,6 +476,10 @@ class PlaneItemTests(unittest.TestCase):
             self.assertEqual(item["labels"], [str(names.index(label)), "4"])
         self.assertEqual(self.state["unprotected"], [])
         self.assertNotEqual(write(names[4]).returncode, 0)
+        gone = self.state["labels"].pop(5)
+        before = list(item["labels"])
+        self.assertEqual(write(gone["name"]).returncode, 0)
+        self.assertEqual((item["labels"], self.rows()[-1]["missing_labels"]), (before, ["Paused by hand"]))
         self.state["fail_patch"] = True
         self.assertNotEqual(write("Working now").returncode, 0)
         self.assertEqual(item["labels"], ["3", "4"])
