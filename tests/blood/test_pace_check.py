@@ -1391,7 +1391,7 @@ print(json.dumps({'structuredContent': out}))
                     self.assertEqual(outcome, "blocked-reactive-wakeup")
                     self.assertEqual(answer["terminationBehavior"], "")
                     note = answer["injectSteps"][0]["systemMessage"]["systemMessage"]
-                    self.assertIn("Use no tools", note)
+                    self.assertEqual(note, "pace-check: this chat is held. Use no tools. Reply with the one word: held.")
                 self.assertEqual(len(logged("wake-answer")) - before, 2)
                 # A model that uses a tool anyway is stopped before its next step.
                 steps(("USER_INPUT", recorded(release)), ("SYSTEM_MESSAGE", "note: " + note), ("GENERIC", "tool result"))
@@ -1459,6 +1459,8 @@ print(json.dumps({'structuredContent': out}))
         stop = {"plan": "antigravity", "stopped_at": "2026-12-28T06:00:15Z"}
         queue.write_text(json.dumps({**json.loads(before_stop), "stopped_plans": [stop]}))
         self.assertEqual(hook(helper)[0], "", "a wake is answered with one word")
+        [chat] = json.loads(queue.read_text())["held"]
+        self.assertIn("finished while this chat was held", chat["messages"][-1]["prompt"])
         self.assertEqual(hook(lead, lastUserInput=body)[0], "terminate")
         queue.write_text(before_stop)
         # The same release sent again is another message in another turn.

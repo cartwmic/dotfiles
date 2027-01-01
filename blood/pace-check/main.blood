@@ -1481,8 +1481,13 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     let release = strip_t3_wrapper(prompt).starts_with("[pace-check-release:")
     if harness == "antigravity" {
         if !payload.transcript_path.is_empty() {
+            // A helper has no input of its own here, so its prompt is the release its lead received.
+            let received = false
+            for r in q_stop.received {
+                if r.thread == thread_id && r.message_id == latest_msg.message_id { received = matching }
+            }
             // A pending release still requires receipt even when the transcript is behind.
-            let repeated = (blocked || release) && wake && !incoming
+            let repeated = (blocked || release) && wake && (!incoming || received)
             let pending = false
             if release && repeated {
                 if find_held(q_stop.held.view_of(), thread_id) is .Some(chat) {
@@ -1505,11 +1510,6 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 append_log(paths, row)
                 let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
                 return 0
-            }
-            // A helper has no input of its own here, so its prompt is the release its lead received.
-            let received = false
-            for r in q_stop.received {
-                if r.thread == thread_id && r.message_id == latest_msg.message_id { received = matching }
             }
             if last_step != "USER_INPUT" && !blocked && (!release || received || (repeated && !pending)) {
                 let step_label = if last_step.is_empty() { "unreadable" } else { last_step.clone() }
