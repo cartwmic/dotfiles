@@ -176,7 +176,7 @@ test "the board shows what works, is held, waits or has not started" {
     room.group = "backlog"
     room.handoff = "Waits for: room on codex"
     let known: Vec<str> = ["Paused", "Paused by hand", "Paused: plan stopped", "Paused until there is room"]
-    let out = activity([waits, held, closed, fresh, same, works, idle, both, room], [paused("mcp:two", ["room"]), paused("one", ["by hand"]), paused("mcp:eight", ["by hand", "plan stopped"])], known)
+    let out = activity([waits, held.clone(), closed, fresh, same, works, idle, both, room], [paused("mcp:two", ["room"]), paused("one", ["by hand"]), paused("mcp:eight", ["by hand", "plan stopped"])], known)
     let text = ""
     for c in out { text.push("${c.key}=${std.text.join(c.labels, "+")};") }
     assert text == "A-1=Working now;A-5=;A-3=Waiting;A-2=Paused until there is room;A-6=;A-4=Not started;A-8=Paused by hand+Paused: plan stopped+Waiting;B-1=Waiting;"
