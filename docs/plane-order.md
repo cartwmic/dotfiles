@@ -29,7 +29,12 @@ For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD
 Each minute the reader labels the open tickets. Agents and people do not set these by hand, because the next read puts them right.
 
 - **Working now**: one of its chats has a turn, a `kgate` test run or an installation running, or its change is in review or landing. Reminders and waiting loops do not count. A review counts for the ticket of its change, also when the chat has moved on.
-- **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. The board does not say yet which one it is or what ends it. Several holds can apply at once, and Paused stays until the last one is gone. `pace-check list --json` shows them all: by hand in `held_threads`, by a stopped plan in `stopped_threads` and `stopped_plans`, saved messages in `held`.
+- **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. It shows plain **Paused** only while Plane lacks one of the next three labels. Otherwise it names each hold:
+  - **Paused until there is room**: the pace holds it. It goes on by itself when its plan has room, in the order of priority.
+  - **Paused by hand**: it goes on after `pace-check release THREAD`.
+  - **Paused: plan stopped**: it goes on after `pace-check release-next PLAN`, which starts one chat at a time.
+
+  Several holds can apply at once, and the ticket stays paused until the last one is gone. A lack of room shows only once no other hold is left. `pace-check list --json` shows them all: by hand in `held_threads`, by a stopped plan in `stopped_threads` and `stopped_plans`, saved messages in `held`.
 - **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, a wait for room included. The note says what ends it. A ticket that waits for the owner counts too.
 - **Not started**: no lead, and the ticket is in the backlog or still to do.
 

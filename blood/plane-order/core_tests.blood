@@ -152,6 +152,8 @@ test "only an open assignment resets a missing chat notice" {
     assert out.len() == 2 && out[0] == "quiet" && out[1] == "previous"
 }
 
+priv fn paused(thread: str, reasons: Vec<str>) -> PausedChat { PausedChat { thread: thread.clone(), reasons: reasons.clone() } }
+
 test "the board shows what works, is held, waits or has not started" {
     let works = job("A-1", "low", "mcp:one")
     works.working = true
@@ -173,8 +175,13 @@ test "the board shows what works, is held, waits or has not started" {
     let room = job("B-1", "low", "")
     room.group = "backlog"
     room.handoff = "Waits for: room on codex"
-    let out = activity([waits, held, closed, fresh, same, works, idle, both, room], ["mcp:two", "one", "mcp:eight"])
+    let known: Vec<str> = ["Paused", "Paused by hand", "Paused: plan stopped", "Paused until there is room"]
+    let out = activity([waits, held, closed, fresh, same, works, idle, both, room], [paused("mcp:two", ["room"]), paused("one", ["by hand"]), paused("mcp:eight", ["by hand", "plan stopped"])], known)
     let text = ""
     for c in out { text.push("${c.key}=${std.text.join(c.labels, "+")};") }
-    assert text == "A-1=Working now;A-5=;A-3=Waiting;A-2=Paused;A-6=;A-4=Not started;A-8=Paused+Waiting;B-1=Waiting;"
+    assert text == "A-1=Working now;A-5=;A-3=Waiting;A-2=Paused until there is room;A-6=;A-4=Not started;A-8=Paused by hand+Paused: plan stopped+Waiting;B-1=Waiting;"
+    held.labels = ["Paused"]
+    assert activity([held.clone()], [paused("two", ["room"])], ["Paused", "Paused by hand"]).is_empty()
+    assert activity([held.clone()], [paused("two", ["something new"])], known).is_empty()
+    assert activity([held], [paused("two", ["by hand", "room"])], known)[0].labels.len() == 2
 }

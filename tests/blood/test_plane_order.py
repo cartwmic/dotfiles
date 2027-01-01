@@ -36,6 +36,7 @@ class PlaneOrder(unittest.TestCase):
         self.dir = Path(folder.name)
         self.ranks = self.dir / "state/pace-check/ranks.json"
         self.newest = "2026-12-30T09:00:00Z"
+        self.labels = ["Paused"]
         self.jobs = [
             dict(key="JOB-1", title="One", group="started", priority="low", labels=[], lead="mcp:a"),
             dict(key="JOB-2", title="Two", group="started", priority="medium", labels=[], lead="mcp:c"),
@@ -53,7 +54,7 @@ class PlaneOrder(unittest.TestCase):
 
     def run_it(self, *args, board=None):
         (self.dir / "newest").write_text(self.newest + "\n")
-        (self.dir / "board").write_text(json.dumps(dict(jobs=self.jobs, no_job=getattr(self,"missing", []))))
+        (self.dir / "board").write_text(json.dumps(dict(jobs=self.jobs, no_job=getattr(self,"missing", []), label_names=self.labels)))
         env = dict(PATH=os.environ["PATH"], HOME=str(self.dir), XDG_STATE_HOME=str(self.dir / "state"), XDG_CONFIG_HOME=str(self.dir / "config"),
                    PLANE_ORDER_PLANE_ITEM=board or str(self.dir / "plane-item"), PACE_CHECK_BIN=str(self.dir / "pace-check"), T3_BIN=str(self.dir / "t3"))
         return subprocess.run([str(self.binary), *(args or ("run",))], env=env, capture_output=True, text=True, timeout=30)
@@ -108,7 +109,7 @@ class PlaneOrder(unittest.TestCase):
         self.jobs = [dict(key=f"JOB-{n}", group="started", priority="low", labels=[], lead=f"mcp:{n}", working=n == 150) for n in range(1, 151)]
         client = (self.dir / "plane-item").read_text()
         self.script("plane-item", client.split("\n", 2)[2].replace('case "$*" in', 'case "$*" in activity*) cp "$D/state/pace-check/ranks.json" "$D/then"; cat > "$D/written";;', 1))
-        self.script("pace-check", "echo '%s'" % json.dumps(dict(held_threads=[f"mcp:{n}" for n in range(1, 150)])))
+        self.script("pace-check", "echo '%s'" % json.dumps(dict(paused=[dict(thread=f"mcp:{n}", reasons=["by hand"]) for n in range(1, 150)])))
         written = []
         self.jobs[149]["priority"] = "high"
         def log():
@@ -123,13 +124,15 @@ class PlaneOrder(unittest.TestCase):
             written += part
         self.assertEqual(written[0], dict(key="JOB-150", labels=["Working now"]))
         self.assertEqual(sorted(c["labels"][0] for c in written), ["Paused"] * 149 + ["Working now"])
-        pace = (self.dir / "pace-check").read_text()
-        for holds, chats in [(dict(held=[dict(thread="mcp:1", plan="codex")]), range(2, 150)), (dict(stopped_threads=["1"]), range(2, 150)), (dict(), range(1, 150))]:
-            (self.dir / "written").unlink(missing_ok=True)
-            self.script("pace-check", "echo '%s'" % json.dumps(dict(holds, held_threads=[f"mcp:{n}" for n in chats])))
-            self.assertEqual(self.run_it().returncode, 0)
-            self.assertFalse((self.dir / "written").exists(), "each kind of hold shows the same label")
-        (self.dir / "pace-check").write_text(pace)
+        (self.dir / "written").unlink()
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertFalse((self.dir / "written").exists(), "without the other labels a pause stays plain, and is not sent again")
+        self.assertEqual(log()["paused"][0], dict(thread="mcp:1", reasons=["by hand"]), "the log has the reason")
+        self.labels = ["Paused", "Paused by hand"]
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertEqual(json.loads((self.dir / "written").read_text())[0], dict(key="JOB-1", labels=["Paused by hand"]))
+        self.labels = ["Paused"]
+        (self.dir / "written").unlink()
         self.assertEqual(self.run_it().returncode, 0)
         self.assertFalse((self.dir / "written").exists(), "nothing changed, so nothing is written")
         self.jobs[149].update(working=False)

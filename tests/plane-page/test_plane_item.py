@@ -419,7 +419,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
         self.state.update(identifier="AGENT", items=items(2, "s-prog"))
-        names = ["Working now", "Paused", "Waiting", "Not started", "May pass the pace"]
+        names = ["Working now", "Paused", "Waiting", "Not started", "May pass the pace", "Paused by hand", "Paused: plan stopped", "Paused until there is room"]
         self.state["labels"] = [dict(name=n, id=str(i)) for i, n in enumerate(names)]
         item = self.state["items"][0]
         item.update(labels=["4"], updated_at="01")
