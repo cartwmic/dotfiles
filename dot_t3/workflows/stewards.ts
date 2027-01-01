@@ -1570,6 +1570,7 @@ for (const spec of STEWARDS) {
             }
           }
         }
+        if (daily && !matched) reply = `${reply}\n\nNot checked today against proposals he already turned down.`;
         // The finding is logged whole, in its own step BEFORE it is sent: a message that is lost must still leave its record, and its stored reply is what delivery sends on resume.
         const logged = yield* step(
           "log-flagged",
@@ -1581,7 +1582,7 @@ for (const spec of STEWARDS) {
           }),
         );
         reply = logged.reply;
-        if (tryOut) return { outcome: "flagged", summary: daily ? `${summaryOf(reply)}\n\n(Try-out: proposal matching was left out.)` : summaryOf(reply) };
+        if (tryOut) return { outcome: "flagged", summary: summaryOf(reply) };
         // `deliver: "coordinator"`: one plain message to the Coordinator thread. The send and the ack are two journaled steps, so a replay after a crash between them runs only the ack and never sends twice.
         // A failed send returns directly: `end()` would send a second notice to the thread whose send just failed (the watchdog alerts on the `-failed` outcome).
         if (spec.deliver === "coordinator") {
