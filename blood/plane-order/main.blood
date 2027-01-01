@@ -271,16 +271,17 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         save(p, state)?
     }
     state.no_job = row.no_job.clone()
-    let reported: Vec<str> = []
+    state.reported = still_unassigned(state.reported, jobs)
     let missing: Vec<str> = []
+    let lines = "No job. Assign each chat with a first line Job: KEY."
     for id in row.no_job {
-        if state.reported.contains(id) { reported.push(id.clone()) }
-        else { missing.push(id.clone()) }
+        if state.reported.contains(id) { continue }
+        missing.push(id.clone())
+        lines.push("\n$id")
     }
-    if missing.is_empty() || send("python3", ["-IB", p.notice.clone(), "coordinator", "routine"], "No job for these chats. Assign each with a first line Job: KEY. ${std.json.encode(missing)}") {
-        state.reported = row.no_job.clone()
+    if missing.is_empty() || send("python3", ["-IB", p.notice.clone(), "coordinator", "routine"], lines) {
+        for id in missing { state.reported.push(id.clone()) }
     } else {
-        state.reported = reported
         row.failed.push("unassigned chat notice")
         save(p, state)?
         fail Bad { detail: "cannot report unassigned chats" }

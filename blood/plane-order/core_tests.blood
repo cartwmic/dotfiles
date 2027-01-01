@@ -142,3 +142,12 @@ test "a job whose wait is over counts again with its priority and its pass" {
     end_waits(mut jobs, utc)
     assert !is_paused(jobs[0])
 }
+
+test "only an open assignment resets a missing chat notice" {
+    let active = job("A-1", "high", "lead")
+    active.workers = ["helper"]
+    let closed = job("A-2", "low", "previous")
+    closed.group = "completed"
+    let out = still_unassigned(["lead", "helper", "quiet", "previous"], [active, closed])
+    assert out.len() == 2 && out[0] == "quiet" && out[1] == "previous"
+}

@@ -1308,7 +1308,7 @@ def assign_chats(rows, chats, extra):
                 board_leads.setdefault(row["lead"], []).append(row["key"])
         selected = {stored_name(t) for t in set(chats) | running} | board_leads.keys() | launches.keys()
         records = {}
-        def lookup(thread, until=None, seen=()):
+        def lookup(thread, seen=()):
             if not thread or thread in seen:
                 return None
             if thread not in records:
@@ -1330,11 +1330,9 @@ def assign_chats(rows, chats, extra):
                     ORDER BY created_at,message_id""", (thread,thread)).fetchall()
                 records[thread] = meta, messages
             meta, messages = records[thread]
-            if until:
-                messages = [m for m in messages if m[0] <= until]
-            parent = lookup(stored_name(meta[1]), meta[0], (*seen, thread)) if meta and meta[1] else None
+            parent = lookup(stored_name(meta[1]), (*seen, thread)) if meta and meta[1] else None
             start = launches.get(thread, {})
-            candidates = board_leads.get(thread, ()) if meta and not until else ()
+            candidates = board_leads.get(thread, ()) if meta else ()
             return job_assignment(start.get("item"), messages, parent, coordinators,
                                   start.get("caller") or (meta and meta[1]), candidates)
 

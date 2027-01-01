@@ -88,6 +88,12 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(ranks()["y"], (20,False))
         self.assertIn("mcp:b [no job]", self.run_it("show").stdout)
         self.assertEqual((self.dir / "alerts").read_text().count("mcp:b"), 1)
+        for missing, workers, count in [([], ["y"], 1), (["mcp:b"], ["y"], 1),
+                                        ([], ["y", "mcp:b"], 1), (["mcp:b"], ["y"], 2)]:
+            self.missing = missing
+            self.jobs[2]["workers"] = workers
+            self.assertEqual(self.run_it().returncode, 0)
+            self.assertEqual((self.dir / "alerts").read_text().count("mcp:b"), count)
         calls = (self.dir / "calls").read_text()
         self.assertNotIn("activity", calls)
         for chat in ("x","y","old"):

@@ -136,6 +136,21 @@ priv fn chats(job: Job) -> Vec<str> {
     ids
 }
 
+pub fn still_unassigned(reported: [str], jobs: [Job]) -> Vec<str> {
+    let pending: Vec<str> = []
+    for id in reported {
+        let linked = false
+        for job in jobs {
+            if is_open(job) && (job.lead == id || job.workers.contains(id)) {
+                linked = true
+                break
+            }
+        }
+        if !linked { pending.push(id.clone()) }
+    }
+    pending
+}
+
 pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str) -> Vec<RankEntry> {
     let best: Map<str, RankEntry> = Map.new()
     for job in jobs {
