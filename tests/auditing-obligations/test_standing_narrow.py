@@ -1393,13 +1393,17 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertIn("nightly backup now restores silently", recovered.stdout)
 
-        # Even if narrow-plan.json was removed before retrying prepare, the thread is still recovered.
+        # Even if narrow-plan.json was removed before retrying prepare, the thread and reopened notice are still recovered.
         (out2 / "narrow-plan.json").unlink()
         retry2 = stand(*prepare, env=env)
         self.assertEqual(retry2.returncode, 0, retry2.stderr)
+        pinfo2 = json.loads(retry2.stdout.strip())
+        self.assertEqual((pinfo2["rules_reopened"], pinfo2["to_check"]), (1, 1))
         plan2 = json.loads((out2 / "narrow-plan.json").read_text(encoding="utf-8"))
         self.assertEqual(plan2["reopened_threads"].get("R1"), "t-main")
         self.assertEqual(plan2["to_check"][0]["thread"], "t-main")
+        self.assertTrue(plan2["to_check"][0]["reopened_rule"])
+        self.assertIn("REOPENED STANDING RULE", (out2 / "narrow" / "requests" / "R1.md").read_text(encoding="utf-8"))
         recovered2 = stand("replies", "--out", str(out2), "R1", env=env)
         self.assertEqual(recovered2.returncode, 0, recovered2.stderr)
         self.assertIn("nightly backup now restores silently", recovered2.stdout)

@@ -1313,6 +1313,22 @@ def read_place_digests(paths):
     return digests
 
 
+def cached_entry_for_row(r, prev_cache):
+    if not isinstance(prev_cache, dict):
+        return None
+    wkey = standing_narrow.wish_key(r["words"], r["target"], r["time"], r.get("tag_id", ""))
+    cached = prev_cache.get(wkey)
+    if isinstance(cached, dict):
+        return cached
+    hits = [
+        entry
+        for k, entry in prev_cache.items()
+        if k != "_runs" and isinstance(entry, dict) and entry.get("thread")
+        and standing_narrow.row_key(r, entry["thread"]) == k
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
 def resolve_row_threads(out, reg, prev_cache=None, prev_plan=None):
     _, ledger = read_ledger()
     by_id = {r["id"]: r for r in ledger}
@@ -1330,20 +1346,10 @@ def resolve_row_threads(out, reg, prev_cache=None, prev_plan=None):
             out_map[r["id"]] = tid
             continue
         saved = plan_threads.get(r["id"], "")
-        if (not saved or saved == "-") and isinstance(prev_cache, dict):
-            wkey = standing_narrow.wish_key(r["words"], r["target"], r["time"], r.get("tag_id", ""))
-            cached = prev_cache.get(wkey)
+        if not saved or saved == "-":
+            cached = cached_entry_for_row(r, prev_cache)
             if isinstance(cached, dict):
                 saved = cached.get("thread", "")
-            else:
-                hits = {
-                    entry.get("thread", "")
-                    for k, entry in prev_cache.items()
-                    if k != "_runs" and isinstance(entry, dict) and entry.get("thread")
-                    and standing_narrow.row_key(r, entry["thread"]) == k
-                }
-                if len(hits) == 1:
-                    saved = next(iter(hits))
         if saved and saved != "-":
             out_map[r["id"]] = saved
             fallback[r["id"]] = saved
@@ -1431,10 +1437,24 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
     prev_plan = read_json_dict(os.path.join(a.out, "narrow-plan.json"))
     same_run_plan = prev_plan if prev_plan.get("run_id") == run_id else None
     reg_real = os.path.realpath(register_path)
-    prev_reg = os.path.realpath(same_run_plan.get("register_path") or os.path.join(a.out, "OBLIGATIONS.tsv")) if same_run_plan else ""
-    prev_reopened = set(same_run_plan.get("reopened_ids") or (same_run_plan.get("reopened_threads") or {}).keys()) if same_run_plan and reg_real == prev_reg else set()
-    base_reg = [r for r in reg if r["id"] not in prev_reopened] if prev_reopened else reg
+    default_reg = os.path.realpath(os.path.join(a.out, "OBLIGATIONS.tsv"))
+    prev_reg = os.path.realpath(same_run_plan.get("register_path") or default_reg) if same_run_plan else ""
     prev_cache = read_json_dict(verdict_cache_path())
+    if same_run_plan and reg_real == prev_reg:
+        prev_reopened = set(same_run_plan.get("reopened_ids") or (same_run_plan.get("reopened_threads") or {}).keys())
+    elif same_run_plan is None and reg_real == default_reg:
+        _, ledger_rows = read_ledger()
+        ledger_ids = {r["id"] for r in ledger_rows}
+        resolve = make_resolver(a.out)
+        prev_reopened = {
+            r["id"] for r in reg
+            if re.fullmatch(r"R\d+", r["id"]) and r["id"] not in ledger_ids
+            and resolve(r["source"]) == "-"
+            and (cached_entry_for_row(r, prev_cache) or {}).get("verdict") == "RULE"
+        }
+    else:
+        prev_reopened = set()
+    base_reg = [r for r in reg if r["id"] not in prev_reopened] if prev_reopened else reg
     thread_map, fallback_threads = resolve_row_threads(a.out, base_reg, prev_cache=prev_cache, prev_plan=same_run_plan)
     answers, internal = plan_sources(a.t3_home, base_reg, thread_map, prev_cache, end, out=a.out)
     place_paths = {e.get("place_path", "") for k, e in prev_cache.items() if k != "_runs" and isinstance(e, dict) and e.get("verdict") == "RULE" and e.get("place_path")}
