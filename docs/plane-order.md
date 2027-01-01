@@ -38,13 +38,13 @@ Each minute the reader labels the open tickets. Agents and people do not set the
 - **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, also when the note names room on a plan. The note says what ends it. A ticket that waits for the owner counts too.
 - **Not started**: it has no lead and no other chat, and the ticket is in the backlog or still to do.
 
-Each started job also shows how far it is. Started means that it has a lead or another chat, or that the ticket is In Progress. The program sets the step from records, so it can be too low, and in doubt it is. Step 5 is only as good as the lead's closing record. In use means installed, where a change has to be installed.
+Each started job also shows how far it is. Started means that it has a lead or another chat, or that the ticket is In Progress. The program sets the step from records, so it can be too low, and in doubt it is. Step 5 is only as good as the lead's closing records. In use means installed, where a change has to be installed.
 
 - **Step 1: just started**: no request for a change is written yet.
 - **Step 2: building**: a request is written, and no change has been reviewed yet.
 - **Step 3: in review or going live**: a change is in review, or merged and not known to be in use.
 - **Step 4: part live**: at least one change is in use.
-- **Step 5: only the last check left**: every known change is in use, the lead's closing record names nothing open, and the job waits only for a count.
+- **Step 5: only the last check left**: every known change is in use, each request of the ticket has a closing record that names nothing open, and the job waits only for a count.
 
 If the records of a job cannot be read, its step stays as it was, and after 30 minutes the Coordinator gets a warning. A step does not change the order yet: among equal priorities the one who waited longer still goes first.
 

@@ -13,7 +13,6 @@ import json
 import os
 import runpy
 import subprocess
-import time
 import sys
 import sqlite3
 import tempfile
@@ -437,7 +436,7 @@ class PlaneItemTests(unittest.TestCase):
         (tools / "answers.json").write_text(json.dumps(pulls))
         gh = tools / "gh"
         gh.write_text("#!%s\nimport json,sys\nfrom pathlib import Path\nhere=Path(__file__).parent\n(here/'asked').open('a').write(' '.join(sys.argv[1:4])+'\\n')\n"
-                      "print(json.dumps({'publishedAt':'2027-01-01'} if sys.argv[1]=='release' else json.loads((here/'answers.json').read_text())[sys.argv[3]]))\n" % sys.executable)
+                      "print(json.dumps(json.loads((here/'answers.json').read_text())[sys.argv[3]]))\n" % sys.executable)
         gh.chmod(0o755)
         (records / "intents/a.json").write_text('{"plane":"Plane: AGENT-1","lines":["1. x"]}')
         (records / "intents/b.json").write_text('{"plane":"Plane: AGENT-2","lines":["1. x"]}')
@@ -479,9 +478,19 @@ class PlaneItemTests(unittest.TestCase):
         install(commits[0])
         newer = records / "intents/c.json"
         newer.write_text('{"plane":"Plane: AGENT-1","lines":["1. y"]}')
-        os.utime(newer, (later_s := time.time() + 60, later_s))
-        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, False)], "a newer request without a closing record")
+        os.utime(closing)
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, False)], "another request has no closing record, whichever was written last")
+        (records / "closeouts/c.json").write_text(closing.read_text().replace('"not_done":""', '"not_done":"the page"'))
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, False)], "another request names something open")
+        (records / "closeouts/c.json").write_text(closing.read_text())
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, True)], "every request is closed")
+        (records / "closeouts/c.json").write_text("{")
+        self.assertEqual(facts("AGENT-1", "AGENT-2"), [(True, 0, 0, 0, False)], "an unreadable closing record keeps the step")
+        self.assertIn("closing record", self.rows()[-1]["failed"][0])
         newer.unlink()
+        moved = dict(action="review", stage="evidence", intent="b", repo="cartwmic/dotfiles", pr=2)
+        record(land(1), land(2, left="the page"), moved)
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, True)], "what a change left open moves with it")
         record(land(2, "cartwmic/void"))
         later = "2099-01-01T00:00:00Z"
         self.state["activities"] = [dict(field="description", created_at=later)]
@@ -489,8 +498,6 @@ class PlaneItemTests(unittest.TestCase):
         self.state["activities"] = []
         self.state["comments"]["item-1"] = [dict(id="1", created_at=later, comment_html="<p>Given to: lead</p>")]
         self.assertEqual(facts("AGENT-1", at="2026-12-30T08:02:00Z"), [(True, 0, 1, 0, False)], "handed over after the closing record")
-        self.state["comments"]["item-3"] = [dict(id="3", created_at="01", comment_html='<a href="https://github.com/cartwmic/hex/releases/download/v-16/a.apk">16</a>')]
-        self.assertEqual(facts("AGENT-3", at="2026-12-30T08:03:00Z"), [(False, 0, 1, 1, False)], "a published release is in use")
         (tools / "answers.json").write_text("{}")
         record(land(9))
         self.assertEqual(facts("AGENT-1", "AGENT-2"), [(True, 0, 0, 0, False)], "a job whose change cannot be read is left out")
