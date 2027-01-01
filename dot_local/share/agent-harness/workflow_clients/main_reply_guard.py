@@ -59,33 +59,34 @@ _INT_RE = re.compile(r"(?<![A-Za-z0-9_])#?(\d+)(?![A-Za-z0-9_]|\.\d)")
 _WRITER_HEADER_RE = re.compile(r"^\*\*\d+\.\s+(?:Question|Request|Approval|Gate)\b.*\*\*\s*$")
 _WRITER_MARKER_RE = re.compile(r"^\[(?:VERBATIM|WRITE NEW)\b.*\]\s*$")
 
-# --- Temporary low-number (< 201) name matching; delete this entire block once legacy cards 1-21 are answered. ---
-# New questions start at 201+ (CARD_NUMBER_MIN = 201) and use bare-number matching unchanged.
-_LEGACY_MAX = 200
 _NUM_LIST = r"#?\d+(?:(?:\s*,\s*(?:and|or)\s*|\s*(?:,|[-–—])\s*|\s+(?:and|or|to|through)\s+)#?\d+)*"
-_LOW_LABEL_RE = re.compile(
-    rf"\b(?:question|card|item|number|approval|gate|request)s?\s*[:#]?\s*({_NUM_LIST})",
+_LABEL_RE = re.compile(
+    rf"\b(?:question|decision|card|item|number|approval|gate|request)s?\s*[:#]?\s*({_NUM_LIST})",
     re.I,
 )
-_LOW_PHRASE_RE = re.compile(
-    rf"\b(?:yes\s+to|no\s+to|right\s+about|story\s+behind|except|answer(?:ing|ed)?(?:\s+to)?|advice\s+on|waiting\s+on|still\s+waiting\s*:|waiting\s+for\s+you\s+(?:is|are)|need|call\s+it)\s+({_NUM_LIST})",
+_PHRASE_RE = re.compile(
+    rf"\b(?:yes\s+to|no\s+to|right\s+about|story\s+behind|except|answer(?:ing|ed)?(?:\s+to)?|advice\s+on|still\s+waiting\s*:|waiting\s+for\s+you\s+(?:is|are)|call\s+it)\s+({_NUM_LIST})",
     re.I,
 )
-_LOW_HASH_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
-_LOW_SUBJECT_RE = re.compile(
+_WAITING_RE = re.compile(
+    rf"\b(?:need|waiting\s+on)\s+({_NUM_LIST})(?=[ \t]*(?:$|[.!?;:]|from\s+you\b))",
+    re.I | re.M,
+)
+_HASH_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
+_SUBJECT_RE = re.compile(
     rf"(?<![A-Za-z0-9_])({_NUM_LIST})\s+(?:is|are|was|were)\s+(?:still\s+)?(?:waiting|open|pending|pressing|ready|missing|blocked|answered|closed|things?\s+only\s+you|a\s+(?:yes|no))\b",
     re.I,
 )
-_LOW_IS_YES_RE = re.compile(r"\b(?:is|are)\s+#?(\d+)\s+a\s+(?:yes|no)\b", re.I)
-_LOW_QUOTED_CMD_RE = re.compile(
+_IS_YES_RE = re.compile(r"\b(?:is|are)\s+#?(\d+)\s+a\s+(?:yes|no)\b", re.I)
+_QUOTED_CMD_RE = re.compile(
     r"""["']([^"'\n]{1,200})["']""",
 )
-_LOW_CMD_PAIR_RE = re.compile(
+_CMD_PAIR_RE = re.compile(
     r"\b(\d+)\s+(?:yes|no|block|approve|reject|done|cannot|skip|rule[- ]only|round[- ]two[- ]complete|only[- ]one|no[- ]change|repairs[- ]only|final[- ]read)\b",
     re.I,
 )
-_LOW_HEADING_RE = re.compile(r"(?m)^(?:#{1,4}\s+(?:(?:Card|Question|Item|#)\s*)?(\d+)[.,):\s]|\s*[-*]\s+\*\*(\d+)[:.)])")
-_LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:\*\*)?(\d+)\.(?:\*\*)?\s+(.*)$")
+_HEADING_RE = re.compile(r"(?m)^(?:#{1,4}\s+(?:(?:Card|Question|Item|#)\s*)?(\d+)[.,):\s]|\s*[-*]\s+\*\*(\d+)[:.)])")
+_LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:\*\*)?(\d+)([.:)]|\s+[—–-])(?:\*\*)?\s+(.*)$")
 _EXPLICIT_CARD_LABEL_RE = re.compile(r"^(?:\*\*)?(?:Question|Card|Request|Approval|Gate)\b", re.I)
 _STOPWORDS = frozenset({
     "about", "after", "again", "against", "already", "also", "always", "another", "answer", "answers",
@@ -98,7 +99,6 @@ _STOPWORDS = frozenset({
     "those", "through", "today", "under", "until", "using", "waiting", "wants", "were", "what", "when",
     "where", "whether", "which", "while", "will", "with", "without", "would", "write", "your",
 })
-# --- End temporary low-number (1-20) block ---
 
 
 def normalize_ws(text: str) -> str:
@@ -163,41 +163,36 @@ def strip_non_card_numbers(text: str) -> str:
     return s
 
 
-def _extract_legacy_low_numbers(
+def _named_numbers(
     cleaned: str,
-    low_open: set[int],
+    open_numbers: set[int],
     rendered_cards: dict[int, str] | None = None,
-) -> tuple[set[int], set[int]]:
-    """Temporary for legacy numbers < 201; delete once legacy cards 1-21 are answered.
-
-    Returns `(named_low, ambiguous_low)`:
-    - `named_low`: low numbers (< 201) used as a question's name (explicit label, `#N`, decision/waiting phrase,
-      heading, quoted answer command, or list step carrying the card's subject).
-    - `ambiguous_low`: bare low numbers (< 201) present in `cleaned` that were NOT used as a question name
-      (logged without blocking Main so counts like 'at most 3' never cause false alarms).
-    """
-    if not low_open:
-        return set(), set()
+) -> set[int]:
     named: set[int] = set()
-    for pat in (_LOW_LABEL_RE, _LOW_PHRASE_RE, _LOW_SUBJECT_RE):
+    # An explicit label can introduce a compact list ("Questions 201,202").
+    # Elsewhere keep thousands together so neither half can be a reference.
+    for m in _LABEL_RE.finditer(cleaned):
+        named |= _expand_num_list(m[1], open_numbers)
+    cleaned = re.sub(r"(?<![#\w])\d{1,3}(?:,\d{3})+\b", "quantity", cleaned)
+    for pat in (_PHRASE_RE, _WAITING_RE, _SUBJECT_RE):
         for m in pat.finditer(cleaned):
-            named |= _expand_num_list(m.group(1), low_open)
-    for m in _LOW_HASH_RE.finditer(cleaned):
+            named |= _expand_num_list(m.group(1), open_numbers)
+    for m in _HASH_RE.finditer(cleaned):
         n = int(m.group(1))
-        if n in low_open:
+        if n in open_numbers:
             named.add(n)
-    for m in _LOW_IS_YES_RE.finditer(cleaned):
+    for m in _IS_YES_RE.finditer(cleaned):
         n = int(m.group(1))
-        if n in low_open:
+        if n in open_numbers:
             named.add(n)
-    for m in _LOW_QUOTED_CMD_RE.finditer(cleaned):
-        for pm in _LOW_CMD_PAIR_RE.finditer(m.group(1)):
+    for m in _QUOTED_CMD_RE.finditer(cleaned):
+        for pm in _CMD_PAIR_RE.finditer(m.group(1)):
             n = int(pm.group(1))
-            if n in low_open:
+            if n in open_numbers:
                 named.add(n)
-    for m in _LOW_HEADING_RE.finditer(cleaned):
+    for m in _HEADING_RE.finditer(cleaned):
         n = int(m.group(1) or m.group(2))
-        if n in low_open:
+        if n in open_numbers:
             line = cleaned[m.start():].splitlines()[0].strip()
             section = re.fullmatch(r"#{1,4}\s+\d+[.):]\s+(.+)", line)
             if section and rendered_cards and n in rendered_cards:
@@ -210,12 +205,11 @@ def _extract_legacy_low_numbers(
             if not m:
                 continue
             n = int(m.group(1))
-            if n not in low_open or n not in rendered_cards:
+            if n not in open_numbers or n not in rendered_cards:
                 continue
-            if _names_card(m.group(2), rendered_cards[n]):
+            if (n >= 201 and m[2] == ".") or _names_card(m[3], rendered_cards[n]):
                 named.add(n)
-    all_low_seen = _expand_num_list(cleaned, low_open)
-    return named, all_low_seen - named
+    return named
 
 
 def extract_referenced_open_numbers(
@@ -223,7 +217,7 @@ def extract_referenced_open_numbers(
     open_numbers: set[int],
     rendered_cards: dict[int, str] | None = None,
 ) -> list[int]:
-    """Return sorted open card numbers referenced in `reply_text` (narrow name rules for 1-20; bare numbers for 201+)."""
+    """Return sorted open card numbers referenced in `reply_text`."""
     found, _ = extract_open_numbers_with_ambiguous(reply_text, open_numbers, rendered_cards=rendered_cards)
     return found
 
@@ -237,14 +231,9 @@ def extract_open_numbers_with_ambiguous(
     if not reply_text or not open_numbers:
         return [], []
     cleaned = strip_non_card_numbers(reply_text)
-    high_open = {n for n in open_numbers if n > _LEGACY_MAX}
-    low_open = {n for n in open_numbers if 1 <= n <= _LEGACY_MAX}
-    found: set[int] = set()
-    if high_open:
-        found |= _expand_num_list(cleaned, high_open)
-    named_low, ambiguous_low = _extract_legacy_low_numbers(cleaned, low_open, rendered_cards=rendered_cards)
-    found |= named_low
-    return sorted(found), sorted(ambiguous_low)
+    named = _named_numbers(cleaned, open_numbers, rendered_cards)
+    low = {n for n in open_numbers if n < 201}
+    return sorted(named), sorted(_expand_num_list(cleaned, low) - named)
 
 
 _NUMBERED_LINE = re.compile(
