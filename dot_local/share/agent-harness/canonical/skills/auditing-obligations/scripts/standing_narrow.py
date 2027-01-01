@@ -771,7 +771,6 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             "prior_evidence": cached.get("evidence", "") if cached else "",
             "no_evidence": no_evidence,
             "reopened_rule": reopened_rule,
-            "stalled_items": stalled_items,
             "earlier_gaps": {k: scan for k in changed_after_scan},
             "withdrawn_cards": withdrawn_text,
             "status_since": status_since,
@@ -913,14 +912,6 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
             "== LATEST DIRECT ANSWERS TO THE OWNER IN THIS THREAD ==",
             "\n\n".join(item["direct_answers"]) if item["direct_answers"] else "(none)",
         ])
-        if item.get("stalled_items"):
-            block.extend([
-                "",
-                "== WATCHDOG ITEM STATUS ==",
-                "STALLED (no active lead and no valid wait, or wait ended): " + ", ".join(item["stalled_items"]),
-            ])
-        for key, scan in item.get("earlier_gaps", {}).items():
-            block.append(f"{key} was STALLED at {scan}. Check the newer status comments. Treat it as still stalled unless later evidence shows an active lead, valid wait or completion. An edit alone proves nothing.")
         if item.get("withdrawn_cards"):
             block.extend([
                 "",
@@ -951,8 +942,8 @@ def render_narrow_bundle(to_check, board_items, bundle_dir, run_id, end_iso):
         "- RULE: A standing rule or conditional guardrail with no end date when it already stands at an observable place (a live rule file path in `place_path`; a board task or waiting card alone is GATED) AND no active board task's Finished when bypasses or contradicts it. A note in chat or agent memory alone is never an observable place or backing for a standing rule or promise. Evidence must start with 'stands as a rule at <PLACE>:'.",
         "- PROMISE overrides both DONE and RULE. For DONE cite the later reply time in reply_at and its transcript line number in reply_line when shown. For equal file times only a higher line number proves order. Leave uncertain order UNVERIFIED. Say what the reply delivered in evidence, or name the observed live result and its source in live_result. Check the full reply against the promise. A plan, reworded intention, similar words or unrelated result never counts. Use the latest correction for the same work. Reporting a negative result fulfills a promise to check and report, but leaves a promise to fix the problem open. Board coverage only, even completed, cannot deliver a promise. Use GATED for active work, UNVERIFIED for missing proof. A standing promise needs a live rule file for RULE, otherwise keep tracking it.",
         "- DONE: Every material part the owner would notice is done (cite observed result and source in live_result), answered directly to the owner in chat (cite reply_at), withdrawn/superseded by the owner (set owner_withdrew to true), or stands completely in the Finished when line of a board task closed as completed (Done) after the request was made (unless the request asks to reopen or add new work after it closed). A finish line or title on an open board item that names the request is GATED (tracked), NEVER DONE. A withdrawn question is no proof of delivery. Completing a task whose Finished when omitted a material part (such as a previously INCOMPLETE task) does not cover the omitted part.",
-        "- GATED: Every material part is clearly looked after and waiting on a future date/condition, an open card (name its card id in `evidence`), or open moving work whose Finished when line itself covers every material part and condition (not marked STALLED by the watchdog, and no newest status comment reporting a missing/failed requirement).",
-        "- INCOMPLETE: An open board task quotes or tracks the request/promise, but its Finished when line leaves out or contradicts a material part or condition the owner would notice, OR the watchdog marks its tracked item STALLED (no active lead and no valid wait, or wait ended), OR a newest status comment on a tracked item reports a missing/failed requirement. A note in a board comment or chat reply does not fix an incomplete Finished when line.",
+        "- GATED: Every material part is clearly looked after and waiting on a future date/condition, an open card (name its card id in `evidence`), or open moving work whose Finished when line itself covers every material part and condition (no newest status comment reporting a missing/failed requirement).",
+        "- INCOMPLETE: An open board task quotes or tracks the request/promise, but its Finished when line leaves out or contradicts a material part or condition the owner would notice, OR a newest status comment on a tracked item reports a missing/failed requirement. A note in a board comment or chat reply does not fix an incomplete Finished when line.",
         "- DROPPED: No open board task, direct answer to the owner, open card, or completed task covering every material part covers what the owner asked. A cancelled task, a completed task whose Finished when omitted a requested part, or a request asking to reopen or extend an already-completed task with no open follow-up is not DONE.",
         "- UNVERIFIED: Cannot tell from the record whether a material part is covered.",
         "",
@@ -1097,11 +1088,6 @@ def merge_narrow_verdicts(plan, judged_records, board_items, prev_cache, run_id,
                 nv = "GATED"
                 judged["evidence"] = "board coverage only: " + judged["evidence"]
         stalled_tracked = [k for k in tracked_items if k in watchdog_gaps]
-        responsible = judged["item"]
-        stalled = responsible in watchdog_gaps if responsible in open_by_key else bool(stalled_tracked)
-        if (nv == "GATED" or (nv == "RULE" and not p_digest)) and stalled and not bound_card_fp:
-            nv = "INCOMPLETE"
-            judged["evidence"] = "stalled (no active lead or valid wait): " + judged["evidence"]
         if promise and entry.get("correction"):
             judged["evidence"] = entry["row"]["ref"] + ": " + judged["evidence"]
         tally[nv] += 1

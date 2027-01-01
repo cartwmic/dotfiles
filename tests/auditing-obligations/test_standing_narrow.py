@@ -55,7 +55,7 @@ def make_reg_row(rid, words, target, time_str="2030-05-01T09:10:00Z", rtype="ask
 
 
 class PureNarrowCoreTest(unittest.TestCase):
-    def test_open_board_item_naming_request_stays_tracked_and_speaks_up_on_stall_withdrawal_or_comment(self):
+    def test_open_request_rechecks_on_stall_without_overriding_the_readers_verdict(self):
         board = [{
             "key": "TASK-123",
             "title": "Interview guide",
@@ -87,7 +87,7 @@ class PureNarrowCoreTest(unittest.TestCase):
         plan_stalled = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-01T12:00:00.000Z", thread_of=tmap, today="2030-05-01", watchdog_status={"gaps": ["TASK-123"], "covered": {}})
         self.assertEqual(plan_stalled["counts"]["to_check"], 1)
         bundle_stalled = sn.render_narrow_bundle(plan_stalled["to_check"], board, "/tmp/b", "2", "2030-05-01T12:00:00.000Z")
-        self.assertIn("STALLED (no active lead and no valid wait", bundle_stalled["request_files"]["O1"])
+        self.assertNotIn("STALLED", bundle_stalled["request_files"]["O1"])
         v_stalled, _, _, probs_s = sn.merge_narrow_verdicts(
             plan_stalled,
             [{"id": "O1", "verdict": "GATED", "item": "TASK-123", "evidence": "TASK-123 is open."}],
@@ -98,14 +98,19 @@ class PureNarrowCoreTest(unittest.TestCase):
             today="2030-05-01",
         )
         self.assertEqual(probs_s, [])
-        self.assertEqual(v_stalled[0]["verdict"], "PARTIAL")
-        self.assertIn("stalled (no active lead or valid wait):", v_stalled[0]["evidence"])
+        self.assertEqual((v_stalled[0]["verdict"], v_stalled[0]["evidence"]), ("GATED", "TASK-123 is open."))
+        gap, _, _, errors = sn.merge_narrow_verdicts(
+            plan_stalled, [{"id": "O1", "verdict": "INCOMPLETE", "item": "TASK-123",
+                            "evidence": "The promised guide was delivered without the five answers."}],
+            board, cache1, "2", "2030-05-01T12:00:00.000Z")
+        self.assertEqual(errors, [])
+        self.assertEqual(gap[0]["verdict"], "PARTIAL")
 
         reassigned = [dict(board[0], updated_at="2030-05-01T12:02:00Z")]
         scan = {"gaps": ["TASK-123"], "utc": "2030-05-01T12:01:00Z"}
         handoff = sn.build_narrow_plan(reg, reassigned, [], [], cache1, "2030-05-01T12:03:00Z", thread_of=tmap, watchdog_status=scan)
         request = sn.render_narrow_bundle(handoff["to_check"], reassigned, "/tmp/b", "3", "2030-05-01T12:03:00Z")["request_files"]["O1"]
-        self.assertIn(scan["utc"], request)
+        self.assertIn("Check status comments from prepare for: TASK-123", request)
         self.assertEqual(handoff["to_check"][0]["status_since"]["TASK-123"], "2030-05-01T10:00:00.000Z")
         result, after, _, errors = sn.merge_narrow_verdicts(
             handoff, [{"id": "O1", "verdict": "GATED", "item": "TASK-123", "evidence": "New lead assigned at 12:02 and work resumed."}],
@@ -116,7 +121,7 @@ class PureNarrowCoreTest(unittest.TestCase):
         self.assertEqual(repeated["counts"]["cache_hits"], 1)
         next_scan = dict(scan, utc="2030-05-01T12:04:00Z")
         again = sn.build_narrow_plan(reg, reassigned, [], [], after, "2030-05-01T12:05:00Z", thread_of=tmap, watchdog_status=next_scan)
-        self.assertEqual(again["to_check"][0]["stalled_items"], ["TASK-123"])
+        self.assertEqual([entry["id"] for entry in again["to_check"]], ["O1"])
 
         withdrawn = [
             {"run_id": "old-card-before", "started_at": "2030-04-29T00:00:00Z", "completed_at": "2030-04-29T01:00:00Z", "item": "TASK-123", "title": "old card"},
