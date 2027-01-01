@@ -195,6 +195,10 @@ test "the board shows what works, is held, waits or has not started" {
 test "the step follows the records, and the lower one in doubt" {
     let counting = job("A-1", "low", "one")
     counting.handoff = "Waits for: count: a week, until 2027-01-08"
+    let due: Vec<Job> = [counting.clone()]
+    end_waits(mut due, "2027-01-09T00:00:00Z")
+    counting = due[0].clone()
+    assert counting.handoff.is_empty()
     let step = [Facts { key: "A-1" }, Facts { key: "A-1", requested: true }, Facts { key: "A-1", open: 1 }, Facts { key: "A-1", merged: 1 },
         Facts { key: "A-1", merged: 2, live: 1, accounted: true }, Facts { key: "A-1", merged: 1, live: 1, open: 1, accounted: true },
         Facts { key: "A-1", merged: 1, live: 1 }, Facts { key: "A-1", merged: 1, live: 1, accounted: true }]

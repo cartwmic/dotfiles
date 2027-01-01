@@ -46,7 +46,7 @@ Each started job also shows how far it is. Started means that it has a lead or a
 - **Step 4: part live**: at least one change is in use.
 - **Step 5: only the last check left**: every known change is in use, the lead's closing record names nothing open, and the job waits only for a count.
 
-If the records of a job cannot be read, its step stays as it was. A step changes nothing about the order.
+If the records of a job cannot be read, its step stays as it was, and after 30 minutes the Coordinator gets a warning. A step does not change the order yet: among equal priorities the one who waited longer still goes first.
 
 A ticket can be paused and waiting at once, and then it shows both labels. Both must end before it goes on. When the wait ends, the holds still apply.
 

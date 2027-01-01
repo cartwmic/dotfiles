@@ -1457,8 +1457,8 @@ IN_USE = {
     "cartwmic/dotfiles": "installed",  # the installation log of this computer
     "cartwmic/eval-cases": "merged",  # agent-cases reads its main branch
     "cartwmic/cartwmic-homelab-v2": "synced",  # the cluster follows k8s/; the rest is run by hand
-    "cartwmic/hex": "released",  # it has no pull requests: its tickets link each published release
 }
+# His keyboard has no pull requests: its tickets link each published release.
 HEX_RELEASE = re.compile(r"github\.com/(cartwmic/hex)/releases/(?:download|tag)/([\w.-]+)")
 
 
@@ -1470,22 +1470,22 @@ def gh_json(*args):
         return None
 
 
-def kept_github(name, settled, *args):
-    """One answer of GitHub. A settled one never changes, an open one is asked again after ten minutes."""
+def kept_github(name, lasts, *args):
+    """One answer of GitHub, kept for as many seconds as `lasts` says."""
     path = log_path().parent / "plane-item-reads" / (quote(name) + ".json")
     with suppress(OSError, ValueError):
         saved = json.loads(path.read_text())
-        if settled(saved) or time.time() - path.stat().st_mtime < 600:
-            return path, saved
+        if time.time() - path.stat().st_mtime < lasts(saved):
+            return saved
     found = gh_json(*args)
     if found is None:
         raise Failure("cannot read %s from GitHub" % name)
     keep(path, found)
-    return path, found
+    return found
 
 
 def last_installation(root):
-    """The commit of the last installation of the settings, and the files that it left as they were."""
+    """The commits that the last installation of the settings contains, and the files that it left as they were."""
     last = None
     with suppress(FileNotFoundError), (root / "dotfiles-apply/log.jsonl").open("rb") as stream:
         for line in stream:
@@ -1493,7 +1493,12 @@ def last_installation(root):
                 event = json.loads(line)
                 if event.get("outcome") == "applied" and not event.get("dry_run"):
                     last = event
-    return (last["commit"], {os.path.relpath(p, Path.home()) for p in last.get("left") or []}) if last else None
+    if not last:
+        return set(), set()
+    held = subprocess.run(["git", "-C", str(Path.home() / ".local/share/chezmoi"), "rev-list", last["commit"]], capture_output=True, text=True)
+    if held.returncode:
+        raise Failure("cannot read the installed settings")
+    return set(held.stdout.split()), {os.path.relpath(p, Path.home()) for p in last.get("left") or []}
 
 
 def target_name(source):
@@ -1505,31 +1510,31 @@ def target_name(source):
     return "/".join(parts)
 
 
-def change_in_use(repo, path, pull, installation):
+def change_in_use(repo, pull, installation):
     how, files = IN_USE.get(repo), [f["path"] for f in pull.get("files") or []]
-    if how == "merged" or pull.get("in_use"):
+    if how == "merged":
         return True
     if how == "synced":
         return bool(files) and all(f.startswith(("k8s/", "docs/")) or f.endswith(".md") for f in files)
-    if how != "installed" or not installation or any(target_name(f) in installation[1] for f in files):
-        return False
-    source = Path.home() / ".local/share/chezmoi"
-    merged = (pull.get("mergeCommit") or {}).get("oid") or "none"
-    if subprocess.run(["git", "-C", str(source), "merge-base", "--is-ancestor", merged, installation[0]], capture_output=True).returncode:
-        return False
-    keep(path, {**pull, "in_use": True})
-    return True
+    commits, left = installation
+    return how == "installed" and (pull.get("mergeCommit") or {}).get("oid") in commits and not any(target_name(f) in left for f in files)
 
 
 def progress(plane, project, jobs, extra):
     """What the records say about each started job. `plane-order` turns it into a step."""
     root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     records = root / "coordinator"
-    requests, closings, changes, rests = {}, {}, {}, {}
+    requests, asked, closings, tickets, rests = {}, {}, {}, {}, {}
     for path in (records / "intents").glob("*.json"):
-        with suppress(OSError, ValueError, AttributeError):
+        try:
             request = json.loads(path.read_text())
-            requests[path.stem] = request["plane"].removeprefix("Plane: ").strip() if request.get("plane") else "", len(request.get("lines") or [])
+            key = (request.get("plane") or "").removeprefix("Plane: ").strip()
+            requests[path.stem] = key, len(request.get("lines") or [])
+            asked.setdefault(key, 0)
+            if not (records / "closeouts" / path.name).exists():  # closing a request writes its file again
+                asked[key] = max(asked[key], path.stat().st_mtime)
+        except (OSError, ValueError, AttributeError) as exc:
+            raise Failure("cannot read the request %s (%s)" % (path.stem[:12], type(exc).__name__)) from exc
     for path in (records / "closeouts").glob("*.json"):
         key, count = requests.get(path.stem, ("", 0))
         with suppress(OSError, ValueError, AttributeError, TypeError):
@@ -1539,7 +1544,7 @@ def progress(plane, project, jobs, extra):
             full = 0 < count <= len(lines) and all(r.get("evidence") and not r.get("not_done") for r in lines) and not unproven
             if key and at > closings.get(key, (0,))[0]:
                 closings[key] = at, full
-    with suppress(FileNotFoundError), (records / "actions.jsonl").open("rb") as stream:
+    with (records / "actions.jsonl").open("rb") as stream:
         for line in stream:
             if b'"pins"' not in line and b'"evidence"' not in line:
                 continue
@@ -1547,10 +1552,13 @@ def progress(plane, project, jobs, extra):
             if event.get("action") == "land" and event.get("stage") == "merge":
                 for pin in event.get("pins") or []:
                     if pin.get("plane"):
-                        changes.setdefault(pin["plane"], set()).add((event["repo"], pin["pr"]))
+                        tickets[event["repo"], pin["pr"]] = pin["plane"]
                         rests[pin["plane"]] = pin.get("left") or ""
             elif event.get("action") == "review" and event.get("intent") in requests:
-                changes.setdefault(requests[event["intent"]][0], set()).add((event["repo"], event["pr"]))
+                tickets[event["repo"], event["pr"]] = requests[event["intent"]][0]
+    changes = {}
+    for change, key in tickets.items():  # a change that moved counts for its last ticket only
+        changes.setdefault(key, []).append(change)
     installation = last_installation(root)
     project_id = plane.project(project)
 
@@ -1566,23 +1574,23 @@ def progress(plane, project, jobs, extra):
 
     def one(job):
         key, _, updated_at = job.partition("=")
-        fact = dict(key=key, requested=any(k == key for k, _ in requests.values()), open=0, merged=0, live=0, accounted=False)
+        fact = dict(key=key, requested=key in asked, open=0, merged=0, live=0, accounted=False)
         try:
             for repo, number in sorted(changes.get(key, ())):
-                path, pull = kept_github("pull %s %s" % (repo, number), lambda p: p.get("state") != "OPEN", "pr", "view", str(number), "-R", repo, "--json", "state,mergeCommit,files")
+                pull = kept_github("pull %s %s" % (repo, number), lambda p: {"MERGED": float("inf"), "CLOSED": 86400}.get(p["state"], 600), "pr", "view", str(number), "-R", repo, "--json", "state,mergeCommit,files")
                 if pull["state"] == "OPEN":
                     fact["open"] += 1
                 elif pull["state"] == "MERGED":
                     fact["merged"] += 1
-                    fact["live"] += change_in_use(repo, path, pull, installation)
+                    fact["live"] += change_in_use(repo, pull, installation)
             at, full = closings.get(key, (0, False))
-            full = full and rests.get(key, "").lower().strip(". ") in ("", "nothing")
+            full = full and asked.get(key, 0) <= at and rests.get(key, "").lower().strip(". ") in ("", "nothing")
             if full or not fact["live"]:
                 edited, given, releases = marks(key, updated_at)
                 since = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
                 fact["accounted"] = full and max(edited, given)[:19] <= since
                 for tag in releases:
-                    if kept_github("release " + tag, lambda r: bool(r.get("publishedAt")), "release", "view", tag, "-R", "cartwmic/hex", "--json", "publishedAt")[1].get("publishedAt"):
+                    if kept_github("release " + tag, lambda r: float("inf") if r.get("publishedAt") else 600, "release", "view", tag, "-R", "cartwmic/hex", "--json", "publishedAt").get("publishedAt"):
                         fact["merged"] += 1
                         fact["live"] += 1
             return fact
@@ -2098,7 +2106,10 @@ def main(argv=None):
             outcome = "updated"
         elif args.command == "progress":
             extra = {}
-            print(json.dumps(progress(plane, args.item, args.jobs, extra)))
+            try:
+                print(json.dumps(progress(plane, args.item, args.jobs, extra)))
+            except OSError as exc:
+                raise Failure("cannot read the records of the changes (%s)" % type(exc).__name__) from exc
             outcome = "read"
         elif args.command == "nightly":
             count = report_nightly(plane, args.item, args.log, args.revision)

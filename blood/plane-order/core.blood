@@ -18,6 +18,8 @@ pub struct Job {
     pub working: bool = false
     pub handoff: str = ""
     pub waits_for_owner: bool = false
+    /// Its note says that it waits only for a count, also when that count is due.
+    pub counts: bool = false
     /// The item this job waits for is finished.
     pub dependency_done: bool = false
     pub updated_at: str = ""
@@ -120,6 +122,7 @@ pub fn end_waits(mut jobs: Vec<Job>, utc: str) {
     for job in jobs { if job.group == "completed" { let _ = done.insert(job.key.clone()) } }
     for i in 0..jobs.len() {
         if !std.text.ascii_lower_str(jobs[i].handoff).starts_with("waits for:") { continue }
+        jobs[i].counts = std.text.ascii_lower_str(jobs[i].handoff).starts_with("waits for: count:")
         let parts = jobs[i].handoff.split(", until ")
         if parts.len() < 2u64 { continue }
         let end = parts[parts.len() - 1].trim().clone()
@@ -217,9 +220,8 @@ pub struct Facts {
 
 /// In doubt the lower step: one that is too high makes a job look nearly finished.
 pub fn step_of(job: Job, facts: Facts) -> str {
-    let counting = std.text.ascii_lower_str(job.handoff).starts_with("waits for: count:")
     if facts.live > 0 {
-        if facts.open == 0 && facts.live == facts.merged && facts.accounted && counting { return STEPS[4].clone() }
+        if facts.open == 0 && facts.live == facts.merged && facts.accounted && job.counts { return STEPS[4].clone() }
         return STEPS[3].clone()
     }
     if facts.merged > 0 || facts.open > 0 { return STEPS[2].clone() }

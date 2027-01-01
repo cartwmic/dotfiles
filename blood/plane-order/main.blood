@@ -25,6 +25,9 @@ priv struct LogRow {
     @std.Json(omit_empty: true)
     pub labels: Vec<Activity> = []
     pub labels_left: u64 = 0
+    /// Why each of these jobs has its step.
+    @std.Json(omit_empty: true)
+    pub progress: Vec<Facts> = []
     @std.Json(omit_empty: true)
     pub paused: Vec<PausedChat> = []
     pub failed: Vec<str> = []
@@ -319,16 +322,23 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     row.paused = pace.paused.clone()
     // The order is saved by now, so a slow answer here costs only the steps, which then stay as they are.
     let facts = try { read_progress(p, jobs, row.action_id)? } catch { Bad { .. } => { row.failed.push("progress"); [] } }
+    if !row.failed.contains("progress") {
+        for job in jobs { if is_started(job) && !(facts.any { f => f.key == job.key }) { row.failed.push("progress ${job.key}") } }
+    }
+    let unread = row.failed.any { f => f.starts_with("progress") }
     let changes: Vec<Activity> = []
     for change in activity(jobs, pace.paused, board.label_names, facts) {
-        if changes.len() < LABELS_AT_ONCE { changes.push(change.clone()) } else { row.labels_left += 1 }
+        if changes.len() < LABELS_AT_ONCE {
+            changes.push(change.clone())
+            for f in facts { if f.key == change.key { row.progress.push(f.clone()) } }
+        } else { row.labels_left += 1 }
     }
     row.labels = changes.clone()
     if !changes.is_empty() && !send(p.plane_item, ["activity", BOARD, "--reader-run", row.action_id.clone()], std.json.encode(changes), FULL_NS) {
         row.failed.push("activity labels")
         fail Bad { detail: "the order is current, but activity labels could not be written" }
     }
-    if row.failed.contains("progress") { fail Bad { detail: "the order is current, but the progress of the jobs could not be read" } }
+    if unread { fail Bad { detail: "the order is current, but the progress of the jobs could not be read" } }
     state.failing_since_ms = 0
     state.told_stale = false
     save(p, state)?

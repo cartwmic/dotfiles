@@ -13,6 +13,7 @@ import json
 import os
 import runpy
 import subprocess
+import time
 import sys
 import sqlite3
 import tempfile
@@ -461,6 +462,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, True)])
         self.assertEqual((tools / "asked").read_text().count("pr view 1"), 1, "a merged change is read once")
         install(commits[0])
+        record(land(2), dict(action="review", stage="evidence", intent="b", repo="cartwmic/dotfiles", pr=2))
+        self.assertEqual(facts("AGENT-1", "AGENT-2"), [(True, 0, 0, 0, True), (True, 0, 1, 0, False)], "a change that moved counts for its last ticket")
         record(land(2))
         self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 0, True)], "merged after the last installation")
         record(land(2, left="the page"), dict(action="review", stage="evidence", intent="a", repo="cartwmic/dotfiles", pr=3))
@@ -468,6 +471,18 @@ class PlaneItemTests(unittest.TestCase):
         for repo, live in [("cartwmic/cartwmic-homelab-v2", 1), ("cartwmic/eval-cases", 1), ("cartwmic/void", 0)]:
             record(land(2, repo))
             self.assertEqual(facts("AGENT-1"), [(True, 0, 1, live, True)], repo)
+        install(commits[1])
+        record(land(1))
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, True)])
+        install(git("commit-tree", "-m", "before", commits[0] + "^{tree}"))
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 0, True)], "an installation went back behind the change")
+        install(commits[0])
+        newer = records / "intents/c.json"
+        newer.write_text('{"plane":"Plane: AGENT-1","lines":["1. y"]}')
+        os.utime(newer, (later_s := time.time() + 60, later_s))
+        self.assertEqual(facts("AGENT-1"), [(True, 0, 1, 1, False)], "a newer request without a closing record")
+        newer.unlink()
+        record(land(2, "cartwmic/void"))
         later = "2099-01-01T00:00:00Z"
         self.state["activities"] = [dict(field="description", created_at=later)]
         self.assertEqual(facts("AGENT-1", at="2026-12-30T08:01:00Z"), [(True, 0, 1, 0, False)], "words added after the closing record")
@@ -480,6 +495,8 @@ class PlaneItemTests(unittest.TestCase):
         record(land(9))
         self.assertEqual(facts("AGENT-1", "AGENT-2"), [(True, 0, 0, 0, False)], "a job whose change cannot be read is left out")
         self.assertIn("AGENT-1", self.rows()[-1]["failed"][0])
+        (records / "actions.jsonl").unlink()
+        self.assertEqual(inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=x", env=env).returncode, 1, "lost records are no sign of a job without changes")
 
     def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
         self.state.update(identifier="AGENT", items=items(2, "s-prog"))
