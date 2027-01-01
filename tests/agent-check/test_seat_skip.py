@@ -165,7 +165,10 @@ class StopSeatSkipTests(unittest.TestCase):
         self.assertEqual(inproc.run(CLI, "replies", "undo", env=self.base_env, isolated=False).returncode, 0)
         self.assertEqual(json.loads(route.read_text()), original)
         self.assertEqual(json.loads((self.state / "modes.json").read_text()), modes)
-        self.assertEqual(self._run_stop("t-main").returncode, 2)
+        for tid in ("t-main", "t-coord"):
+            for _ in range(2):
+                self.assertEqual(self._run_stop(tid, f"{tid} after undo. SCORE=0.95").returncode, 2)
+                self.assertEqual(self._logs()[-1]["outcome"], "refused")
 
     def test_flagged_reply_with_open_decision_counts_in_main_and_refuses_once_in_coordinator(self):
         self.state.mkdir(parents=True)
