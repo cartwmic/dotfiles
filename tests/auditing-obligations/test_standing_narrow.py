@@ -863,6 +863,10 @@ class RealCallerJourneyTest(unittest.TestCase):
         shown = stand("comments", "--out", str(out), "TASK-7", env=env)
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertEqual([json.loads(line) for line in shown.stdout.splitlines()], [{"task": "TASK-7", **failure}])
+        # A judgment written before checking status comments is still refused until rewritten.
+        stale = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("predates the status comments check", stale.stderr)
         for path in [out / "narrow-plan.json", out / "narrow/requests/O1.md"]:
             self.assertNotIn("Approve daily reports?", path.read_text())
             self.assertNotIn("Send daily reports by email", path.read_text())
@@ -1538,6 +1542,8 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual([json.loads(line) for line in read.stdout.splitlines()], [{"task": "TASK-1", **c} for c in comments[:3]])
         self.assertFalse(any("missing receipt" in path.read_text() for path in out.rglob("*") if path.is_file()))
         self.assertEqual(log_rows("standing-comments")[-1]["status_comments"], 3)
+        self.assertNotEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "F20300501-1", "verdict": "GATED", "item": "TASK-1", "evidence": "Reviewed comments"}) + "\n")
         self.assertEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
 
         items_edited = [dict(it) for it in items]
