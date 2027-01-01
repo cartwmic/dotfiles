@@ -1276,18 +1276,18 @@ print(json.dumps({'structuredContent': out}))
                     }), extra_env={"T3CODE_THREAD_ID": tid})
                     return json.loads(result.stdout)
 
-                self.assertEqual(hook(previous)["terminationBehavior"], "terminate")
+                self.assertIn("injectSteps", hook(previous))
                 row = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])
                 self.assertEqual(row["outcome"], "blocked-reactive-wakeup")
                 orders = ["new order", "[run-and-wake k:alarm] job finished", "[review · example] ended", "agent order"]
                 for order in orders:
-                    self.assertEqual(hook(wrapper + order)["terminationBehavior"], "terminate")
+                    self.assertIn("injectSteps", hook(wrapper + order))
                 command = ("release", tid) if case == "manual" else ("release-next", "gemini")
                 first = self.run_cli(*command)
                 self.assertEqual(first.returncode, 0, first.stderr)
                 old = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
                 queue.write_text("{")
-                self.assertEqual(hook(old)["terminationBehavior"], "terminate")
+                self.assertIn("injectSteps", hook(old))
                 self.assertEqual(self.run_cli("repair").returncode, 0)
                 t3_store.add(self.t3_home, "orchestration_v2_projection_messages",
                              message_id="blocked-" + case, thread_id=tid, role="user", created_at="2026-12-28T06:00:00Z",
@@ -1303,13 +1303,13 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(retry.returncode, 0, retry.stderr)
                 body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
                 self.assertNotEqual(body, old)
-                self.assertEqual(hook(old)["terminationBehavior"], "terminate")
-                self.assertEqual(hook(body + "extra")["terminationBehavior"], "terminate")
+                self.assertIn("injectSteps", hook(old))
+                self.assertIn("injectSteps", hook(body + "extra"))
                 for expected in orders:
                     self.assertEqual(body.count(expected), 1)
                 self.assertNotIn("already answered", body)
                 self.assertEqual(hook(body), {})
-                self.assertEqual(hook(body)["terminationBehavior"], "terminate")
+                self.assertIn("injectSteps", hook(body))
                 # A new delivery of the same body was refused. A subsequent internal wake
                 # carries the previous input, but the transcript has advanced to a reply.
                 transcript.write_text(json.dumps({"type": "USER_INPUT", "content": body}) + "\n"
@@ -1320,6 +1320,78 @@ print(json.dumps({'structuredContent': out}))
                 final = json.loads(queue.read_text())
                 self.assertEqual(final["held_threads"], [])
                 self.assertEqual(final["held"], [])
+
+    def test_a_google_wake_after_a_received_release_starts_and_a_refused_wake_ends(self):
+        """The shapes are those of a real chat on 1 January 2027: Google wraps each input it records, repeats the last one
+        on a background wake, and wakes again at once while a refused notice is unread."""
+        tid = "woken"
+        self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
+        self.assertEqual(self.run_cli("mark", tid, "--rank", "1").returncode, 0)
+        queue = self.state_dir / "queue.json"
+        stop = {"held": [], "stopped_plans": [{"plan": "antigravity", "stopped_at": "2026-12-28T06:00:00Z"}]}
+        queue.parent.mkdir(exist_ok=True)
+        queue.write_text(json.dumps(stop))
+        transcript = self.dir / "transcript_full.jsonl"
+        wrapper = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n"
+
+        def recorded(text):
+            return ("<USER_REQUEST>\n" + text + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
+                    "The current local time is: 2027-01-01T07:48:31-08:00.\n</ADDITIONAL_METADATA>")
+
+        def steps(*rows):
+            transcript.write_text("".join(json.dumps({"step_index": n, "type": kind, "content": text}) + "\n"
+                                          for n, (kind, text) in enumerate(rows)))
+
+        def turn(name, text, second):
+            t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="message-" + name, thread_id=tid,
+                         role="user", created_at=f"2026-12-28T06:00:{second}Z", payload_json=json.dumps({"text": text}))
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", run_id="run-" + name, thread_id=tid,
+                         provider_instance_id="antigravity", requested_at=f"2026-12-28T06:00:{second}Z", completed_at=None,
+                         status="running", payload_json=json.dumps({"startedAt": f"2026-12-28T06:00:{second}Z",
+                                                                    "userMessageId": "message-" + name}))
+
+        def hook(last_input, step=0):
+            result = self.run_cli("hook", "antigravity", stdin=json.dumps({
+                "invocationNum": step, "lastUserInput": last_input, "transcriptPath": str(transcript)}),
+                extra_env={"T3CODE_THREAD_ID": tid})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout), json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"]
+
+        steps(("USER_INPUT", recorded(wrapper + "order")))
+        self.assertEqual(hook(wrapper + "order")[0]["terminationBehavior"], "terminate")
+        self.assertEqual(self.run_cli("release-next", "gemini").returncode, 0)
+        release = wrapper + json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        turn("release", release.removeprefix(wrapper), 10)
+        steps(("USER_INPUT", recorded(release)))
+        self.assertEqual(hook(release), ({}, "pass-release"))
+
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "run-release",
+                        status="completed", completed_at="2026-12-28T06:00:20Z")
+        turn("wake", "Background task completed.", 30)
+        steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting for its result."))
+        self.assertEqual(hook(release), ({}, "pass-reactive-wakeup"))
+
+        free = queue.read_text()
+        for name, held in (("plan stop", {"stopped_plans": stop["stopped_plans"]}), ("hold by hand", {"held_threads": [tid]})):
+            with self.subTest(name):
+                queue.write_text(json.dumps({**json.loads(free), **held}))
+                steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting for its result."))
+                for _ in range(2):
+                    answer, outcome = hook(release)
+                    self.assertEqual(outcome, "blocked-reactive-wakeup")
+                    self.assertEqual(answer["terminationBehavior"], "")
+                    note = answer["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("Use no tools", note)
+                # The held chat is resumed later for the finished work, once, and never with the old order.
+                [chat] = json.loads(queue.read_text())["held"]
+                self.assertEqual(len(chat["messages"]), 1)
+                self.assertIn("finished while this chat was held", chat["messages"][0]["prompt"])
+                # A model that uses a tool anyway is stopped before its next step.
+                steps(("USER_INPUT", recorded(release)), ("SYSTEM_MESSAGE", "note: " + note), ("GENERIC", "tool result"))
+                self.assertEqual(hook(release, step=1)[0]["terminationBehavior"], "terminate")
+                # A turn that was already running when the hold came is not cut by this.
+                steps(("USER_INPUT", recorded(release)), ("GENERIC", "tool result"))
+                self.assertEqual(hook(release, step=1)[0], {})
 
     def test_a_released_google_turn_can_use_a_helper_but_the_release_works_once(self):
         tid = "uses-helper"
@@ -1347,10 +1419,10 @@ print(json.dumps({'structuredContent': out}))
             result = self.run_cli("hook", "antigravity", stdin=json.dumps({
                 "invocationNum": 0, "transcriptPath": str(transcript), **payload}), extra_env={"T3CODE_THREAD_ID": tid})
             outcome = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"]
-            return json.loads(result.stdout).get("terminationBehavior", "starts"), outcome
+            return "refused" if "injectSteps" in json.loads(result.stdout) else "starts", outcome
 
         steps(lead, ("USER_INPUT", "older order"), ("PLANNER_RESPONSE", "older reply"))
-        self.assertEqual(hook(lead, lastUserInput="order")[0], "terminate")
+        self.assertEqual(hook(lead, lastUserInput="order")[0], "refused")
         released = self.run_cli("release-next", "gemini")
         self.assertEqual(released.returncode, 0, released.stderr)
         body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
@@ -1367,14 +1439,14 @@ print(json.dumps({'structuredContent': out}))
         before_stop = queue.read_text()
         stop = {"plan": "antigravity", "stopped_at": "2026-12-28T06:00:15Z"}
         queue.write_text(json.dumps({**json.loads(before_stop), "stopped_plans": [stop]}))
-        self.assertEqual(hook(helper)[0], "terminate")
-        self.assertEqual(hook(lead, lastUserInput=body)[0], "terminate")
+        self.assertEqual(hook(helper)[0], "refused")
+        self.assertEqual(hook(lead, lastUserInput=body)[0], "refused")
         queue.write_text(before_stop)
         # The same release sent again is another message in another turn.
         t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "run-first",
                         status="completed", completed_at="2026-12-28T06:00:20Z")
         start_turn("second", body, 30)
-        self.assertEqual(hook(lead, lastUserInput=body), ("terminate", "blocked-release"))
+        self.assertEqual(hook(lead, lastUserInput=body), ("refused", "blocked-release"))
 
     def test_unreadable_release_warning_for_each_provider(self):
         for provider, driver in (("codex", "codex"), ("claude", "claudeAgent"), ("antigravity", "antigravity")):

@@ -512,9 +512,24 @@ test "last_input returns the latest user input across multiple turns" {
         .Some(v) => assert v == "latest \"order\""
         .None => assert false
     }
+    assert (last_input("{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nfirst\\nsecond\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nnoon\\n</ADDITIONAL_METADATA>\"}\n") ?? "") == "first\nsecond"
+    assert (last_input("{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\ncut off\"}\n") ?? "") == "cut off"
     assert last_input("{\"type\":\"PLANNER_RESPONSE\",\"content\":\"only reply\"}\n").is_none()
     assert last_input("not json USER_INPUT\n").is_none()
     assert last_input("").is_none()
+}
+
+test "a refused wake lets the model end the turn, and work after that is seen" {
+    assert format_refusal("antigravity", "held", false) == format_hook_output("antigravity", .Some("held"))
+    assert format_refusal("claude", "held", true) == format_hook_output("claude", .Some("held"))
+    let told = format_refusal("antigravity", "why", true)
+    assert told.contains("\"terminationBehavior\":\"\"")
+    assert told.contains(wake_refusal_note())
+    assert told.contains("\"user_markdown\":\"why\"")
+    let note = "{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"x ${wake_refusal_note()}\"}\n"
+    assert worked_after_wake_refusal("$note{\"type\":\"GENERIC\",\"content\":\"tool\"}\n")
+    assert !worked_after_wake_refusal("$note{\"type\":\"USER_INPUT\",\"content\":\"new order\"}\n")
+    assert !worked_after_wake_refusal("{\"type\":\"GENERIC\",\"content\":\"${wake_refusal_note()}\"}\n")
 }
 
 test "only a newer desktop decision or an identical retry can change a hold" {
