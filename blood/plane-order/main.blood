@@ -4,7 +4,6 @@ namespace planeorder
 priv const HELP: str = "usage: plane-order run | show | off | on\n\n  run    read Plane once and write the order (the timer does this every minute)\n  show   print the order in force and when Plane was last read\n  off    stop: the last order stays in force, and `pace-check mark` gives ranks by hand again\n  on     go on\n"
 priv const BOARD: str = "AGENT"
 priv const QUICK_NS: u64 = 20_000_000_000
-/// Usually 15 to 20 seconds; 50 when the watchdog's saved handoffs are missing and every comment is read.
 priv const FULL_NS: u64 = 100_000_000_000
 priv const LOCK_NS: i64 = 5_000_000_000
 
@@ -16,10 +15,17 @@ priv struct LogRow {
     pub outcome: str
     pub newest: str = ""
     pub chats: u64 = 0
-    pub activity: Vec<Activity> = []
+    @std.Json(omit_empty: true)
+    pub order: Vec<RankEntry> = []
+    pub no_job: Vec<str> = []
     pub moved: Vec<str> = []
     pub told: u64 = 0
     pub put_back: Vec<str> = []
+    @std.Json(omit_empty: true)
+    pub labels: Vec<Activity> = []
+    pub labels_left: u64 = 0
+    @std.Json(omit_empty: true)
+    pub paused: Vec<PausedChat> = []
     pub failed: Vec<str> = []
     @std.Json(omit_empty: true)
     pub error: Option<str> = .None
@@ -30,10 +36,12 @@ priv struct LogRow {
 priv struct OpenLead { pub thread: str = "" }
 @derive(std.Json)
 priv struct PaceList {
+    pub ranks: Vec<OpenLead> = []
     pub unranked: Vec<OpenLead> = []
     pub held: Vec<OpenLead> = []
     pub held_threads: Vec<str> = []
     pub stopped_threads: Vec<str> = []
+    pub paused: Vec<PausedChat> = []
 }
 
 priv struct Paths {
@@ -99,45 +107,76 @@ priv fn succeeded(out: std.sys.Output) -> bool {
 
 priv fn command(program: str, args: [str], limit_ns: u64) -> str needs { std.sys.Process } fails { Bad } {
     let out = try { common.run_command(program, args, limit_ns)? } catch {
-        std.sys.IoError { .. } => fail Bad { detail: "cannot start $program" }
+        std.sys.IoError { kind, .. } => fail Bad { detail: "cannot run $program: ${kind.message()}" }
     }
     if out.timed_out { fail Bad { detail: "$program took too long" } }
     if !succeeded(out) { fail Bad { detail: "$program failed" } }
     out.stdout.clone()
 }
 
-priv fn read_jobs(p: Paths, checked: str, full: bool, run: str) -> Vec<Job> needs { std.sys.Process } fails { Bad } {
+@derive(std.Json)
+priv struct Board {
+    pub jobs: Vec<Job>
+    pub no_job: Vec<str>
+    /// The labels Plane has now.
+    pub label_names: Vec<str> = []
+}
+
+priv fn read_jobs(p: Paths, checked: str, full: bool, run: str, pace: PaceList) -> Board needs { std.sys.Process } fails { Bad } {
     let since = try { check_from(checked)? } catch { std.Malformed { .. } => fail Bad { detail: "Plane named no readable time" } }
-    let args: Vec<str> = ["list", BOARD, "--activity", "--json", "--reader-run", run.clone()]
+    let args: Vec<str> = ["list", BOARD, "--leads", "--assignments", "--json", "--reader-run", run.clone()]
+    let ids = pace.held_threads.clone()
+    for id in pace.stopped_threads { ids.push(id.clone()) }
+    for group in [pace.ranks.clone(), pace.unranked.clone(), pace.held.clone()] {
+        for chat in group { ids.push(chat.thread.clone()) }
+    }
+    for id in ids {
+        if !id.is_empty() && !id.starts_with("item:") && !args.contains(id) { args.push("--chat"); args.push(id.clone()) }
+    }
     if full { args.push("--priorities-since"); args.push(since) }
     let text = command(p.plane_item, args, FULL_NS)?
-    let jobs = try { std.json.decode<Vec<Job>>(text)? } catch { std.json.Bad { .. } => fail Bad { detail: "the board list is not readable" } }
-    if jobs.is_empty() { fail Bad { detail: "the board list is empty" } }
-    for i in 0..jobs.len() { jobs[i].lead = chat_id(jobs[i].lead) }
-    jobs
+    let board = try { std.json.decode<Board>(text)? } catch { std.json.Bad { .. } => fail Bad { detail: "the board list is not readable" } }
+    if board.jobs.is_empty() { fail Bad { detail: "the board list is empty" } }
+    for i in 0..board.jobs.len() { board.jobs[i].lead = chat_id(board.jobs[i].lead) }
+    board
 }
 
 /// Under the lock of `pace-check`, so that a place it saves for a starting job is not lost.
-priv fn write_order(p: Paths, jobs: [Job], had_job: Vec<str>, utc: str, pace: PaceList) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
-    let leads: Vec<str> = []
+priv fn write_order(p: Paths, jobs: [Job], mut row: LogRow, pace: PaceList, snapshot: str) needs { std.sys.Clock, std.sys.Fs } fails { Bad } {
+    let leads = row.no_job.clone()
     for lead in pace.unranked { leads.push(lead.thread.clone()) }
     let _ = try { std.sys.Fs.make_dir_all(std.path.parent(p.lock)?)?; true } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
     let lock = try { std.sys.Fs.lock_path_within(p.lock, std.time.Duration { ns: LOCK_NS }, std.sys.Fs.Lock.Kind.Exclusive)? } catch {
         std.sys.IoError { .. } => fail Bad { detail: "the order is in use" }
     }
-    let now = try { std.json.decode<RankStore>(read_or(p.ranks, "{}"))? } catch { std.json.Bad { .. } => RankStore {} }
-    let next = order(jobs, leads, had_job, now.entries, utc)
-    let count = next.len()
-    let wrote = try { write_private(p.ranks, "${std.json.encode(RankStore { entries: next })}\n")?; true } catch { Bad { .. } => false }
+    if exists(p.off) {
+        std.sys.Fs.Lock.release(move lock)
+        fail Bad { detail: "switched off during read" }
+    }
+    let previous = read_or(p.ranks, "{}")
+    if previous != snapshot {
+        std.sys.Fs.Lock.release(move lock)
+        fail Bad { detail: "order changed during read" }
+    }
+    let now = try { std.json.decode<RankStore>(previous)? } catch { std.json.Bad { .. } => RankStore {} }
+    let next = order(jobs, leads, now.entries, row.utc)
+    row.chats = next.len()
+    let contents = "${std.json.encode(RankStore { entries: next.clone() })}\n"
+    if contents == previous {
+        std.sys.Fs.Lock.release(move lock)
+        return
+    }
+    let wrote = try { write_private(p.ranks, contents)?; true } catch { Bad { .. } => false }
     std.sys.Fs.Lock.release(move lock)
     if !wrote { fail Bad { detail: "cannot write the order" } }
-    count
+    row.order = next
+    row.outcome = "written"
 }
 
-priv fn send(program: str, args: [str], text: str) -> bool needs { std.sys.Process } {
+priv fn send(program: str, args: [str], text: str, limit_ns: u64 = QUICK_NS) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, if args[0] == "activity" { FULL_NS } else { QUICK_NS })
+    std.sys.timeout(mut cmd, limit_ns)
     let started: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(child) = started else { return false }
     let wrote = try { child.write_all(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
@@ -179,7 +218,7 @@ priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str
                 let changed = jobs[i].priority.clone()
                 jobs[i].priority = theirs.clone()
                 again = true
-                let out = try { command(p.plane_item, ["priority", key.clone(), "--put-back", theirs.clone(), "--from", changed.clone()], QUICK_NS)? } catch {
+                let out = try { command(p.plane_item, ["priority", key.clone(), "--put-back", theirs.clone(), "--from", changed.clone(), "--reader-run", row.action_id.clone()], QUICK_NS)? } catch {
                     Bad { .. } => {
                         row.failed.push("put back $key")
                         continue
@@ -187,7 +226,7 @@ priv fn keep_owner_priorities(p: Paths, mut jobs: Vec<Job>, before: Map<str, str
                 }
                 row.put_back.push("$key $changed>$theirs")
                 let chats = try { std.json.decode<Vec<str>>(out)? } catch { std.json.Bad { .. } => [] }
-                let text = "Job: $key\nThe priority of $key was changed from $theirs to $changed, and a recent call of this chat did that. The owner had set $theirs, so it is $theirs again. Ask the owner through the Coordinator before changing it. No answer is needed."
+                let text = "The priority of $key was changed from $theirs to $changed, and a recent call of this chat did that. The owner had set $theirs, so it is $theirs again. Ask the owner through the Coordinator before changing it. No answer is needed."
                 for chat in chats { unsent.push(Notice { thread: chat.clone(), text: text.clone() }) }
             }
         }
@@ -200,63 +239,87 @@ priv fn save(p: Paths, state: State) needs { std.sys.Fs } fails { Bad } {
 }
 
 priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Bad } {
-    let newest = command(p.plane_item, ["list", BOARD, "--newest"], QUICK_NS)?.trim().clone()
+    let snapshot = read_or(p.ranks, "{}")
+    let newest = command(p.plane_item, ["list", BOARD, "--newest", "--reader-run", row.action_id.clone()], QUICK_NS)?.trim().clone()
     if newest.is_empty() { fail Bad { detail: "Plane named no newest change" } }
     row.newest = newest.clone()
     let full = needs_full_read(state, newest, now_ms)
-    let jobs = read_jobs(p, state.checked, full, row.action_id)?
+    let raw = command(p.pace_check, ["list", "--json"], QUICK_NS)?
+    let pace = try { std.json.decode<PaceList>(raw)? } catch { std.json.Bad { .. } => fail Bad { detail: "the pace list is not readable" } }
+    let board = read_jobs(p, state.checked, full, row.action_id, pace)?
+    let jobs = board.jobs.clone()
+    row.no_job = board.no_job.clone()
+    if exists(p.off) { fail Bad { detail: "switched off during read" } }
     for job in jobs {
         if job.history_failed {
             row.failed.push("history ${job.key}")
             fail Bad { detail: "priority history for ${job.key} cannot be read" }
         }
     }
-    let raw = command(p.pace_check, ["list", "--json"], QUICK_NS)?
-    let pace = try { std.json.decode<PaceList>(raw)? } catch { std.json.Bad { .. } => fail Bad { detail: "the pace list is not readable" } }
-    let paused = pace.held_threads.clone()
-    for id in pace.stopped_threads { paused.push(id.clone()) }
-    for h in pace.held { paused.push(h.thread.clone()) }
-    row.activity = activity(jobs, paused)
-    if full {
-        end_waits(mut jobs, row.utc)
+    end_waits(mut jobs, row.utc)
+    if !full {
+        for i in 0..jobs.len() {
+            jobs[i].priority = state.priorities.lookup(jobs[i].key) ?? "none"
+        }
+        write_order(p, jobs, mut row, pace, snapshot)?
+    } else {
         // The read takes seconds, so a change is as old as it is now, not as it was at the start.
         let again = keep_owner_priorities(p, mut jobs, state.priorities, std.sys.Clock.wall().ns / 1_000_000, mut state.unsent, mut row)
         // The notes about a put-back are saved first: when the order cannot be written, the next read no longer sees what was put back.
         save(p, state)?
-        row.chats = write_order(p, jobs, state.leads, row.utc, pace)?
+        write_order(p, jobs, mut row, pace, snapshot)?
         let after = priorities(jobs)
         for key in after.keys_view() {
             if state.priorities.lookup(key) is .Some(was) && after.lookup(key) is .Some(is_now) && was != is_now { row.moved.push("$key $was>$is_now") }
         }
-        state.unsent = notices(jobs, state.priorities, state.unsent)
-        state.leads = leads(jobs)
         state.newest = if again { "" } else { newest.clone() }
         if !again { state.checked = newest }
         state.full_at_ms = now_ms
         state.priorities = after
         save(p, state)?
-        row.outcome = "written"
     }
-    if !row.activity.is_empty() && !send(p.plane_item, ["activity", BOARD, "--reader-run", row.action_id.clone()], std.json.encode(row.activity)) {
-        row.failed.push("activity labels")
-        row.outcome = "partial"
+    state.no_job = row.no_job.clone()
+    state.reported = still_unassigned(state.reported, jobs)
+    let missing: Vec<str> = []
+    let lines = "No job. Assign each chat with a first line Job: KEY."
+    for id in row.no_job {
+        if state.reported.contains(id) { continue }
+        missing.push(id.clone())
+        lines.push("\n$id")
+    }
+    if missing.is_empty() || send("python3", ["-IB", p.notice.clone(), "coordinator", "routine"], lines) {
+        for id in missing { state.reported.push(id.clone()) }
+    } else {
+        row.failed.push("unassigned chat notice")
+        save(p, state)?
+        fail Bad { detail: "cannot report unassigned chats" }
     }
     let waiting: Vec<Notice> = []
     for n in state.unsent {
+        if !n.key.is_empty() { continue }
         if send(p.t3, ["thread", "send", n.thread.clone(), "-"], n.text) { row.told += 1 }
         else {
             row.failed.push("tell ${n.thread}")
             let again = n.clone()
             again.tries += 1
-            if !again.key.is_empty() || again.tries < 60 { waiting.push(again) }
+            if again.tries < 60 { waiting.push(again) }
         }
     }
     state.unsent = waiting
     state.read_at_ms = now_ms
-    if !row.failed.contains("activity labels") {
-        state.failing_since_ms = 0
-        state.told_stale = false
+    save(p, state)?
+    row.paused = pace.paused.clone()
+    let changes: Vec<Activity> = []
+    for change in activity(jobs, pace.paused, board.label_names) {
+        if changes.len() < LABELS_AT_ONCE { changes.push(change.clone()) } else { row.labels_left += 1 }
     }
+    row.labels = changes.clone()
+    if !changes.is_empty() && !send(p.plane_item, ["activity", BOARD, "--reader-run", row.action_id.clone()], std.json.encode(changes), FULL_NS) {
+        row.failed.push("activity labels")
+        fail Bad { detail: "the order is current, but activity labels could not be written" }
+    }
+    state.failing_since_ms = 0
+    state.told_stale = false
     save(p, state)?
 }
 
@@ -268,19 +331,15 @@ priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, 
     let state = try { std.json.decode<State>(read_or(p.state, "{}"))? } catch { std.json.Bad { .. } => State {} }
     let row = LogRow { utc: std.time.format_rfc3339(now), action_id: started.action_id.clone(), action: "run", outcome: "unchanged" }
     let failed: Option<str> = try { read_board(p, mut state, mut row, now_ms)?; .None } catch { Bad { detail } => .Some(detail.clone()) }
-    let trouble: Option<str> = match failed {
-        .Some(why) => .Some(why.clone())
-        .None => if row.failed.contains("activity labels") { .Some("activity labels could not be written") } else { .None }
-    }
-    if trouble is .Some(why) {
-        if failed.is_some() { row.outcome = "kept" }
+    if failed is .Some(why) {
+        if row.outcome != "written" { row.outcome = "kept" }
         row.error = .Some(why.clone())
         if state.failing_since_ms == 0 {
             state.failing_since_ms = now_ms
             let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
         }
         if should_tell_stale(state, now_ms) {
-            let text = "URGENT: Plane updates have been incomplete for 30 minutes ($why). Check the affected jobs. A failed label write does not undo a priority update.\nJob: checks"
+            let text = "URGENT: Plane updates have been incomplete for 30 minutes ($why). Check the affected jobs.\nJob: checks"
             if send("python3", ["-IB", p.notice.clone(), "coordinator", "now"], text) {
                 state.told_stale = true
                 row.told = 1
@@ -291,16 +350,24 @@ priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, 
     }
     row.duration_ms = started.timer.elapsed_ms()
     append(p.log, row)
-    if failed.is_some() || row.failed.contains("activity labels") { 1 } else { 0 }
+    if failed.is_some() { 1 } else { 0 }
 }
 
-priv fn show(p: Paths) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn show(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let started = common.start_run("plane-order")
     let store = try { std.json.decode<RankStore>(read_or(p.ranks, "{}"))? } catch { std.json.Bad { .. } => RankStore {} }
     let state = try { std.json.decode<State>(read_or(p.state, "{}"))? } catch { std.json.Bad { .. } => State {} }
     let read = if state.read_at_ms == 0 { "never" } else { std.time.format_rfc3339(std.time.Timestamp { ns: state.read_at_ms * 1_000_000 }) }
     let out = "Plane last read: $read${if exists(p.off) { " (switched off)" } else { "" }}\n"
-    for e in store.entries { out.push("${e.rank} ${e.thread}${if e.top { " [may pass the pace]" } else { "" }}\n") }
-    if common.write_help(out) { 0 } else { 1 }
+    for e in store.entries { out.push("${e.rank} ${e.thread}${if state.no_job.contains(e.thread) { " [no job]" } else { "" }}${if e.top { " [may pass the pace]" } else { "" }}\n") }
+    let ok = common.write_help(out)
+    append(p.log, LogRow {
+        utc: std.time.format_rfc3339(std.sys.Clock.wall()), action_id: started.action_id.clone(),
+        action: "show", outcome: if ok { "shown" } else { "failed" },
+        chats: store.entries.len(), order: store.entries.clone(), no_job: state.no_job.clone(),
+        duration_ms: started.timer.elapsed_ms(),
+    })
+    if ok { 0 } else { 1 }
 }
 
 pub fn main() -> u8 {
@@ -311,13 +378,23 @@ pub fn main() -> u8 {
         match word {
             "run" => run(p)
             "show" => show(p)
-            "off" => {
-                let ok = try { write_private(p.off, "off\n")?; true } catch { Bad { .. } => false }
-                if ok && common.write_help("Switched off. The last order stays in force.\n") { 0 } else { 1 }
-            }
-            "on" => {
-                let ok = !exists(p.off) || try { std.sys.Fs.remove(p.off)?; true } catch { std.sys.IoError { .. } => false }
-                if ok && common.write_help("Switched on.\n") { 0 } else { 1 }
+            "off" | "on" => {
+                let started = common.start_run("plane-order")
+                let row = LogRow { utc: std.time.format_rfc3339(std.sys.Clock.wall()), action_id: started.action_id.clone(), action: word.clone(), outcome: "failed" }
+                if word == "off" {
+                    if try { write_private(p.off, "off\n")?; true } catch { Bad { .. } => false } {
+                        row.outcome = "disabled"
+                    }
+                } else if !exists(p.off) || try { std.sys.Fs.remove(p.off)?; true } catch { std.sys.IoError { .. } => false } {
+                    row.outcome = "enabled"
+                }
+                row.duration_ms = started.timer.elapsed_ms()
+                append(p.log, row)
+                match row.outcome {
+                    "enabled" => if common.write_help("Switched on.\n") { 0 } else { 1 }
+                    "disabled" => if common.write_help("Switched off. The last order stays in force.\n") { 0 } else { 1 }
+                    _ => 1
+                }
             }
             "--help" => if common.write_help(HELP) { 0 } else { 1 }
             _ => {
