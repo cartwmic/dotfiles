@@ -12,6 +12,7 @@ Run: python3 -m unittest discover -s tests/le-verify-clean
 """
 import glob
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -237,6 +238,36 @@ class LeVerifyCleanTest(Base):
 
 
 class RefusalAndPastMistakeTest(Base):
+    def test_stop_before_registering_the_verifier(self):
+        os.mkfifo(self.run_dir / "ready")
+        wrapper = self.bin / "bwrap"
+        wrapper.write_text("""#!/bin/sh
+mkdir "$5/le-journey-stop"
+python3 -c '
+import os, signal, sys
+def stop(*_):
+    with open(os.path.join(sys.argv[1], "stop.log"), "w") as out:
+        out.write("received")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+signal.alarm(4)
+open("ready", "w").write("ready" + chr(10))
+signal.pause()
+' "$5/le-journey-stop" &
+wait
+""")
+        wrapper.chmod(0o755)
+        runner = self.tmp / "verify"
+        source, count = re.subn(r"(?m)^(?=[ \t]*\w+=\$!)", "read -r ready < ready\nkill -TERM $$\n", SCRIPT.read_text())
+        self.assertEqual(count, 1)
+        runner.write_text(source)
+        done = subprocess.run(["sh", str(runner), str(self.run_dir), "verify.json"], env=self.env,
+                              capture_output=True, text=True, timeout=20)
+        self.assertEqual(done.returncode, 143, done.stderr)
+        self.assertEqual((self.run_dir / "logs/kept-le-journey-stop/stop.log").read_text(), "received")
+        self.assertEqual(list((self.run_dir / "vtmp").iterdir()), [])
+
+
     def test_missing_bwrap_is_refused_and_verify_never_runs(self):
         # PATH holds the fake change and the tools the script uses, and no bwrap.
         nobwrap = self.tmp / "nobwrap"

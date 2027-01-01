@@ -198,7 +198,8 @@ document text, no environment, no secrets. Status 75 (lock held, or heavy-gate g
 escapes, progress bars, heavy-gate's echo of the job script, and the per-chunk "truncated to fit embedding context" warnings (one
 count line instead; they are expected, see below). A run is about 3 KB. Bounded: day files older than 14 days are deleted; a day file
 never grows past 2 MB (output is filtered as it is read, a run's output is cut to the room left, and a full file gets nothing more
-that day); `launchd.log` (the runner's own stray output) is emptied when over 2 MB.
+that day). When even the status line cannot fit, `last-overflow` in the same folder keeps the latest such line.
+`launchd.log` (the runner's own stray output) is emptied when over 2 MB.
 
 ```sh
 tail -n 30 ~/Library/Logs/qmd-refresh/qmd-refresh-$(date +%F).log

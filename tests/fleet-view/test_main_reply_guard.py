@@ -14,6 +14,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "dot_local/share/agent-harness/workflow_clients"))
 import main_reply_guard as g  # noqa: E402
+sys.path.insert(0, str(REPO / "tests/support"))
+import t3_store  # noqa: E402
 
 
 CARD_201_RENDERED = """**201. Question, 2 days old**
@@ -92,6 +94,77 @@ def _write_exe(path: Path, body: str) -> Path:
 
 
 class MainReplyGuardPureTests(unittest.TestCase):
+    def test_step_numbers_do_not_name_questions_by_a_shared_word(self) -> None:
+        cards = {
+            2: "**2. Question**\nGet a phone notice when a question is waiting\nMore details",
+            7: "**7. Question**\nDid you send the report about work getting stuck?\nMore details",
+        }
+        for reply in (
+            "1. Your Android version\n2. **Locking the phone:** allow notifications.\n3. A long one",
+            "7. **You approved the revised plan:** the claims check stayed after the send-backs.",
+            "  2. Locking the phone",
+            "7. Review the report before you send it.",
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(g.find_missing_cards(reply, cards)[1], [])
+        for reply in ("Question 2 is open.", "7. Read question 2.", "2. Phone notice — still waiting.", "2. **Question**"):
+            with self.subTest(reply=reply):
+                self.assertEqual(g.find_missing_cards(reply, cards)[1], [2])
+
+    def test_numbered_steps_and_headings_need_more_than_one_shared_word(self) -> None:
+        cards = {1: CARD_1_RENDERED, 2: "**2. Question**\nGet a phone notice when a question is waiting"}
+        for prefix in ("", "## "):
+            for step in ("2. **Phone:** allow notifications.", "2. Phone: allow notifications.", "2. Locking the phone"):
+                with self.subTest(prefix=prefix, step=step):
+                    self.assertEqual(g.find_missing_cards(prefix + step, cards)[1], [])
+            for number, summary in ((1, "Indoor freezer sensor — battery dead."), (2, "Phone notice (still waiting)"), (2, "Phone notice, still waiting")):
+                with self.subTest(prefix=prefix, summary=summary):
+                    self.assertEqual(g.find_missing_cards(f"{prefix}{number}. {summary}", cards)[1], [number])
+
+    def test_a_number_must_match_the_question_below_it(self) -> None:
+        cards = {2: "**2. Question**\nSend a phone notice?\nYes or no", 7: "**7. Question**\nSend the report?\nSend or wait"}
+        phone, report = map(g.owner_facing_card_text, cards.values())
+        for prefix in ("2. ", "## 2.\n", "**2. Question**  \n", "Question 2: "):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(g.find_missing_cards(prefix + report, cards)[1], [2])
+                self.assertEqual(g.find_missing_cards(prefix + phone, cards)[1], [])
+        self.assertEqual(g.find_missing_cards("2. Locking the phone\n\n" + cards[7], cards)[1], [])
+        swapped = f"**2. Question**\n{report}\n\n**7. Question**\n{phone}"
+        self.assertEqual(g.find_missing_cards(swapped, cards)[1], [2, 7])
+        self.assertEqual(g.find_missing_cards("\n\n".join(cards.values()), cards)[1], [])
+
+    def test_swapped_rendered_questions_with_writer_notes_and_plain_headings(self) -> None:
+        cards = {201: CARD_201_RENDERED, 202: CARD_202_RENDERED}
+        for header in ("**{}. Question, 2 days old**", "Question {}", "## Question {}", "- **{}:**", "Item {}", "## {}. A short topic", "**{}. A short topic**"):
+            for marker in ("[VERBATIM — copy word for word]\n", "[WRITE NEW]\n", ""):
+                with self.subTest(header=header, marker=marker):
+                    def pair(a, b):
+                        return "\n\n".join(header.format(n) + "\n" + marker + g.owner_facing_card_text(cards[k])
+                                            for n, k in ((201, a), (202, b)))
+                    self.assertEqual(g.find_missing_cards(pair(202, 201), cards)[1], [201, 202])
+                    self.assertEqual(g.find_missing_cards(pair(201, 202), cards)[1], [])
+
+    def test_closed_number_must_not_label_an_open_question(self) -> None:
+        cards = {7: "**7. Question**\nSend the report?\nSend or wait"}
+        body = g.owner_facing_card_text(cards[7])
+        for label in ("## 8.", "- **8:**", "Question 8", "**8. Question**"):
+            with self.subTest(label=label):
+                self.assertEqual(g.find_missing_cards(label + "\n" + body, cards)[1], [7])
+
+    def test_short_subjects_and_subjects_after_punctuation(self) -> None:
+        cards = {1: CARD_1_RENDERED, 11: "**11. Question**\nShould we keep the nightly job?\nDetails"}
+        for prefix in ("", "## "):
+            for n, subject in ((11, "Nightly?"), (11, "Keep it — nightly job"), (1, "Still open: indoor freezer")):
+                with self.subTest(prefix=prefix, subject=subject):
+                    self.assertEqual(g.find_missing_cards(f"{prefix}{n}. {subject}", cards)[1], [n])
+
+    def test_numbered_subjects_with_status_still_need_the_question(self) -> None:
+        cards = {1: CARD_1_RENDERED, 2: "**2. Question**\nGet a phone notice when a question is waiting"}
+        for prefix in ("", "## "):
+            for n, subject in ((2, "Enable phone notice"), (2, "Notice still pending"), (1, "Freezer battery dead"), (2, "Still waiting: notice")):
+                with self.subTest(prefix=prefix, subject=subject):
+                    self.assertEqual(g.find_missing_cards(f"{prefix}{n}. {subject}", cards)[1], [n])
+
     def test_extract_numbers_lists_ranges_legacy_and_201_plus(self) -> None:
         rendered = {
             1: CARD_1_RENDERED,
@@ -260,6 +333,43 @@ sys.exit(1)
             timeout=20,
             check=False,
         )
+
+    def test_main_silent_claims_still_requires_full_decision_text(self):
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            env, _ = self._make_env(td)
+            config = json.loads((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text())
+            config["reply_chats"] = {"main": "count", "coordinator": "once"}
+            route = td / "routing.json"
+            route.write_text(json.dumps(config))
+            env["AGENT_CHECK_ROUTING_FILE"] = str(route)
+            result = self._run_agent_check_stop(env, {"session_id": "s1", "last_assistant_message": "Question 201 is open."})
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("## 201.", result.stderr)
+
+    def test_native_main_session_requires_decision_text_on_first_stop_and_logs_retry(self):
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            env, log = self._make_env(td)
+            env.pop("T3CODE_THREAD_ID", None)
+            home = td / "t3"
+            env["T3CODE_HOME"] = str(home)
+            t3_store.add(home, "orchestration_v2_projection_provider_threads",
+                         provider_thread_id="provider-main", thread_id="main-tid-123", driver="codex",
+                         provider_instance_id="codex", updated_at="2026-12-29T00:00:00Z",
+                         payload_json=json.dumps({"nativeThreadRef": {"nativeId": "native-main"}}))
+            config = json.loads((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text())
+            config["reply_chats"] = {"main": "count", "coordinator": "once"}
+            route = td / "routing.json"
+            route.write_text(json.dumps(config))
+            env["AGENT_CHECK_ROUTING_FILE"] = str(route)
+            payload = {"session_id": "native-main", "last_assistant_message": "Question 201 is open."}
+            result = self._run_agent_check_stop(env, payload)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("## 201.", result.stderr)
+            retry = self._run_agent_check_stop(env, {**payload, "stop_hook_active": True})
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "retry-still-missing")
 
     def test_agent_check_stop_refuses_incomplete_passes_corrected_retry_and_matches_cursor_regex(self) -> None:
         spec = importlib.util.spec_from_file_location(

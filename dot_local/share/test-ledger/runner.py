@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -259,9 +260,17 @@ def run_suites(kgate, clone, run_id, commit, run_list, suites, state_root, limit
             jobs.append({"node": node, "log": log, "t0": None, "job_id": None, "timed_out": False, "cancelled": False,
                          "state": None, "exit": None, "wall_s": None, "proc": None})
             # --wait bounds only the pod's start; the per-node limit is limit_s, enforced below (the same value).
-            jobs[-1]["proc"] = subprocess.Popen([kgate, "--node", node, "--wait", str(int(limit_s)), "--", "sh",
-                                                 os.path.join(".no-skip-cmd", "%s.sh" % node)],
-                                                cwd=clone, stdout=log, stderr=subprocess.STDOUT)
+            stops = []
+            previous = {n: signal.signal(n, lambda num, _: stops.append(num)) for n in (signal.SIGTERM, signal.SIGINT)}
+            try:
+                jobs[-1]["proc"] = subprocess.Popen([kgate, "--node", node, "--wait", str(int(limit_s)), "--", "sh",
+                                                     os.path.join(".no-skip-cmd", "%s.sh" % node)],
+                                                    cwd=clone, stdout=log, stderr=subprocess.STDOUT)
+            finally:
+                for num, handler in previous.items():
+                    signal.signal(num, handler)
+            for num in stops:
+                signal.raise_signal(num)
             jobs[-1]["t0"] = clock()
         pending = list(jobs)
         while pending:

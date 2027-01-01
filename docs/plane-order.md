@@ -1,35 +1,49 @@
-# plane-order: the priority in Plane orders the agent jobs
+# How Plane sets the order of work
 
-The priority field in Plane is the only order. Urgent goes first, then High, Medium, Low, and jobs without a priority last. `lead-next` starts new jobs in this order. `pace-check` uses it to decide which chats wait when a plan is over its pace.
+One ticket is one job. Each chat works on one ticket at a time. Several chats can work on it at once. Change the priority in Plane to move them together. Urgent comes first, then High, Medium, Low and finally jobs without a priority. The change takes effect at the next turn after a successful read. It never interrupts a turn. If you change your mind before the read, set the priority again in Plane. The next read uses the latest priority recorded in Plane. Equal ranks keep queue order.
 
-`plane-order run` starts every minute (`plane-order.timer`). It reads the activity on every run. After a board change, or when ten minutes have passed without one, it also reads priority changes and writes `~/.local/state/pace-check/ranks.json`, the file `pace-check` reads. While it runs, nobody writes ranks by hand: the next run would replace them.
+The timer runs every minute. It checks assignments even when nothing changed on the board. It checks priority history after a board change and at least every ten minutes. If Plane or a history cannot be read, the previous order stays in force. Date waits and new assignments take effect on a successful read. Before a new chat has a saved rank, ordinary pacing lets it run even over pace. Manual holds and plan stops still apply. The last-place rule for unranked chats concerns release from a queue. After 30 minutes without a successful read the Coordinator gets a warning.
 
-- A chat with several jobs takes the highest priority among those that are not paused. When one of them moves, the chat gets one message with the new order; one that did not arrive is sent again a minute later.
-- For the running order, a wait ends when its date arrives or its dependency finishes. A chat whose jobs all still have a separate wait goes last.
-- A new chat keeps the place it was started with until a job on the board has it as its lead, for a day at most. A test player has no job of its own, so it keeps the priority its job had at the start. After that, and as soon as its last job is finished, a chat goes last.
-- The label `May pass the pace` marks a job the owner let past the pace. The pace holds chats and not jobs, so it counts only while nothing but marked jobs stands first in the chat: with an ordinary job in front or beside it the chat waits like any other. It ends when the job is closed or paused. The Coordinator takes it off when the job is live. `lead-next --start ... --top` does the same for the first ten minutes of a new chat.
-- Priority changes the order only. A running turn is never cut off.
-- Only the owner changes a priority the owner set. Agents write to Plane with an account of their own, so its history shows who changed what. When an agent changes such a priority, the next run puts the owner's back, leaves a comment on the job, and tells the chat whose call it was, if T3's calls of that minute show one. The order never uses the agent's value. It looks at every job changed since the last good check, so a change that came and went within the minute, while the program was off or while Plane was away is put back too. What was set before the agents had their account (30 December 2026, 17:48 UTC) counts for nobody.
-- When the owner asks for another priority in a chat: `plane-item priority ITEM --set high --said MESSAGE`. That counts as the owner's own. A choice on the board page counts as the owner's too, also when the job had that priority already.
-- When Plane cannot be read, the last order stays in force. The Coordinator is told once after 30 minutes, also when only the history of a job cannot be read. New priorities and corrections wait for a good read.
+## Which job a chat works on
+
+The starter records the ticket and the chat it launched. For other chats, put `Job: KEY` in the opening brief. Use the spelling on the ticket. For example, `work-007` and `WORK-7` both mean `WORK-7`. The starter writes the launch ticket into the brief. For a chat started elsewhere, only the first Job line in the opening header counts. If the saved launch and opening Job line name different tickets, the reader leaves the chat unassigned until an explicit handover. A helper without its own assignment follows the current job of the chat that started it, including a job identified by a single lead note. When that chat moves, the helper moves too. Give the helper its own `Job: KEY` to keep it on a separate job. An explicit clear stops inheritance.
+
+To move a chat, the assigning lead or Coordinator sends it a message with `Job: KEY` on the first line. Use the actual ticket key. Send `Job: none` to clear it. A mention, a program's footer or a wake leaves the assignment alone. A chat with no open ticket shows as **no job** in `plane-order show`, goes last and has no pass. The Coordinator gets one line per missing chat. The reader alerts again only if the chat gets an assignment and later loses it. A scheduled reminder in an existing chat does not trigger a missing assignment alert. A settled chat keeps its place while its ticket is open. A settled chat with no ticket is not reported until it runs again.
+
+Use `Given to: THREAD` on the ticket to name its lead. For a chat with no launch, opening, inherited or handover assignment, the reader uses the latest `Given to:` line on each open ticket. Exactly one ticket must name that chat by its full identifier. With zero or several matches, the reader reports the chat as unassigned. A later note replaces the previous lead. Mentions elsewhere do not count. An explicit `Job: none` keeps the chat unassigned until another handover. Send the handover before starting work on another ticket. The owner can let that job go over pace with the label `May pass the pace`. Only the chat assigned to that ticket and named as its lead gets the pass. If the two records disagree during handover, nobody gets that ticket's pass on the next read.
+
+Helpers, reviewers and test players in separate top-level chats share the priority and use ordinary room. They can run together or be held separately. Native subagents are exempt from ordinary pacing and do not receive the ticket's pass. For a test player, follow the launch conditions in the lead guide.
+
+A separate wait suspends the pass and puts the job last. Record `Waits for: REASON, until ITEM` on the ticket. A date or dependency wait ends when the date arrives or the dependency finishes. For an overnight result, name the ticket that will finish when the result arrives. If the wait has no date or ticket, the lead must replace the wait with a new `Given to:` note when the result arrives. The Coordinator removes the pass label once the owner can use the delivered change. The next successful read removes the pass.
+
+A manual hold belongs to one chat. Whoever placed it can run `pace-check release THREAD`. Releasing one chat leaves other holds in place. Turning pacing off leaves manual holds and plan stops in force. See [turn-start pacing](allowance-warning.md#turn-start-pacing-pace-check).
+
+## Whose priority counts
+
+Agents use their own account. When an agent changes a priority the owner set, the reader uses the owner's choice and attempts to restore it in Plane. On success it leaves a comment and tells the chat that made the change when the call can be identified. If the write fails, the reader retries. The read warning does not cover a refused write. If the board still shows the wrong priority, check the logs below for a failed correction and tell the Coordinator which ticket needs attention. History before the separate agent account on 30 December 2026 at 17:48 UTC is excluded.
+
+For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD/MESSAGE`. Check that the owner named this ticket and priority before you cite the message. The command records the reference without verifying the words. A cleared priority counts as the owner's choice too: the job stays last until the owner chooses again. Ask the Coordinator before changing it. A ticket that never had a priority holds no choice. To put a job below Medium, choose Low.
 
 ## What the board shows
 
-A ticket is one job. It can have several chats. Beside its priority and any `May pass the pace` label, look for the first of these that applies.
+Each minute the reader labels the open tickets. Agents and people do not set these by hand, because the next read puts them right.
 
-- **Working now** means a turn, test, review or installation linked to the job is running. A quiet chat alone does not count. Work without a known job stays unmarked. The Coordinator gets one list of chats that need a link.
-- **Paused** means the pace check holds the chat. Ordinary holds return in priority order when eligible and under pace. Manual holds and stopped plans need someone to release them.
-- **Waiting** means the latest handoff says `Waits for:`. Open the ticket for the reason. The label stays until the note changes, even after the wait ends.
-- **Not started** means Todo or Backlog with no assigned chat. Other tickets have no activity label.
+- **Working now**: one of its chats has a turn, a `kgate` test run or an installation running, or its change is in review or landing. Reminders and waiting loops do not count. A review counts for the ticket of its change, also when the chat has moved on.
+- **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. Without a lead, its other chats count. The ticket names each hold. Plain **Paused** stands in for a hold whose label does not exist in Plane yet:
+  - **Paused until there is room**: the pace holds it until its plan has room.
+  - **Paused by hand**: somebody held this chat.
+  - **Paused: plan stopped**: a stop of a whole plan holds it, or that stop has ended and left this chat waiting for its own release.
 
-The Coordinator links a lead with a `Given to: THREAD` comment. A lead records `Waits for: REASON, until ITEM` on the ticket and replaces it with a new `Given to:` note on resuming. A running turn can also name its ticket on its `Job:` line. A test without a recorded link stays unmarked. Whoever ordered a manual hold lifts it with `pace-check release THREAD`. See [turn-start pacing](allowance-warning.md#turn-start-pacing-pace-check) for stopped plans.
+  Several holds can apply at once, and the ticket stays paused until the last one is gone. A lack of room shows only once no other hold is left. Before you release anything, look at `pace-check list --json` and follow [allowance-warning.md](allowance-warning.md).
+- **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, also when the note names room on a plan. The note says what ends it. A ticket that waits for the owner counts too.
+- **Not started**: it has no lead and no other chat, and the ticket is in the backlog or still to do.
 
-Raise the priority in Plane to move a job up in the order. This does not yet start it, end a hold or reserve a place. Progress steps and automatic switching come later.
+A ticket can be paused and waiting at once, and then it shows both labels. Both must end before it goes on. When the wait ends, the holds still apply.
 
-If a source cannot be read, the previous view stays. A refused write can leave some labels stale until the next successful run. The local connector and timer share a lock. Plane replaces all labels at once, so a simultaneous edit in the web interface can still conflict.
+A ticket without a label has an idle chat, or it was started and has no chat now. A closed ticket has none. The reader writes at most 20 labels a minute, working jobs first, and always after the order. If labels cannot be written for 30 minutes, the Coordinator gets a warning. The order goes on. A label that does not exist in Plane is named in the log. Its tickets lose the label that no longer holds and get no new one, except that plain **Paused** stands in for a missing pause label. The agents' account cannot create labels.
 
-Commands: `plane-order show` prints the order and when Plane was last read.
+## Check or stop the reader
 
-Undo: `plane-order off`. Label updates stop. The last order stays in force and `pace-check mark` gives ranks by hand again. `plane-order on` goes back.
+Run `plane-order show` for the current order and last successful read. Progress and automatic switching come later. The order alone does not start a job, lift a hold or show progress. Calling a review final gives it no special protection.
 
-Log: one JSON line per run in `~/.local/state/plane-order/log.jsonl`, with the jobs that moved, proposed activity changes and failures. Match its action id to `reader_run` in `~/.local/state/agent-harness/plane-item.jsonl` for actual writes and unmatched chats.
+Run `plane-order off` to keep the last order and allow manual ranks again. Run `plane-order on` to resume. The timer writes the order to `~/.local/state/pace-check/ranks.json`. Match the action id in `~/.local/state/plane-order/log.jsonl` to `reader_run` in `~/.local/state/agent-harness/plane-item.jsonl` to see assignments, priority changes and failures.

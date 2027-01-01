@@ -7727,7 +7727,7 @@ class GithubReceiptTree(unittest.TestCase):
 
 class IdleTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "personal Linux timer")
-    def test_idle_cli_stops_its_real_client_when_another_job_arrives(self):
+    def test_idle_cli_shares_with_running_jobs_then_yields_to_a_waiting_job(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
@@ -7740,10 +7740,11 @@ class IdleTest(unittest.TestCase):
             (root / "ssh").write_text("""#!/bin/sh
 for last do :; done
 case "$last" in
+  *'get resourcequotas'*) echo '{"items":[]}' ;;
   *'get pods'*)
     if test -e "$HOME/started"; then
-      echo '{"items":[{"status":{"phase":"Pending"},"metadata":{"name":"ordinary"}}]}'
-    else echo '{"items":[]}'; fi ;;
+      echo '{"items":[{"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable","message":"Insufficient cpu"}]},"metadata":{"name":"ordinary"}}]}'
+    else echo '{"items":[{"status":{"phase":"Running"},"spec":{"nodeName":"node"},"metadata":{"name":"here"}},{"status":{"phase":"Running"},"spec":{"nodeName":"other"},"metadata":{"name":"there"}}]}'; fi ;;
   *'get cronjobs'*) test "${last%"$SCHEDULES"}" != "$last" || exit 2
     echo 'failover-check failover-check '
     echo "$SCHEDULE" ;;
@@ -7772,6 +7773,15 @@ esac
 
             active = root / "active"
             active.write_text("0\n")
+            job = "kgate-123-45"
+            for folder in ("active", "queue"):
+                (root / "kgate" / folder).mkdir(parents=True)
+            entry = {"id": job, "pid": os.getpid(), "pidns": K.pid_namespace(), "start": K.proc_identity(os.getpid())[0]}
+            (root / "kgate/active" / (job + ".json")).write_text(json.dumps(entry))
+            ticket = root / "kgate/queue" / (job + ".json")
+            ticket.write_text(json.dumps(dict(entry, quota="shared")))
+            self.assertIn("waiting for quota", attempt().stderr)
+            ticket.unlink()
             for schedule in ("rustic manual-copy running", "db hourly-backup running", "ops failover-check running"):
                 env["SCHEDULE"] = schedule
                 self.assertIn("maintenance or backup", attempt().stderr)
@@ -7782,9 +7792,31 @@ esac
             self.assertFalse((root / "started").exists())
             self.assertEqual(log.read_text(), "")
             active.write_text("0\n")
+            from procscan import stop_at_launch
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(sig=sig):
+                    case = root / sig.name
+                    case.mkdir()
+                    (case / "active").write_text("0\n")
+                    os.mkfifo(case / "block")
+                    hook = stop_at_launch(case, sys.executable, first_arg=os.path.abspath(SCRIPT), sig=sig)
+                    pid = case / "launch-hook/pid"
+                    try:
+                        with mock.patch.dict(env, hook, HOME=str(case), XDG_STATE_HOME=str(case)):
+                            stopped = attempt()
+                            self.assertNotIn("idle check stopped:", stopped.stderr)
+                            self.assertNotIn("idle check unavailable:", stopped.stderr)
+                            (Path(env["HOME"]) / "started").touch()
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(pid.read_text()), 0)
+                    except BaseException:
+                        if pid.exists():
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(int(pid.read_text()), signal.SIGKILL)
+                        raise
             result = attempt()
             self.assertTrue((root / "started").exists())
-            self.assertIn("another pod", result.stderr)
+            self.assertIn("pod waiting for room", result.stderr)
             self.assertIn("SIGTERM", log.read_text())
             self.assertTrue((root / "request").exists())
 
@@ -7935,6 +7967,7 @@ echo "$BACKUP"
             (root / "ssh").write_text("""#!/bin/sh
 for last do :; done
 case "$last" in
+  *'get resourcequotas'*) echo '{"items":[]}' ;;
   *'get pods'*) echo "$PODS" ;;
   *'get cronjobs'*) echo 'failover-check failover-check ' ;;
   *'get jobs'*) ;;
@@ -7945,7 +7978,7 @@ esac
             for f in ("ssh", "systemctl"):
                 (root / f).chmod(0o755)
             for backup, pods, reason in (("active", [], "backup"),
-                                          ("inactive", [{"status": {"phase": "Pending"}, "metadata": {"name": "other"}}], "another pod"),
+                                          ("inactive", [{"status": {"phase": "Pending", "conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "Insufficient memory"}]}, "metadata": {"name": "other"}}], "pod waiting for room"),
                                           ("inactive", [], "fan command missing")):
                 env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake", BACKUP=backup,
                            PODS=json.dumps({"items": pods}), PATH=tmp + ":" + os.environ["PATH"])
@@ -8059,9 +8092,14 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertEqual(set(records), {"Node first failure", "Node still waiting"})
             self.assertEqual(records["Node still waiting"], "running load the profile")
 
-    def room(self, fan="20", backup="inactive", pods=(), pid=None, schedules=b"failover-check failover-check "):
+    def room(self, fan="20", backup="inactive", pods=(), schedules=b"failover-check failover-check ", quotas=()):
         cluster = mock.Mock()
         def read(args, timeout):
+            if args[1] == "nodes":
+                node = {"metadata": {"labels": {K.NODE_LABEL: "yes"}}, "status": {"allocatable": {"cpu": "4"}}}
+                return subprocess.CompletedProcess(args, 0, json.dumps({"items": [node]}))
+            if args[1] == "resourcequotas":
+                return subprocess.CompletedProcess(args, 0, json.dumps({"items": list(quotas)}))
             if args[1] == "cronjobs":
                 return subprocess.CompletedProcess(args, 0, schedules)
             if args[1] == "jobs":
@@ -8070,20 +8108,101 @@ for case in ('test_failure', 'test_a', 'test_b'):
                        {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}})
             return subprocess.CompletedProcess(args, 0, json.dumps(payload))
         cluster.run.side_effect = read
-        with mock.patch.object(K, "active_entries", return_value=[{"pid": pid, "id": "kgate-123-45"}] if pid == 45 else []), mock.patch.object(
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, XDG_STATE_HOME=tmp), mock.patch.object(
                 K.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, backup)):
-            return K.idle_room(cluster, "host", pid)
+            return K.idle_room(cluster, "host", "here")
 
-    def test_only_a_fresh_manual_setting_and_no_other_job_allow_the_slot(self):
+    def test_only_a_fresh_manual_setting_and_no_backup_allow_the_slot(self):
         self.assertIsNone(self.room("40"))
         for value in (None, "41", "0", "NaN"):
             self.assertTrue(self.room(value))
         self.assertTrue(self.room(backup="activating"))
         for jobs in (b"", b"failover-check failover-check active", b"failover-check failover-check \ndb db-backup active"):
             self.assertTrue(self.room(schedules=jobs))
-        pod = {"metadata": {"name": "kgate-123-45"}, "status": {"phase": "Pending"}}
-        self.assertIsNone(self.room(pods=[pod], pid=45))
-        self.assertTrue(self.room(pods=[pod], pid=46))
+
+    @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
+    def test_waiting_command_takes_the_slot_released_by_the_night_worker(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+            root = Path(tmp)
+            env = dict(os.environ, KGATE_OUT=tmp, CI_NIGHTLY_DEADLINE=str(int(time.time()) + 35))
+            slot = "import fcntl; f=open('slot','w'); "
+            take = "fcntl.flock(f,fcntl.LOCK_EX); "
+            idle = slot + take + "print('running',flush=True); import signal; signal.pause()"
+            ordinary = slot + """
+try:
+    fcntl.flock(f,fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print('waiting',flush=True)
+    fcntl.flock(f,fcntl.LOCK_EX)
+print('started')
+"""
+            with tempfile.TemporaryFile() as ready:
+                worker = pool.submit(K.nightly_command, [sys.executable, "-c", idle], tmp, env,
+                                     {"stdout": ready}, self.fail)
+                while not os.fstat(ready.fileno()).st_size and not worker.done():
+                    time.sleep(0.01)
+                self.assertFalse(worker.done())
+                with subprocess.Popen([sys.executable, "-c", ordinary], cwd=tmp,
+                                      stdout=subprocess.PIPE, text=True) as job:
+                    self.assertEqual(job.stdout.readline().strip(), "waiting")
+                    pod = {"metadata": {"name": "ordinary"}, "status": {"phase": "Pending", "conditions": [
+                        {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "Insufficient cpu"}]}}
+                    reason = K.idle_capacity([pod], "here")
+                    self.assertEqual(reason, "pod waiting for room: ordinary")
+                    (root / "nightly-stop").touch()
+                    self.assertEqual(worker.result(timeout=10), 75)
+                    self.assertEqual(job.communicate(timeout=5)[0].strip(), "started")
+                    self.assertEqual(job.returncode, 0)
+
+    def test_shared_quota_leaves_room_for_another_clients_job(self):
+        nodes = [{"metadata": {"labels": {K.NODE_LABEL: label}}, "status": {"allocatable": {"cpu": cpu}}}
+                 for label, cpu in (("yes", "4"), ("last", "2"), ("disabled", "32"))]
+        for key, reserve in (("requests.cpu", 4), ("requests.example/kgate-slot", 1)):
+            with self.subTest(key=key):
+                usage = {"hard": {key: "16"}, "used": {}}
+                quotas = [{"metadata": {"name": "kgate-cpu"}, "status": usage}]
+                for free in (reserve + 1, reserve):
+                    usage["used"][key] = str(16 - free)
+                    before = K.idle_quota(quotas, nodes, starting=True)
+                    self.assertEqual(before, None if free > reserve else "no spare quota for " + key)
+                    usage["used"][key] = str(17 - free)
+                    self.assertEqual(K.idle_quota(quotas, nodes, starting=False), before)
+
+    def test_waiting_pod_is_named_even_when_quota_is_full(self):
+        key = "requests.example/kgate-slot"
+        quota = {"metadata": {"name": "kgate-cpu"}, "status": {"used": {key: "3"}, "hard": {key: "3"}}}
+        pod = {"metadata": {"name": "ordinary"}, "status": {"phase": "Pending", "conditions": [
+            {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "Insufficient memory"}]}}
+        self.assertEqual(self.room(quotas=[quota]), "no spare quota for " + key)
+        self.assertEqual(self.room(pods=[pod], quotas=[quota]), "pod waiting for room: ordinary")
+
+    def test_waiting_sibling_needs_a_different_host(self):
+        labels = {"kgate-workflow": "one"}
+        running = {"metadata": {"labels": labels}, "status": {"phase": "Running"}, "spec": {"nodeName": "here"}}
+        condition = {"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "Insufficient cpu"}
+        waiting = {"metadata": {"labels": labels, "name": "ordinary"}, "status": {"phase": "Pending", "conditions": [condition]}}
+        self.assertIsNone(K.idle_capacity([waiting, running], "here"))
+        running["spec"]["nodeName"] = "elsewhere"
+        self.assertEqual(K.idle_capacity([waiting, running], "here"), "pod waiting for room: ordinary")
+        condition["message"] = "node affinity mismatch"
+        self.assertIsNone(K.idle_capacity([waiting], "here"))
+
+    def test_only_a_wait_for_space_on_this_machine_displaces_the_check(self):
+        pod = {"metadata": {"name": "ordinary"}, "status": {"phase": "Pending"}}
+        self.assertIsNone(self.room(pods=[pod]))
+        pod["status"]["conditions"] = [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                                        "message": "Insufficient memory"}]
+        self.assertEqual(self.room(pods=[pod]), "pod waiting for room: ordinary")
+        pin = {"key": "kubernetes.io/hostname", "operator": "In", "values": ["elsewhere"]}
+        pod["spec"] = {"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+            "nodeSelectorTerms": [{"matchExpressions": [pin]}]}}}}
+        self.assertIsNone(self.room(pods=[pod]))
+        pin["values"] = ["here"]
+        self.assertEqual(self.room(pods=[pod]), "pod waiting for room: ordinary")
+        pod["spec"]["nodeName"] = "here"
+        self.assertIsNone(self.room(pods=[pod]))
 
     def test_unavailable_before_the_command_is_not_a_test_failure(self):
         with tempfile.NamedTemporaryFile("w") as log:

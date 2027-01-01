@@ -56,3 +56,33 @@ def with_environment(item):
         return found
     want = item.encode()
     return [pid for pid in _pids() if want in _read(pid, "environ").split(b"\0")]
+
+
+def stop_at_launch(root, command, wait_for_stop=False, first_arg=None, sig=signal.SIGTERM):
+    """Signal the caller on return from the selected real Popen, before assignment."""
+    hook = root / "launch-hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(f"""
+import os, signal, subprocess, sys
+
+def on_return(frame, event, arg):
+    if event != "return" or frame.f_code is not subprocess.Popen.__init__.__code__:
+        return
+    child = frame.f_locals["self"]
+    if not child.pid or str(child.args[0]) != {str(command)!r}:
+        return
+    if {first_arg is not None!r} and child.args[1:2] != [{first_arg!r}]:
+        return
+    sys.setprofile(None)
+    if {wait_for_stop!r}:
+        _, status = os.waitpid(child.pid, os.WUNTRACED)
+        if not os.WIFSTOPPED(status):
+            raise RuntimeError(status)
+        os.kill(child.pid, signal.SIGCONT)
+    with open({str(hook / "pid")!r}, "w") as out:
+        print(child.pid, file=out)
+    signal.raise_signal({int(sig)})
+
+sys.setprofile(on_return)
+""")
+    return {"PYTHONPATH": str(hook)}

@@ -167,9 +167,13 @@ def needs_relay(raw):
 
 ensure_relay("mcp-start")
 env = dict(os.environ, BROWSE_PATH_WRAPPER="1", OPENCODE_BROWSER_AUTOSTART="0")
-proc = subprocess.Popen([shim, *args], stdin=subprocess.PIPE, env=env)
+proc = None
+pending = []
 
 def forward_sig(signum, _frame):
+    if proc is None:
+        pending.append(signum)
+        return
     if proc.poll() is None:
         try:
             proc.send_signal(signum)
@@ -184,6 +188,10 @@ def forward_sig(signum, _frame):
 
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(sig, forward_sig)
+
+proc = subprocess.Popen([shim, *args], stdin=subprocess.PIPE, env=env)
+if pending:
+    forward_sig(pending[0], None)
 
 try:
     stdin = sys.stdin.buffer

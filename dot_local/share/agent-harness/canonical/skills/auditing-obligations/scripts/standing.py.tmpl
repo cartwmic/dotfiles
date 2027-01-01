@@ -4,7 +4,7 @@
 Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py carry --out OUT
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
-{{ if eq .profile "personal" }}       standing.py capture [--list | --reopen DISMISSED_ID | --correct ID REPLY ...] [--t3-home DIR] [--now ISO] < ANSWERS.jsonl
+{{ if eq .profile "personal" }}       standing.py capture [--daily | --list | --reopen DISMISSED_ID | --correct ID REPLY ...] [--t3-home DIR] [--now ISO] < ANSWERS.jsonl
        standing.py candidate OWNER_MESSAGE_ID
        standing.py prepare --out OUT [--register F] [--project KEY] [--t3-home DIR] [--allow-empty]
        standing.py earlier --out OUT SOURCE NUMBER TERM [--before ID]
@@ -909,10 +909,26 @@ def correction_task(home, end):
 
 
 def correction_owners(db, home, end):
-    return dict(db.execute(f"""SELECT m.message_id, m.thread_id FROM orchestration_v2_projection_messages m
+    return db.execute(f"""SELECT m.message_id, m.thread_id, m.created_at FROM orchestration_v2_projection_messages m
         WHERE m.thread_id IN (:main, 'mcp:' || :main) AND m.created_at >= '2026-12-27T22:54:00.000Z'
         AND m.created_at < :end AND {OWNER.format(a='m')} ORDER BY m.created_at, m.message_id""",
-        dict(main=main_thread_id(home), end=end, sign_in=owner_sign_in())))
+        dict(main=main_thread_id(home), end=end, sign_in=owner_sign_in()))
+
+
+def daily_corrections(rows, home):
+    days = {}
+    for mid, thread, timestamp in rows:
+        day = days.setdefault(timestamp[:10], dict(messages=0, linked=0, uncertain=0, dismissed=0, unread=0))
+        day["messages"] += 1
+        row = read_json_dict(record_path(mid))
+        status = row.get("status")
+        if not isinstance(status, str) or (status == "linked" and not row.get("reply_ids")):
+            status = None
+        if (row.get("message_id"), row.get("thread_id"), row.get("t3_home")) != (mid, thread, home):
+            status = None
+        key = {"linked": "linked", "not certain": "uncertain", "dismissed": "dismissed"}.get(status, "unread")
+        day[key] += 1
+    return days
 
 
 def save_correction(db, home, owners, mid, value, *, replace=False):
@@ -954,7 +970,15 @@ def cmd_capture(a, stats):
             raise Refused("invalid audit run")
         end = read_window(os.path.join(state_dir(), "runs", a.run_id))["end"]
     with contextlib.closing(open_store(home)) as db:
-        owners = correction_owners(db, home, end)
+        rows = correction_owners(db, home, end)
+        if a.daily:
+            days = daily_corrections(rows, home)
+            stats.clear()
+            stats.update(days=len(days), **{key: sum(d[key] for d in days.values())
+                                            for key in ("messages", "linked", "uncertain", "dismissed", "unread")})
+            print(json.dumps(days))
+            return 0
+        owners = {mid: thread for mid, thread, _ in rows}
         if a.list:
             missing = [mid for mid in owners if not record_path(mid).is_file()]
             stats["unanswered"] = len(missing)
@@ -1746,6 +1770,7 @@ def cli(argv, stats):
 {{ if eq .profile "personal" }}    p = sub.add_parser("capture")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--list", action="store_true")
+    mode.add_argument("--daily", action="store_true", help="Main owner messages by UTC day and correction status")
     mode.add_argument("--reopen", metavar="DISMISSED_ID")
     mode.add_argument("--correct", nargs="+", metavar="ID")
     mode.add_argument("--run-id")
@@ -1795,7 +1820,9 @@ def cli(argv, stats):
 
 
 def action_of(argv):
-    if argv and argv[0] in COMMANDS:
+{{ if eq .profile "personal" }}    if argv[:1] == ["capture"] and "--daily" in argv:
+        return "standing-corrections-daily"
+{{ end }}    if argv and argv[0] in COMMANDS:
         return "standing-settle-repeat" if argv[0] == "settle" and peek_repeat(argv) else f"standing-{argv[0]}"
     return "standing"
 

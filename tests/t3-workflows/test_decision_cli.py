@@ -784,6 +784,44 @@ class WordsCheckOnTheCard(Base):
         self.assertNotIn(raw["story"]["happened"], raw["readerText"])
         self.assertIn(raw["story"]["happened"], (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text())
 
+    def test_new_question_keeps_the_same_words_in_card_catch_up_and_reply(self):
+        import test_decision
+        result = self.open(self.PLAN, real=True, links=[], decision="Pause the copy?",
+                           digest=dict(context="The last copy stopped early."))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sent = self.sent()
+        capture = self.tmp / "visible.json"
+        test_decision.scenario("priority", "const card=" + json.dumps(sent) + ";"+ r"""
+fresh();
+await sim.start(card.key,card);
+const request=sim.questions('decision')[0].request;
+fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify({...request,choices:request.choices.map(c=>c.value),choiceDetails:request.choices}));
+""")
+        request = json.loads(capture.read_text())
+        link = request["links"][0]
+        visible = f'**{request["title"]}**\n\n{request["data"]["body"]}\n\n[{link["label"]}]({link["url"]})'
+        self.assertEqual(visible, sent["readerText"])
+        entry = runpy.run_path(str(REPO / "dot_local/bin/executable_open-items"))["entry"]
+        card = entry(dict(name="decision", kind="decision", runId="copy", askedAt="2027-01-01T12:00:00Z", request=request), None)
+        fleet = REPO / "dot_local/bin/executable_fleet-view"
+        db = self.tmp / "statev2.sqlite"
+        fixture = runpy.run_path(str(REPO / "tests/fleet-view/sqlite_fixture.py"))
+        fixture["make_db"](db).close()
+        source = self.fake_t3("print(" + repr(json.dumps([card])) + ")", name="open-items")
+        env = dict(FLEET_VIEW_OPEN_ITEMS=str(source), FLEET_VIEW_T3_DB=str(db), FLEET_VIEW_OWNER_CONTEXT="0",
+                   T3CODE_THREAD_ID="check", FLEET_VIEW_STATE=str(self.tmp / "state"), FLEET_VIEW_NOW="2027-01-01T13:00:00Z")
+        def view(*args):
+            r = self.run_cmd(fleet, args, env=env, real=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.replace("  \n", "\n")
+        self.assertIn(sent["readerText"], view("--questions-only"))
+        rendered = json.loads(view("--cards-json"))["cards"]
+        number, = rendered
+        guard = runpy.run_path(str(REPO / "dot_local/share/agent-harness/workflow_clients/main_reply_guard.py"))
+        for reply in (view("--batch", "1"), view("--clarify", number)):
+            self.assertIn(sent["readerText"], reply)
+            self.assertEqual(guard["find_missing_cards"](reply, {int(number): rendered[number]})[:2], ([int(number)], []))
+
     def test_custom_choices_keep_the_cost_deadline_and_source(self):
         context = "Decide by noon Pacific. A copy costs $5. You can delete it later."
         words = "Keep my files. t3-thread://example/message"
