@@ -496,7 +496,6 @@ function scheduledDayOf(input: Record<string, unknown>): string | null {
   return typeof input.scheduledAt === "string" && /^\d{4}-\d{2}-\d{2}(?:$|[T ])/.test(input.scheduledAt) ? input.scheduledAt.slice(0, 10) : null;
 }
 
-// Atomic per-scheduled-day claim kept outside durable step() so a resumed run after a crash sees EEXIST and never starts a second matcher step.
 function tryClaimMatchDay(day: string, runId: string): "claimed" | "exists" | "error" {
   try {
     const dir = skillStateDir("mistakes-report");
@@ -1571,7 +1570,6 @@ for (const spec of STEWARDS) {
           }
         }
         if (daily && !matched) reply = `${reply}\n\nNot checked today against proposals he already turned down.`;
-        // The finding is logged whole, in its own step BEFORE it is sent: a message that is lost must still leave its record, and its stored reply is what delivery sends on resume.
         const logged = yield* step(
           "log-flagged",
           { returns: Schema.Struct({ ok: Schema.Boolean, reply: Schema.String, matched: Schema.optionalKey(Schema.Array(Schema.Struct({ proposal: Schema.String, decision: Schema.String, clause: Schema.Number }))) }) },

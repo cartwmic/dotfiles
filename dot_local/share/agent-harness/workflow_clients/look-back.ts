@@ -1,7 +1,6 @@
 // How the look-back jobs of stewards.ts read the other linked computers: the list, what the helper on each one is asked, whether its numbers are used, and what a report says about it. No T3 calls here.
 import { createHash } from "node:crypto";
 
-// Only explicit fixes are removable. Other lines can be marked, never cut.
 export function numberedReport(report: string) {
   const clauses: string[] = [];
   const number = (text: string) => clauses.push(text);

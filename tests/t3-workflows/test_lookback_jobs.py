@@ -436,11 +436,10 @@ const claimPath = day => path.join(tmpState, 'mistakes-report', `daily-match-${d
 const UNCHECKED = 'Not checked today against proposals he already turned down.';
 const UNCHECKED_TAIL = `\n\n${UNCHECKED}`;
 const text = 'Three faults.\nFix: retry, and retire backups.';
-// Path 4: unscheduled manual run ({}) with finding and dated decisions never calls Claude and delivers unmatched with notice
 script.reply = () => ({ status: 'finding', text });
 const unscheduled = await report(true, "manual-empty");
 same(unscheduled.calls.filter(c => c.name === 'match-proposals').length, 0, 'unscheduled manual run makes no match-proposals call');
-if (!unscheduled.rows.some(x => x.outcome === 'flagged' && x.proposals_unchecked === 'unscheduled run')) fail('unscheduled manual run must log reason');
+if (!unscheduled.rows.some(x => x.outcome === 'flagged' && x.run === 'manual-empty' && x.proposals_unchecked === 'unscheduled run')) fail('unscheduled manual run must log reason');
 if (!sends().at(-1).stdin.includes('retire backups') || !sends().at(-1).stdin.includes(UNCHECKED) || !unscheduled.summary.includes(text)) fail('unscheduled manual run delivers unmatched report with notice');
 
 const cases = [
@@ -451,7 +450,6 @@ const cases = [
 for (const [schedDay, draft, removals] of cases) {
   fs.writeFileSync(record, baseDecisions);
   const write = selected => name => name === 'match-proposals' ? {matches: selected} : {status: 'finding', text: draft};
-  // Baseline unfiltered run (unscheduled) to get exact draft summary and delivery text
   script.reply = write([]);
   const original = await report(true, "same-run");
   if (!original.summary.endsWith(UNCHECKED_TAIL) || !sends().at(-1).stdin.endsWith(UNCHECKED_TAIL)) fail('unmatched baseline must carry unchecked notice');
@@ -460,7 +458,6 @@ for (const [schedDay, draft, removals] of cases) {
   const numbered = lookBack.numberedReport(rawSummary);
   const matches = [...numbered.brief.matchAll(/\[(\d+)\] retire backups/g)].map(m => ({clause: Number(m[1]), answer: 1, mixed: 0}));
   same(matches.length, removals.length, 'number each proposal');
-  // Path 1: scheduled run on unclaimed day makes exactly one match-proposals call
   script.reply = write(matches);
   const filtered = await report(true, "same-run", { scheduledAt: `${schedDay}T15:30:00Z` });
   if (JSON.stringify(script.journal).includes('Keep backups.')) fail('private decision text in the workflow journal');
@@ -480,7 +477,6 @@ for (const [schedDay, draft, removals] of cases) {
   const appended = filtered.rows.slice(original.rows.length).filter(row => row.outcome === 'flagged');
   same(appended.map(row => row.detail), [expectedBody], 'one complete filtered report appended to the log');
   same(sends().at(-1).stdin, expected(delivered), 'no other changes in delivery');
-  // Path 2: resumed run after log-flagged (even if owner-calls.md changed) makes 0 match-proposals calls and delivers exact stored reply without unchecked notice
   fs.writeFileSync(record, baseDecisions + '  Daily decision 2026-01-03 New rule.\n');
   const savedJournal = { ...script.journal };
   delete savedJournal['deliver-coordinator'];
@@ -495,22 +491,22 @@ for (const [schedDay, draft, removals] of cases) {
   same(sends().at(-1).stdin, expected(delivered), 'resumed run delivers exact stored filtered report even after decision edit');
   if (sends().at(-1).stdin.includes(UNCHECKED)) fail('resumed matched report must not carry unchecked notice');
 }
-// Path 5: second run on the same scheduledAt day (including late run on that scheduled day) makes 0 calls and delivers unmatched with notice
 fs.writeFileSync(record, baseDecisions);
 script.reply = () => ({ status: 'finding', text });
 const sameDayRepeat = await report(true, "repeat-run", { scheduledAt: "2027-01-01T23:55:00Z" });
 same(sameDayRepeat.calls.filter(c => c.name === 'match-proposals').length, 0, 'second run on same scheduled day makes no match-proposals call');
-if (!sameDayRepeat.rows.some(x => x.outcome === 'flagged' && x.proposals_unchecked === 'already attempted today')) fail('same-day repeat must log already attempted today');
+const repeatFlagged = sameDayRepeat.rows.filter(x => x.outcome === 'flagged' && x.run === 'repeat-run');
+same(repeatFlagged.map(x => x.proposals_unchecked), ['already attempted today'], 'same-day repeat must log already attempted today on its own row');
 if (!sends().at(-1).stdin.includes('retire backups') || !sends().at(-1).stdin.includes(UNCHECKED) || !sameDayRepeat.summary.includes(text)) fail('same-day repeat delivers unmatched report with notice');
 
-// Path 6: crash after match-proposals finished before log-flagged completed (claim exists, match-proposals outcome saved, no log-flagged in journal) makes 0 calls and delivers unmatched with notice
 fs.mkdirSync(path.dirname(claimPath('2027-01-03')), { recursive: true });
 fs.writeFileSync(claimPath('2027-01-03'), 'crashed-run\n');
 script.agentReplay = { 'match-proposals': { outcome: 'done', value: { matches: [{ clause: 1, answer: 1, mixed: 0 }] } } };
 const afterCrash = await report(true, "crashed-run", { scheduledAt: "2027-01-03T15:30:00Z" });
 script.agentReplay = null;
 same(afterCrash.calls.filter(c => c.name === 'match-proposals').length, 0, 'post-crash resume makes no workflow match-proposals call');
-if (!afterCrash.rows.some(x => x.outcome === 'flagged' && x.proposals_unchecked === 'already attempted today')) fail('post-crash resume must log already attempted today');
+const crashFlagged = afterCrash.rows.slice(sameDayRepeat.rows.length).filter(x => x.outcome === 'flagged' && x.run === 'crashed-run');
+same(crashFlagged.map(x => x.proposals_unchecked), ['already attempted today'], 'post-crash resume must log already attempted today on its newly appended row');
 if (!sends().at(-1).stdin.includes('retire backups') || !sends().at(-1).stdin.includes(UNCHECKED) || !afterCrash.summary.includes(text)) fail('post-crash resume delivers unmatched report with notice');
 
 script.fails = name => name === 'match-proposals' ? 'offline' : null;
@@ -579,7 +575,6 @@ r = await tryOut(REPORT);
 same([r.outcome, r.rows[0].outcome, r.rows[0].detail, read(page)], ['healthy', 'precheck-wake', page, 'page\n'], 'the row names the page file and the try-out wakes the daily retro model');
 if (!read(args).endsWith(` --no-publish --state-dir ${path.dirname(page)}\nweek.json\n`)) fail(`not published, and it has the saved weeks: ${read(args)}`);
 same(fs.readdirSync(realState), ['snapshots'], 'the real folder stays as it is');
-// Path 3: a try-out with a finding and dated decisions present never reads the decision list, writes no claim file, and makes no extra call
 const decisionsFile = path.join(os.homedir(), '.local/share/coordinator-workspace/owner-calls.md');
 fs.mkdirSync(path.dirname(decisionsFile), { recursive: true });
 fs.writeFileSync(decisionsFile, '  Daily decision 2026-01-02 Keep backups.\n');
