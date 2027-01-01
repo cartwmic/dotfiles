@@ -807,6 +807,46 @@ class PureNarrowCoreTest(unittest.TestCase):
         self.assertLessEqual(max(dates[1]), min(dates[2]))
 
 
+    def test_one_run_reads_at_most_thirty_parts_and_what_is_left_stays_due(self):
+        board = [{"key": f"TASK-{n}", "title": "Reports", "group": "started", "state": "In Progress",
+                  "updated_at": "2030-05-01T09:00:00Z", "text": "Finished when: reports are sent."} for n in range(20)]
+        rows = [make_reg_row(f"O{n}", f"Send it TASK-{n}", "Mail", time_str=f"2030-04-{n + 1:02}T09:00:00Z", rtype="ask") for n in range(20)]
+        # Five parts for each task, forty for the last one.
+        comments = {f"TASK-{n}": [{"created_at": "2030-05-01T08:00:00Z", "text": "x" * 1400}] * (200 if n == 19 else 25) for n in range(20)}
+        old = {"verdict": "INCOMPLETE", "evidence": "old", "mark": "old", "judged_run": "1903838400000"}
+        cache = {sn.row_key(r, ""): {**old, "row": r, "tracked_items": [f"TASK-{n}"]} for n, r in enumerate(rows[:19])}
+        # TASK-18 was read in full before and has changed since. TASK-19 is new.
+        cache[sn.row_key(rows[18], "")].update(status_versions={"TASK-18": "2030-04-30T00:00:00Z"}, checked_at="2030-04-30T00:00:00Z")
+        runs, asked = [], []
+
+        def read_comments(since):
+            asked.append(set(since))
+            return {k: comments[k] for k in since}
+
+        for hour in range(10, 20):
+            plan = sn.build_narrow_plan(rows, board, [], [], cache, f"2030-05-01T{hour}:00:00Z", today="2030-05-01", read_comments=read_comments)
+            now = [e["id"] for e in plan["to_check"]]
+            if not now:
+                break
+            runs.append(now)
+            self.assertEqual(plan["counts"]["not_read_yet"], 20 - len(now) - sum(map(len, runs[:-1])))
+            judged = [{"id": i, "verdict": "GATED", "item": "TASK-" + i[1:], "evidence": "It is open."} for i in now]
+            _, cache, _, problems = sn.merge_narrow_verdicts(plan, judged, board, cache, str(hour), f"2030-05-01T{hour}:00:00Z", today="2030-05-01")
+            self.assertEqual(problems, [])
+        # The new one is above the limit alone. The changed one and the oldest still go through with it.
+        self.assertEqual(sorted(runs[0]), ["O0", "O18", "O19"])
+        self.assertEqual(runs[1:], [[f"O{n}" for n in range(a, min(a + 6, 18))] for a in (1, 7, 13)])
+        # A saved "done" would close a changed request unread, so such a request is read at once.
+        done = {**cache, sn.row_key(rows[17], ""): {**old, "verdict": "DONE", "row": rows[17], "tracked_items": ["TASK-17"]},
+                sn.row_key(rows[16], ""): {**old, "row": rows[16], "tracked_items": ["TASK-16"]}, sn.row_key(rows[15], ""): {**old, "row": rows[15], "tracked_items": ["TASK-15"]}}
+        comments["TASK-17"] = comments["TASK-19"]
+        plan = sn.build_narrow_plan(rows, board, [], [], done, "2030-05-01T20:00:00Z", today="2030-05-01", read_comments=read_comments)
+        self.assertEqual(sorted(e["id"] for e in plan["to_check"]), ["O15", "O17"])
+        # Eight tasks are looked up together, and no more once the run is full.
+        self.assertEqual(asked[0], {"TASK-18", "TASK-19", *(f"TASK-{n}" for n in range(6))})
+        self.assertEqual(len([keys for keys in asked if "TASK-19" in keys]), 1)
+
+
 class RealCallerJourneyTest(unittest.TestCase):
     def setUp(self):
         shutil.rmtree(STATE / "standing", ignore_errors=True)

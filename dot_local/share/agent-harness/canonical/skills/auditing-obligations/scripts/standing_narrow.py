@@ -1,5 +1,6 @@
 import datetime
 import hashlib
+import json
 import math
 import os
 import re
@@ -29,8 +30,9 @@ ITEM_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 FINISH_HEAD_RE = re.compile(r"(?im)^(?:finished when|done when)\b")
 STOP_HEAD_RE = re.compile(r"(?im)^(who does it|start from|limits|said|elsewhere|comments|state|priority|created|updated|request)\s*[:\n]")
 QUOTE_LINE_RE = re.compile(r"^\s*>")
-# How many requests from before comments and questions were read get their first full reading in one run.
+# The most one run reads: a long run makes a reader skim. What is left over stays due for the next run.
 FIRST_READINGS_PER_RUN = 40
+PARTS_PER_RUN = 30
 NARROW_VERDICTS = frozenset({"RULE", "DONE", "GATED", "INCOMPLETE", "DROPPED", "UNVERIFIED"})
 TO_LEDGER_VERDICT = {
     "RULE": "DONE",
@@ -386,6 +388,74 @@ def match_withdrawn_cards(words, target, withdrawn_cards, cached_cards=(), track
     return matched
 
 
+# Claude Code shows about 30,000 characters of a command's output and Antigravity about 9,800 bytes. Both hide the rest.
+PART_BYTES = 8000
+
+
+def in_parts(run_id, name, rows):
+    """Text lines of at most PART_BYTES together, each part with the value that proves it was read."""
+    lines = []
+    for row in rows:
+        text = row["text"]
+        pieces = [text[i:i + 1500] for i in range(0, len(text), 1500)] if len(json.dumps(row, ensure_ascii=False).encode()) > PART_BYTES // 2 else [text]
+        lines += [json.dumps({**row, "text": piece, **({"piece": f"{n} of {len(pieces)}"} if len(pieces) > 1 else {})}, ensure_ascii=False)
+                  for n, piece in enumerate(pieces, 1)]
+    parts, size = [[]], 0
+    for line in lines:
+        length = len(line.encode()) + 1
+        if parts[-1] and size + length > PART_BYTES - 200:
+            parts, size = parts + [[]], 0
+        parts[-1].append(line)
+        size += length
+    return [(part, sha256_hex(json.dumps([run_id, name, n, lines]))[:12]) for n, part in enumerate(parts)]
+
+
+def text_parts(entries, comments, cards):
+    """How many parts of comments and withdrawn questions these requests bring together. A shared task is read once, from the earliest start."""
+    since = earliest_starts(entries)
+    numbers = question_numbers(entries)
+    lines = [question_row(n, cards[cid]) for cid, n in numbers.items()]
+    return (len(in_parts("", "questions", lines)) if lines else 0) + sum(
+        len(in_parts("", key, [{"task": key, **c} for c in comments.get(key, ()) if instant(c["created_at"]) >= instant(start)]))
+        for key, start in since.items())
+
+
+def earliest_starts(entries):
+    since = {}
+    for entry in entries:
+        for key, start in (entry.get("status_since") or {}).items():
+            since[key] = min(since.get(key, start), start, key=instant)
+    return since
+
+
+def left_for_later(to_check, read_comments, cards):
+    """The requests that do not fit into this run. New requests and reopened rules never wait. Then come requests that
+    changed since their last full reading, then those from before comments were read, the longest waiting first."""
+    due = sorted((e for e in to_check if e["waits_since"] is not None), key=lambda e: e["waits_since"])
+    changed = [e for e in due if e["waits_since"][0] == 0]
+    never_read = [e for e in due if e["waits_since"][0] == 1]
+    taken, later = [e for e in to_check if e["waits_since"] is None], never_read[FIRST_READINGS_PER_RUN:]
+    never_read = never_read[:FIRST_READINGS_PER_RUN]
+    comments = {}
+
+    def fits(entries, following):
+        # A lookup takes seconds and most first runs are full after a few tasks, so eight are looked up together and only when needed.
+        if read_comments and any(key not in comments for key in earliest_starts(entries)):
+            missing = [key for key in earliest_starts([*entries, *following]) if key not in comments]
+            needed = sum(key not in comments for key in earliest_starts(entries))
+            comments.update(read_comments({key: "1970-01-01T00:00:00Z" for key in missing[:max(8, needed)]}))
+        return text_parts(entries, comments, cards) <= PARTS_PER_RUN
+
+    for group in (changed, never_read):
+        # The first of each group always goes through, so a long request or a busy hour cannot block the others for good.
+        n = 1
+        while n < len(group) and fits([*taken, *group[:n + 1]], group[n + 1:]):
+            n += 1
+        taken += group[:n]
+        later += group[n:]
+    return later
+
+
 def question_numbers(to_check):
     """The number of each withdrawn question in this run, oldest withdrawal first."""
     ended = {cid: when for entry in to_check for cid, when in (entry.get("withdrawn_cards") or {}).items()}
@@ -398,6 +468,11 @@ def question_line(number, card):
     became = normalize_space(card.get("withdrawn_because") or "")
     return {"question": number, "withdrawn": card.get("completed_at") or "", "task": ", ".join(sorted(card_keys_of(card))),
             "asked": shorten(asked, 240), "became": "withdrawn, never answered" + (": " + shorten(became, 160) if became else "")}
+
+
+def question_row(number, card):
+    line = question_line(number, card)
+    return {**{k: v for k, v in line.items() if k != "asked"}, "text": line["asked"]}
 
 
 def shorten(text, limit):
@@ -608,7 +683,17 @@ def prune_verdict_cache(cache, ledger_rows):
     return kept
 
 
-def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cache, end_iso, thread_of=None, place_digests=None, today="", internal_promises=None, watchdog_status=None, withdrawn_cards=None):
+def waits_since(cached, row):
+    """Sorts changed requests by their last reading, and behind them the never fully read ones by their own time.
+    None never waits: a new request has no saved verdict, and a saved DONE would close a changed request unread."""
+    if not cached or TO_LEDGER_VERDICT.get(cached.get("verdict"), "DONE") == "DONE":
+        return None
+    if "status_versions" in cached:
+        return [0, cached.get("checked_at") or judged_time(cached)]
+    return [1, row["time"] if instant(row["time"]) else ""]
+
+
+def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cache, end_iso, thread_of=None, place_digests=None, today="", internal_promises=None, watchdog_status=None, withdrawn_cards=None, read_comments=None):
     open_by_key = open_board_map(board_items)
     closed_by_key = closed_board_map(board_items)
     prev_cache = prev_cache or {}
@@ -810,7 +895,7 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             "status_checked": versions,
             "withdrawn_cards": withdrawals,
             "status_since": status_since,
-            "never_read_in_full": bool(cached) and not reopened_rule and "status_versions" not in cached,
+            "waits_since": None if reopened_rule else waits_since(cached, row),
         })
 
     for row in register_rows:
@@ -864,10 +949,8 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
         counts["rules_reopened"] += 1
         evaluate_row(row_copy, saved_thread, reopened_rule=True)
 
-    # Saved verdicts from before comments and withdrawn questions were read all come due at once. Read the oldest
-    # requests first. The others keep their old saved entry, so they stay due until they have been read.
-    waiting = sorted((e for e in to_check if e["never_read_in_full"]),
-                     key=lambda e: (instant(e["row"]["time"]) is not None, e["row"]["time"]))[FIRST_READINGS_PER_RUN:]
+    # Those left for later keep their old saved entry, so they stay due until they have been read.
+    waiting = left_for_later(to_check, read_comments, {card_id_of(c): c for c in withdrawn_cards})
     for entry in waiting:
         to_check.remove(entry)
         cached = prev_cache[entry["wish_key"]]

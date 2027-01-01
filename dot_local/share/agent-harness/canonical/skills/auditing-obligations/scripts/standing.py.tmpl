@@ -1527,6 +1527,7 @@ def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
         internal_promises=internal,
         watchdog_status=watchdog_status,
         withdrawn_cards=withdrawn_cards,
+        read_comments=lambda since: tracked_updates(since, end, stats),
     )
     status_lookups = len({key for entry in plan["to_check"] for key in entry["status_since"]})
     invalidate_judgments(a.out)
@@ -1620,28 +1621,6 @@ def cmd_replies(a, stats):
     return 0
 
 
-# Claude Code shows about 30,000 characters of a command's output and Antigravity about 9,800 bytes. Both hide the rest.
-PART_BYTES = 8000
-
-
-def in_parts(run_id, name, rows):
-    """Text lines of at most PART_BYTES together, each part with the value that proves it was read."""
-    lines = []
-    for row in rows:
-        text = row["text"]
-        pieces = [text[i:i + 1500] for i in range(0, len(text), 1500)] if len(json.dumps(row, ensure_ascii=False).encode()) > PART_BYTES // 2 else [text]
-        lines += [json.dumps({**row, "text": piece, **({"piece": f"{n} of {len(pieces)}"} if len(pieces) > 1 else {})}, ensure_ascii=False)
-                  for n, piece in enumerate(pieces, 1)]
-    parts, size = [[]], 0
-    for line in lines:
-        length = len(line.encode()) + 1
-        if parts[-1] and size + length > PART_BYTES - 200:
-            parts, size = parts + [[]], 0
-        parts[-1].append(line)
-        size += length
-    return [(part, standing_narrow.sha256_hex(json.dumps([run_id, name, n, lines]))[:12]) for n, part in enumerate(parts)]
-
-
 def show_part(head, parts, after):
     """Print one part. Its last line has the value for the next part, or the receipt when nothing is left."""
     values = [value for _, value in parts]
@@ -1685,20 +1664,16 @@ def cmd_questions(a, stats):
         if a.full not in cards:
             raise Refused(f"choose a question number from 1 to {len(cards)}")
         name = f"question {a.full}"
-        show_part({"text_of": name}, in_parts(run_id, name, [{"text": standing_narrow.card_searchable_text(cards[a.full])}]), a.after)
+        show_part({"text_of": name}, standing_narrow.in_parts(run_id, name, [{"text": standing_narrow.card_searchable_text(cards[a.full])}]), a.after)
         return 0
-    rows = [standing_narrow.question_line(n, cards[n]) for n in sorted(cards)]
-    parts = in_parts(run_id, "questions", [{**{k: v for k, v in row.items() if k != "asked"}, "text": row["asked"]} for row in rows])
+    parts = standing_narrow.in_parts(run_id, "questions", [standing_narrow.question_row(n, cards[n]) for n in sorted(cards)])
     save_receipts(a.out, run_id, show_part({"list": "questions"}, parts, a.after))
     return 0
 
 
 def cmd_comments(a, stats):
     plan, run_id = current_plan(a.out)
-    since_by_key = {}
-    for entry in plan["to_check"]:
-        for key, start in (entry.get("status_since") or {}).items():
-            since_by_key[key] = min(since_by_key.get(key, start), start)
+    since_by_key = standing_narrow.earliest_starts(plan["to_check"])
     requested = list(dict.fromkeys(a.keys))
     if a.after and len(requested) > 1:
         raise Refused("--after continues one task, name only that one")
@@ -1709,9 +1684,9 @@ def cmd_comments(a, stats):
     updates = tracked_updates({k: since_by_key[k] for k in requested}, plan["end"], stats)
     receipts, size, left = {}, 0, []
     for key in sorted(updates):
-        parts = in_parts(run_id, key, [{"task": key, **comment} for comment in updates[key]])
+        parts = standing_narrow.in_parts(run_id, key, [{"task": key, **comment} for comment in updates[key]])
         length = sum(len(line.encode()) + 1 for line in parts[0][0]) + 200
-        if left or (size and size + length > PART_BYTES):
+        if left or (size and size + length > standing_narrow.PART_BYTES):
             left.append(key)
             continue
         size += length
