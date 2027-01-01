@@ -587,12 +587,31 @@ class PlaneItemTests(unittest.TestCase):
         read = lambda: json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
         # What was set before the agents had an account of their own proves nothing, so the creation is left out.
         self.assertEqual([(e["to"], e["by"]) for e in read()["events"]], [("high", "owner"), ("low", "agents")])
-        done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "medium", "--said", "t3:chat/message", env=self.env())
+        self.store(("user", "WORK-1 to medium"), day="2027-01-04")
+        done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "medium", "--said", "t3:t/m0", env=self.env())
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(("item-1", {"priority": "medium"}), self.state["patches"])
         self.state["comments"]["item-1"][0]["created_at"] = "2027-01-05T10:00:00Z"
         self.assertEqual(read()["events"][-1], {"at": "2027-01-05T10:00:00Z", "to": "medium", "by": "owner"})
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", env=self.env()).returncode, 2)
+
+    def test_a_relayed_priority_needs_the_owners_own_words_for_this_item(self):
+        rows = [("user", "Move work-1 to high, please"), ("user", "WORK-1 is late"), ("user", "WORK-12 to high"), ("user", "WORK-1 should not be high"),
+                ("user", "WORK-1 from high to low"), ("user", "WORK-2 to low, work 1 to high"), (None, "WORK-1 to high"), ("agent", "Shall I set WORK-1 to high?"),
+                ("user", "yes"), ("agent", "Shall I set WORK-2 to high?"), ("user", "Yes."), ("agent", "Shall I set WORK-1 to high?"), ("user", "no"), ("agent", "WORK-1 is high")]
+        self.store(*rows, day="2027-01-04")
+        good = {0, 5, 8}
+        for n, (_, text) in enumerate(rows):
+            with self.subTest(message=text, number=n):
+                self.state["items"][0]["priority"] = "none"
+                self.state["comments"].clear(), self.state["patches"].clear()
+                done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/m%d" % n, env=self.env())
+                self.assertEqual((done.returncode, self.state["items"][0]["priority"], len(self.state["comments"].get("item-1", []))), (0, "high", 1) if n in good else (1, "none", 0), done.stderr)
+                self.assertEqual("Main confirms" in done.stderr, n not in good)
+        for said, code in (("off-t3: phone", 2), ("t3:t/m0 t3:t/m5", 2), ("t3:t/missing", 1)):
+            self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", said, env=self.env()).returncode, code)
+        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-05T10:00:00Z", "old_value": "none", "new_value": "low", "actor": "u-owner"}]
+        self.assertIn("chose again", inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/m0", env=self.env()).stderr)
 
     def test_the_list_brings_the_history_of_each_open_item_changed_since_a_time(self):
         for n, item in enumerate(self.state["items"]):
@@ -665,8 +684,9 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.state["comments"].get("item-1", []), [])
 
     def test_a_lost_answer_never_costs_a_saved_change_its_note(self):
+        self.store(("user", "WORK-1 urgent"), day="2027-01-04")
         put_back = ("priority", "WORK-1", "--put-back", "high", "--from", "low")
-        for wanted, command in (("high", put_back), ("urgent", ("priority", "WORK-1", "--set", "urgent", "--said", "t3:a/b"))):
+        for wanted, command in (("high", put_back), ("urgent", ("priority", "WORK-1", "--set", "urgent", "--said", "t3:t/m0"))):
             self.state["items"][0]["priority"] = "low"
             self.state["comments"].clear()
             self.state["answer lost"] = True
@@ -1137,11 +1157,11 @@ class PlaneItemTests(unittest.TestCase):
     def new(self, *more, finish="Options compared", stdin=None, **env):
         return inproc.run(SCRIPT, "add", "WORK", "--title", "Compare", "--finished-when", finish, "--who", "lead", *more, input=stdin, env=self.env(**env))
 
-    def store(self, *rows):
+    def store(self, *rows, day="2026-12-25"):
         """A made-up chat `t`: (author, text) in order, m0, m1, ... An agent's turn is a reply."""
         for n, (by, text) in enumerate(rows):
             t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="m%d" % n, thread_id="t", role="assistant" if by == "agent" else "user",
-                         created_at="2026-12-25T01:%02d:00.000Z" % n, payload_json=json.dumps({"createdBy": by, "text": text}))
+                         created_at="%sT01:%02d:00.000Z" % (day, n), payload_json=json.dumps({"createdBy": by, "text": text}))
 
     def test_a_part_without_a_place_keeps_the_task_from_being_saved_and_goes_to_the_writer_only(self):
         r = self.new("--said", "off-t3: meeting", "--words", "Compare both and explain the risks", **self.reader("explain the risks"))

@@ -43,7 +43,7 @@ class PlaneOrder(unittest.TestCase):
             dict(key="JOB-3", title="Three", group="started", priority="high", labels=[], lead="mcp:b"),
             {"key": "JOB-4", "group": "completed"},
         ]
-        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *--put-back*) echo \'["mcp:changer"]\';; progress*) cat "$D/facts" || { shift 4; for j; do echo "{\\"key\\":\\"${j%%=*}\\"}"; done | paste -sd, | sed "s/^/[/;s/$/]/"; };; *) cat "$D/board";; esac')
+        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *--put-back*) [ ! -e "$D/refused" ] || exit 1; echo \'["mcp:changer"]\';; progress*) cat "$D/facts" || { shift 4; for j; do echo "{\\"key\\":\\"${j%%=*}\\"}"; done | paste -sd, | sed "s/^/[/;s/$/]/"; };; *) cat "$D/board";; esac')
         self.script("pace-check", 'echo \'{"unranked":[{"thread":"mcp:loose"}]}\'')
         self.script("t3", 'echo "$3" >> "$D/sent"; cat >> "$D/sent"')
 
@@ -255,6 +255,20 @@ class PlaneOrder(unittest.TestCase):
         """The owner set urgent, an agent set low again, and the board shows low as before."""
         self.newest = "2026-12-30T10:06:00Z"
         self.history("low", ("2026-12-30T10:05:10Z", "urgent", "owner"), ("2026-12-30T10:05:40Z", "low", "agents"))
+
+    def test_a_refused_put_back_keeps_the_owners_order_and_runs_the_warning_clock(self):
+        self.jobs[2]["priority"], self.jobs[0]["priority"] = "medium", "urgent"
+        self.run_it()
+        self.jobs[0]["priority"], self.newest = "low", "2026-12-30T10:06:00Z"
+        self.history("low", ("2026-12-30T10:00:00Z", "urgent", "owner"), ("2026-12-30T10:05:00Z", "low", "agents"))
+        (self.dir / "refused").touch()
+        state = lambda: json.loads((self.dir / "state/plane-order/state.json").read_text())["failing_since_ms"]
+        for _ in range(2):
+            self.assertEqual((self.run_it().returncode, self.order()[0]), (1, "mcp:a"))
+            self.assertEqual(json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])["failed"], ["put back JOB-1"])
+            self.assertGreater(state(), 0)
+        (self.dir / "refused").unlink()
+        self.assertEqual((self.run_it().returncode, state()), (0, 0))
 
     def assert_put_back(self):
         self.assertEqual(self.run_it().returncode, 0)

@@ -338,6 +338,7 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         row.failed.push("activity labels")
         fail Bad { detail: "the order is current, but activity labels could not be written" }
     }
+    if (row.failed.any { f => f.starts_with("put back") }) { fail Bad { detail: "the order is current, but Plane still shows a priority that the owner did not choose" } }
     if unread { fail Bad { detail: "the order is current, but the progress of the jobs could not be read" } }
     state.failing_since_ms = 0
     state.told_stale = false

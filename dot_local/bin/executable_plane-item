@@ -1641,7 +1641,7 @@ def newest_change(plane, project):
 PRIORITIES = ("urgent", "high", "medium", "low", "none")
 AGENTS_ACCOUNT = "plane-agents@cartwmic.internal"
 AGENTS_SINCE = os.environ.get("PLANE_AGENTS_SINCE", "2026-12-30T17:48:00Z")  # before this the agents wrote as the owner, so an earlier change proves nothing
-OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. (?:t3:\S+/\S+(?:, t3:\S+/\S+)*|off-t3: [^\n.;]{1,80})\Z|\A(?:Now|Later): owner's choice, .* Priority for the owner: (urgent|high|medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
+OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. t3:\S+/\S+\Z|\A(?:Now|Later): owner's choice, .* Priority for the owner: (urgent|high|medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
 
 
 def agents_ids(plane, project_id):
@@ -1733,12 +1733,36 @@ def change_priority(plane, item_ref, project_id, item_id, priority, note):
         raise
 
 
+def names_priority(text, item_ref, priority):
+    """Whether one part of a sentence names this item and this priority, and no other priority and no "not"."""
+    prefix, number = canonical(item_ref).split("-")
+    item = re.compile(r"(?<![\w-])%s[- ]?0*%s(?![\w-])" % (prefix, number), re.I)
+    for part in re.split(r"[\n;,.!?]", text):
+        named = {word.lower() for word in re.findall(r"\b(?:%s)\b" % "|".join(PRIORITIES), part, re.I)}
+        if item.search(part) and named == {priority} and not re.search(r"\b(?:not|no|never)\b|n['’]t\b", part, re.I):
+            return True
+    return False
+
+
 def set_for_owner(plane, item_ref, priority, said):
-    """The note goes first, because `plane-order` reads it before it judges the change."""
+    """Only on the owner's own message that names this item and this priority, or says yes to a question that does. The note goes first, because `plane-order` reads it before it judges the change."""
     text = "Priority for the owner: %s. %s" % (priority, said)
     if not OWNER_PRIORITY.match(text):
-        raise Usage("--said takes only the pointer here, t3:<thread_id>/<message_id>, or 'off-t3: <where>' in at most 80 characters without a full stop")
+        raise Usage("--said takes one pointer here and nothing else: t3:<thread_id>/<message_id>")
+    unproven = "%s keeps its priority: %s. Main confirms it with the owner (a lead asks through the Coordinator), or the owner sets it on the board"
+    check = words_check()
+    try:
+        (message,), _ = check.read_t3_messages(parse_message_pointers(said))
+    except (check.CheckError, OSError, ValueError) as exc:
+        raise Failure(unproven % (item_ref, "the message could not be read"), "the owner's message was not confirmed") from exc
+    before = message.get("context") or {}
+    agreed = re.fullmatch(r"\s*(?:yes|yep|yeah|ok|okay|sure|agreed)(?:,? please)?[.!]?\s*", message["text"], re.I) and before.get("who") == check.authors.AGENT
+    if message["who"] != check.authors.OWNER or not names_priority(before.get("text") or "" if agreed else message["text"], item_ref, priority):
+        raise Failure(unproven % (item_ref, "that is no message of the owner that names %s and %s" % (item_ref, priority)), "the message does not name this priority")
     project_id, item = plane.lookup(item_ref)
+    newest = max((e["at"] for e in priority_events(plane, project_id, item, agents_ids(plane, project_id))["events"] if e["by"] == "owner"), default="")
+    if newest and check.authors.parse(newest) > message["at"]:
+        raise Failure(unproven % (item_ref, "the owner chose again after that message"), "a newer choice of the owner")
     note = plane.add_comment(project_id, item["id"], comment_to_html(text))
     change_priority(plane, item_ref, project_id, item["id"], priority, note)
 
@@ -2051,7 +2075,7 @@ def parser():
     p = sub.add_parser("priority", help="print who set the item's priority, or change it on the owner's word")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--set", choices=PRIORITIES, help="set it because the owner said so; needs --said")
-    p.add_argument("--said", action="append", help="the owner's message, t3:<thread_id>/<message_id>, or 'off-t3: <where>'")
+    p.add_argument("--said", action="append", help="the owner's message that names the item and the priority: t3:<thread_id>/<message_id>")
     p.add_argument("--reader-run")
     p.add_argument("--put-back", choices=PRIORITIES, help="for plane-order: set the owner's priority again and print the chats that had changed it")
     p.add_argument("--from", dest="wrong", choices=PRIORITIES, help="for plane-order: the priority that is put back; with another one now, nothing is written")
