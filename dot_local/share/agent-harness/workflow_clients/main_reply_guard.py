@@ -7,6 +7,7 @@ ONLY when the active thread is Main. Never calls an AI model. Logs every check a
 from __future__ import annotations
 
 import datetime
+from itertools import pairwise
 import json
 import os
 from pathlib import Path
@@ -120,8 +121,23 @@ def owner_facing_card_text(rendered_card: str) -> str:
     return "\n".join(out).strip()
 
 
-def _content_words(text: str) -> set[str]:
-    return {w.lower() for w in re.findall(r"[A-Za-z]{4,}", text or "")} - _STOPWORDS
+def _subject_words(text: str) -> list[str]:
+    return [w for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in _STOPWORDS]
+
+
+def _names_card(subject: str, rendered: str) -> bool:
+    if _EXPLICIT_CARD_LABEL_RE.match(subject):
+        return True
+    title = owner_facing_card_text(rendered).partition("\n")[0]
+    title_words = _subject_words(title)
+    if set(pairwise(title_words)).intersection(pairwise(_subject_words(subject))):
+        return True
+    subject = re.sub(r"^(?:\*\*)?\w+:(?:\*\*)?\s+", "", subject)
+    for clause in re.split(r"[:—–]|\s+-\s+", subject):
+        words = _subject_words(clause)
+        if words and words[0] in title_words:
+            return True
+    return False
 
 
 def _expand_num_list(snippet: str, allowed: set[int]) -> set[int]:
@@ -185,8 +201,7 @@ def _extract_legacy_low_numbers(
             line = cleaned[m.start():].splitlines()[0].strip()
             section = re.fullmatch(r"#{1,4}\s+\d+[.):]\s+(.+)", line)
             if section and rendered_cards and n in rendered_cards:
-                title = owner_facing_card_text(rendered_cards[n]).partition("\n")[0]
-                if not (_EXPLICIT_CARD_LABEL_RE.match(section[1]) or _content_words(title) & _content_words(section[1])):
+                if not _names_card(section[1], rendered_cards[n]):
                     continue
             named.add(n)
     if rendered_cards:
@@ -197,9 +212,7 @@ def _extract_legacy_low_numbers(
             n = int(m.group(1))
             if n not in low_open or n not in rendered_cards:
                 continue
-            rest = m.group(2)
-            first_line = owner_facing_card_text(rendered_cards[n]).splitlines()[0] if owner_facing_card_text(rendered_cards[n]) else ""
-            if _EXPLICIT_CARD_LABEL_RE.search(rest) or (_content_words(first_line) & _content_words(rest)):
+            if _names_card(m.group(2), rendered_cards[n]):
                 named.add(n)
     all_low_seen = _expand_num_list(cleaned, low_open)
     return named, all_low_seen - named
@@ -234,6 +247,37 @@ def extract_open_numbers_with_ambiguous(
     return sorted(found), sorted(ambiguous_low)
 
 
+_NUMBERED_LINE = re.compile(
+    r"^[ \t]*(?:#{1,4}[ \t]+|[-*][ \t]+)?(?:\*\*)?"
+    r"(?:(?:Question|Card|Item|Request|Approval|Gate|Number)[ \t]+)?#?(\d+)"
+    r"[.:)]?(?:\*\*)?(?=\s|$)",
+    re.M | re.I,
+)
+
+
+def _misnumbered_cards(reply: str, cards: dict[int, str]) -> set[int]:
+    bodies = {n: normalize_ws(owner_facing_card_text(card)) for n, card in cards.items()}
+    wrong = set()
+    for marker in _NUMBERED_LINE.finditer(reply):
+        n = int(marker[1])
+        rest = reply[marker.end():]
+        heading, _, below = rest.partition("\n")
+        candidates = [rest] if heading.strip() else []
+        if below:
+            candidates.append(below)
+        for candidate in candidates:
+            candidate = candidate.lstrip()
+            if _NUMBERED_LINE.match(candidate):
+                break
+            text = normalize_ws(owner_facing_card_text(candidate))
+            matches = {key for key, body in bodies.items() if body and text.startswith(body)}
+            if matches:
+                if n not in matches:
+                    wrong.update({n} if n in cards else matches)
+                break
+    return wrong
+
+
 def find_missing_cards(
     reply_text: str,
     rendered_cards: dict[int, str],
@@ -252,7 +296,8 @@ def find_missing_cards(
         title = body.partition("\n")[0]
         if title.startswith("**") and "- **Advice:**" in body and title in reply_text:
             named[number] = title
-    initial.extend(sorted(set(named).difference(initial)))
+    wrong = _misnumbered_cards(reply_text, rendered_cards)
+    initial = sorted(set(initial) | set(named) | wrong)
     if not initial:
         return [], [], ambiguous_low
     norm_reply = normalize_ws(reply_text)
@@ -275,8 +320,8 @@ def find_missing_cards(
             remainder = re.sub(r"\s+".join(tokens), " ", remainder)
     outside_refs, amb_after = extract_open_numbers_with_ambiguous(remainder, open_numbers, rendered_cards=rendered_cards)
     remaining_titles = {n for n, title in named.items() if title in remainder}
-    mentioned = sorted(present | remaining_titles | set(outside_refs))
-    missing = [n for n in mentioned if n not in present]
+    mentioned = sorted(present | remaining_titles | set(outside_refs) | wrong)
+    missing = [n for n in mentioned if n not in present or n in wrong]
     return mentioned, missing, sorted(set(amb_after) - present)
 
 
@@ -434,6 +479,7 @@ def check_main_reply(
     return (
         f"agent-check [main-reply-guard / playbook: AGENT-736]: Your reply mentioned open question(s) {nums_str} "
         f"without their finished text. Per the owner's standing rule, assume he has not read earlier messages and "
-        f"use the decision below, including the choices, advice and record link:\n\n"
+        f"repeat the same fleet-view --batch command for a catch-up or --clarify for an unclear answer. "
+        f"Replace the entire block in order. For other replies use the decision below, including the choices, advice and record link:\n\n"
         + "\n\n---\n\n".join(blocks)
     )

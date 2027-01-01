@@ -14,6 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "dot_local/share/test-ledger"))
 import runner  # noqa: E402
+sys.path.append(str(ROOT / "tests/support"))
 
 FAKE_KGATE = r'''#!/usr/bin/env python3
 import json, os, re, sys, time
@@ -35,6 +36,9 @@ node = args[args.index("--node") + 1]
 cmd = args[-1]
 job = "kgate-1-%d" % {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}[node]
 open(os.path.join(reg, job), "w").write(str(os.getpid()))
+if os.getenv("STOP_AT_REGISTER"):
+    import signal
+    os.kill(os.getpid(), signal.SIGSTOP)
 print("kgate: pod %s on any node" % job, flush=True)
 run_id = re.search(r"NOSKIP_RUN_ID=(\S+)", open(cmd, encoding="utf-8").read()).group(1)
 if node == "a":   # finishes, writes its sentinel, exit 0
@@ -407,6 +411,16 @@ class RunCommand(unittest.TestCase):
                                "--kgate", self.kgate, "--gh", self.gh, "--remote", self.remote, *extra],
                               capture_output=True, text=True, env=self.env)
         return proc, out
+
+    def test_stop_during_node_launch(self):
+        from procscan import stop_at_launch
+        self.env.update(stop_at_launch(Path(self.tmp), self.kgate, wait_for_stop=True, first_arg="--node"))
+        self.env.update(FAKE_NODES="c", STOP_AT_REGISTER="1")
+        proc, out = self.run_cmd("--commit", self.sha)
+        self.assertEqual(proc.returncode, 143, proc.stderr)
+        self.assertFalse(Path(out).exists())
+        self.assertTrue(Path(self.state, "cancelled-kgate-1-3").exists(), proc.stderr)
+        self.assertFalse(Path(self.state, "reg", "kgate-1-3").exists())
 
     def test_a_full_run_with_no_pr_writes_the_run_file(self):
         proc, out = self.run_cmd("--commit", self.sha)
