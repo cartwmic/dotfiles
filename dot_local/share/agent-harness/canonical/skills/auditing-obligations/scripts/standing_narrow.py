@@ -759,7 +759,6 @@ def build_narrow_plan(register_rows, board_items, open_cards, answers, prev_cach
             "primary_item": primary_item,
             "picked_items": picked_items,
             "closed_refs": closed_refs,
-            "finish_fingerprint": fl_fp,
             "matched_card": matched_card,
             "direct_answers": picked_ans,
             "correction": correction,

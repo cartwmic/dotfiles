@@ -1078,6 +1078,41 @@ class RealCallerJourneyTest(unittest.TestCase):
                 self.assertEqual(finding["words"], "I will fix exports")
                 self.assertIn("correction m4 promise m1", finding["evidence"])
 
+    def test_reprepare_after_same_time_edit_requires_fresh_judgment(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
+        (self.t3 / "workflows").mkdir(exist_ok=True)
+        (self.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t-main"')
+        self.add_msg("2030-05-01T09:10:00.000Z", "I will fix exports", role="assistant", by="agent")
+        self.add_msg("2030-05-01T09:12:00.000Z", "Exports fixed", role="assistant", by="agent")
+        now = "2030-05-01T10:00:00Z"
+        result = stand("inputs", "--now", now, "--run-id", "1098", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(result.stdout)["out"])
+        row = make_reg_row("P", "I will fix exports", "fix exports", "2030-05-01T09:10:00.000Z",
+                           "promise", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" +
+                                             "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prepare = ("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3))
+        merge = ("merge-verdicts", "--out", str(out))
+        self.assertEqual(stand(*prepare, env=env).returncode, 0)
+        judged = out / "narrow/judged.jsonl"
+        judged.write_text(json.dumps({"id": "P", "verdict": "DONE", "reply_at": "2030-05-01T09:12:00.000Z",
+                                      "evidence": "Exports fixed"}) + "\n")
+        old = out / "previous.jsonl"
+        shutil.copyfile(judged, old)
+        self.assertEqual(stand(*merge, env=env).returncode, 0)
+        t3_store.update(self.t3, TABLES + "messages", "message_id", "m2",
+                        payload_json=json.dumps({"createdBy": "agent", "text": "Exports still fail"}))
+        self.assertNotEqual(stand(*merge, env=env).returncode, 0)
+        self.assertEqual(stand(*prepare, env=env).returncode, 0)
+        self.assertNotEqual(stand(*merge, env=env).returncode, 0)
+        self.assertNotEqual(stand(*merge, "--judged", str(old), env=env).returncode, 0)
+        self.assertFalse((out / "VERDICTS.tsv").exists())
+        self.assertFalse((out / "pending-verdict-cache.json").exists())
+        judged.write_text(json.dumps({"id": "P", "verdict": "INCOMPLETE", "evidence": "Exports still fail"}) + "\n")
+        self.assertEqual(stand(*merge, env=env).returncode, 0)
+        self.assertEqual(stand("settle", "--out", str(out), "--now", now, env=env).returncode, 0)
+        self.assertEqual(tsv_rows(out / "NEW.tsv")[0]["evidence"], "Exports still fail")
+
     def test_request_can_check_a_limit_buried_in_a_later_report(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
         (self.t3 / "workflows").mkdir(exist_ok=True)

@@ -1370,11 +1370,21 @@ def quiet_board_check(carried, thread_map, prev_cache, t3_home, end_iso, today, 
     return plan["counts"]
 
 
+def invalidate_judgments(out):
+    # A retry can reuse every request ID and reply timestamp with different text.
+    root = Path(out)
+    (root / "narrow" / "judged.jsonl").unlink(missing_ok=True)
+    pending = root / "pending-verdict-cache.json"
+    if pending.exists():
+        (root / "VERDICTS.tsv").unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
+
+
 def cmd_prepare(a, stats):
     try:
         win = read_window(a.out)
-        end, run_id, today = check_fmt(win["end"]), win["run_id"], win["today"]
-        stats["run_id"] = run_id
+        end = check_fmt(win["end"])
+        stats["run_id"] = win["run_id"]
     except (OSError, ValueError, KeyError, Refused) as e:
         return refuse(stats, f"{a.out}/standing-window.json is missing or damaged ({type(e).__name__}); run `inputs` first")
     register_path = a.register or os.path.join(a.out, "OBLIGATIONS.tsv")
@@ -1386,6 +1396,11 @@ def cmd_prepare(a, stats):
             return refuse(stats, "; ".join(problems[:8]))
     board_items = fetch_board_snapshot(a.project)
     open_cards = load_waiting_cards(a.t3_home, end)
+    return prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards)
+
+
+def prepare_snapshot(a, stats, win, register_path, reg, board_items, open_cards):
+    end, run_id, today = check_fmt(win["end"]), win["run_id"], win["today"]
     withdrawn_cards = load_withdrawn_cards(a.t3_home, end)
     watchdog_status = load_watchdog_status(end, stats)
     thread_map = resolve_row_threads(a.out, reg)
@@ -1407,6 +1422,7 @@ def cmd_prepare(a, stats):
         withdrawn_cards=withdrawn_cards,
     )
     updates = tracked_updates(plan["to_check"], end, stats)
+    invalidate_judgments(a.out)
     if plan["reopened_register_rows"]:
         write_table(register_path, obligations.COLUMNS, reg + plan["reopened_register_rows"])
 
@@ -1474,7 +1490,8 @@ def read_reply_snapshot(plan, out, thread=None):
     for ref in refs:
         text = texts.get((ref["thread_id"], ref["message_id"]))
         if text is None or standing_narrow.sha256_hex(text) != ref["digest"]:
-            raise Refused("a prepared reply changed or disappeared, run prepare again")
+            invalidate_judgments(out)
+            raise Refused("a prepared reply changed or disappeared, run prepare and judge again")
         ref["text"] = text
     return refs
 
@@ -1518,6 +1535,8 @@ def cmd_merge_verdicts(a, stats):
         judged_path = a.judged or os.path.join(a.out, "narrow", "judged.jsonl")
         if not os.path.isfile(judged_path):
             return refuse(stats, f"missing judged file {judged_path}")
+        if a.judged and os.stat(judged_path).st_mtime_ns < os.stat(plan_path).st_mtime_ns:
+            return refuse(stats, "the judgment predates preparation, judge the current requests again")
         with open(judged_path, encoding="utf-8") as f:
             for lineno, line in enumerate(f, 1):
                 stripped = line.strip()
