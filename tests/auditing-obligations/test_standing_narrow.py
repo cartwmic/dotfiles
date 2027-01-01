@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(support.SCRIPTS))
@@ -812,14 +811,6 @@ class RealCallerJourneyTest(unittest.TestCase):
         os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
         return str(script)
 
-    def test_quiet_check_falls_back_when_withdrawal_read_is_locked(self):
-        import standing
-        with (patch.object(standing, "fetch_board_snapshot", return_value=[]),
-              patch.object(standing, "load_waiting_cards", return_value=[]),
-              patch.object(standing, "load_withdrawn_cards", side_effect=sqlite3.OperationalError("locked")),
-              patch.object(standing, "plan_sources", return_value=([], {}))):
-            self.assertIsNone(standing.quiet_board_check([], {}, {}, None, "2030-05-01T10:00:00Z", "2030-05-01", {}))
-
     def test_withdrawn_card_and_other_waiting_card_keep_board_only_request_tracked(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
             "key": "TASK-7", "title": "Send reports", "group": "started", "state": "In Progress",
@@ -1404,6 +1395,16 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual((remaining["type"], remaining["state"]), ("promise", "tracked"))
         self.assertIn("TASK-2", remaining["evidence"])
         self.assertNotIn("TASK-1", remaining["evidence"])
+
+        # The waiting-card query succeeds, but the withdrawal query cannot decode the result.
+        self.add_card("broken", "2030-05-02T13:00:00Z", {}, status="completed")
+        with sqlite3.connect(self.t3 / "userdata" / "statev2.sqlite") as db:
+            db.execute("ALTER TABLE workflow_runs ADD COLUMN result_json TEXT DEFAULT 'invalid'")
+        fallback = stand("inputs", "--now", "2030-05-03T12:00:00Z", "--run-id", "3008",
+                         "--t3-home", str(self.t3), env=env)
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertTrue(json.loads(fallback.stdout)["wake"])
+        self.assertIn("window_end=2030-05-02T12:00:00.000Z", (STATE / "standing/open.tsv").read_text())
 
     def test_settle_keeps_owner_decision_and_main_promise_and_retires_internal_promise(self):
         main_tid = "t-owner-main"
