@@ -1371,6 +1371,11 @@ print(json.dumps({'structuredContent': out}))
         steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting for its result."))
         self.assertEqual(hook(release), ({}, "pass-reactive-wakeup"))
 
+        turn("next", "next order", 40)
+        steps(("USER_INPUT", recorded(wrapper + "next order")))
+        self.assertEqual(hook(wrapper + "next order"), ({}, "pass"))
+
+        steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting for its result."))
         free = queue.read_text()
         for held in ({"stopped_plans": stop["stopped_plans"]}, {"held_threads": [tid]}):
             with self.subTest(held):
