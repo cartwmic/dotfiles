@@ -37,6 +37,7 @@ example:
 Wait is fixed at 10 minutes and quiet time at 5 hours. Without this file no notice is sent."""
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
+from card_story import question_heading as _question_heading  # noqa: E402
 from plain_sentence import first_sentence as _first_sentence  # noqa: E402
 
 
@@ -199,6 +200,9 @@ def question_first_sentence(item: dict) -> str:
             text = text[:-len(" Recommendation: " + rec)].strip()
         elif not rec and text.rfind(" Recommendation: ") > 0:
             text = text[:text.rfind(" Recommendation: ")].strip()
+        heading = _question_heading(text)
+        if heading:
+            return _first_sentence(heading[2:-2]).strip() or DEFAULT_SENTENCE
         return _first_sentence(text).strip() or DEFAULT_SENTENCE
     return _first_sentence(next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")).strip() or DEFAULT_SENTENCE
 

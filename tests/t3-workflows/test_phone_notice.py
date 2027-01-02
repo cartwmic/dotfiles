@@ -198,6 +198,22 @@ class PhoneNoticeTests(unittest.TestCase):
         self.assertEqual(r5.returncode, 0)
         self.assertEqual(self.f.ntfy.requests[4]["body"], "dotfiles: deploy the fix?")
 
+    def test_formatted_routine_card_sends_question_not_background(self):
+        formatted = {
+            "key": "r5:decision", "kind": "card", "mover": "card", "runId": "r5", "name": "decision",
+            "card_key": "check-daily-1",
+            "question": (
+                "This check makes sure nothing you asked for is forgotten.\n\n"
+                "**Should the check read everything once a day?**\n\n"
+                "- **Yes:** Read once a day.\n- **No:** Keep hourly.\n- **Advice:** Yes."
+            ),
+            "recommendation": "Yes.", "askedAt": iso_at(self.t0), "urgent": False,
+        }
+        self.f.set_items([formatted])
+        r = self.f.run("check", "--json", now_ms=self.t0 + 12 * 60_000)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.f.ntfy.requests[0]["body"], "Should the check read everything once a day?")
+
     # Example 3: An old question already notified is never repeated.
     def test_already_notified_old_question_is_never_repeated(self):
         old_card = make_card("r-old", "photos", "Sort old photos? Can wait.", self.t0)
