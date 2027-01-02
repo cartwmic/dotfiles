@@ -8529,6 +8529,38 @@ class PackageDir(unittest.TestCase):
         self.assertEqual(fb["used"], state_str)
         self.assertTrue(fb["error"])
 
+    def test_work_profile_opens_package_in_state_only(self):
+        work_script = self.tmp / "kgate-work"
+        work_script.write_text(render_script("work"))
+        loader = importlib.machinery.SourceFileLoader("kgate_work_pkg", str(work_script))
+        spec = importlib.util.spec_from_loader("kgate_work_pkg", loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        self.assertNotIn("KGATE_PACKAGE_DIR", module.__doc__ or "")
+
+        pkg_dir = self.tmp / "work-pkg"
+        work_dir = self.tmp / "work-checkout"
+        state_dir = self.tmp / "work-state"
+        for d in (pkg_dir, work_dir, state_dir):
+            d.mkdir()
+        state_dir.chmod(0o555)
+        self.addCleanup(state_dir.chmod, 0o755)
+        with self.assertRaises(OSError):
+            module.open_package_file(str(work_dir), str(state_dir), env={"KGATE_PACKAGE_DIR": str(pkg_dir)})
+
+        state_dir.chmod(0o755)
+        fallbacks = []
+        sentinel = 1_000_000_000
+        os.utime(state_dir, (sentinel, sentinel))
+        os.utime(work_dir, (sentinel, sentinel))
+        os.utime(pkg_dir, (sentinel, sentinel))
+        with module.open_package_file(
+            str(work_dir), str(state_dir), env={"KGATE_PACKAGE_DIR": str(pkg_dir)}, on_fallback=fallbacks.append
+        ) as f:
+            self._assert_package_dir(f, state_dir, untouched_dirs=(work_dir, pkg_dir), mtime_sentinel=sentinel)
+            self.assertEqual(os.listdir(state_dir), [])
+        self.assertEqual(fallbacks, [])
+
 
 if __name__ == "__main__":
     unittest.main()
