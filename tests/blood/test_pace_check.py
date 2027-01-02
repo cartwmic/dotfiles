@@ -1683,15 +1683,23 @@ print(json.dumps({'structuredContent': out}))
                          extra_env={"T3CODE_THREAD_ID": tid1}).stdout)["terminationBehavior"], "terminate")
         self.assertEqual(self.run_cli("release", tid1).returncode, 0)
         rel1 = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
-        # Quoted release inside a handoff must stay unconfirmed.
-        quoted = f"Explain this:\n\nUser message:\n{wrapper}{rel1}"
+        # Quoted release inside a handoff must stay unconfirmed (tested on its own thread so tid1 stays clean).
+        tid1_q = "google-handoff-quote"
+        self._add_thread(tid1_q, "antigravity", "gemini-4-neon", tid1_q)
+        self.assertEqual(self.run_cli("hold", tid1_q).returncode, 0)
+        self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "q-msg"}),
+                     extra_env={"T3CODE_THREAD_ID": tid1_q})
+        self.assertEqual(self.run_cli("release", tid1_q).returncode, 0)
+        rel_q = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        quoted = f"Explain this:\n\nUser message:\n{wrapper}{rel_q}"
         t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s1-quote",
-                     thread_id=tid1, role="user", created_at="2026-12-28T06:00:02Z",
+                     thread_id=tid1_q, role="user", created_at="2026-12-28T06:00:02Z",
                      payload_json=json.dumps({"text": quoted}))
         quoted_handoff = f"<user_request>\nContext handoff (full_thread_summary):\nsum\n\nUser message:\n{wrapper}{quoted}{suffix}"
-        self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": quoted_handoff}),
-                     extra_env={"T3CODE_THREAD_ID": tid1})
-        self.assertTrue(any(c["thread"] == tid1 for c in json.loads((self.state_dir / "queue.json").read_text())["held"]))
+        res_q = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": quoted_handoff}),
+                             extra_env={"T3CODE_THREAD_ID": tid1_q})
+        self.assertEqual(json.loads(res_q.stdout)["terminationBehavior"], "terminate")
+        self.assertTrue(any(c["thread"] == tid1_q and c["pending_nonce"] for c in json.loads((self.state_dir / "queue.json").read_text())["held"]))
         # Real delivered release inside Google handoff wrapper confirms delivery and prunes queue.
         t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s1-rel",
                      thread_id=tid1, role="user", created_at="2026-12-28T06:00:03Z",
