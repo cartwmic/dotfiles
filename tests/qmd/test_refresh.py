@@ -55,7 +55,7 @@ exit 0
 """
 FAKE_GATE = r"""#!/bin/sh
 echo "heavy-gate $1 $2 $3 $4 $5 | $7 $8 $9" >> "$FAKE/calls"
-echo "nice=$(ps -o nice= -p $$ | tr -d ' ')" >> "$FAKE/nice"
+echo "nice=$("$FAKE_PYTHON" -ISB -c 'import os, sys; print(os.getpriority(os.PRIO_PROCESS, int(sys.argv[1])))' $$)" >> "$FAKE/nice"  # not ps: it prints "-" at the idle class
 if [ -n "${FAKE_GATE_SLEEP:-}" ]; then echo $$ > "$FAKE/gate.pid"; exec sleep infinity; fi
 [ -z "${FAKE_GATE_EVICT:-}" ] || rm -f "$FAKE_GATE_EVICT"
 shift 3
@@ -121,7 +121,7 @@ class Env:
         if conf is not None:
             (self.root / "config" / "qmd").mkdir(parents=True)
             (self.root / "config" / "qmd" / "refresh.conf").write_text(conf)
-        self.env = dict(os.environ, HOME=str(self.home), FAKE=str(self.fake), FAKE_DB=str(self.cache / "qmd" / "index.sqlite"), XDG_CACHE_HOME=str(self.cache),
+        self.env = dict(os.environ, HOME=str(self.home), FAKE=str(self.fake), FAKE_PYTHON=_sys.executable, FAKE_DB=str(self.cache / "qmd" / "index.sqlite"), XDG_CACHE_HOME=str(self.cache),
                         XDG_STATE_HOME=str(self.state), XDG_CONFIG_HOME=str(self.root / "config"), AGENT_HARNESS_GUARD_LOG=str(self.root / "guard.jsonl"),
                         PATH="%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin, QMD_REFRESH_GRACE="1")
         self.clock = FakeClock(self.root, self.env, start=int(time.time()))
@@ -250,6 +250,24 @@ class RefreshTest(Base):
             "qmd update | par=unset",
             "qmd embed --timeout 0 --max-docs-per-batch 50 --max-batch-mb 8 | par=1",
         ])
+
+    def test_both_priority_checks_hold_at_the_idle_class_and_refuse_a_wrong_priority(self):
+        # The morning run of the full check is at the idle class. macOS has none: there the same runs are at the normal one.
+        idle = (lambda: os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))) if hasattr(os, "SCHED_IDLE") else None
+        checks = ["test_cleanup.CleanupTest.test_first_run_ends_the_same_gate_job_with_a_plain_cleanup",
+                  "test_refresh.RefreshTest.test_update_then_embed_in_one_gate_call_with_the_low_memory_flags"]
+        real = SCRIPT.read_text()
+        self.assertEqual(real.count(" nice -n 10 perl "), 1)
+        for start, seen in ((" nice -n 10 perl ", None), (" nice -n 5 perl ", "nice=5"), (" perl ", "nice=0")):
+            with self.subTest(start=start):
+                wrapper = self.e.root / "wrapper"
+                wrapper.write_text(real.replace(" nice -n 10 perl ", start))
+                done = subprocess.run([_sys.executable, "-B", "-m", "unittest", *checks], cwd=Path(__file__).parent, env={**os.environ, "QMD_REFRESH_SCRIPT": str(wrapper)},
+                                      preexec_fn=idle, capture_output=True, text=True, timeout=120)
+                self.assertIn("Ran 2 tests", done.stderr)
+                self.assertEqual(done.returncode == 0, seen is None, done.stderr)
+                if seen:
+                    self.assertEqual(done.stderr.count("['%s'] != ['nice=10']" % seen), 2, done.stderr)
 
     def test_success_writes_the_stamp_and_status_reads_it(self):
         self.assertEqual(self.e.run(), 0)
