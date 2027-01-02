@@ -1130,6 +1130,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertGreater(sum(p.endswith("/issues/") for p in reqs1), 1)
         by_key = lambda board: {j["key"]: j for j in board["jobs"]}
         self.assertIn("th-1", by_key(first)["WORK-1"]["workers"])
+        self.assertIn(card_id, by_key(first)["WORK-4"]["handoff"])
         self.assertFalse(by_key(first)["WORK-4"].get("released"))
         second, reqs2, c2 = run_list()
         self.assertEqual((c2, second), ("hit", first))
@@ -1144,6 +1145,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(sum(p.endswith("/issues/") for p in reqs_moved), 1)
         self.assertNotIn("th-1", by_key(moved)["WORK-1"]["workers"])
         self.assertIn("th-1", by_key(moved)["WORK-3"]["workers"])
+        self.assertEqual(by_key(moved)["WORK-4"]["handoff"], "")
+        self.assertFalse(by_key(moved)["WORK-4"]["waits_for_owner"])
         self.assertTrue(by_key(moved)["WORK-4"].get("released"))
         self.state["items"][0]["priority"] = "urgent"
         self.state["items"][0]["updated_at"] = "2027-01-01T10:10:00Z"
