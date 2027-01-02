@@ -102,7 +102,7 @@ process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
 });
 `, { mode: 0o755 });
 process.env.OPEN_ITEMS_BIN = path.join(mdir, 'open-items');
-// A second `t3` that records its argv and answers as T3 does for the commands the rules run (start: a waiting run; questions: none open;
+// A second `t3` that records its argv and answers as T3 does for the commands the rules run (start: a waiting run; questions: a decision and a gate;
 // signal: delivered). It is first on PATH; the decision commands are linked into the same folder and call it through DECISION_T3_BIN.
 const rdir = fs.mkdtempSync(path.join(tmpRoot, 'rule-t3-'));
 const rlog = path.join(rdir, 'argv.jsonl');
@@ -112,9 +112,12 @@ fs.writeFileSync(openItemsStub, "#!/bin/sh\necho '{}'\n", { mode: 0o755 });
 fs.writeFileSync(path.join(rdir, 't3'), `#!${process.execPath}
 const a = process.argv.slice(2);
 require('fs').appendFileSync(${JSON.stringify(rlog)}, JSON.stringify(a) + '\\n');
-if (process.env.RULE_T3_EXIT === '1') { process.stderr.write('t3: refused\\n'); process.exit(1); }   // RULE_T3_EXIT=1 plays T3 refusing the command
+if (process.env.RULE_T3_EXIT === a[1]) { process.stderr.write('t3: refused\\n'); process.exit(1); }   // RULE_T3_EXIT=1 plays T3 refusing the command
 if (a[1] === 'start') process.stdout.write(JSON.stringify({ run: { id: 'run-k', status: 'waiting', endedAt: null }, steps: [] }) + '\\n');
-else if (a[1] === 'questions') process.stdout.write('[]\\n');
+else if (a[1] === 'questions') process.stdout.write(JSON.stringify([
+  {runId:'run-x',name:'decision',request:{data:{key:'k1'}}},
+  {runId:'run-9',name:'approve',request:{title:'Plan?'}}
+]) + '\\n');
 else process.stdout.write('Delivered.\\n');
 process.exit(0);
 `, { mode: 0o755 });
@@ -126,13 +129,16 @@ fs.writeFileSync(path.join(rdir, 'shartifact-publish'), '#!/bin/sh\ncat >/dev/nu
 const runRuleCommandStatus = (command, refuse = false) => {
   fs.writeFileSync(rlog, '');
   const before = strays();
-  const env = { ...process.env, STEWARD_HOSTNAME: "omarchy", PATH: `${rdir}:${process.env.PATH}`, SEAT_MODELS_BIN: '/bin/false', RULE_T3_EXIT: refuse ? '1' : '0', DECISION_T3_BIN: path.join(rdir, 't3'), OPEN_ITEMS_BIN: openItemsStub, DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
+  const env = { ...process.env, STEWARD_HOSTNAME: "omarchy", PATH: `${rdir}:${process.env.PATH}`, SEAT_MODELS_BIN: '/bin/false', RULE_T3_EXIT: refuse || '', DECISION_T3_BIN: path.join(rdir, 't3'), OPEN_ITEMS_BIN: openItemsStub, DECISION_CLI_LOG: path.join(rdir, 'cli.jsonl'), XDG_STATE_HOME: rdir };
   delete env.T3CODE_CLI_PATH;
   const res = require('node:child_process').spawnSync('bash', ['-c', `${command}\necho "STILL-OPEN:$?"`], { encoding: 'utf8', env });
   const after = strays();
   if (after.join() !== before.join()) fail(`the command left a temp file behind: ${after.filter((f) => !before.includes(f))}`);
   const got = fs.readFileSync(rlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-  if (got.length !== 1) fail(`the command called t3 ${got.length} times: ${command.slice(0, 200)} STDERR ${res.stderr} STATUS ${res.status}`);
+  if (command.startsWith('decision-answer send')) {
+    same(got.shift(), ['workflow','questions','--json'], 'check target before signal');
+  }
+  if (got.length !== (refuse === 'questions' ? 0 : 1)) fail(`the command called t3 ${got.length} times: ${command.slice(0, 200)} STDERR ${res.stderr} STATUS ${res.status}`);
   const open = /STILL-OPEN:(\d+)\s*$/.exec(res.stdout || '');
   if (!open) fail(`the command closed the shell it ran in (no STILL-OPEN after it): ${JSON.stringify(res.stdout)}`);
   return { status: Number(open[1]), argv: got[0] };
@@ -146,7 +152,7 @@ const fill = (text, vars) => Object.entries(vars).reduce((t, [k, v]) => t.split(
 // The answer command of canonical/skills/main-inbox/SKILL.md: the note through the heredoc, then the signal. Returns what the signal got as its arguments.
 const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => {
   const r = RULES.p26;
-  const argv = runRuleCommand(`${fill(r.send, { runId, name, n: String(n), choice })}\n${note}\n${r.close}`);
+  const argv = runRuleCommand(`${fill(r.send, { question: "k1", runId, name, n: String(n), choice })}\n${note}\n${r.close}`);
   const at = (flag) => argv[argv.indexOf(flag) + 1];
   return { run: at('--run'), wait: at('--wait'), id: at('--id'), value: argv[argv.length - 1] };
 };
@@ -429,7 +435,7 @@ same(decRows().find((x) => x.outcome === 'answered').answeredBy, 'Decision inbox
 FORWARD = r"""
 const GATE = 'gate-run-9:gate-ask';
 const COORD = 'coord-thread';
-const SEND = 'decision-answer send --run gate-run-9 --wait gate-ask --id k1-1 --choice pick --reason-stdin';
+const SEND = "decision-answer send --run gate-run-9 --wait gate-ask --question 'Plan?' --id k1-1 --choice pick --reason-stdin";
 const matchFor = (out, code = 0) => { fs.writeFileSync(mout, out); fs.writeFileSync(mcode, String(code)); };
 const stubCalls = () => (fs.existsSync(mlog) ? fs.readFileSync(mlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const forwardRows = () => logRows().filter((x) => x.stage === 'forward-gate');
@@ -439,7 +445,7 @@ for (const replyThreadId of [COORD, REPLY]) {
   fresh();
   const s = await sim.start('k1', base({replyThreadId, choices: ['approve', 'reject'], readerText: '**Proceed?**'}));
   const q = sim.questions('decision')[0];
-  matchFor(JSON.stringify({gate: GATE, rule: 'link'}));
+  matchFor(JSON.stringify({gate: GATE, title: 'Plan?', rule: 'link'}));
   await sim.signal(s.runId, q.name, 'ans-independent-1', '{"choice":"approve"}');
   same(sim.result(s.runId), {outcome:'answered', key:'k1', choice:'approve'}, 'independent decision completed');
   same(calls().filter(c => !isNewCard(c)).map(c => [c.id, c.stdin]), [[replyThreadId, 'Decision k1: approve.' + BY]], 'only the decision recipient gets the answer');
@@ -448,7 +454,7 @@ for (const replyThreadId of [COORD, REPLY]) {
 
 // 1. route: the card's reply thread is the Coordinator. The answer arrives once (from reply) and the forward sends only the routing line.
 fresh();
-matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+matchFor(JSON.stringify({ gate: GATE, title: 'Plan?', rule: 'item' }));
 const s1 = await sim.start('k1', base({ replyThreadId: COORD, item: 'AGENT-7' }));
 const q1 = sim.questions('decision')[0];
 await sim.signal(s1.runId, q1.name, `ans-${s1.runId}-1`, '{"choice":"pick","reason":"because"}');
@@ -463,7 +469,7 @@ same(JSON.parse(stubCalls()[0].stdin).runId, s1.runId, 'route: the match gets th
 
 // 2. full: a different reply thread. The Coordinator gets the header, the send line and the answer text; a flagged answer keeps its flag and its last line.
 fresh();
-matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+matchFor(JSON.stringify({ gate: GATE, title: 'Plan?', rule: 'item' }));
 const s2 = await sim.start('k1', base());
 const q2 = sim.questions('decision')[0];
 await sim.signal(s2.runId, q2.name, `ans-${s2.runId}-1`, '{"choice":"merge"}', { force: true });
@@ -487,7 +493,7 @@ same(coordLines().length, 1, 'none: only the reply');
 
 // 4. failure: --match exits 1. The forward writes card-answer-forward-failed; the normal reply still goes out.
 fresh();
-matchFor(JSON.stringify({ gate: GATE, rule: 'item' }), 1);
+matchFor(JSON.stringify({ gate: GATE, title: 'Plan?', rule: 'item' }), 1);
 const s4 = await sim.start('k1', base());
 const q4 = sim.questions('decision')[0];
 await sim.signal(s4.runId, q4.name, `ans-${s4.runId}-1`, '{"choice":"pick","reason":"because"}');
@@ -496,7 +502,7 @@ same(toThread(REPLY).map((c) => c.stdin), ['Decision k1: pick. because' + BY], '
 
 // 5. failure: there is no such Coordinator thread. The row names the thread, so the measures can look for the answer there.
 fresh();
-matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+matchFor(JSON.stringify({ gate: GATE, title: 'Plan?', rule: 'item' }));
 setFail([COORD]);
 const s5 = await sim.start('k1', base());
 const q5 = sim.questions('decision')[0];
@@ -506,14 +512,14 @@ same(toThread(REPLY).length, 1, 'failed send: the reply still goes out');
 
 // 6. one thread under two spellings: the reply thread is the Coordinator with `mcp:` in front. The answer is there once, so only the routing line follows.
 fresh();
-matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+matchFor(JSON.stringify({ gate: GATE, title: 'Plan?', rule: 'item' }));
 const s6 = await sim.start('k1', base({ replyThreadId: `mcp:${COORD}` }));
 await sim.signal(s6.runId, 'decision', `ans-${s6.runId}-1`, '{"choice":"pick","reason":"because"}');
 same([toThread(`mcp:${COORD}`).length, coordLines().length, coordLines()[0].includes('with the answer above')], [1, 1, true], 'mcp: form: the answer once, then the routing line');
 
 // 7. the reply never reached the Coordinator: the forward carries the answer itself and does not point at one above.
 fresh();
-matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+matchFor(JSON.stringify({ gate: GATE, title: 'Plan?', rule: 'item' }));
 setFail([`mcp:${COORD}`]);
 const s7 = await sim.start('k1', base({ replyThreadId: `mcp:${COORD}` }));
 await sim.signal(s7.runId, 'decision', `ans-${s7.runId}-1`, '{"choice":"pick","reason":"because"}');
@@ -521,7 +527,7 @@ same([coordLines().length, coordLines()[0].endsWith('Decision k1: pick. because'
 
 // 8. the owner waved the card away: no answer to deliver, so the gate is left waiting.
 fresh();
-matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+matchFor(JSON.stringify({ gate: GATE, title: 'Plan?', rule: 'item' }));
 const s8 = await sim.start('k1', base({ replyThreadId: COORD }));
 await sim.signal(s8.runId, 'decision', `ans-${s8.runId}-1`, '{"choice":"dismissed"}');
 same([coordLines(), forwardRows().length], [['Decision k1: dismissed.' + BY], 0], 'a dismissed card says so once and gives the gate no answer');
@@ -623,7 +629,7 @@ const forwardRows = () => logRows().filter((x) => x.stage === 'forward-gate');
 fresh();
 delete process.env.AGENT_COORDINATOR_THREAD_ID;
 fs.rmSync(path.join(tmpState, 'agent-ops', 'coordinator-thread-id'), { force: true });
-matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+matchFor(JSON.stringify({ gate: GATE, title: 'Plan?', rule: 'item' }));
 const s = await sim.start('k1', base());
 const q = sim.questions('decision')[0];
 await sim.signal(s.runId, q.name, `ans-${s.runId}-1`, '{"choice":"pick","reason":"because"}');
@@ -640,7 +646,7 @@ const matchFor = (out, code = 0) => { fs.writeFileSync(mout, out); fs.writeFileS
 const stubCalls = () => (fs.existsSync(mlog) ? fs.readFileSync(mlog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const forwardRows = () => logRows().filter((x) => x.stage === 'forward-gate');
 fresh();
-matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+matchFor(JSON.stringify({ gate: GATE, title: 'Plan?', rule: 'item' }));
 const s = await sim.start('k1', base());
 const q = sim.questions('decision')[0];
 await sim.signal(s.runId, q.name, `ans-${s.runId}-1`, '{"choice":"pick","reason":"because"}');
@@ -664,7 +670,7 @@ PENDING_REPLAY = r"""
 const GATE = 'gate-run-9:gate-ask';
 const matchFor = (out, code = 0) => { fs.writeFileSync(mout, out); fs.writeFileSync(mcode, String(code)); };
 fresh();
-matchFor(JSON.stringify({ gate: GATE, rule: 'item' }));
+matchFor(JSON.stringify({ gate: GATE, title: 'Plan?', rule: 'item' }));
 const s = await sim.start('k1', base({ replyThreadId: 'coord-thread' }));
 const rec = recs.find((r) => r.id === s.runId);
 const keys = Object.keys(rec.journal);
@@ -716,17 +722,21 @@ same(q.request.data.background, JSON.parse(body).background, 'writer notes survi
 if (q.request.title.includes('A large list')) fail('background in card title');
 if (!q.request.title.includes('Don\'t merge "it"?')) fail(`the title lost the quotes: ${q.request.title}`);
 // the gate command (`decision-answer --help`): the same recipe with a note, ending in the cleanup
-const g = runRuleCommand(`${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`);
+const g = runRuleCommand(`${fill(c.gate, { title: 'Plan?', 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`);
 same(JSON.parse(g[g.length - 1]), { choice: 'other', reason: OUT_NOTE }, 'the gate signal carries the note byte for byte');
 // a refusal keeps its non-zero exit (the cleanup must not hide it), in all three commands, and the temp file is still removed
 const refusals = [
-  ['main-inbox answer', `${fill(RULES.p26.send, { runId: 'run-x', name: 'decision', n: '1', choice: 'pick' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
+  ['main-inbox answer', `${fill(RULES.p26.send, { question: "k1", runId: 'run-x', name: 'decision', n: '1', choice: 'pick' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
   ['decision-open start', `${c.open}\n${body}\n${c.close}`],
-  ['decision-answer gate', `${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
+  ['decision-answer gate', `${fill(c.gate, { title: 'Plan?', 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
 ];
 for (const [what, cmd] of refusals) {
-  const r = runRuleCommandStatus(cmd, true);
-  same(r.status, 1, `${what}: a refusing t3 gives a non-zero exit`);
+  const steps = cmd.startsWith('decision-answer send') ? ['questions', 'signal'] : ['start'];
+  for (const step of steps) {
+    const r = runRuleCommandStatus(cmd, step);
+    same(r.status, 1, what + ': refusal at ' + step);
+    if (step === 'signal') same(r.argv[1], 'signal', 'the lookup succeeded before the refusal');
+  }
 }
 """)
 

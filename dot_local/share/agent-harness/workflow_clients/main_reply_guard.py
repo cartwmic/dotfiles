@@ -43,12 +43,12 @@ _MONTHS = (
 _DATE_MD_RE = re.compile(rf"\b(?:{_MONTHS}\s+\d{{1,2}}(?:st|nd|rd|th)?|\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTHS})\b", re.I)
 _UNIT_RE = re.compile(
     r"\b\d+(?:,\d{3})*(?:\s*(?:[-–—]|to)\s*\d+(?:,\d{3})*)?\s+"
-    r"(?:(?:open|real|clean|new|old|other|more|full|short|waiting|pending|active|completed|running|finished|remaining|extra|total|earlier|later|incomplete|wrongly)\s+)?"
+    r"(?:(?:open|real|clean|new(?:er)?|old|other|more|full|short|waiting|pending|active|completed|running|finished|remaining|extra|total|earlier|later|incomplete|wrongly)\s+)?"
     r"(?:minutes?|mins?|hours?|hrs?|days?|seconds?|secs?|weeks?|months?|years?|"
-    r"points?|jobs?|chats?|tickets?|questions?|cards?|items?|lines?|files?|bytes?|chars?|characters?|"
+    r"euros?|dollars?|pounds?|submissions?|points?|jobs?|chats?|tickets?|questions?|cards?|items?|lines?|files?|bytes?|chars?|characters?|"
     r"KB|MB|GB|GiB|TB|ms|W|watts?|photos?|runs?|misses?|agents?|copies|replies|entries|messages?|"
     r"notices?|results?|pages?|rounds?|findings?|checks?|tests?|slots?|employees?|groups?|limits?|"
-    r"versions?|parts?|steps?|words?|sentences?|blocks?|links?|records?|threads?|models?|servers?|"
+    r"versions?|parts?|steps?|words?|sentences?|blocks|links?|records?|threads?|models?|servers?|"
     r"drives?|disks?|bays?|ports?|cords?|outlets?|plugs?|batteries|sensors?|units?|times?|tries|turns?|ones?)\b",
     re.I,
 )
@@ -80,7 +80,7 @@ _LOW_IS_YES_RE = re.compile(r"\b(?:is|are)\s+#?(\d+)\s+a\s+(?:yes|no)\b", re.I)
 _LOW_QUOTED_CMD_RE = re.compile(
     r"""["']([^"'\n]{1,200})["']""",
 )
-_LOW_CMD_PAIR_RE = re.compile(
+_CMD_PAIR_RE = re.compile(
     r"\b(\d+)\s+(?:yes|no|block|approve|reject|done|cannot|skip|rule[- ]only|round[- ]two[- ]complete|only[- ]one|no[- ]change|repairs[- ]only|final[- ]read)\b",
     re.I,
 )
@@ -155,9 +155,29 @@ def _expand_num_list(snippet: str, allowed: set[int]) -> set[int]:
     return out
 
 
-def strip_non_card_numbers(text: str) -> str:
+def strip_non_card_numbers(text: str, open_numbers: set[int]) -> str:
     """Remove URLs, code spans, timestamps, dates, percentages, ratios, PR/ticket refs, and unit quantities."""
-    s = _URL_OR_CODE_RE.sub(" ", text)
+    def keep_answer(match: re.Match[str]) -> str:
+        token = match[0]
+        if token.startswith("`") and _CMD_PAIR_RE.fullmatch(token[1:-1].strip()):
+            return token[1:-1]
+        return " "
+
+    s = _URL_OR_CODE_RE.sub(keep_answer, text)
+
+    def grouped_number(match: re.Match[str]) -> str:
+        # A compact list of open questions is ambiguous. Keep checking it.
+        if match[1]:
+            return match[0]
+        parts = match[0].split(",")
+        if all(part.isdigit() and int(part) in open_numbers for part in parts):
+            return match[0]
+        return " "
+
+    s = re.sub(
+        rf"\b(questions|cards|decisions)\s*:?\s*{_NUM_LIST}|(?<![#\w])\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?\b",
+        grouped_number, s, flags=re.I,
+    )
     for pat in (_ISO_DATE_RE, _TIME_RE, _PCT_RE, _DECIMAL_RE, _CURRENCY_RE, _TICKET_RE, _PR_OR_ISSUE_RE, _RATIO_RE, _DATE_MD_RE, _UNIT_RE):
         s = pat.sub(" ", s)
     return s
@@ -191,7 +211,7 @@ def _extract_legacy_low_numbers(
         if n in low_open:
             named.add(n)
     for m in _LOW_QUOTED_CMD_RE.finditer(cleaned):
-        for pm in _LOW_CMD_PAIR_RE.finditer(m.group(1)):
+        for pm in _CMD_PAIR_RE.finditer(m.group(1)):
             n = int(pm.group(1))
             if n in low_open:
                 named.add(n)
@@ -236,7 +256,7 @@ def extract_open_numbers_with_ambiguous(
     """Return `(referenced, ambiguous_low)` open card numbers in `reply_text`."""
     if not reply_text or not open_numbers:
         return [], []
-    cleaned = strip_non_card_numbers(reply_text)
+    cleaned = strip_non_card_numbers(reply_text, open_numbers)
     high_open = {n for n in open_numbers if n > _LEGACY_MAX}
     low_open = {n for n in open_numbers if 1 <= n <= _LEGACY_MAX}
     found: set[int] = set()
