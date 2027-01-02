@@ -70,7 +70,7 @@ pod side is a POSIX sh script that prints the same markers. See "A second cluste
 
 Env: KGATE_SSH (default: ~/.config/kgate/host, rendered from the chezmoi data keys sshHosts.kgate and the optional sshHosts.kgateFallback), KGATE_SSH_KEY (default ~/.ssh/homelab).
 Either one is a single user@address or an ordered list (commas or lines). At job start kgate uses the first host that answers ssh and says which.
-KGATE_PACKAGE_DIR optionally names the folder for the unlinked shipping archive (default: the worktree root, falling back to state on OSError, recorded as package_fallback in log.jsonl).
+KGATE_PACKAGE_DIR (personal profile) optionally names the folder for the unlinked shipping archive (default: the worktree root, falling back to state on OSError, recorded as package_fallback in log.jsonl).
 The same file runs in the pod as `kgate.py --pod JOB.json`: it verifies the tree hash, checks the tool versions,
 runs CMD and reports peak memory. Needs python3 3.11+ in the image.
 """
@@ -2449,7 +2449,8 @@ def state_dir():
 
 
 def open_package_file(work_dir, state_dir, env=None, on_fallback=None):
-    """Unlinked temporary file for the shipping archive: KGATE_PACKAGE_DIR when set and writable, else work_dir, falling back to state_dir on OSError."""
+    """Unlinked temporary file for the shipping archive: on personal, KGATE_PACKAGE_DIR when set and writable, else work_dir, falling back to state_dir on OSError; on other profiles, state_dir."""
+{{- if eq .profile "personal" }}
     env = os.environ if env is None else env
     preferred = env.get("KGATE_PACKAGE_DIR") or work_dir
     try:
@@ -2457,6 +2458,7 @@ def open_package_file(work_dir, state_dir, env=None, on_fallback=None):
     except OSError as e:
         if on_fallback is not None:
             on_fallback({"preferred": preferred, "used": state_dir, "error": e.strerror or str(e)})
+{{- end }}
     return tempfile.TemporaryFile(dir=state_dir)
 
 
