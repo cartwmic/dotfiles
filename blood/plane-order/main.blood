@@ -342,6 +342,11 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         }
     }
     let whole_progress_failed = row.failed.contains("progress")
+    // Record progress recoveries (and new partial failures) before writing labels, so a failed label write cannot hide a job's recovery.
+    if !whole_progress_failed && unread_jobs.len() < started_count {
+        let _ = update_progress_failures(mut state, unread_jobs.clone(), now_ms)
+        save(p, state)?
+    }
     let changes: Vec<Activity> = []
     for change in activity(jobs, pace.paused, board.label_names, facts) {
         if changes.len() < LABELS_AT_ONCE {
@@ -365,8 +370,6 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     }
     state.failing_since_ms = 0
     state.told_stale = false
-    state.progress_failing = Map.new()
-    state.progress_told = []
     save(p, state)?
 }
 

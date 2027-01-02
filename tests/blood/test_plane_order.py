@@ -170,6 +170,17 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(warned2.count("coordinator routine|"), 1)
         self.assertIn("JOB-3", warned2)
         self.assertNotIn("JOB-2", warned2)
+        # If JOB-2 recovers while an activity label write fails, JOB-2's warning state is still cleared so a later outage alerts again.
+        self.labels = ["Step 2: building"]
+        client = (self.dir / "plane-item").read_text()
+        self.script("plane-item", client.split("\n", 2)[2].replace('case "$*" in', 'case "$*" in activity*) exit 1;;', 1))
+        (self.dir / "facts").write_text(json.dumps([dict(key="JOB-1", requested=True), dict(key="JOB-2", requested=True), dict(key="JOB-3", requested=True)]))
+        self.assertEqual(self.run_it().returncode, 1)
+        saved = json.loads(state.read_text())
+        self.assertEqual(saved["progress_failing"], {})
+        self.assertEqual(saved["progress_told"], [])
+        self.script("plane-item", client.split("\n", 2)[2])
+        self.labels = ["Paused"]
         # A later whole-board failure still gets its own 30-minute urgent alarm.
         (self.dir / "warned").unlink()
         (self.dir / "facts").write_text("broken")

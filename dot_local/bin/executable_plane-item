@@ -1511,13 +1511,13 @@ def gh_json(*args):
 
 
 def gitea_pull(gf, slug, number, host=None):
-    """Read one pull request from Gitea in the same shape as `gh pr view`. Returns None only on 404; raises Failure on server/network errors."""
+    """Read one pull request from Gitea in the same shape as `gh pr view`. Returns None only on authenticated 404; raises Failure on server/network/auth errors."""
     if gf is None:
         return None
     try:
         pull = gf.request("GET", "/repos/%s/pulls/%s" % (slug, number), host=host, timeout=10)
     except gf.GiteaError as exc:
-        if exc.status == 404:
+        if exc.status == 404 and gf.gitea_token(host):
             return None
         raise Failure("cannot read pull %s %s from Gitea (%s)" % (slug, number, exc)) from exc
     except (OSError, ValueError) as exc:
@@ -1570,9 +1570,10 @@ def kept_pull(repo, number, expected_head="", gf=None):
     else:
         gh_pull = gh_json("pr", "view", str(number), "-R", slug, "--json", "state,mergeCommit,files,headRefOid")
         if gh_pull is None:
-            found = gitea_pull(gf, slug, number)
-            if found is None:
+            gt_pull = gitea_pull(gf, slug, number)
+            if gt_pull is None or (expected_head and gt_pull.get("headRefOid") != expected_head and gt_pull.get("_mirror")):
                 raise Failure("cannot read %s from GitHub or Gitea" % name)
+            found = gt_pull
         elif expected_head and gh_pull.get("headRefOid") != expected_head and gf is not None:
             gt_pull = gitea_pull(gf, slug, number)
             if gt_pull is not None and (gt_pull.get("headRefOid") == expected_head or not gt_pull.get("_mirror")):

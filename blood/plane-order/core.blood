@@ -360,7 +360,7 @@ pub struct ProgressError {
     pub urgent: bool
 }
 
-/// Names the affected jobs when only part of the board failed progress; whole-board progress failures (including when no started job succeeded) stay urgent.
+/// Names every affected job when only part of the board failed progress; whole-board progress failures (including when no started job succeeded) stay urgent.
 pub fn progress_failure_detail(unread_jobs: [str], whole_failed: bool, started_count: u64) -> ProgressError {
     if whole_failed || unread_jobs.is_empty() || unread_jobs.len() >= started_count {
         if !whole_failed && started_count == 1 && unread_jobs.len() == 1 {
@@ -368,11 +368,9 @@ pub fn progress_failure_detail(unread_jobs: [str], whole_failed: bool, started_c
         }
         return ProgressError { detail: "the order is current, but the progress of the jobs could not be read", urgent: true }
     }
-    let shown: Vec<str> = []
-    let limit: u64 = if unread_jobs.len() > 5 { 5 } else { unread_jobs.len() }
-    for i in 0..limit { shown.push(unread_jobs[i].clone()) }
-    let names = std.text.join(shown, ", ")
-    if unread_jobs.len() > 5 { names.push(" and ${unread_jobs.len() - 5} more") }
+    let list: Vec<str> = []
+    for key in unread_jobs { list.push(key.clone()) }
+    let names = std.text.join(list, ", ")
     ProgressError { detail: "the order and other jobs are current, but the progress of $names could not be read", urgent: false }
 }
 

@@ -226,7 +226,7 @@ test "a partial progress failure names the affected jobs and tracks each job sep
     let few = progress_failure_detail(["A-1", "A-2"], false, 5)
     assert !few.urgent && few.detail.contains("A-1, A-2")
     let many = progress_failure_detail(["A-1", "A-2", "A-3", "A-4", "A-5", "A-6", "A-7"], false, 10)
-    assert !many.urgent && many.detail.contains("A-5 and 2 more")
+    assert !many.urgent && many.detail.contains("A-1, A-2, A-3, A-4, A-5, A-6, A-7")
     let all = progress_failure_detail(["A-1", "A-2"], false, 2)
     assert all.urgent && all.detail == "the order is current, but the progress of the jobs could not be read"
     let whole = progress_failure_detail([], true, 5)

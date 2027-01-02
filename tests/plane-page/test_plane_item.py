@@ -525,6 +525,7 @@ class PlaneItemTests(unittest.TestCase):
             ("cartwmic/home-app", "4"): dict(state="closed", merged=False, merge_commit_sha="", head=dict(sha="head-wp-4"), base=dict(repo=dict(mirror=False))),
             ("cartwmic/migrated", "1"): dict(state="open", merged=False, merge_commit_sha="", head=dict(sha="new-gt-sha"), base=dict(repo=dict(mirror=False))),
             ("cartwmic/dotfiles", "77"): dict(state="closed", merged=True, merge_commit_sha=commit, head=dict(sha="head-dot-77"), base=dict(repo=dict(mirror=False))),
+            ("cartwmic/mirrored-gh", "5"): dict(state="closed", merged=True, merge_commit_sha="m-old", head=dict(sha="stale-mirror-sha"), base=dict(repo=dict(mirror=True))),
         }
         gitea_files = {("cartwmic/dotfiles", "77"): [dict(filename="dot_local/bin/executable_plane-item")]}
         gitea_hits = []
@@ -538,6 +539,11 @@ class PlaneItemTests(unittest.TestCase):
                 gitea_hits.append(path)
                 if gitea_down[0]:
                     self.send_response(502)
+                    self.end_headers()
+                    return
+                if not self.headers.get("Authorization"):
+                    # Gitea hides private repos as 404 when unauthenticated.
+                    self.send_response(404)
                     self.end_headers()
                     return
                 m = re.fullmatch(r"/api/v1/repos/([^/]+/[^/]+)/pulls/(\d+)(/files)?", path)
@@ -597,6 +603,12 @@ class PlaneItemTests(unittest.TestCase):
         cache_dir.mkdir(parents=True, exist_ok=True)
         (cache_dir / (urllib.parse.quote("pull cartwmic/migrated 1", safe="") + ".json")).write_text(
             json.dumps(dict(state="MERGED", mergeCommit=dict(oid="old-gh-merge"), files=[])))
+        # Unauthenticated Gitea 404 (private repo hidden without token) must fail closed and NOT cache the stale GitHub merge.
+        no_tok_env = {**env, "GITEA_TOKEN": ""}
+        unauth_run = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-2=2027-01-01T17:00:00Z", env=no_tok_env)
+        self.assertEqual(unauth_run.returncode, 0, unauth_run.stderr)
+        self.assertEqual(json.loads(unauth_run.stdout), [], "signed-out 404 on Gitea must fail closed")
+        self.assertIn("AGENT-2", self.rows()[-1]["failed"][0])
         # First read with Gitea temporarily returning 502: migrated repo AGENT-2 must fail cleanly and NOT cache the stale GitHub merge.
         gitea_down[0] = True
         down_run = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-2=2027-01-01T17:00:00Z", env=env)
@@ -630,6 +642,14 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(done3.returncode, 0, done3.stderr)
         self.assertEqual(json.loads(done3.stdout), [], "explicit GitHub URL fails instead of falling back to Gitea")
         self.assertEqual(gitea_hits.count("/api/v1/repos/cartwmic/home-app/pulls/2"), hits_explicit)
+        # When GitHub fails, a Gitea mirror PR with a different head must not be accepted as a fallback.
+        (records / "actions.jsonl").write_text(json.dumps(dict(
+            ts="2027-01-01T17:03:00Z", action="review", stage="evidence", intent="a",
+            repo="cartwmic/mirrored-gh", pr=5, head="real-gh-sha",
+        )) + "\n")
+        done4 = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:04:00Z", env=env)
+        self.assertEqual(done4.returncode, 0, done4.stderr)
+        self.assertEqual(json.loads(done4.stdout), [], "mismatched Gitea mirror must not satisfy failed GitHub read")
 
     def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
         self.state.update(identifier="AGENT", items=items(2, "s-prog"))
