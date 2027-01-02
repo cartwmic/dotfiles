@@ -181,7 +181,7 @@ export function runText(bin: string, args: string[], opts: { timeout: number; in
     let timedOut = false;
     const child = execFile(bin, args, { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
       clearTimeout(timer);
-      if (err) reject(timedOut ? new Error(`${path.basename(bin)} timed out after ${opts.timeout} ms`) : err); // a timeout settles when the killed child has really gone
+      if (err) reject(timedOut ? Object.assign(new Error(`${path.basename(bin)} timed out after ${opts.timeout} ms`), { timedOut: true }) : err); // a timeout settles when the killed child has really gone
       else resolve(String(stdout));
     });
     const timer = setTimeout(() => {
@@ -263,12 +263,24 @@ function stuckRuns(rows: RunRow[]): RunRow[] {
   return rows.filter((r) => r.id && r.status === "failed");
 }
 const WORKFLOW_LIST_LIMIT = 50;
+const WORKFLOW_LIST_TIMEOUT_MS = 5_000;
 const WORKFLOW_LIST_QUERIES: readonly (readonly string[])[] = [
   ["workflow", "list", "--status", "running", "--json"],
   ["workflow", "list", "--status", "waiting", "--json"],
   ["workflow", "list", "--status", "paused", "--json"],
   ["workflow", "list", "--limit", String(WORKFLOW_LIST_LIMIT), "--json"],
 ];
+function isRunTextTimeout(err: unknown): boolean {
+  return err instanceof Error && (err as Error & { timedOut?: boolean }).timedOut === true;
+}
+async function runWorkflowListQuery(t3Bin: string, args: readonly string[]): Promise<string> {
+  try {
+    return await runText(t3Bin, [...args], { timeout: WORKFLOW_LIST_TIMEOUT_MS });
+  } catch (err) {
+    if (!isRunTextTimeout(err)) throw err;
+    return await runText(t3Bin, [...args], { timeout: WORKFLOW_LIST_TIMEOUT_MS });
+  }
+}
 export function mergeRuns(lists: readonly RunRow[][]): RunRow[] {
   const byId = new Map<string, RunRow>();
   for (const list of lists) for (const row of list) if (row.id && !byId.has(row.id)) byId.set(row.id, row);
@@ -276,7 +288,7 @@ export function mergeRuns(lists: readonly RunRow[][]): RunRow[] {
 }
 async function readWorkflowRuns(p: ReturnType<typeof watchdogPaths>): Promise<RunRow[]> {
   if (p.t3ListFile) return parseRuns(fs.readFileSync(p.t3ListFile, "utf8"));
-  const texts = await Promise.all(WORKFLOW_LIST_QUERIES.map((args) => runText(p.t3Bin, [...args], { timeout: 5_000 })));
+  const texts = await Promise.all(WORKFLOW_LIST_QUERIES.map((args) => runWorkflowListQuery(p.t3Bin, args)));
   return mergeRuns(texts.map(parseRuns));
 }
 const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
