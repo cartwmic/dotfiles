@@ -8413,10 +8413,13 @@ for case in ('test_failure', 'test_a', 'test_b'):
         def check(payload, state=None):
             return K.idle_health(lambda args: payload, "here", "host", state=state)
 
-        # Query enforces fresh raw timestamps (< 60s) on disk I/O and etcd WAL buckets and counts valid 2m samples
+        # Query enforces fresh raw timestamps (< 60s) on disk I/O and etcd WAL buckets, distinct 1m/5m WAL windows, and valid 2m sample count
         q = K.idle_health_query("here", "host")
         self.assertIn("and on(instance, job, device) (time() - timestamp(node_disk_io_time_seconds_total) < 60)", q)
         self.assertIn('max by (pod) (time() - timestamp(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"})) < 60', q)
+        self.assertIn('rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) and on(pod)', q)
+        self.assertIn('rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m]))) and on(pod)', q)
+        self.assertIn('"kind", "wal5"', q)
         self.assertIn("count_over_time((histogram_quantile(", q)
         self.assertIn(">= 0)[2m15s:15s])", q)
         # Boundary passes: 5m p99 == 50, mem == 16, temp == 84.9, disk busy high (no cutoff), brief 1m spike with dip (wal2m == 20)
@@ -8488,8 +8491,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
             git(repo, "-c", "user.email=t@t", "-c", "user.name=test", "commit", "-qm", "base")
             git(repo, "remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
             (root / "systemctl").write_text("#!/bin/sh\necho inactive\n")
-            (root / "health-ok").write_text(json.dumps(self.healthy_metrics("node")))
-            (root / "health-slow").write_text(json.dumps(self.healthy_metrics("node", wal5_target="65")))
+            (root / "health-base").write_text(json.dumps(self.healthy_metrics("node")))
             sample_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="restore", controller=True)
             sample_cj = self.sample_cronjob("rustic-sample-restore", "restore", active=["rustic-sample-restore-29980080"])
             sample_job = self.manual_sample_job("rustic-sample-restore-29980080", owners=[sample_owner])
@@ -8508,7 +8510,42 @@ case "$last" in
   *'get jobs -n rustic -o json'*) cat "$HOME/active" ;;
   *'get --raw'*ipmi_fancontrol_target_pwm*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
   *'get --raw'*etcd_disk_wal_fsync_duration_seconds_bucket*)
-    if test -e "$LIVE_READY"; then cat "$HOME/health-slow"; else cat "$HOME/health-ok"; fi ;;
+    python3 -c '
+import json, os, re, sys, urllib.parse
+payload = json.loads(open(sys.argv[1]).read())
+if os.path.exists(sys.argv[2]):
+    m = re.search(r"query=([^ \x27\"]+)", sys.argv[3])
+    q = urllib.parse.unquote(m.group(1)) if m else ""
+    # Synthetic cumulative WAL buckets for etcd-node: slow in minutes 2..5 ago, recovered in the last 1m
+    snaps = {
+        300: [(0.008, 0), (0.016, 0), (0.032, 0), (0.064, 0), (0.128, 0)],
+        60:  [(0.008, 0), (0.016, 0), (0.032, 0), (0.064, 100), (0.128, 120)],
+        0:   [(0.008, 0), (0.016, 100), (0.032, 100), (0.064, 200), (0.128, 220)],
+    }
+    def hq99_ms(window_s):
+        start = snaps[window_s]
+        end = snaps[0]
+        deltas = [(le, e - s) for (le, s), (_, e) in zip(start, end)]
+        total = deltas[-1][1]
+        rank = 0.99 * total
+        prev_le, prev_c = 0.0, 0
+        for le, c in deltas:
+            if c >= rank:
+                return 1000.0 * (prev_le + (rank - prev_c) / (c - prev_c) * (le - prev_le))
+            prev_le, prev_c = le, c
+        return 1000.0 * deltas[-1][0]
+    windows = {}
+    for arm in q.split(" or "):
+        km = re.search(r"\"kind\",\s*\"(wal[15])\"", arm)
+        wm = re.search(r"etcd_disk_wal_fsync_duration_seconds_bucket\{[^}]*\}\[(\d+)m\]", arm)
+        if km and wm:
+            windows[km.group(1)] = int(wm.group(1)) * 60
+    for item in payload["data"]["result"]:
+        kind = item["metric"].get("kind")
+        if kind in ("wal1", "wal5") and item["metric"].get("pod") == "etcd-node":
+            item["value"][1] = f"{hq99_ms(windows[kind]):.2f}"
+print(json.dumps(payload))
+' "$HOME/health-base" "$LIVE_READY" "$last" ;;
   *'apply -f -'*) cat >/dev/null; echo "pod created" ;;
   *'get pod '*' -o json'*) echo '{"metadata":{"name":"job"},"spec":{"nodeName":"node"},"status":{"phase":"Running","containerStatuses":[{"name":"job","ready":true,"state":{"running":{}}}]}}' ;;
   *'get pod '*) echo "Running" ;;
@@ -8544,7 +8581,7 @@ esac
 """)
             for f in ("ssh", "systemctl"):
                 (root / f).chmod(0o755)
-            deadline = int(time.time()) + 120
+            deadline = int(time.time()) + 20
             log = root / "job.log"
             env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake",
                        LIVE_READY=str(root / "worker-running"), KGATE_SCRIPT=os.path.abspath(SCRIPT),
@@ -8555,7 +8592,7 @@ esac
             self.assertEqual(result.returncode, 75, result.stderr + "\nLOG:\n" + log.read_text())
             self.assertTrue((root / "worker-running").exists(), result.stderr + "\nLOG:\n" + log.read_text())
             self.assertTrue((root / "stop-delivered").exists(), result.stderr)
-            self.assertIn("database 5m p99 65.0 ms over 50 ms on node", result.stderr)
+            self.assertIn("database 5m p99 121.0 ms over 50 ms on node", result.stderr)
             self.assertNotIn("nightly case:", log.read_text())
             self.assertNotIn("SIGTERM", log.read_text())
 
