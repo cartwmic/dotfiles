@@ -1545,7 +1545,6 @@ assert(log().some(r => r.change_id === 'silent-rev-cancel' && r.action === 'revi
 assert(log().some(r => r.change_id === 'silent-rev-cancel' && r.action === 'end-notice' && r.outcome === 'skipped' && r.detail === 'silentNotice'));
 assert(wfRows().some(r => r.workflow === 'review' && r.run === 'silent-rev-cancel' && r.stage === 'end-notice' && r.outcome === 'notify-suppressed' && r.reason === 'silentNotice'));
 
-// Early serious and circles warnings still fire in silent review while the routine end-notice stays suppressed.
 const savedSeats = process.env.SEAT_MODELS_PATH;
 process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers = [first, second]);
 try {
@@ -1611,7 +1610,6 @@ assert.deepEqual(threadSends(), []);
 assert(log().some(r => r.change_id === 'silent-land-cancel' && r.action === 'end-notice' && r.outcome === 'skipped' && r.detail === 'silentNotice'));
 assert(wfRows().some(r => r.workflow === 'land' && r.run === 'silent-land-cancel' && r.stage === 'end-notice' && r.outcome === 'notify-suppressed' && r.reason === 'silentNotice'));
 
-// Non-routine notifyNonMerge (merged with unfinished steps, or unknown merge status) still warns in silent mode.
 fs.rmSync(t3SendLog, { force: true });
 appendRow({ ts: new Date().toISOString(), change_id: 'silent-land-partial', action: 'land', stage: 'merge', outcome: 'ok', duration_ms: 1, run: 'silent-land-partial-run', repo, prs: [7], step: 'merge' });
 await endOfRun('land', { project: 'p', projectPath, repo, prs: [7], heads: [head], override: '', change_id: 'silent-land-partial', notifyThreadId: 'lead-thread', silentNotice: true }, 'failed', 'silent-land-partial-run');
@@ -1635,9 +1633,57 @@ assert(silentMerged.trace.some(r => r.action === 'land' && r.stage === 'after-me
 assert(!silentMerged.trace.some(r => r.step === 'tell-coordinator' && r.outcome === 'ok'));
 assert(wfRows().some(r => r.workflow === 'land' && r.run === silentMerged.id && r.action === 'merge-receipt' && r.outcome === 'skipped' && r.reason === 'silentNotice'));
 const rawLines = fs.readFileSync(path.join(dir, 'actions.jsonl'), 'utf8').trim().split('\n');
-assert.equal(mergeStatusFromLines(rawLines, silentMerged.id).told, false);
+const silentStatus = mergeStatusFromLines(rawLines, silentMerged.id);
+assert.equal(silentStatus.told, false);
+assert.equal(silentStatus.handled, true);
 
-// Non-routine Coordinator merge messages (follow-ups, pre-existing serious faults, catch-up digests) are preserved in silent mode.
+fs.rmSync(t3SendLog, { force: true });
+await endOfRun('land', silentMerged.payload, 'cancelled', silentMerged.id);
+assert.deepEqual(threadSends(), []);
+
+reviewed(7);
+fs.rmSync(t3SendLog, { force: true });
+const silentAtReceipt = await stopAt('receipt', 'land', [7], { notifyThreadId: 'lead-thread', silentNotice: true });
+t3Runs({ [silentAtReceipt.id]: ended });
+await endOfRun('land', silentAtReceipt.payload, 'cancelled', silentAtReceipt.id);
+assert.deepEqual(threadSends(), []);
+
+reviewed(7);
+fs.rmSync(t3SendLog, { force: true });
+const silentBeforeOwner = await stopAt('tell-main-serious', 'land', [7], { notifyThreadId: 'lead-thread', silentNotice: true });
+t3Runs({ [silentBeforeOwner.id]: ended });
+await endOfRun('land', silentBeforeOwner.payload, 'cancelled', silentBeforeOwner.id);
+assert.equal(threadSends().length, 1);
+assert.equal(threadSends()[0].thread, 'lead-thread');
+assert.match(threadSends()[0].body, /Merged, but the last steps did not all run/);
+
+reviewed(7, marked('declined', {}, { serious: true }));
+fs.rmSync(t3SendLog, { force: true });
+const readFailRun = await stopAt('tell-coordinator', 'land', [7]);
+const origReadFileSync = fs.readFileSync;
+let injectedReadFail = false;
+let actionReads = 0;
+fs.readFileSync = (...args) => {
+  if (!injectedReadFail && String(args[0]).endsWith('actions.jsonl') && ++actionReads === 2) {
+    injectedReadFail = true;
+    throw Object.assign(Error('EIO: transient read failure'), { code: 'EIO' });
+  }
+  return origReadFileSync(...args);
+};
+let readFailResult;
+try {
+  readFailResult = await resume(readFailRun);
+} finally {
+  fs.readFileSync = origReadFileSync;
+}
+assert.equal(injectedReadFail, true);
+assert.equal(readFailResult.outcome, 'merged');
+assert(readFailResult.trace.some(r => r.step === 'tell-coordinator' && r.outcome === 'refused' && /EIO: transient read failure/.test(r.reason)));
+assert(readFailResult.trace.some(r => r.step === 'tell-main-serious' && r.outcome === 'ok'));
+assert(readFailResult.trace.some(r => r.action === 'land' && r.stage === 'result' && r.outcome === 'merged'));
+assert.equal(readFailResult.sends.length, 1);
+assert.equal(readFailResult.sends[0].thread, mainThread);
+
 const silentWithFollowUp = await launchLand(silentEnv, ['7'], { change: marked('follow-up', { reason: 'Track later.' }) });
 assert.equal(silentWithFollowUp.outcome, 'merged');
 assert.equal(silentWithFollowUp.sends.length, 1);
@@ -1742,12 +1788,54 @@ assert.equal(mergeStatusFromLines(['{broken r1'], 'r1').status, 'unknown');
 assert.equal(mergeStatusFromLines(['"r1"'], 'r1').status, 'unknown');
 assert.equal(mergeStatusFromLines(['{broken other'], 'r1').status, 'unmerged');
 // Everyone was told: both steps are done, or the one step of a run from before there were two.
-const told = (...steps) => mergeStatusFromLines([mergeStep, ...steps.map(([step, outcome]) => JSON.stringify({ run: 'r1', action: 'land', stage: 'after-merge', outcome, step }))], 'r1').told;
+const status = (...steps) => mergeStatusFromLines([mergeStep, ...steps.map(([step, outcome, detail]) => JSON.stringify({ run: 'r1', action: 'land', stage: 'after-merge', outcome, step, ...(detail ? { detail } : {}) }))], 'r1');
+const told = (...steps) => status(...steps).told;
+const handled = (...steps) => status(...steps).handled;
 same([told(['tell-coordinator', 'ok']), told(['tell-main-serious', 'ok']), told(['tell-coordinator', 'refused'], ['tell-main-serious', 'ok']),
   told(['tell-coordinator', 'ok'], ['tell-main-serious', 'ok']), told(['tell-main', 'ok'])], [false, false, false, true, true]);
+same([
+  [told(['tell-coordinator', 'skipped', 'silentNotice'], ['tell-main-serious', 'ok']), handled(['tell-coordinator', 'skipped', 'silentNotice'], ['tell-main-serious', 'ok'])],
+  [told(['tell-coordinator', 'skipped', 'silentNotice']), handled(['tell-coordinator', 'skipped', 'silentNotice'])],
+  [told(['tell-coordinator', 'skipped', 'silentNotice'], ['tell-main-serious', 'refused']), handled(['tell-coordinator', 'skipped', 'silentNotice'], ['tell-main-serious', 'refused'])],
+  [told(['tell-coordinator', 'skipped'], ['tell-main-serious', 'ok']), handled(['tell-coordinator', 'skipped'], ['tell-main-serious', 'ok'])],
+  [told(['tell-coordinator', 'refused'], ['tell-main-serious', 'ok']), handled(['tell-coordinator', 'refused'], ['tell-main-serious', 'ok'])],
+  [told(['tell-coordinator', 'ok'], ['tell-main-serious', 'ok']), handled(['tell-coordinator', 'ok'], ['tell-main-serious', 'ok'])],
+  [told(['tell-main', 'ok']), handled(['tell-main', 'ok'])],
+], [[false, true], [false, false], [false, false], [false, false], [false, false], [true, true], [true, true]]);
 // Valid merge marker wins over corrupt lines in either line order.
 assert.equal(mergeStatusFromLines(['{broken r1', mergeStep], 'r1').status, 'merged');
 assert.equal(mergeStatusFromLines([mergeStep, '{broken r1'], 'r1').status, 'merged');
+console.log(JSON.stringify({ ok: true }));
+""")["ok"])
+
+    def test_silent_notice_classification_pure(self):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const assert = require('node:assert/strict');
+const { shouldSuppressNonMergeNotice, shouldSkipMergeReceipt, tellStepOutcome } = loadScenarioTs(path.join(wfDir, 'land.ts'));
+
+same([
+  shouldSuppressNonMergeNotice(true, 'unmerged'),
+  shouldSuppressNonMergeNotice(true, 'merged'),
+  shouldSuppressNonMergeNotice(true, 'unknown'),
+  shouldSuppressNonMergeNotice(false, 'unmerged'),
+  shouldSuppressNonMergeNotice(undefined, 'unmerged'),
+], [true, false, false, false, false]);
+
+const baseReceipt = { silentNotice: true, toOwner: false, override: false, hasLeftOut: false, hasCloseNote: false, hasOpen: false };
+assert.equal(shouldSkipMergeReceipt(baseReceipt), true);
+assert.equal(shouldSkipMergeReceipt({ ...baseReceipt, silentNotice: false }), false);
+assert.equal(shouldSkipMergeReceipt({ ...baseReceipt, silentNotice: undefined }), false);
+assert.equal(shouldSkipMergeReceipt({ ...baseReceipt, toOwner: true }), false);
+assert.equal(shouldSkipMergeReceipt({ ...baseReceipt, override: true }), false);
+assert.equal(shouldSkipMergeReceipt({ ...baseReceipt, hasLeftOut: true }), false);
+assert.equal(shouldSkipMergeReceipt({ ...baseReceipt, hasCloseNote: true }), false);
+assert.equal(shouldSkipMergeReceipt({ ...baseReceipt, hasOpen: true }), false);
+assert.equal(shouldSkipMergeReceipt({ ...baseReceipt, override: true, hasLeftOut: true, hasCloseNote: true, hasOpen: true }), false);
+
+same(tellStepOutcome({ skippedSilent: true, delivered: false }), { outcome: 'skipped', detail: 'silentNotice' });
+same(tellStepOutcome({ skippedSilent: true, delivered: true }), { outcome: 'ok' });
+same(tellStepOutcome({ skippedSilent: false, delivered: true }), { outcome: 'ok' });
+same(tellStepOutcome({ skippedSilent: false, delivered: false }), { outcome: 'ok' });
 console.log(JSON.stringify({ ok: true }));
 """)["ok"])
 
