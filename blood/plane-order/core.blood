@@ -51,7 +51,8 @@ pub struct State {
     pub read_at_ms: i64 = 0
     pub failing_since_ms: i64 = 0
     pub told_stale: bool = false
-    /// Per-job start time (ms) for partial progress failures; cleared individually when a job recovers.
+    pub put_back_failing: Map<str, i64> = Map.new()
+    pub put_back_told: Vec<str> = []
     pub progress_failing: Map<str, i64> = Map.new()
     pub progress_told: Vec<str> = []
     pub unsent: Vec<Notice> = []
@@ -332,27 +333,47 @@ pub fn should_tell_stale(state: State, now_ms: i64) -> bool {
     !state.told_stale && state.failing_since_ms > 0 && now_ms - state.failing_since_ms >= STALE_MS
 }
 
-/// Tracks partial progress failures per job: clears recovered jobs and returns every job that has failed for 30 minutes and has not been reported yet.
-pub fn update_progress_failures(mut state: State, unread_jobs: Vec<str>, now_ms: i64) -> Vec<str> {
+pub fn put_back_failed_keys(failed: [str]) -> Vec<str> {
+    let keys: Vec<str> = []
+    for item in failed {
+        if item.starts_with("put back ") {
+            let key = item[9u64..item.len()].trim().clone()
+            if !key.is_empty() && !keys.contains(key) { keys.push(key) }
+        }
+    }
+    keys
+}
+
+priv fn update_key_failures(mut failing: Map<str, i64>, mut told: Vec<str>, active: Vec<str>, now_ms: i64) -> Vec<str> {
     let next_failing: Map<str, i64> = Map.new()
-    for key in unread_jobs {
-        let since = state.progress_failing.lookup(key) ?? now_ms
+    for key in active {
+        let since = failing.lookup(key) ?? now_ms
         next_failing.insert(key.clone(), since)
     }
-    state.progress_failing = next_failing
+    failing = next_failing
     let next_told: Vec<str> = []
-    for key in state.progress_told {
-        if unread_jobs.contains(key) { next_told.push(key.clone()) }
+    for key in told {
+        if active.contains(key) { next_told.push(key.clone()) }
     }
-    state.progress_told = next_told
+    told = next_told
     let due: Vec<str> = []
-    for key in unread_jobs {
-        if state.progress_told.contains(key) { continue }
-        if state.progress_failing.lookup(key) is .Some(since) && now_ms - since >= STALE_MS {
+    for key in active {
+        if told.contains(key) { continue }
+        if failing.lookup(key) is .Some(since) && now_ms - since >= STALE_MS {
             due.push(key.clone())
         }
     }
     due
+}
+
+/// Tracks partial progress failures per job: clears recovered jobs and returns every job that has failed for 30 minutes and has not been reported yet.
+pub fn update_progress_failures(mut state: State, unread_jobs: Vec<str>, now_ms: i64) -> Vec<str> {
+    update_key_failures(mut state.progress_failing, mut state.progress_told, unread_jobs, now_ms)
+}
+
+/// Tracks refused priority restorations per ticket: clears recovered tickets and returns every ticket that has failed for 30 minutes and has not been reported yet.
+pub fn update_put_back_failures(mut state: State, failed_jobs: Vec<str>, now_ms: i64) -> Vec<str> {
+    update_key_failures(mut state.put_back_failing, mut state.put_back_told, failed_jobs, now_ms)
 }
 
 pub struct ProgressError {

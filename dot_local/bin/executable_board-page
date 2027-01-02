@@ -566,9 +566,6 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
                 patch["priority"] = "low"
                 new_prio = "low"
         elif choice == "now":
-            if new_group == "started" and not prev:
-                skipped.append({"key": key, "choice": choice, "reason": "already-started"})
-                continue
             if expected_prio in ("low", "none"):
                 patch["priority"] = "medium"
                 new_prio = "medium"

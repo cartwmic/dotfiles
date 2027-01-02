@@ -254,3 +254,19 @@ test "unknown non-existent chats are dropped from the saved order and missing re
     let kept = still_unassigned(["the", "mcp:quiet"], [job("A-1", "high", "mcp:real")], ["the"])
     assert kept.len() == 1 && kept[0] == "mcp:quiet"
 }
+
+test "refused priority restoration tracks each affected ticket on its own 30-minute timer" {
+    assert put_back_failed_keys(["progress A-9", "put back A-1", "put back A-2", "put back A-1"]) == ["A-1", "A-2"]
+    let s = State { failing_since_ms: 1_000, told_stale: true }
+    assert update_put_back_failures(mut s, ["A-1"], 10_000).is_empty()
+    assert update_put_back_failures(mut s, ["A-1", "A-2"], 1_809_999).is_empty()
+    assert update_put_back_failures(mut s, ["A-1", "A-2"], 1_810_000) == ["A-1"]
+    s.put_back_told.push("A-1")
+    assert update_put_back_failures(mut s, ["A-1", "A-2"], 3_609_998).is_empty()
+    assert update_put_back_failures(mut s, ["A-1", "A-2"], 3_609_999) == ["A-2"]
+    s.put_back_told.push("A-2")
+    assert update_put_back_failures(mut s, ["A-2"], 3_610_000).is_empty()
+    assert !s.put_back_told.contains("A-1") && s.put_back_told.contains("A-2")
+    assert update_put_back_failures(mut s, [], 3_611_000).is_empty()
+    assert s.put_back_failing.is_empty() && s.put_back_told.is_empty()
+}
