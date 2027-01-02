@@ -7836,6 +7836,14 @@ esac
             self.assertFalse((root / "started").exists())
             env["SCHEDULE"] = json.dumps({"items": [failover, ordinary]})
             active.write_text(json.dumps({"items": [finished]}))
+            for bad_health, expected in (
+                (self.healthy_metrics("node", wal5_target="65"), "database 5m p99 65.0 ms over 50 ms on node"),
+                (self.healthy_metrics("node", disk=None), "safety reading missing: disk on host"),
+            ):
+                health.write_text(json.dumps(bad_health))
+                self.assertIn(expected, attempt().stderr)
+                self.assertFalse((root / "started").exists())
+            health.write_text(json.dumps(self.healthy_metrics("node")))
             from procscan import stop_at_launch
             for sig in (signal.SIGTERM, signal.SIGINT):
                 with self.subTest(sig=sig):
@@ -8419,6 +8427,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
         self.assertIn('max by (pod) (time() - timestamp(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"})) < 60', q)
         self.assertIn('label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) and on(pod)', q)
         self.assertIn('label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m]))) and on(pod)', q)
+        self.assertIn('label_replace(1000 * min_over_time(histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m])))[2m15s:15s]) and on(pod)', q)
         self.assertIn('"kind", "wal5"', q)
         self.assertIn("count_over_time((histogram_quantile(", q)
         self.assertIn(">= 0)[2m15s:15s])", q)
