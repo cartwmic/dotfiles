@@ -251,7 +251,6 @@ class RefreshTest(Base):
             "qmd embed --timeout 0 --max-docs-per-batch 50 --max-batch-mb 8 | par=1",
         ])
 
-    @unittest.skipIf(os.nice(0), "started at a lower priority: the wrapper cannot reach exactly 10")
     def test_both_priority_checks_hold_at_the_idle_class_and_refuse_a_wrong_priority(self):
         # The morning run of the full check is at the idle class. macOS has none: there the same runs are at the normal one.
         idle = (lambda: os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))) if hasattr(os, "SCHED_IDLE") else None

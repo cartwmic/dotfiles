@@ -1438,7 +1438,12 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         ext_dir.mkdir()
         symlink_tmp = self.root / "link-into-repo"
         symlink_tmp.symlink_to(REPO / "tests")
-        before = self._checkout_bytecode(REPO / "tests" / "ci-par")   # the full check prepared the helpers of this folder
+        def bytecode():
+            return {p: (os.stat(p).st_ino, os.stat(p).st_mtime_ns) for p in self._checkout_bytecode(REPO / "tests" / "ci-par")}
+
+        before = bytecode()   # the full check prepared the helpers of this folder, and nothing else may be here
+        helpers = {p.stem for p in (REPO / "tests/ci-par").glob("*.py") if not p.name.startswith("test_")}
+        self.assertEqual([p for p in before if p.endswith(".pyc") and Path(p).name.split(".")[0] not in helpers], [])
         for bad_tmp in (REPO / "tests", symlink_tmp):
             with self.subTest(bad_tmp=str(bad_tmp)):
                 env = {
@@ -1455,7 +1460,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                 r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("must be outside checkout", r.stderr)
-                self.assertEqual(self._checkout_bytecode(REPO / "tests" / "ci-par"), before)
+                self.assertEqual(bytecode(), before)
 
     def test_non_hosted_cleanup_trap_preserves_exact_exit_codes_and_signal_status(self):
         for code in (0, 42):
