@@ -221,6 +221,13 @@ for (const bad of [pick(0), pick(2.5), pick(6), pick(3), pick(1, 2), {...pick(1)
 same(apply([pick(1)]).text, draft.replace('failures.', 'failures. [declined on 2026-01-02]'), 'never cut observations');
 const mixed = 'Fix: retire backups while preserving the error log.';
 same(numberedReport(mixed).apply([pick(1, 1)], ['2026-01-02 ref']).text, 'Fix: retire backups while preserving the error log [declined on 2026-01-02].', 'mixed advice stays marked');
+const { scheduledDayOf } = stewardsMod;
+same(scheduledDayOf({ scheduledAt: '2027-01-01T15:30:00Z' }), '2027-01-01', 'scheduled ISO timestamp extracts scheduled day');
+same(scheduledDayOf({ scheduledAt: '2026-12-30T15:30:00.123Z' }), '2026-12-30', 'delayed run uses scheduledAt date, not wall clock');
+same(scheduledDayOf({ scheduledAt: '2027-01-01' }), '2027-01-01', 'date-only scheduledAt extracts day');
+for (const bad of [{}, { scheduledAt: '' }, { scheduledAt: 123 }, { scheduledAt: '2027-02-30T15:30:00Z' }, { scheduledAt: '2027-01-01Tnot-a-time' }, { scheduledAt: '2027-01-01 garbage' }]) {
+  same(scheduledDayOf(bad), null, `reject invalid scheduledAt: ${JSON.stringify(bad)}`);
+}
 const row = (name, more = {}) => JSON.stringify({ id: `id-${name}`, name, folder: '/f', ...more });
 const read = (text) => { try { return linkedComputers(text).map((c) => c.name); } catch (err) { return err.message; } };
 const list = (...rows) => `version: 1\nlook_back_computers:\n${rows.map((r) => `  - ${r}\n`).join('')}schedules:\n  a:\n    enabled: true\n`;
@@ -447,6 +454,8 @@ const cases = [
    [', and retire backups', 'retire backups, then ']],
   ['2027-01-02', text, [', and retire backups']],
 ];
+let textMatches = [];
+let expectedTextBody = '';
 for (const [schedDay, draft, removals] of cases) {
   fs.writeFileSync(record, baseDecisions);
   const write = selected => name => name === 'match-proposals' ? {matches: selected} : {status: 'finding', text: draft};
@@ -459,36 +468,48 @@ for (const [schedDay, draft, removals] of cases) {
   const matches = [...numbered.brief.matchAll(/\[(\d+)\] retire backups/g)].map(m => ({clause: Number(m[1]), answer: 1, mixed: 0}));
   same(matches.length, removals.length, 'number each proposal');
   script.reply = write(matches);
-  const filtered = await report(true, "same-run", { scheduledAt: `${schedDay}T15:30:00Z` });
+  script.suspendAt = name => name === 'match-proposals';
+  const suspended = await runUntilSuspended(REPORT, { scheduledAt: `${schedDay}T15:30:00Z` });
+  script.suspendAt = null;
+  same(suspended.suspended, true, 'scheduled run suspends at match-proposals');
+  same(fs.readFileSync(claimPath(schedDay), 'utf8').trim(), suspended.runId, 'pass 1 claims the scheduled day with its own run id');
+  const pass1Journal = { ...script.journal };
+  const pass1Agents = { ...script.agentOutcomes };
+  script.replayJournal = pass1Journal;
+  script.agentReplay = pass1Agents;
+  const filtered = await report(true, suspended.runId, { scheduledAt: `${schedDay}T15:30:00Z` });
+  script.replayJournal = null;
+  script.agentReplay = null;
   if (JSON.stringify(script.journal).includes('Keep backups.')) fail('private decision text in the workflow journal');
   const [mark0] = script.journal['log-flagged'].matched;
   if (!mark0 || !mark0.decision.startsWith('2026-01-02 ')) fail('dated pointer missing');
   const marks = matches.map(({clause}) => ({clause, proposal: 'retire backups', decision: mark0.decision}));
   same(script.journal['log-flagged'].matched, marks, 'dated marks stay in the private run');
-  const matcherCalls = filtered.calls.filter(c => c.name === 'match-proposals');
-  same(matcherCalls.length, 1, 'scheduled daily run makes exactly one match-proposals call');
+  const matcherCalls = filtered.calls.filter(c => c.name === 'match-proposals' && !c.replayed);
+  same(matcherCalls.length, 1, 'scheduled daily run makes exactly one live match-proposals call');
   const matcher = matcherCalls[0];
   if (!matcher || matcher.opts.environment || !matcher.opts.brief.endsWith(numbered.brief) || !matcher.opts.brief.includes('2026-01-02 Keep backups.')) fail('match one finished report locally with dated decisions');
   if (filtered.calls.some(c => c.opts.brief.includes('unrelated private entry') || (c !== matcher && c.opts.brief.includes('Keep backups.')))) fail('private record leaked');
   const expected = body => removals.reduce((result, cut) => result.replace(cut, ''), body);
   const expectedBody = expected(rawSummary);
+  if (draft === text) { textMatches = matches; expectedTextBody = expectedBody; }
   same(filtered.summary, expectedBody, 'no other changes in the returned summary');
   if (filtered.summary.includes(UNCHECKED) || sends().at(-1).stdin.includes(UNCHECKED)) fail('matched report must not carry unchecked notice');
   const appended = filtered.rows.slice(original.rows.length).filter(row => row.outcome === 'flagged');
   same(appended.map(row => row.detail), [expectedBody], 'one complete filtered report appended to the log');
-  same(sends().at(-1).stdin, expected(delivered), 'no other changes in delivery');
+  const expectedDelivered = expected(delivered).replace(`[${REPORT} · same-run]`, `[${REPORT} · ${suspended.runId}]`);
+  same(sends().at(-1).stdin, expectedDelivered, 'no other changes in delivery');
   fs.writeFileSync(record, baseDecisions + '  Daily decision 2026-01-03 New rule.\n');
-  const savedJournal = { ...script.journal };
-  delete savedJournal['deliver-coordinator'];
+  const savedJournal = { ...pass1Journal, ...script.journal };
   delete savedJournal['notify-run-end'];
   script.replayJournal = savedJournal;
-  script.agentReplay = { ...script.agentOutcomes };
-  const resumed = await report(true, "same-run", { scheduledAt: `${schedDay}T15:30:00Z` });
+  script.agentReplay = { ...pass1Agents, ...script.agentOutcomes };
+  const resumed = await report(true, suspended.runId, { scheduledAt: `${schedDay}T15:30:00Z` });
   script.replayJournal = null;
   script.agentReplay = null;
-  same(resumed.calls.filter(c => c.name === 'match-proposals').length, 0, 'resumed run makes no match-proposals call');
+  same(resumed.calls.filter(c => c.name === 'match-proposals' && !c.replayed).length, 0, 'resumed run makes no live match-proposals call');
   same(resumed.summary, expectedBody, 'resumed run preserves the stored filtered report');
-  same(sends().at(-1).stdin, expected(delivered), 'resumed run delivers exact stored filtered report even after decision edit');
+  same(sends().at(-1).stdin, expectedDelivered, 'resumed run delivers exact stored filtered report even after decision edit');
   if (sends().at(-1).stdin.includes(UNCHECKED)) fail('resumed matched report must not carry unchecked notice');
 }
 fs.writeFileSync(record, baseDecisions);
@@ -501,13 +522,21 @@ if (!sends().at(-1).stdin.includes('retire backups') || !sends().at(-1).stdin.in
 
 fs.mkdirSync(path.dirname(claimPath('2027-01-03')), { recursive: true });
 fs.writeFileSync(claimPath('2027-01-03'), 'crashed-run\n');
-script.agentReplay = { 'match-proposals': { outcome: 'done', value: { matches: [{ clause: 1, answer: 1, mixed: 0 }] } } };
+script.agentReplay = { 'match-proposals': { outcome: 'done', value: { matches: textMatches } } };
 const afterCrash = await report(true, "crashed-run", { scheduledAt: "2027-01-03T15:30:00Z" });
 script.agentReplay = null;
-same(afterCrash.calls.filter(c => c.name === 'match-proposals').length, 0, 'post-crash resume makes no workflow match-proposals call');
+same(afterCrash.calls.filter(c => c.name === 'match-proposals' && !c.replayed).length, 0, 'post-crash resume makes no live match-proposals call');
+same(afterCrash.calls.filter(c => c.name === 'match-proposals' && c.replayed).length, 1, 'post-crash resume replays the saved match-proposals selection');
 const crashFlagged = afterCrash.rows.slice(sameDayRepeat.rows.length).filter(x => x.outcome === 'flagged' && x.run === 'crashed-run');
-same(crashFlagged.map(x => x.proposals_unchecked), ['already attempted today'], 'post-crash resume must log already attempted today on its newly appended row');
-if (!sends().at(-1).stdin.includes('retire backups') || !sends().at(-1).stdin.includes(UNCHECKED) || !afterCrash.summary.includes(text)) fail('post-crash resume delivers unmatched report with notice');
+same(crashFlagged.map(x => [x.proposals_unchecked, x.detail]), [[undefined, expectedTextBody]], 'post-crash resume applies saved selection without unchecked reason');
+if (sends().at(-1).stdin.includes('retire backups') || sends().at(-1).stdin.includes(UNCHECKED) || afterCrash.summary !== expectedTextBody) fail('post-crash resume delivers filtered report without notice');
+
+fs.writeFileSync(claimPath('2027-01-07'), '');
+const emptyClaim = await report(true, "empty-claim-run", { scheduledAt: "2027-01-07T15:30:00Z" });
+same(emptyClaim.calls.filter(c => c.name === 'match-proposals').length, 0, 'empty claim file blocks matching');
+const emptyClaimFlagged = emptyClaim.rows.slice(afterCrash.rows.length).filter(x => x.outcome === 'flagged' && x.run === 'empty-claim-run');
+same(emptyClaimFlagged.map(x => x.proposals_unchecked), ['already attempted today'], 'empty claim file logs already attempted today');
+if (!sends().at(-1).stdin.includes('retire backups') || !sends().at(-1).stdin.includes(UNCHECKED)) fail('empty claim file delivers unmatched report with notice');
 
 script.fails = name => name === 'match-proposals' ? 'offline' : null;
 const offline = await report(true, "offline-run", { scheduledAt: "2027-01-04T15:30:00Z" });

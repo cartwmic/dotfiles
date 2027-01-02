@@ -492,19 +492,31 @@ function dailyDecisions(): string[] | null {
   }
 }
 
-function scheduledDayOf(input: Record<string, unknown>): string | null {
-  return typeof input.scheduledAt === "string" && /^\d{4}-\d{2}-\d{2}(?:$|[T ])/.test(input.scheduledAt) ? input.scheduledAt.slice(0, 10) : null;
+export function scheduledDayOf(input: Record<string, unknown>): string | null {
+  if (typeof input.scheduledAt !== "string") return null;
+  const match = /^(\d{4}-\d{2}-\d{2})(?:$|[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$)/.exec(input.scheduledAt);
+  if (!match) return null;
+  const [y, m, d] = match[1].split("-").map(Number);
+  const check = new Date(Date.UTC(y, m - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) return null;
+  return Number.isNaN(Date.parse(input.scheduledAt)) ? null : match[1];
 }
 
 function tryClaimMatchDay(day: string, runId: string): "claimed" | "exists" | "error" {
+  const file = path.join(skillStateDir("mistakes-report"), `daily-match-${day}`);
   try {
-    const dir = skillStateDir("mistakes-report");
-    fs.mkdirSync(dir, { recursive: true });
-    const fd = fs.openSync(path.join(dir, `daily-match-${day}`), "wx", 0o600);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const fd = fs.openSync(file, "wx", 0o600);
     try { fs.writeFileSync(fd, `${runId}\n`); } finally { fs.closeSync(fd); }
     return "claimed";
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EEXIST" ? "exists" : "error";
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") return "error";
+    try {
+      const owner = fs.readFileSync(file, "utf8").trim();
+      return runId.length > 0 && owner === runId ? "claimed" : "exists";
+    } catch {
+      return "error";
+    }
   }
 }
 
