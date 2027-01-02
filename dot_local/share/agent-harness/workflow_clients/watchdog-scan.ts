@@ -1236,8 +1236,8 @@ function nonLeadThreads() {
 const sameWatch = (event: string) => ["number","repository","host","watch.startedAt","watch.headSha"]
   .map(field => `json_extract(${event}.payload_json,'$.${field}') = json_extract(pr.value,'$.${field}')`).join(" AND ");
 
-const finishedRepeatSql = (nowIso: string) => `SELECT group_concat(json_extract(pr.value,'$.number') || ':' || e.sequence)
-  FROM json_each(t.payload_json,'$.pullRequests') pr JOIN orchestration_events e ON e.stream_id = t.thread_id
+const finishedRepeatSql = (nowIso: string) => `SELECT group_concat(json_extract(pr.value,'$.number') || ':' || e.sequence ORDER BY e.sequence)
+  FROM json_each(t.payload_json,'$.pullRequests') pr CROSS JOIN orchestration_events e ON e.stream_id = t.thread_id
   WHERE COALESCE(json_extract(t.payload_json,'$.snoozedUntil') > ${sqlQuote(nowIso)}, 0) = 0
     AND json_extract(pr.value,'$.snapshot.state') = 'open'
     AND json_extract(pr.value,'$.snapshot.checksState') IN ('passing','failing')
@@ -1267,7 +1267,11 @@ const finishedRepeatSql = (nowIso: string) => `SELECT group_concat(json_extract(
 
 const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>, only?: string) => `SELECT t.thread_id, t.title AS title,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
-  (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
+  (SELECT MAX(c) FROM (
+    SELECT (SELECT r.completed_at FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND r.status <> 'queued' AND NOT (r.status = 'cancelled' AND json_extract(r.payload_json, '$.startedAt') IS NULL) AND (r.completed_at IS NULL) = 0 AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL) ORDER BY r.completed_at DESC, r.ordinal DESC, r.run_id DESC LIMIT 1) AS c
+    UNION ALL
+    SELECT MAX(r.completed_at) AS c FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND r.status IN ('queued', 'cancelled') AND (r.status = 'queued' OR json_extract(r.payload_json, '$.startedAt') IS NULL) AND r.completed_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)
+  )) AS ended,
   json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
   json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT NULL AS child,
   (${finishedRepeatSql(nowIso)}) AS repeat,

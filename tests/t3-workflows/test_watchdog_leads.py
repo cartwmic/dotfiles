@@ -472,9 +472,16 @@ const turn = (thread,time,status) => ({...event(thread,time,status?{status}:{}),
 const watching = (...links) => lead({payload:{pullRequests:links}});
 chats = {early:watching(link('passing')), failed:watching(link('failing')), native:watching(link('passing')),
          push:watching(link('passing')), gap:watching(link('passing')), split:watching(link('passing')),
-         midturn:watching(link('passing')), twice:watching(link('passing'),link('passing',18))};
+         midturn:watching(link('passing')), twice:watching(link('passing'),link('passing',18)),
+         reverse:watching(link('passing',17),link('passing',18))};
 more = {workflowRuns:Object.keys(chats).map(replyThreadId=>({input:{replyThreadId}})),watchEvents:[]};
 for (const [id,chat] of Object.entries(chats)) {
+  if (id==='reverse') {
+    const [pr17, pr18] = chat.payload.pullRequests;
+    more.watchEvents.push(event(id,-2,link('pending',17,['build'])), event(id,-2,link('pending',18,['build'])));
+    more.watchEvents.push(event(id,2,pr18), event(id,4,pr17));
+    continue;
+  }
   for (const pr of chat.payload.pullRequests) {
     if (id==='midturn') more.watchEvents.push(turn(id,-3,'running'));
     more.watchEvents.push(event(id,-2,link('pending',pr.number,id==='push'?[]:['build'])));
@@ -487,8 +494,9 @@ for (const [id,chat] of Object.entries(chats)) {
   }
 }
 const got = await look(10);
-same(got.map(([id])=>id).sort(),['early','failed','gap','midturn','split','twice'],'finished after stop or mid-turn without native wake, across empty or split observations');
-same(got.find(([id])=>id==='twice')[1].includes('#18'),true,'both repeats in one notice');
+same(got.map(([id])=>id).sort(),['early','failed','gap','midturn','reverse','split','twice'],'finished after stop or mid-turn without native wake, across empty or split observations');
+same(got.find(([id])=>id==='twice')[1].includes('#17, #18'),true,'both repeats in completion sequence order');
+same(got.find(([id])=>id==='reverse')[1].includes('#18, #17'),true,'opposite completion order follows event sequence, not pullRequests array order');
 same(await who(11),[],'no duplicate');
 more.watchEvents.push(turn('twice',12),event('twice',13,link('pending')),event('twice',17,link('passing')));
 same(await who(20),['twice'],'new attempt with the same stop');
@@ -534,6 +542,176 @@ const {WILL_WAKE_SQL} = globals.__loadHarnessFile('workflow_clients/watchdog-sca
 const sql = `SELECT t.title, ${WILL_WAKE_SQL(at(0), at(-45))} AS wakes FROM orchestration_v2_projection_threads t ORDER BY t.title;`;
 const rows = JSON.parse(execFileSync('sqlite3', ['-readonly', '-json', t3MadeDb(), sql], {encoding: 'utf8'}));
 same(rows.map((r) => [r.title, r.wakes]), [['background', 1], ['background-done', 0], ['done', 0], ['running', 1], ['second-session', 1]], 'which of its threads T3 will wake');
+""")
+
+    def test_leads_query_uses_last_executed_index_and_excludes_idle_compaction(self):
+        """Example 1: EXPLAIN QUERY PLAN uses orchestration_v2_projection_runs_last_executed_idx without TEMP B-TREE FOR ORDER BY and returns the exact same ended timestamp (including timestamped pre-start cancellations and excluding idleCompaction runs)."""
+        scenario("lead-ended-index", r"""
+const {LEADS_SQL} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const sql = LEADS_SQL(at(0), at(-45), new Set());
+const plan = execFileSync('sqlite3', ['-readonly', t3MadeDb(), 'EXPLAIN QUERY PLAN ' + sql], {encoding: 'utf8'});
+same(/USING (?:COVERING )?INDEX orchestration_v2_projection_runs_last_executed_idx\b/.test(plan), true, 'uses last_executed_idx:\n' + plan);
+same(/USING (?:COVERING )?INDEX orchestration_v2_projection_runs_thread_status_idx\b/.test(plan), true, 'uses thread_status_idx for queued/pre-start-cancelled complement:\n' + plan);
+same(plan.includes('TEMP B-TREE FOR ORDER BY'), false, 'no temp B-tree for ORDER BY:\n' + plan);
+
+makeT3Db(t3DbFile, {
+  threads: [
+    {id: 'lead-a', title: 'Lead A'},
+    {id: 'lead-prestart-latest', title: 'Lead Pre-Start Cancelled Latest'},
+    {id: 'lead-prestart-only', title: 'Lead Pre-Start Cancelled Only'},
+    {id: 'lead-prestart-compact', title: 'Lead Pre-Start Cancelled IdleCompaction'},
+    {id: 'lead-started-cancel', title: 'Lead Cancelled After Start'},
+    {id: 'lead-empty', title: 'Lead Empty'},
+  ],
+  runs: [
+    {id: 'r1', thread: 'lead-a', ordinal: 1, status: 'completed', completedAt: at(-30)},
+    {id: 'r2', thread: 'lead-a', ordinal: 2, status: 'completed', completedAt: at(-10)},
+    {id: 'r3', thread: 'lead-a', ordinal: 3, status: 'queued', completedAt: null},
+    {id: 'r4', thread: 'lead-a', ordinal: 4, status: 'cancelled', completedAt: at(-12), payload: {}},
+    {id: 'r5', thread: 'lead-a', ordinal: 5, status: 'completed', completedAt: at(-2)},
+    {id: 'rp1', thread: 'lead-prestart-latest', ordinal: 1, status: 'completed', completedAt: at(-30)},
+    {id: 'rp2', thread: 'lead-prestart-latest', ordinal: 2, status: 'cancelled', completedAt: at(-5), payload: {}},
+    {id: 'ro1', thread: 'lead-prestart-only', ordinal: 1, status: 'cancelled', completedAt: at(-7), payload: {}},
+    {id: 'rpc1', thread: 'lead-prestart-compact', ordinal: 1, status: 'completed', completedAt: at(-30)},
+    {id: 'rpc2', thread: 'lead-prestart-compact', ordinal: 2, status: 'cancelled', completedAt: at(-5), payload: {}},
+    {id: 'rc1', thread: 'lead-started-cancel', ordinal: 1, status: 'cancelled', completedAt: at(-14), payload: {startedAt: at(-15)}},
+    {id: 're1', thread: 'lead-empty', ordinal: 1, status: 'queued', completedAt: null},
+  ],
+  messages: [
+    {id: 'm1', thread: 'lead-a', run: 'r1', role: 'user', at: T0 - 35 * MIN, text: LEAD},
+    {id: 'm5', thread: 'lead-a', run: 'r5', role: 'user', at: T0 - 2 * MIN, text: '/compact', extra: {idleCompaction: 'beforeCacheExpires'}},
+    {id: 'mp1', thread: 'lead-prestart-latest', run: 'rp1', role: 'user', at: T0 - 35 * MIN, text: LEAD},
+    {id: 'mo1', thread: 'lead-prestart-only', run: 'ro1', role: 'user', at: T0 - 35 * MIN, text: LEAD},
+    {id: 'mpc1', thread: 'lead-prestart-compact', run: 'rpc1', role: 'user', at: T0 - 35 * MIN, text: LEAD},
+    {id: 'mpc2', thread: 'lead-prestart-compact', run: 'rpc2', role: 'user', at: T0 - 5 * MIN, text: '/compact', extra: {idleCompaction: 'beforeCacheExpires'}},
+    {id: 'mc1', thread: 'lead-started-cancel', run: 'rc1', role: 'user', at: T0 - 20 * MIN, text: LEAD},
+    {id: 'me1', thread: 'lead-empty', run: 're1', role: 'user', at: T0 - 20 * MIN, text: LEAD},
+  ],
+});
+const rows = JSON.parse(execFileSync('sqlite3', ['-readonly', '-json', t3DbFile, sql], {encoding: 'utf8'}));
+const byId = Object.fromEntries(rows.map((r) => [r.thread_id, r.ended]));
+const expected = {
+  'lead-a': at(-10),
+  'lead-prestart-latest': at(-5),
+  'lead-prestart-only': at(-7),
+  'lead-prestart-compact': at(-30),
+  'lead-started-cancel': at(-14),
+  'lead-empty': null,
+};
+same(byId, expected, 'ended matches latest non-idleCompaction completed_at including pre-start cancellations');
+
+const legacySql = `SELECT t.thread_id, (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended FROM orchestration_v2_projection_threads t ORDER BY t.thread_id`;
+const legacyRows = JSON.parse(execFileSync('sqlite3', ['-readonly', '-json', t3DbFile, legacySql], {encoding: 'utf8'}));
+const sorted = (obj) => Object.fromEntries(Object.keys(obj).sort().map((k) => [k, obj[k]]));
+same(sorted(byId), sorted(Object.fromEntries(legacyRows.map((r) => [r.thread_id, r.ended]))), 'exact parity with legacy MAX(completed_at)');
+""")
+
+    def test_finished_repeat_puts_pull_requests_outer_before_orchestration_events(self):
+        """Example 2: finishedRepeatSql puts json_each pullRequests outer (CROSS JOIN) before orchestration_events so threads with absent or pending watches visit zero orchestration_events rows, while a matching finished watch does visit them."""
+        scenario("lead-repeat-cross-join", r"""
+const {LEADS_SQL} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const sql = LEADS_SQL(at(0), at(-45), new Set());
+const assertIndexedRepeatPlan = (dbPath, label) => {
+  const lines = execFileSync('sqlite3', ['-readonly', dbPath, 'EXPLAIN QUERY PLAN ' + sql], {encoding: 'utf8'}).split('\n');
+  const isTop = (l) => l.startsWith('|--') || l.startsWith('`--');
+  const prIdx = lines.findIndex((l) => l.includes('SCAN pr VIRTUAL TABLE INDEX'));
+  if (prIdx < 0) fail(`missing SCAN pr line in ${label} plan:\n` + lines.join('\n'));
+  let start = prIdx;
+  while (start > 0 && !isTop(lines[start])) start -= 1;
+  let end = prIdx + 1;
+  while (end < lines.length && !isTop(lines[end])) end += 1;
+  const block = lines.slice(start, end);
+  const blockPr = block.findIndex((l) => l.includes('SCAN pr VIRTUAL TABLE INDEX'));
+  const blockEv = block.findIndex((l) => /SEARCH e USING INDEX (?:idx_orchestration_events_agent_stream_sequence|idx_orch_events_stream_sequence)\b/.test(l));
+  const blockRun = block.findIndex((l) => l.includes('SEARCH orchestration_events USING INDEX orchestration_events_v2_run_updated_idx'));
+  same(blockPr >= 0 && blockEv > blockPr && blockRun > blockPr, true, `${label}: pr outer before indexed e and run.updated:\n` + block.join('\n'));
+};
+assertIndexedRepeatPlan(t3MadeDb(), 't3MadeDb');
+
+const pr = (state, checksState, checksPending) => ({
+  pullRequests: [{number: 1, repository: 'cartwmic/dotfiles', host: 'github.com', snapshot: {state, checksState}, watch: {checksPending, startedAt: at(-20), headSha: 'abc'}}],
+});
+const inertThreads = [
+  {id: 'no-pr', title: 'No PR', payload: {}},
+  {id: 'empty-pr', title: 'Empty PR', payload: {pullRequests: []}},
+  {id: 'pending-state', title: 'Pending State', payload: pr('open', 'pending', 0)},
+  {id: 'pending-flag', title: 'Pending Flag', payload: pr('open', 'passing', 1)},
+  {id: 'merged-pr', title: 'Merged PR', payload: pr('merged', 'passing', 0)},
+];
+makeT3Db(t3DbFile, {
+  threads: inertThreads,
+  runs: inertThreads.map((t, i) => ({id: 'r-' + i, thread: t.id, ordinal: 1, status: 'completed', completedAt: at(-10)})),
+  messages: inertThreads.map((t, i) => ({id: 'm-' + i, thread: t.id, run: 'r-' + i, role: 'user', at: T0 - 20 * MIN, text: LEAD})),
+});
+assertIndexedRepeatPlan(t3DbFile, 't3DbFile');
+const runWithVmSteps = (query) => {
+  const out = execFileSync('sqlite3', ['-readonly', '-cmd', '.stats vmstep', '-json', t3DbFile, query], {encoding: 'utf8'});
+  const match = out.match(/(?:^|\n)VM-steps:\s*(\d+)\s*$/);
+  if (!match) fail('missing VM-steps in sqlite3 output:\n' + out);
+  const body = out.slice(0, match.index).trim();
+  return {rows: body ? JSON.parse(body) : [], vmSteps: Number(match[1])};
+};
+execFileSync('sqlite3', ['-bail', t3DbFile], {
+  input: `INSERT INTO orchestration_events VALUES (NULL, 'unrelated-thread', 2, 'thread', 'thread.other', '${at(-18)}', '{}');`,
+});
+const inertBaseline = runWithVmSteps(sql);
+const expectedInert = {'no-pr': null, 'empty-pr': null, 'pending-state': null, 'pending-flag': null, 'merged-pr': null};
+same(Object.fromEntries(inertBaseline.rows.map((r) => [r.thread_id, r.repeat])), expectedInert, 'inert threads return null repeat at baseline');
+
+const insertEvents = (threadIds, countPerType) => {
+  const stmts = ['BEGIN;'];
+  for (const tid of threadIds) {
+    for (let i = 0; i < countPerType; i += 1) {
+      stmts.push(`INSERT INTO orchestration_events VALUES (NULL, '${tid}', 2, 'thread', 'thread.other', '${at(-18)}', '{}');`);
+      stmts.push(`INSERT INTO orchestration_events VALUES (NULL, '${tid}', 2, 'thread', 'run.updated', '${at(-15)}', '{"status":"completed"}');`);
+      stmts.push(`INSERT INTO orchestration_events VALUES (NULL, '${tid}', 2, 'thread', 'thread.pull-request-link-updated', '${at(-12)}', '{}');`);
+    }
+  }
+  stmts.push('COMMIT;');
+  execFileSync('sqlite3', ['-bail', t3DbFile], {input: stmts.join('\n')});
+};
+insertEvents(inertThreads.map((t) => t.id), 40);
+const inertLoaded = runWithVmSteps(sql);
+same(Object.fromEntries(inertLoaded.rows.map((r) => [r.thread_id, r.repeat])), expectedInert, 'inert threads return null repeat with 600 events');
+same(inertLoaded.vmSteps, inertBaseline.vmSteps, 'adding 600 orchestration_events rows adds zero VM steps for inert threads on the indexed plan');
+
+makeT3Db(t3DbFile, {
+  threads: [{id: 'finished-pr', title: 'Finished PR', payload: pr('open', 'passing', 0)}],
+  runs: [{id: 'rf1', thread: 'finished-pr', ordinal: 1, status: 'completed', completedAt: at(-10)}],
+  messages: [{id: 'mf1', thread: 'finished-pr', run: 'rf1', role: 'user', at: T0 - 20 * MIN, text: LEAD}],
+});
+execFileSync('sqlite3', ['-bail', t3DbFile], {
+  input: `INSERT INTO orchestration_events VALUES (NULL, 'unrelated-thread', 2, 'thread', 'thread.other', '${at(-18)}', '{}');`,
+});
+const finishedBaseline = runWithVmSteps(sql);
+const otherEvents = ['BEGIN;'];
+for (let i = 0; i < 200; i += 1) {
+  otherEvents.push(`INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'thread.other', '${at(-16)}', '{}');`);
+}
+otherEvents.push('COMMIT;');
+execFileSync('sqlite3', ['-bail', t3DbFile], {input: otherEvents.join('\n')});
+const finishedAfterOther = runWithVmSteps(sql);
+const deltaOther = finishedAfterOther.vmSteps - finishedBaseline.vmSteps;
+same(deltaOther > 200, true,
+  `positive control (idx_orchestration_events_agent_stream_sequence e scan only) must increase VM steps: baseline=${finishedBaseline.vmSteps}, loaded=${finishedAfterOther.vmSteps}`);
+
+execFileSync('sqlite3', ['-bail', t3DbFile], {
+  input: `INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'run.updated', '${at(-15)}', '{"status":"running"}');`,
+});
+const finishedAfterRunning = runWithVmSteps(sql);
+same(finishedAfterOther.vmSteps - finishedAfterRunning.vmSteps > 200, true,
+  `positive control (run.updated high-water cutoff skips earlier thread.other rows in e): before=${finishedAfterOther.vmSteps}, after=${finishedAfterRunning.vmSteps}`);
+
+const runUpdatedOnly = ['BEGIN;'];
+for (let i = 0; i < 200; i += 1) {
+  runUpdatedOnly.push(`INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'run.updated', '${at(-14)}', '{"status":"completed"}');`);
+}
+runUpdatedOnly.push('COMMIT;');
+execFileSync('sqlite3', ['-bail', t3DbFile], {input: runUpdatedOnly.join('\n')});
+const finishedAfterRunUpdated = runWithVmSteps(sql);
+const deltaRunUpdated = finishedAfterRunUpdated.vmSteps - finishedAfterRunning.vmSteps;
+same(deltaRunUpdated > deltaOther + 200, true,
+  `positive control (orchestration_events_v2_run_updated_idx scan adds work beyond outer e scan): deltaRunUpdated=${deltaRunUpdated}, deltaOther=${deltaOther}`);
 """)
 
 
