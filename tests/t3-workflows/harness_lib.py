@@ -1188,19 +1188,50 @@ const T3 = {
 // The workflows' own timers (the watchdog's 5 s and 30 s command timeouts) belong to the test, not to the clock. In `held` mode setTimeout only records the
 // timer, and it fires when `fireTimer` says so; in the default mode it is the real one.
 const timers = { held: false, all: [] };
+const timerWaiters = [];
+const notifyTimers = () => {
+  for (let i = timerWaiters.length - 1; i >= 0; i -= 1) {
+    if (timerWaiters[i].check()) {
+      const [{ resolve }] = timerWaiters.splice(i, 1);
+      resolve();
+    }
+  }
+};
 const realSetTimeout = globalThis.setTimeout;   // handed on as it is when the timers are not held: the workflow's own timer, not a wait of the test
 const heldSetTimeout = (fn, ms) => {
   if (!timers.held) return realSetTimeout(fn, ms);
   const t = { fn, ms, cleared: false, fired: false };
   timers.all.push(t);
+  notifyTimers();
   return t;
 };
-const heldClearTimeout = (t) => { if (t && typeof t === 'object' && 'cleared' in t) t.cleared = true; else clearTimeout(t); };
+const heldClearTimeout = (t) => {
+  if (t && typeof t === 'object' && 'cleared' in t) {
+    t.cleared = true;
+    notifyTimers();
+  } else clearTimeout(t);
+};
 const armedTimers = (ms) => timers.all.filter((t) => t.ms === ms && !t.cleared && !t.fired);
+const waitOnlyArmedTimer = async (ms, pending) => {
+  const check = () => armedTimers(ms).length === 1;
+  if (check()) return;
+  const waiter = { check, resolve: null };
+  const ready = new Promise((resolve) => { waiter.resolve = resolve; });
+  timerWaiters.push(waiter);
+  try {
+    const first = await Promise.race([ready.then(() => 'ready'), pending.then(() => 'ended')]);
+    if (first !== 'ready') fail(`run finished while waiting for a single armed ${ms} ms timer; armed: ${JSON.stringify(timers.all.filter((x) => !x.cleared && !x.fired).map((x) => x.ms))}`);
+  } finally {
+    const idx = timerWaiters.indexOf(waiter);
+    if (idx !== -1) timerWaiters.splice(idx, 1);
+  }
+};
 const fireTimer = (ms) => {
-  const [t] = armedTimers(ms);
-  if (!t) fail(`no armed ${ms} ms timer to fire; armed: ${JSON.stringify(timers.all.filter((x) => !x.cleared && !x.fired).map((x) => x.ms))}`);
+  const armed = armedTimers(ms);
+  if (armed.length !== 1) fail(`expected 1 armed ${ms} ms timer to fire, found ${armed.length}; armed: ${JSON.stringify(timers.all.filter((x) => !x.cleared && !x.fired).map((x) => x.ms))}`);
+  const [t] = armed;
   t.fired = true;
+  notifyTimers();
   t.fn();
 };
 const _realChildProcess = require('node:child_process');
@@ -1941,9 +1972,11 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
   process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `case "$1:$2:$3:$4" in "workflow:list:--limit:"*) ${sig.call}; exec python3 -I -S -c 'import signal, sys; signal.signal(signal.SIGALRM, lambda *_: sys.exit(0)); signal.alarm(30); signal.pause()';; "workflow:list:--status:"*) printf '[]\n'; exit 0;; *) echo "t3-hang: only workflow list" >&2; exit 1;; esac`);
   const pending = runAsync(WD, {});
   await sig.running(pending);
+  await waitOnlyArmedTimer(5000, pending);
   same(timers.all.every((t) => t.ms === 5000), true, 'the watchdog gives each `t3 workflow list` query 5 s');
   fireTimer(5000);
   await sig.running(pending);
+  await waitOnlyArmedTimer(5000, pending);
   fireTimer(5000);
   const hung = await pending; // settles only when the killed stand-in has gone
   sig.close();
