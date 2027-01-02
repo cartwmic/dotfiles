@@ -1308,6 +1308,72 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(len(self.state["comments"]["item-1"]), 8)
         self.assertEqual(self.rows()[-1]["handoff"], "renewal")
 
+    def test_handoff_refusal_names_specific_reason_and_logs_handoff_reason(self):
+        self.state["states"] = [{"id": "s-backlog", "name": "Backlog", "group": "backlog"}, *STATES]
+        self.state["items"][2]["state"] = "s-backlog"
+        self.state["items"][3]["state"] = "s-done"
+        cases = (
+            ("Waits for: blocked, until WORK-3", "WORK-3 is in Backlog (not In Progress).", "target_not_in_progress"),
+            ("Waits for: blocked, until WORK-4", "WORK-4 is in Done (not In Progress).", "target_not_in_progress"),
+            ("Waits for: next try, until WORK-1", "WORK-1 cannot wait on itself.", "self_wait"),
+            ("Missed: secret-miss-detail without a next try.", "'Missed:' requires a 'Given to:' or 'Waits for:' line.", "missed_without_handoff"),
+            ("Waits for: 2027-01-02", "Unrecognized 'Waits for:' format", "invalid_wait_format"),
+            ("Waits for: secret-category-text, until 2027-01-02", "Date 'Waits for:' must use category 'count:', 'delivery:' or 'renewal:'", "invalid_wait_category"),
+            ("Waits for: count: failures, until 2027-02-31", "Invalid date in 'Waits for:' (2027-02-31).", "invalid_wait_date"),
+        )
+        for text, expected_msg, expected_reason in cases:
+            with self.subTest(reason=expected_reason, text=text):
+                result = self.run_script("comment", "WORK-1", "--text", text)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(expected_msg, result.stderr)
+                self.assertIn("Name the new try with 'Given to: THREAD'", result.stderr)
+                row = self.rows()[-1]
+                self.assertEqual(row["outcome"], "failed")
+                self.assertEqual(row["error"], "missing next try or outside wait")
+                self.assertEqual(row["handoff_reason"], expected_reason)
+        self.assertFalse(self.state["comments"])
+        self.assertFalse(self.state["patches"])
+        log_text = self.log.read_text()
+        self.assertNotIn("secret-miss-detail", log_text)
+        self.assertNotIn("secret-category-text", log_text)
+
+    def test_comment_combines_handoff_and_parts_without_a_place_refusal_without_mutation(self):
+        self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone</p>"
+        note = 'Michael said: "my wife should be able to use it too"\nWaits for: blocked, until WORK-3'
+        r = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("WORK-3 is in Todo (not In Progress).", r.stderr)
+        self.assertIn("Name the new try with 'Given to: THREAD'", r.stderr)
+        self.assertIn("these parts have no place in WORK-1 yet", r.stderr)
+        self.assertIn("his wife can start it", r.stderr)
+        self.assertFalse(self.state["comments"])
+        self.assertFalse(self.state["patches"])
+        row = self.rows()[-1]
+        self.assertEqual(row["outcome"], "failed")
+        self.assertEqual(row["handoff_reason"], "target_not_in_progress")
+        self.assertEqual(row["comparison"], "missing")
+        self.assertIn("missing next try or outside wait", row["error"])
+        self.assertIn("parts without a place", row["error"])
+        self.assertNotIn("his wife", self.log.read_text())
+
+        # Fixing only the handoff without widening the finish line still holds on parts without a place.
+        self.state["items"][1]["state"] = "s-prog"
+        fixed_handoff = 'Michael said: "my wife should be able to use it too"\nWaits for: blocked, until WORK-2'
+        r2 = self.run_script("comment", "WORK-1", "--text", fixed_handoff, **self.reader("his wife can start it"))
+        self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+        self.assertIn("these parts have no place in WORK-1 yet", r2.stderr)
+        self.assertFalse(self.state["comments"])
+        self.assertFalse(self.state["patches"])
+
+        # Even after the finish line changes (where check_quote alone would append open parts),
+        # a failing handoff must remain strictly read-only (no append_text or add_comment).
+        self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone and shares access</p>"
+        r3 = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
+        self.assertEqual(r3.returncode, 1, r3.stdout + r3.stderr)
+        self.assertIn("WORK-3 is in Todo (not In Progress).", r3.stderr)
+        self.assertFalse(self.state["comments"])
+        self.assertFalse(self.state["patches"])
+
     def test_add_cannot_start_with_an_empty_wait(self):
         result = self.new("--said", "off-t3: meeting", "--words", "Compare both",
                           finish="Both compared.\nWaits for: next try, until 2027-01-02")
