@@ -305,18 +305,20 @@ def released_copy(path, entry, record, heads):
     return None
 
 
-def describe(path, state, dirs, managed_paths):
+def describe(path, state, dirs, managed_paths, code="  "):
     """What an apply would do to a held path, for the report, and the counts as (added, removed) for a text file else None."""
     if not os.path.lexists(path):
         return "apply would recreate it", None
-    if os.path.islink(path):
-        return "a symlink here would be replaced", None
-    if os.path.isdir(path):
+    if os.path.isdir(path) and not os.path.islink(path):
         files = dirs_ = 0
         for _, dirnames, filenames in os.walk(path, followlinks=False):
             files += len(filenames)
             dirs_ += len(dirnames)
         return "apply would remove or replace it: %d file(s) and %d subdirectorie(s) inside" % (files, dirs_), None
+    if code[1] == "D":
+        return "the source removes it, apply would delete it", None
+    if os.path.islink(path):
+        return "a symlink here would be replaced", None
     if path not in managed_paths():
         return "the source no longer has it, apply would delete it", None
     # bytes, not text: a binary source file must not crash the report (round 4 f2)
@@ -524,8 +526,9 @@ def run(args, record):
                 unresolved.append(path)
                 held[path] += "; its directory %s is held too, so take that as well in the same run" % tilde(missing[0], home)
                 moved = True
+    codes = {path: code for code, path in entries}
     try:
-        summaries = {p: describe(p, state, dirs, managed_paths)[0] for p in unresolved}
+        summaries = {p: describe(p, state, dirs, managed_paths, codes.get(p, "  "))[0] for p in unresolved}
     except RuntimeError as error:
         print("dotfiles-update: %s" % error)
         record["error"] = str(error)
