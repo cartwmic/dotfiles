@@ -912,6 +912,14 @@ priv fn find_pace(paces: [PlanPace], plan: str) -> Option<PlanPace> {
     .None
 }
 
+priv fn lookup_pending_release_text(paths: Paths, thread_id: str, nonce: str) -> str needs { std.sys.Fs, sqlite.SqlShim } {
+    if thread_id.is_empty() || nonce.is_empty() || !file_exists(paths.t3_db) { return "" }
+    let needle = release_marker(nonce)
+    let sql = "SELECT COALESCE(json_extract(payload_json, '$.text'), '') FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND role = 'user' AND json_valid(payload_json) AND instr(COALESCE(json_extract(payload_json, '$.text'), ''), ?2) = 1 ORDER BY created_at DESC LIMIT 1"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "" }
+    if rows.is_empty() { "" } else { rows[0].clone() }
+}
+
 priv fn t3_release_run_state(paths: Paths, thread_id: str, needle: str) -> str needs { std.sys.Fs, sqlite.SqlShim } {
     if thread_id.is_empty() || needle.is_empty() || !file_exists(paths.t3_db) { return "unknown" }
     let queued_sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND r.completed_at IS NULL AND COALESCE(json_extract(r.payload_json, '$.queueHeld'), 0) != 1 LIMIT 1"
@@ -919,7 +927,11 @@ priv fn t3_release_run_state(paths: Paths, thread_id: str, needle: str) -> str n
     if !queued_rows.is_empty() { return "queued" }
     let cancelled_sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND (r.completed_at IS NOT NULL OR (r.completed_at IS NULL AND COALESCE(json_extract(r.payload_json, '$.queueHeld'), 0) = 1)) LIMIT 1"
     let cancelled_rows = try { sqlite.query(db_uri(paths.t3_db), cancelled_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "unknown" }
-    if !cancelled_rows.is_empty() { "cancelled" } else { "absent" }
+    if !cancelled_rows.is_empty() {
+        let active_sql = "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND completed_at IS NULL AND COALESCE(json_extract(payload_json, '$.queueHeld'), 0) != 1 LIMIT 1"
+        let active_rows = try { sqlite.query(db_uri(paths.t3_db), active_sql, thread_id, "", 1, 1)? } catch { sqlite.DbErr { .. } => return "unknown" }
+        if !active_rows.is_empty() { "steered" } else { "cancelled" }
+    } else { "absent" }
 }
 
 priv fn set_pending_release(xs: Vec<HeldChat>, thread_id: str, nonce: str, max_seq: u64, sent_ms: i64, pending_plan: str) -> Vec<HeldChat> {
@@ -1350,7 +1362,8 @@ priv fn save_held_message(paths: Paths, mut queue: HoldQueue, thread_id: str, ha
 priv fn accept_pending_release(
     paths: Paths, mut queue: HoldQueue, thread_id: str, harness: str, prompt: str,
     latest_msg: LatestMessage, chat: HeldChat, pass_text: str,
-) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> (bool, str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let before = queue.clone()
     let output = pass_text.clone()
     queue.held_threads = without_thread(queue.held_threads.view_of(), thread_id)
     queue.held = prune_sent_messages(queue.held, thread_id, chat.pending_max_seq)
@@ -1363,8 +1376,14 @@ priv fn accept_pending_release(
         for r in queue.received { if r.thread != thread_id { received.push(r.clone()) } }
         queue.received = received
     }
-    let accepted = write_queue(paths, queue)
-    (accepted, if accepted { output } else { pass_text })
+    let saved = write_queue(paths, queue)
+    if !saved { return (false, pass_text.clone(), false) }
+    let wrote = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        let _ = write_queue(paths, before)
+        return (false, pass_text.clone(), true)
+    }
+    (true, output, true)
 }
 
 priv fn blocked_message(q: HoldQueue, plan: str, id: str, saved: bool) -> str {
@@ -1475,32 +1494,66 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     if file_exists(paths.queue_file) && !file_exists("${paths.queue_file}.backup") {
         let _ = write_json_atomic("${paths.queue_file}.backup", q_stop)
     }
+    if !payload.prompt.is_empty() && !strip_t3_wrapper(prompt).starts_with("[pace-check-release:") {
+        if find_held(q_stop.held.view_of(), thread_id) is .Some(chat) {
+            if !chat.pending_nonce.is_empty() {
+                let pending_text = lookup_pending_release_text(paths, thread_id, chat.pending_nonce)
+                if !pending_text.is_empty() {
+                    prompt = release_after_context(payload.prompt, pending_text)
+                }
+            }
+        }
+    }
     if harness == "antigravity" && payload.invocation_num is .Some(inv) && inv != 0 {
         if !payload.prompt.is_empty() && strip_t3_wrapper(prompt).starts_with("[pace-check-release:") {
             if !inherit_stop(paths, mut q_stop, thread_id) {
                 std.sys.Fs.Lock.release(move lk_stop)
                 return queue_fault(paths, utc, harness, thread_id, coord_id, "cannot verify helper ancestry", wake, timer)
             }
-            if is_plan_stopped(q_stop.clone(), plan).is_none() && !stopped_chat_ids(q_stop.clone()).contains(thread_id) {
-                if find_held(q_stop.held.view_of(), thread_id) is .Some(chat) {
-                    if is_pending_resume(chat.clone(), prompt) && (chat.pending_plan.is_empty() || plan.is_empty() || chat.pending_plan == plan) {
-                        let (accepted, next_out) = accept_pending_release(paths, mut q_stop, thread_id, harness, prompt, latest_msg, chat, pass_text)
-                        std.sys.Fs.Lock.release(move lk_stop)
-                        let row = simple_log(utc, "hook", if accepted { "pass-release" } else { "blocked-release" }, timer.elapsed_ms())
-                        row.thread = .Some(thread_id.clone())
-                        row.plan = .Some(plan.clone())
-                        row.detail = .Some("steered-step")
-                        let output = if accepted {
-                            next_out
-                        } else {
-                            let reason = "Cannot save release receipt. Work remains held."
-                            row.error = .Some(reason.clone())
-                            format_refusal(harness, reason, false)
+            if find_held(q_stop.held.view_of(), thread_id) is .Some(chat) {
+                if is_pending_resume(chat.clone(), prompt) {
+                    let accepted = false
+                    let emitted = false
+                    let reason = "Cannot save release receipt. Work remains held."
+                    if is_plan_stopped(q_stop.clone(), plan).is_some() || stopped_chat_ids(q_stop.clone()).contains(thread_id) {
+                        q_stop.held = set_pending_release(q_stop.held, thread_id, "", 0, 0, "")
+                        if write_queue(paths, q_stop) { reason = blocked_message(q_stop, plan, thread_id, true) }
+                    } else if !chat.pending_plan.is_empty() && !plan.is_empty() && chat.pending_plan != plan {
+                        let updated: Vec<HeldChat> = []
+                        for h in q_stop.held {
+                            if h.thread == thread_id {
+                                let c = h.clone()
+                                c.plan = plan.clone()
+                                c.pending_nonce = ""
+                                c.pending_plan = ""
+                                c.pending_max_seq = 0
+                                c.pending_sent_ms = 0
+                                updated.push(c)
+                            } else {
+                                updated.push(h.clone())
+                            }
                         }
-                        append_log(paths, row)
-                        let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
-                        return 0
+                        q_stop.held = updated
+                        if write_queue(paths, q_stop) { reason = "Held: chat moved from ${chat.pending_plan} to $plan before release was accepted." }
+                    } else {
+                        let (ok, _, wrote_attempt) = accept_pending_release(paths, mut q_stop, thread_id, harness, prompt, latest_msg, chat, pass_text)
+                        accepted = ok
+                        emitted = wrote_attempt
+                        if !ok && wrote_attempt { reason = "stdout write failed; release kept queued" }
                     }
+                    std.sys.Fs.Lock.release(move lk_stop)
+                    let row = simple_log(utc, "hook", if accepted { "pass-release" } else { "blocked-release" }, timer.elapsed_ms())
+                    row.thread = .Some(thread_id.clone())
+                    row.plan = .Some(plan.clone())
+                    row.detail = .Some("steered-step")
+                    if !accepted {
+                        row.error = .Some(reason.clone())
+                    }
+                    append_log(paths, row)
+                    if !emitted {
+                        let _ = try { std.sys.Stdio.write_out(format_refusal(harness, reason, false))?; true } catch { std.sys.IoError { .. } => false }
+                    }
+                    return 0
                 }
             }
         }
@@ -1660,6 +1713,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     }
     if release {
         let accepted = false
+        let emitted = false
         let output = pass_text.clone()
         let reason = "Release expired or already received."
         if find_held(queue.held.view_of(), thread_id) is .Some(chat) {
@@ -1686,9 +1740,11 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                     queue.held = updated
                     if write_queue(paths, queue) { reason = "Held: chat moved from ${chat.pending_plan} to $plan before release was accepted." }
                 } else {
-                    let (ok, next_out) = accept_pending_release(paths, mut queue, thread_id, harness, prompt, latest_msg, chat, pass_text)
+                    let (ok, next_out, wrote_attempt) = accept_pending_release(paths, mut queue, thread_id, harness, prompt, latest_msg, chat, pass_text)
                     accepted = ok
                     output = next_out
+                    emitted = wrote_attempt
+                    if !ok && wrote_attempt { reason = "stdout write failed; release kept queued" }
                 }
             }
         }
@@ -1701,7 +1757,9 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             output = refuse(paths, utc, thread_id, harness, reason, wake, timer)
         }
         append_log(paths, row)
-        let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
+        if !emitted {
+            let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
+        }
         return 0
     }
     if start_blocked(queue.clone(), plan, thread_id) {
