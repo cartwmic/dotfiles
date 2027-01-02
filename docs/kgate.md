@@ -722,8 +722,10 @@ It never downloads a pull request. A previous hosted pass cannot answer
 whether this repeat hangs.
 
 The runner skips a slot during the desktop backup, active cluster backups
-(including any active job in the `rustic` namespace),
-or the weekly failover check. Ordinary tests can run alongside it. It
+(including restores and manual jobs in `rustic`, except the safety monitor),
+or the weekly failover check. A latched backup stop blocks the run. The journal
+names the blocking job and its machine when known.
+Ordinary tests can run alongside it. It
 checks again during the run and yields when a test needs space on its
 machine. A split worker that must use a different machine does not count.
 The guard leaves one shared slot and enough CPU quota for one job on the

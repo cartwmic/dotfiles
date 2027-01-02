@@ -63,6 +63,7 @@ class Stage1bPureTests(unittest.TestCase):
     def test_with_serial_rollback_limits_changes_only_three_role_limits_and_preserves_edits(self):
         raw = routing_config_to_dict(default_routing_config())
         raw["roles"]["stop"]["model"] = "liquid/d1.3-20261210"
+        raw["reply_chats"] = {"main": "count", "coordinator": "once"}
         raw["roles"]["stop"]["max_latency_ms"] = 9100
         raw["roles"]["stop"]["t_high"] = 0.72
         raw["roles"]["stop"]["questions"]["unverified-assertion"]["criteria"]["true"] = "Custom true"
@@ -71,6 +72,7 @@ class Stage1bPureTests(unittest.TestCase):
         edited = parse_routing_config(raw)
         rolled = with_serial_rollback_limits(edited)
         rolled_dict = routing_config_to_dict(rolled)
+        self.assertEqual(rolled_dict.get("reply_chats"), raw["reply_chats"])
         self.assertEqual(parse_routing_config(rolled_dict), rolled)
 
         for role_name in SERIAL_ROLLBACK_ROLES:

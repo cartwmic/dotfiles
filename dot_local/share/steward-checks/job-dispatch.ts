@@ -23,9 +23,10 @@ type Start = Commitment & {
     notified?: boolean;
     sentAt?: number;
     reading: number;
-    admission?: object;
+    admission?: { top: boolean; expires: number; revision: number };
   };
   pending?: boolean;
+  caller?: string;
   run: string;
   kind: string;
   item: string;
@@ -94,6 +95,7 @@ function launchInstructions(start: Start) {
     "Use the same request with delegate_task from the original chat only. Check for an existing child before retrying and update the board.",
     `If the reply is lost, match Launch request: ${run} in ${caller} to one child on ${environmentId}. Only that chat may retry the saved request on the same host.`,
     "Read that child on that host with t3_thread_read. Verify its opening request and job. Stop on conflicting records. If the outcome stays unclear, check it manually. Do not start another copy.",
+    `Only if both records rule out an accepted or in-flight start may the pinned Coordinator run agent-host-sync clear-lead ${item} ${run}. An empty lookup is insufficient. If uncertain, leave it pending.`,
     `Read plane-item show ${item} before and after each write. If still open and unassigned, move it to In Progress. Stop on a conflicting assignment.`,
     `Add only missing comments: Given to: <confirmed child> and, after completion, Result ${run}: <child and verified final result>. If a write loses its reply, reread before doing anything else.`,
     "Read the plan meter again before the next start.",
@@ -119,6 +121,25 @@ async function hostActivity(sync: string, remote: Start[], first: number) {
     }
   }
   return spans;
+}
+
+export function ticketKey(raw: string | undefined) {
+  const match = raw?.match(/^([a-zA-Z][a-zA-Z0-9]*)-0*([0-9]+)$/);
+  return match ? match[1]!.toUpperCase() + "-" + match[2] : undefined;
+}
+
+export function launchBrief(brief: string, item: string, kind: "lead" | "player", model: string, hard: boolean) {
+  const [header, ...rest] = brief.split(/\r?\n\r?\n/);
+  const body = header!.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b/i, "").split(/\r?\n/)
+    .filter(line => !line.startsWith("Job: ") && !(line.startsWith("Board item: ") &&
+      ticketKey(line.slice(12).trim().replace(/ \(hard-build\)$/, "")) === item));
+  return [
+    "Seat: " + (kind === "lead" ? "Lead" : "Test Player") + " — " + model,
+    "Job: " + item,
+    "Board item: " + item + (hard ? " (hard-build)" : ""),
+    "",
+    [body.join("\n"), ...rest].join("\n\n").trimStart(),
+  ].join("\n");
 }
 
 export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
@@ -177,6 +198,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const pin = join(home, ".local/state/agent-ops/coordinator-thread-id");
       const coordinator = existsSync(pin) ? readFileSync(pin, "utf8").trim() : "";
       const localOnly = join(dir, "local-only");
+      let retry: Start | undefined;
       for (const s of state.starts) {
         const link = s.link;
         if (!link) continue;
@@ -184,7 +206,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           const child = linkedChild(db, link.parent, link.environmentId, s.run);
           if (child) {
             s.id = child;
-            s.at = utc;
+            s.at = new Date().toISOString();
             s.reported = true;
             delete link.call;
             delete link.admission;
@@ -197,27 +219,24 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             log("unconfirmed", { item: s.item, startRun: s.run, received: link.notified });
           }
         }
-        if (args[0] !== "--start" || args[1] !== s.item) continue;
+        if (args[0] !== "--start" || ticketKey(args[1]) !== ticketKey(s.item)) continue;
         if (s.id) {
           if (link.briefHash === briefHash) return "Already started on agent-host. Check " + s.id + ". Do not start another copy.";
           continue;
         }
         if (!caller || caller !== coordinator || caller !== link.parent || link.briefHash !== briefHash ||
-            !link.call || existsSync(localOnly))
+            !link.call || existsSync(localOnly)) {
+          log("retry-refused", { item: s.item, startRun: s.run, sameCaller: caller === link.parent,
+            sameBrief: link.briefHash === briefHash, localOnly: existsSync(localOnly) });
           return "Wait. The Coordinator must check the existing request " + s.run + ". Do not start another copy.";
-        const reading = weekly.find(a => account(a) === s.key)?.readingAt;
-        if (!reading) return "Wait for the original plan reading.";
-        link.reading = Date.parse(reading);
-        const notice = link.notified ? "" : "Unconfirmed start. Check the original chat and host before retrying.\n";
-        link.notified = true;
-        save();
-        log("retry", { item: s.item, startRun: s.run, environmentId: link.environmentId, notice: !!notice });
-        return notice + launchInstructions(s);
+        }
+        retry = s;
       }
       const remote = state.starts.filter(s => s.link);
       const spans = await hostActivity(sync, remote, first);
       const measured = weekly.map(a => forecast(a, groups.get(account(a)) ?? [], history, now, spans.get(account(a))));
-      const waiting = awaitingReading(remote, measured);
+      const checking = retry?.run ?? (args[0] === "--funds" ? args[1] : undefined);
+      const waiting = awaitingReading(remote.filter(r => r.run !== checking), measured);
       const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
       async function readStops() {
         try {
@@ -305,7 +324,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?
         AND status NOT IN ('completed','failed','cancelled')`);
       for (const id of Object.keys(panels)) if (!active.get(id)) delete panels[id];
-      const holds = Object.entries(panels).filter(([id]) => id !== args[1]).map(([id, reviews]) => ({ id, reviews }));
+      const holds = Object.entries(panels).filter(([id]) => !request || id !== args[1]).map(([id, reviews]) => ({ id, reviews }));
       for (const s of state.starts) {
         if (s.reviews && !s.reported && (!s.id || (!ended.get(s.id) && (!request || request.lead !== s.id))))
           holds.push({ id: "", reviews: s.reviews });
@@ -383,8 +402,33 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const usable = accounts.filter(a => a.usable);
       const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost, overPacePlans }) : undefined]));
-      const isTopStart = args.includes("--top");
+      const isTopStart = kind === "lead" && args.includes("--top");
       const canStart = (key: string) => !waiting.has(key) && !stoppedPlans.has(key) && (isTopStart || !overPacePlans.has(key));
+      // Reprice the saved request using the same current weekly and session
+      // budgets as a new lead. Only its own ambiguous send may be repeated.
+      if (retry || args[0] === "--funds") {
+        const s = retry ?? remote.find(r => r.run === args[1]);
+        const link = s?.link;
+        const offer = link?.admission;
+        const a = accounts.find(m => m.key === s?.key);
+        if (!s || s.id || !link?.call || !offer || !a?.usable || !a.estimates.lead ||
+            !status?.confirmed || stoppedPlans.has(a.key) || (!offer.top && overPacePlans.has(a.key)) ||
+            waiting.has(a.key))
+          return waitForStops("Wait. Check the saved request and plan reading.");
+        const cost = Math.max(s.cost, a.estimates.lead.cost);
+        const panel = reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: cost, overPacePlans });
+        if (!panel || !(a.reviewBudget(cost).spare >= 0))
+          return waitForStops("Wait. The saved request no longer fits the allowance.");
+        const expires = Math.min(a.expires, ...measured.filter(m => panel.accounts.includes(m.key)).map(m => m.expires));
+        if (!(Date.now() < expires)) return waitForStops("Wait for a fresh reading after renewal");
+        if (!retry) return JSON.stringify({ digest: createHash("sha256").update(readFileSync(file)).digest("hex"),
+          reading: a.at, expires, revision: status.revision, plans: [a.key, ...panel.accounts] });
+        const notice = link.notified ? "" : "Unconfirmed start. Check the original chat and host before retrying.\n";
+        link.notified = true;
+        save();
+        log("retry", { item: s.item, startRun: s.run, environmentId: link.environmentId, notice: !!notice });
+        return notice + launchInstructions(s);
+      }
       const ready = available.filter(a => canStart(a.key) && choose([a], kind, plans));
       const launchable = usable.filter(a => {
         const quote = a.estimates[kind];
@@ -395,16 +439,17 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: overPacePlans.has(account(row)) || (!!a && a.recent > a.rate) });
       }
       if (args.length) {
-        const [, item, , ...rest] = args;
+        const [, rawItem, , ...rest] = args;
+        const item = ticketKey(rawItem);
         let top = false;
         for (let i = 0; i < rest.length; i++) {
           if (rest[i] === "--top") {
-            top = true;
+            top = isTopStart;
           } else {
             throw Error("Unknown option: " + rest[i]);
           }
         }
-        if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
+        if (!item || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
         function wait(statuses: Status[] = []) {
           const reasons = roster.map((r) => {
@@ -430,7 +475,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const allowances = rows.filter(row => launchable.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
-        const board = await runCommandResult(picker, ["--json", "--project", item!.split("-")[0]!], {
+        const board = await runCommandResult(picker, ["--json", "--project", item.split("-")[0]!], {
           timeout: 90000,
           env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind },
         }).finally(() => unlinkSync(snapshot));
@@ -438,11 +483,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const report = JSON.parse(board.stdout);
         const next = report.pick?.item;
         // The place in the order comes from the priority in Plane. `plane-order` keeps it current after the start.
-        const row = next?.key === item ? next : report.waiting?.find((w: { key?: string }) => w.key === item);
+        const row = ticketKey(next?.key) === item ? next : report.waiting?.find((w: { key?: string }) => ticketKey(w.key) === item);
         let priority = row?.priority;
         if (kind === "player" && !row) {
           // The job of a test player is usually under way, so it is not among the waiting ones.
-          const read = await runCommandResult(process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item"), ["priority", item!], { timeout: 30000 });
+          const read = await runCommandResult(process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item"), ["priority", item], { timeout: 30000 });
           try { priority = JSON.parse(read.stdout).priority; } catch { log("rank-unknown", { item, kind, exit: read.code }); }
         }
         const rank = 10 * (["urgent", "high", "medium", "low"].indexOf(priority) + 1 || 5);
@@ -451,16 +496,14 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           return report.summary;
         }
         if (kind === "lead" && !next && report.waiting?.length) return wait(report.models);
-        if (kind === "lead" && next?.key !== item) {
+        if (kind === "lead" && ticketKey(next?.key) !== item) {
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
         }
         if (kind === "player") {
-          const itemUpper = item!.toUpperCase();
           const ownerWaits = report.ownerWaits ?? report.owner_waits;
           const hasOwnerWait = Array.isArray(ownerWaits) && ownerWaits.some((w: unknown) => {
-            const s = String(w).trim().toUpperCase();
-            return s === itemUpper || s.startsWith(itemUpper + " ");
+            return ticketKey(String(w).trim().split(" ", 1)[0]) === item;
           });
           let hasOpenCard = false;
           if (!hasOwnerWait) {
@@ -472,7 +515,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
               const text = String(raw ?? "").trim().toUpperCase();
               if (!text) return false;
               const m = text.match(/\b[A-Z][A-Z0-9]*-[0-9]+\b/);
-              return (m ? m[0] : text) === itemUpper;
+              return ticketKey(m?.[0]) === item;
             };
             hasOpenCard = oiRows.some((r) =>
               (r.kind === "card" && matchesItem(r.item)) ||
@@ -492,7 +535,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
         const prior = state.starts.find(
-          (s) => s.item === item && s.kind === kind && !s.link && (!s.id ||
+          (s) => s.kind === kind && !s.link && ticketKey(s.item) === item && (!s.id ||
             (!ended.get(s.id) && ![...groups.values()].some((ts) => ts.some((t) => t.id === s.id && t.finished)))),
         );
         if (prior) {
@@ -514,6 +557,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           return "Wait for a fresh reading after renewal";
         }
         const start: Start = {
+          caller,
           run,
           key: pick.key,
           resetsAt: chosen.resetsAt,
@@ -527,7 +571,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (kind === "lead" && (existsSync(sync) || existsSync(join(home, ".config/agent-harness/agent-host-follow")))) {
           const pending = state.starts.filter(s => !s.reported);
           const request = {
-            caller, item, run, projectId: project, provider: selected.instanceId, model: selected.model, revision: status?.revision,
+            caller, item, run, projectId: project, provider: selected.instanceId, model: selected.model, plans: [pick.key, ...(reviewAccounts ?? [])], revision: status?.revision,
             localOnly: existsSync(localOnly) || caller !== coordinator,
             pretendFull: process.env.LEAD_NEXT_FULL_ONCE === item,
             local: pending.filter(s => !s.link && (!s.id || ![...groups.values()].some(ts => ts.some(t => t.id === s.id)))).length,
@@ -551,19 +595,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           selected.model,
           ...selected.options.flatMap((o) => ["--option", o.id + "=" + o.value]),
         ];
-        const body = brief.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b/i, "").replace(/^Job: .*\n?/gm, "").trimStart();
-        const text =
-          "Seat: " +
-          (kind === "lead" ? "Lead" : "Test Player") +
-          " — " +
-          selected.label +
-          "\nBoard item: " +
-          item +
-          (kind === "lead" && next.hard ? " (hard-build)" : "") +
-          "\nJob: " +
-          item +
-          "\n" +
-          body;
+        const text = launchBrief(brief, item, kind, selected.label, kind === "lead" && next.hard);
         // Save pending item rank BEFORE starting the thread so turn 1 is already ranked and
         // a rank-save failure stops before launching any worker (nothing running is ever cut).
         const preMark = start.link
@@ -620,7 +652,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         let rankWarning: string | undefined;
-        const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item!];
+        const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : []), "--clear-item", item];
         const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
         if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
         const planeWarning = kind === "lead" ? await assign(item!, start.id) : undefined;

@@ -34,7 +34,7 @@ The desktop sample was 9.13 GiB for 18 jobs and the host sample was 5.52 GiB for
 
 Only a new lead from the pinned Coordinator chat can go to the linked agent host. Other chats wait if the desktop is full. Before offering a remote start, the starter checks the stop receipt, project, installed settings, programs, model, access and free memory on the node and in the pod. The host’s coordinator workspace is the destination for the Coordinator workspace. A repository workspace must match the clean checkout and commit. The Codex proxy reports unknown sign-in status even on successful turns. It must still be enabled, ready and offer the requested model. Other providers must confirm sign-in.
 
-The existing dispatch record stores the original chat, destination and exact delegation under the launch lock before the call is offered. The launch hook checks the pinned chat, the whole request, the current pace, stops and the destination again. A priority override applies only to the original request. Local starts keep their existing refusal on an uncertain outcome.
+The existing dispatch record stores the original chat, destination and exact delegation under the launch lock before the call is offered. The launch hook checks the pinned chat, the whole request, the current weekly and session budgets, pace, stops and destination again. Only stops on the lead or selected reviewer plans block the start. If a receipt or another launch changes the saved state during pricing, retry from the original chat. A priority override applies only to the original request. Local starts keep their existing refusal on an uncertain outcome.
 
 An unconfirmed start stays visible in the fleet view. The next allowance scan alerts the Coordinator once unless the starter has already given the warning on retry. Repeat the starter with the original brief in the original pinned chat to retrieve the identical call. No other chat can take it over. No timeout, failed check, empty lookup or change in desktop memory clears the request. Only after checking the original chat and the host and ruling out an accepted or in-flight start may the pinned Coordinator run `agent-host-sync clear-lead ITEM REQUEST`. If unsure, leave it pending.
 
@@ -46,7 +46,7 @@ The scan records a meter increase as `sharedPoints` if activity on that plan on 
 
 ### Known limits
 
-- Read the plan meter again before the next start. Spending is measured for the plan as a whole. There is no separate charge estimate for an individual remote lead after it runs. Starts on the plan, including reviewers, wait for a reading newer than the remote start. This can take hours. No capacity is reserved for a later review.
+- Read the plan meter again before the next start. Spending is measured for the plan as a whole. There is no separate charge estimate for an individual remote lead after it runs. Starts on the plan, including reviewers, wait for a reading newer than the remote send and then newer than confirmation when the child is found. This can take hours. No capacity is reserved for a later review.
 - The starting chat updates the board with the confirmed child and result. The starter makes no remote assignment updates.
 - The starting chat handles a lost reply. Check the original chat and the remote job separately. Never start another copy while the outcome is unclear.
 

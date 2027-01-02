@@ -1,7 +1,7 @@
 namespace planeorder
 
 priv fn job(key: str, priority: str, lead: str) -> Job {
-    Job { key: key.clone(), group: "started", title: "Title $key", priority: priority.clone(), lead: lead.clone() }
+    Job { key: key.clone(), group: "started", priority: priority.clone(), lead: lead.clone() }
 }
 
 priv fn place(entries: [RankEntry], thread: str) -> u64 {
@@ -10,41 +10,25 @@ priv fn place(entries: [RankEntry], thread: str) -> u64 {
 }
 
 test "a job the owner raises goes in front and the others keep their dates" {
-    let first = order([job("A-1", "medium", "one"), job("A-2", "high", "two")], [], [], [], "t1")
+    let first = order([job("A-1", "medium", "one"), job("A-2", "high", "two")], [], [], "t1")
     assert place(first, "two") == 0 && place(first, "one") == 1
-    let raised = order([job("A-1", "urgent", "one"), job("A-2", "high", "two")], [], [], first, "t2")
+    let raised = order([job("A-1", "urgent", "one"), job("A-2", "high", "two")], [], first, "t2")
     assert place(raised, "one") == 0 && raised[0].since == "t2"
     assert place(raised, "two") == 1 && raised[1].since == "t1"
 }
 
-test "a chat with several jobs takes the highest priority and finished jobs do not count" {
-    let done = job("A-3", "urgent", "one")
-    done.group = "completed"
-    let out = order([job("A-1", "low", "one"), job("A-2", "high", "one"), done], [], [], [], "t")
-    assert out.len() == 1 && out[0].rank == priority_rank("high")
-}
-
 test "a chat without a job goes last and a start under way keeps its place" {
     let old = [RankEntry { thread: "item:A-9", rank: 20, since: "t0" }, RankEntry { thread: "closed", rank: 10, since: "t0" }]
-    let out = order([job("A-1", "low", "one")], ["loose", "one"], [], old, "t")
+    let out = order([job("A-1", "low", "one")], ["loose", "one"], old, "t")
     assert out.len() == 4 && place(out, "item:A-9") == 0 && place(out, "one") == 1 && place(out, "loose") == 3 && out[2].thread == "closed" && out[2].rank == 50
 }
 
 test "the pass counts only while the job is open" {
     let a = job("A-1", "urgent", "one")
     a.labels = [PASS_LABEL.clone()]
-    assert order([a.clone()], [], [], [], "t")[0].top
+    assert order([a.clone()], [], [], "t")[0].top
     a.group = "completed"
-    assert order([a, job("A-2", "low", "one")], [], [], [], "t")[0].top == false
-}
-
-test "only a chat with several jobs is told, once, and never on the first read" {
-    let jobs = [job("A-1", "urgent", "one"), job("A-2", "high", "one"), job("A-3", "urgent", "two")]
-    assert notices(jobs, Map.new(), []).is_empty()
-    let before = priorities([job("A-1", "low", "one"), job("A-2", "low", "one"), job("A-3", "low", "two")])
-    let out = notices(jobs, before, [])
-    assert out.len() == 1 && out[0].thread == "one" && out[0].text.contains("A-1 changed in Plane from low to urgent")
-    assert notices(jobs, priorities(jobs), []).is_empty()
+    assert order([a, job("A-2", "low", "one")], [], [], "t")[0].top == false
 }
 
 test "reads fully on a change or after ten minutes, and reports once after thirty minutes without Plane" {
@@ -55,59 +39,40 @@ test "reads fully on a change or after ten minutes, and reports once after thirt
     assert !should_tell_stale(s, 9_000_000)
 }
 
-test "a paused job neither lifts its chat nor is handed to it" {
-    let low = job("A-1", "low", "one")
+test "a delivery wait suspends the lead and its helpers but a pace wait keeps their priority" {
     let paused = job("A-2", "urgent", "one")
+    paused.workers = ["helper"]
     paused.handoff = "Waits for: delivery: laptop, until 2027-01-02"
     paused.labels = [PASS_LABEL.clone()]
-    let other = job("A-3", "medium", "two")
-    let now = order([low.clone(), paused.clone(), other.clone()], [], [], [], "t")
-    assert place(now, "two") == 0 && now[1].rank == 40 && !now[1].top
-    let before = priorities([low.clone(), paused.clone(), other.clone()])
-    paused.priority = "high"
-    assert notices([low.clone(), paused.clone(), other.clone()], before, []).is_empty()
+    let now = order([paused.clone()], [], [], "t")
+    assert now.len() == 2 && now[0].rank == 50 && now[1].rank == 50 && !now[0].top && !now[1].top
     paused.handoff = "Waits for: room on Claude, until 2027-01-02"
-    assert order([low, paused, other], [], [], [], "t")[0].thread == "one"
+    let later = order([paused], [], now, "t2")
+    assert later[0].rank == 10 && later[1].rank == 10 && later[1].top && !later[0].top
 }
 
-test "a chat without a job keeps the place of its start for a day and its pass for ten minutes" {
-    let old = [RankEntry { thread: "new", rank: 10, top: true, since: "2026-12-30T10:00:00Z" }]
-    let soon = order([], [], [], old, "2026-12-30T10:05:00Z")
-    assert soon[0].rank == 10 && soon[0].top
-    let later = order([], [], [], old, "2026-12-30T12:00:00Z")
-    assert later[0].rank == 10 && !later[0].top && later[0].since == "2026-12-30T10:00:00Z"
-    let next = order([], [], [], old, "2026-12-31T11:00:00Z")
-    assert next[0].rank == 50 && !next[0].top
-    assert order([], [], [], next, "2027-06-10T11:00:00Z").len() == 1
+test "one pass stays with the lead and an unassigned chat immediately loses it" {
+    let j = job("A-1", "low", "one")
+    j.workers = ["two", "three"]
+    j.labels = [PASS_LABEL.clone()]
+    let out = order([j], [], [], "t")
+    assert out.len() == 3 && out[0].thread == "one" && out[0].top
+    assert !out[1].top && !out[2].top && out[1].rank == 40 && out[2].rank == 40
+    let cleared = order([], [], out, "t2")
+    assert cleared[0].rank == 50 && !cleared[0].top
 }
 
 test "the place and the pass of a finished job end at once" {
     let old = [RankEntry { thread: "one", rank: 10, top: true, since: "2026-12-30T10:00:00Z" }]
-    let out = order([], [], ["one"], old, "2026-12-30T10:01:00Z")
+    let out = order([], [], old, "2026-12-30T10:01:00Z")
     assert out[0].rank == 50 && !out[0].top
 }
 
 test "a chat whose jobs are all paused goes last whatever their priority" {
     let paused = job("A-1", "urgent", "one")
     paused.waits_for_owner = true
-    let out = order([paused, job("A-2", "low", "two")], [], [], [], "t")
+    let out = order([paused, job("A-2", "low", "two")], [], [], "t")
     assert out[0].thread == "two" && out[1].rank == 50
-}
-
-test "an order that did not arrive is written again for the board as it is now" {
-    let a = job("A-1", "urgent", "one")
-    let b = job("A-2", "high", "one")
-    let before = priorities([job("A-1", "low", "one"), b.clone()])
-    let missed = notices([a.clone(), b.clone()], before, [])
-    let same = priorities([a.clone(), b.clone()])
-    b.priority = "low"
-    let again = notices([a.clone(), b.clone()], priorities([a.clone(), b.clone()]), missed)
-    assert again.len() == 1 && again[0].text.contains("A-2 (low)")
-    a.waits_for_owner = true
-    assert notices([a.clone(), b.clone()], same, missed).is_empty()
-    a.waits_for_owner = false
-    a.lead = "two"
-    assert notices([a, b.clone()], priorities([b]), missed).is_empty()
 }
 
 test "a comma after the chat in a note is not part of its id" {
@@ -132,7 +97,7 @@ test "only a priority the owner set is put back, and only after an agent changed
     assert verdict("low", [agent.clone()]) == "keep"
     assert verdict("low", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "low", "owner")]) == "keep"
     assert verdict("urgent", [theirs.clone(), agent.clone(), event("2026-12-30T10:06:00Z", "urgent", "agents")]) == "keep"
-    assert verdict("low", [event("2026-12-30T10:00:00Z", "none", "owner"), agent.clone()]) == "keep"
+    assert verdict("low", [event("2026-12-30T10:00:00Z", "none", "owner"), agent.clone()]) == "back none"
     assert verdict("low", [theirs, event("2026-12-30T11:59:55Z", "low", "agents")]) == "wait urgent"
 }
 
@@ -167,7 +132,7 @@ test "a job whose wait is over counts again with its priority and its pass" {
         done.group = "completed"
         let jobs: Vec<Job> = [j, done]
         end_waits(mut jobs, utc)
-        let out = order(jobs, [], [], [], utc)
+        let out = order(jobs, [], [], utc)
         assert out[0].rank == 10 && out[0].top
     }
     let elsewhere = job("A-1", "urgent", "one")
@@ -178,39 +143,79 @@ test "a job whose wait is over counts again with its priority and its pass" {
     assert !is_paused(jobs[0])
 }
 
-test "the pass counts only while nothing but marked jobs stands first in the chat" {
-    let marked = job("A-1", "low", "one")
-    marked.labels = [PASS_LABEL.clone()]
-    assert !order([marked.clone(), job("A-2", "urgent", "one")], [], [], [], "t")[0].top
-    assert !order([job("A-2", "urgent", "one"), marked.clone()], [], [], [], "t")[0].top
-    assert !order([job("A-2", "low", "one"), marked.clone()], [], [], [], "t")[0].top
-    assert !order([marked.clone(), job("A-2", "low", "one")], [], [], [], "t")[0].top
-    let second = job("A-3", "low", "one")
-    second.labels = [PASS_LABEL.clone()]
-    assert order([marked.clone(), second], [], [], [], "t")[0].top
-    marked.priority = "urgent"
-    assert order([job("A-2", "low", "one"), marked], [], [], [], "t")[0].top
+test "only an open assignment resets a missing chat notice" {
+    let active = job("A-1", "high", "lead")
+    active.workers = ["helper"]
+    let closed = job("A-2", "low", "previous")
+    closed.group = "completed"
+    let out = still_unassigned(["lead", "helper", "quiet", "previous"], [active, closed])
+    assert out.len() == 2 && out[0] == "quiet" && out[1] == "previous"
 }
 
-test "one activity per job, from current facts only" {
-    let j = job("A-1", "medium", "lead")
-    j.group = "unstarted"
-    assert activity([j.clone()], []).is_empty()
-    j.lead = ""
-    assert activity([j.clone()], [])[0].label == "Not started"
-    j.group = "backlog"
-    assert activity([j.clone()], [])[0].label == "Not started"
-    j.waiting = true
-    assert activity([j.clone()], [])[0].label == "Waiting"
-    j.lead = "lead"
-    assert activity([j.clone()], ["lead"])[0].label == "Paused"
-    assert activity([j.clone()], ["mcp:lead"])[0].label == "Paused"
-    j.working = true
-    assert activity([j.clone()], ["lead"])[0].label == "Working now"
-    j.labels = [PASS_LABEL, "Working now"]
-    assert activity([j.clone()], []).is_empty()
-    j.labels.push("Paused")
-    assert activity([j.clone()], [])[0].label == "Working now"
-    j.group = "cancelled"
-    assert activity([j], ["lead"])[0].label == ""
+priv fn paused(thread: str, reasons: Vec<str>) -> PausedChat { PausedChat { thread: thread.clone(), reasons: reasons.clone() } }
+
+test "the board shows what works, is held, waits or has not started" {
+    let works = job("A-1", "low", "mcp:one")
+    works.working = true
+    let held = job("A-2", "low", "two")
+    let waits = job("A-3", "low", "three")
+    waits.handoff = "Waits for: delivery: a part, until A-9"
+    let fresh = job("A-4", "low", "")
+    fresh.group = "unstarted"
+    let idle = job("A-5", "low", "five")
+    idle.labels = ["Working now", "ops"]
+    let closed = job("A-6", "low", "six")
+    closed.group = "completed"
+    closed.labels = ["Waiting"]
+    let same = job("A-7", "low", "seven")
+    same.working = true
+    same.labels = ["Working now"]
+    let both = job("A-8", "low", "eight")
+    both.handoff = "Waits for: delivery: a part, until A-9"
+    let room = job("B-1", "low", "")
+    room.group = "backlog"
+    room.handoff = "Waits for: room on codex"
+    let known: Vec<str> = ["Paused", "Paused by hand", "Paused: plan stopped", "Paused until there is room"]
+    let out = activity([waits, held.clone(), closed, fresh, same, works, idle, both, room], [paused("mcp:two", ["room"]), paused("one", ["by hand"]), paused("mcp:eight", ["by hand", "plan stopped"])], known, [])
+    let text = ""
+    for c in out { text.push("${c.key}=${std.text.join(c.labels, "+")};") }
+    assert text == "A-1=Working now;A-5=;A-3=Waiting;A-2=Paused until there is room;A-6=;A-4=Not started;A-8=Paused by hand+Paused: plan stopped+Waiting;B-1=Waiting;"
+    held.labels = ["Paused"]
+    assert activity([held.clone()], [paused("two", ["room"])], ["Paused", "Paused by hand"], []).is_empty()
+    assert activity([held.clone()], [paused("two", ["something new"])], known, []).is_empty()
+    assert activity([held.clone()], [paused("two", ["by hand", "plan stopped"])], ["Paused", "Paused by hand"], [])[0].labels == ["Paused by hand", "Paused"]
+    assert activity([held.clone()], [paused("two", ["by hand", "room"])], known, [])[0].labels.len() == 2
+    held.lead = ""
+    held.group = "backlog"
+    held.workers = ["mcp:helper"]
+    assert activity([held.clone()], [paused("helper", ["room"])], known, [])[0].labels == ["Paused until there is room"]
+    assert activity([held], [], known, [])[0].labels.is_empty()
+}
+
+test "the step follows the records, and the lower one in doubt" {
+    let counting = job("A-1", "low", "one")
+    counting.handoff = "Waits for: count: a week, until 2027-01-08"
+    let due: Vec<Job> = [counting.clone()]
+    end_waits(mut due, "2027-01-09T00:00:00Z")
+    counting = due[0].clone()
+    assert counting.handoff.is_empty()
+    let step = [Facts { key: "A-1" }, Facts { key: "A-1", requested: true }, Facts { key: "A-1", open: 1 }, Facts { key: "A-1", merged: 1 },
+        Facts { key: "A-1", merged: 2, live: 1, accounted: true }, Facts { key: "A-1", merged: 1, live: 1, open: 1, accounted: true },
+        Facts { key: "A-1", merged: 1, live: 1 }, Facts { key: "A-1", merged: 1, live: 1, accounted: true }]
+    let text = ""
+    for f in step { text.push(step_of(counting, f)[5..6]) }
+    assert text == "12334445"
+    assert step_of(job("A-1", "low", "one"), step[7]) == "Step 4: part live"
+}
+
+test "a job keeps its step when its records cannot be read, and only a started job has one" {
+    let known: Vec<str> = ["Step 1: just started", "Step 2: building", "Not started"]
+    let lead = job("A-1", "low", "one")
+    lead.labels = ["Step 2: building"]
+    assert activity([lead.clone()], [], known, []).is_empty()
+    assert activity([lead.clone()], [], known, [Facts { key: "A-1" }])[0].labels == ["Step 1: just started"]
+    assert activity([lead.clone()], [], known, [Facts { key: "A-1", open: 1 }])[0].labels.is_empty()
+    lead.lead = ""
+    lead.group = "backlog"
+    assert activity([lead], [], known, [Facts { key: "A-1" }])[0].labels == ["Not started"]
 }

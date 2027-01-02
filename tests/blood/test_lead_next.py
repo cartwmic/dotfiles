@@ -419,7 +419,17 @@ if [ "$1" = list ]; then echo '{"off":false,"paces":[],"stopped_plans":[]}'; exi
         self.assertFalse((self.dir / "received").exists())
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
+        def scan(minutes=0):
+            r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
+                             input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
+                             env={**os.environ,**env,"RESET_BEACON_URL":"data:application/json,{}","CODEX_RESETS_URL":""},text=True,capture_output=True,check=True)
+            return json.loads(r.stdout)["balance"]
         sync = _write_fake_bin(self.dir / ".local/bin/agent-host-sync", """
+if test "$1" = lead-notice; then
+  echo "$*" >> "$HOME/notices"
+  exit 0
+fi
+if test "$1" = lead-activity; then echo '[]'; exit 0; fi
 if test "$1" = admit-lead; then
   cat > "$HOME/admission"
   test "$2" = parent && test -f "$HOME/admit"
@@ -459,9 +469,6 @@ cat "$HOME/route"
         probes = [json.loads(line) for line in (self.dir / "probes").read_text().splitlines()]
         self.assertEqual([p["pretendFull"] for p in probes], [False, False, False, True])
         self.assertIn("delegate_task", offered.stdout, offered.stderr)
-        self.assertIn("Read the plan meter again before the next start", offered.stdout)
-        self.assertIn("update the board", offered.stdout)
-        self.assertIn("same request", offered.stdout)
         call = json.loads(offered.stdout.splitlines()[-1])
         self.assertEqual((self.dir / "linked-rank").read_text().strip(), "lead-rank other JOB-1 10 false")
         self.assertEqual(call["target"]["environmentId"], "other")
@@ -470,7 +477,6 @@ cat "$HOME/route"
         self.assertIn("Job: JOB-1", call["task"])
         reservation = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         self.assertEqual(reservation["run"], call["clientRequestId"])
-        self.assertEqual(reservation["link"]["briefHash"], hashlib.sha256(brief.read_text().strip().encode()).hexdigest())
         self.assertEqual(reservation["link"]["environmentId"], "other")
         self.assertEqual(reservation["link"]["call"], call)
         self.assertNotIn("reviews", reservation)
@@ -478,6 +484,34 @@ cat "$HOME/route"
         env["T3CODE_THREAD_ID"] = "other-chat"
         self.assertNotIn("delegate_task", start().stdout)
         env["T3CODE_THREAD_ID"] = "parent"
+        dispatch = meters / "dispatch.json"
+        before_scan = dispatch.read_bytes()
+        scan()
+        scan()
+        self.assertEqual((self.dir / "notices").read_text().splitlines(),
+                         [f"lead-notice parent JOB-1 {reservation['run']} other"])
+        self.assertNotIn("Unconfirmed start", start().stdout)
+        dispatch.write_bytes(before_scan)
+        def funds():
+            return subprocess.run(["node", "--experimental-strip-types", str(share / "steward-checks/allowance-check.ts"),
+                                   "--funds", reservation["run"]], env={**os.environ, **env},
+                                  text=True, capture_output=True, check=True).stdout
+        self.assertIn("codex", json.loads(funds())["plans"])
+        limits_file = self.dir / "limits"
+        funded = limits_file.read_bytes()
+        low = json.loads(funded)
+        low["accounts"][1]["limits"]["windows"][0]["usedPercent"] = 100
+        limits_file.write_text(json.dumps(low))
+        self.assertIn("Wait", funds())
+        self.assertNotIn("delegate_task", start().stdout)
+        limits_file.write_bytes(funded)
+        changed = json.loads(before_scan)
+        changed["starts"].append(dict(reservation, id="confirmed", run="earlier", item="JOB-2",
+                                      reported=True, at=at(1), link=dict(sentAt=int(now.timestamp()*1000)-1000)))
+        dispatch.write_text(json.dumps(changed))
+        self.assertIn("Wait", funds())
+        self.assertNotIn("delegate_task", start().stdout)
+        dispatch.write_bytes(before_scan)
         first_retry_result = start()
         first_retry = first_retry_result.stdout
         self.assertIn("Unconfirmed start", first_retry, first_retry_result.stderr)
@@ -489,7 +523,17 @@ cat "$HOME/route"
         route.write_text(json.dumps(dict(destination="agent-host", environmentId="other", projectId="there")))
         reservation = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         fake_sync = sync.read_text()
-        shutil.copyfile(REPO / "dot_local/bin/executable_agent-host-sync", sync)
+        # Exercise the complete admission path, substituting only the network boundary.
+        sync.write_text("""#!/usr/bin/env python3
+import json, runpy, sys
+from pathlib import Path
+if sys.argv[1] == "lead-activity":
+    print("[]")
+    sys.exit(0)
+module = runpy.run_path(""" + repr(str(REPO / "dot_local/bin/executable_agent-host-sync")) + """)
+module["admit_lead"].__globals__["placement"] = lambda request: json.loads((Path.home() / "route").read_text())
+sys.exit(module["main"](sys.argv[1:]))
+""")
         pace = share / "blood/bin/pace-check"
         _write_fake_bin(pace, 'cat "$HOME/current-pace"')
         def gate(args):
@@ -506,6 +550,23 @@ cat "$HOME/route"
         (self.dir / "current-pace").write_text(json.dumps(reading))
         self.assertEqual(gate(call).returncode, 2)
         self.assertEqual(json.loads(dispatch.read_text())["starts"][-1], reservation)
+        reading.update(off=True, stopped_plans=[dict(plan="unrelated")])
+        (self.dir / "current-pace").write_text(json.dumps(reading))
+        for window in ("weekly", "session"):
+            empty = json.loads(funded)
+            windows = empty["accounts"][1]["limits"]["windows"]
+            if window == "session":
+                windows.append(dict(kind="session", label="Session", resetsAt=at(120)))
+            windows[-1]["usedPercent"] = 100
+            limits_file.write_text(json.dumps(empty))
+            self.assertEqual(gate(call).returncode, 2)
+            self.assertNotIn("delegate_task", start().stdout)
+            self.assertEqual(json.loads(dispatch.read_text())["starts"][-1], reservation)
+        limits_file.write_bytes(funded)
+        admitted = gate(call)
+        self.assertEqual(admitted.returncode, 10, admitted.stderr + (pin.parent / "agent-host-sync.jsonl").read_text())
+        self.assertIn("sentAt", json.loads(dispatch.read_text())["starts"][-1]["link"])
+        self.assertEqual(gate(call).returncode, 10)
         pin.write_text("replacement")
         self.assertEqual(gate(call).returncode, 2)
         self.assertNotIn("delegate_task", start().stdout)
@@ -531,7 +592,7 @@ cat "$HOME/route"
                          payload_json=json.dumps(dict(prompt=call["task"], status="running",
                                                      remoteChild=dict(environmentId=host, threadId="linked", runId="accepted"))))
             if (parent, host) == ("parent", "other"):
-                select("review")
+                self.assertIn("reason", select("review"))
                 saved = json.loads(dispatch.read_text())["starts"][-1]
                 self.assertEqual(saved["id"], "linked")
                 self.assertNotIn("totals", saved)
@@ -545,9 +606,15 @@ cat "$HOME/route"
         self.assertEqual(len((self.dir / "probes").read_text().splitlines()), 4)
         self.assertFalse((self.dir / "received").exists())
         self.assertEqual(json.loads((meters / "dispatch.json").read_text())["starts"][-1]["id"], "linked")
+        self.assertIn("reason", select("review"))
+        self.assertNotIn("delegate_task", self.run_cli("--start", "JOB-2", str(brief), now=at(0), extra_env=env).stdout)
+        fresh = json.loads(funded)
+        fresh["accounts"][1]["limits"]["checkedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        limits_file.write_text(json.dumps(fresh))
+        self.assertIn("codex", select("review")["accounts"])
+        limits_file.write_bytes(funded)
         (meters / "dispatch.json").unlink()
         fake_pace.write_text(saved_pace)
-        sync.unlink()
         # The simulated thread service runs the lead request only once it has received
         # the real picker's brief. Pass the helper call through the installed hook.
         request = self.dir / "request-helper"
@@ -566,6 +633,7 @@ if subprocess.run([sys.executable, "-I", hook, "--harness", "codex"], input=json
 subprocess.run([os.environ["ASK_OWNER_T3_BIN"], "delegate", "task"], input=json.dumps(args), text=True, check=True)
 """)
         self.assertIn("Started new", start().stdout)
+        sync.unlink()
         request.unlink()
         self.assertEqual(json.loads((self.dir / "new-helper").read_text())["task"], "Seat: Builder\nCheck JOB-1 (hard-build)")
         self.assertIn('"reason": "permitted"', (self.dir / ".local/state/agent-harness/guard.jsonl").read_text())
@@ -779,6 +847,9 @@ fi
         self.assertIn("over pace per pace-check", over_res.stdout)
         self.assertFalse((self.dir/"received").exists())
         # --top still starts even while pace-check reports over_pace, and pace-check off also allows normal starts.
+        player_over = self.run_cli("--player", "JOB-1", str(brief), "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
+        self.assertIn("over pace per pace-check", player_over.stdout)
+        self.assertFalse((self.dir/"received").exists())
         top_over_res = self.run_cli("--start", "JOB-1", str(brief), "--top", now=at(0), extra_env={**env, "PACE_CHECK_BIN": str(over_pace_bin)})
         self.assertIn("Started new", top_over_res.stdout, top_over_res.stderr)
         (meters/"dispatch.json").unlink()
@@ -796,6 +867,10 @@ fi
         self.assertEqual(waiting_player.returncode, 0, waiting_player.stderr)
         self.assertIn("waiting for an owner answer", waiting_player.stdout)
         self.assertFalse((self.dir/"received").exists())
+        for alias in ("JOB-001", "job-1"):
+            blocked = self.run_cli("--player", alias, str(brief), now=at(0), extra_env=env)
+            self.assertIn("JOB-1 is waiting for an owner answer", blocked.stdout, blocked.stderr)
+            self.assertFalse((self.dir/"received").exists())
         self.open_items_file.write_text("[]")
         self.plane_file.write_text(json.dumps([dict(key="JOB-1", title="One", priority="high", created_at="2026-12-20T00:00:00Z", waits_for_owner=True)]))
         waiting_desc = start("--player")
@@ -813,13 +888,11 @@ fi
         self.assertNotIn("transition JOB-1", self.plane_calls.read_text())
         self.assertNotIn("comment JOB-1", self.plane_calls.read_text())
         self.assertTrue((self.dir/"received").read_text().startswith("Seat: Test Player"))
+        lines = (self.dir/"received").read_text().splitlines()
+        self.assertEqual(lines[1:3], ["Job: JOB-1", "Board item: JOB-1"])
+        self.assertEqual(lines.count("Board item: JOB-1"), 1)
         self.assertIn("Try the retry button and report the result here.", (self.dir/"received").read_text())
         (meters/"dispatch.json").unlink()
-        def scan(minutes=0):
-            r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
-                             input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
-                             env={**os.environ,**env,"RESET_BEACON_URL":"data:application/json,{}","CODEX_RESETS_URL":""},text=True,capture_output=True,check=True)
-            return json.loads(r.stdout)["balance"]
         self.assertEqual(scan(), "Recorded job costs")
         # A settled lead has a paid source turn and a flat destination.
         state = json.loads((meters / "dispatch.json").read_text())

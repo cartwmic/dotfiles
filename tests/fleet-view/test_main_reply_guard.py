@@ -14,6 +14,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "dot_local/share/agent-harness/workflow_clients"))
 import main_reply_guard as g  # noqa: E402
+sys.path.insert(0, str(REPO / "tests/support"))
+import t3_store  # noqa: E402
 
 
 CARD_201_RENDERED = """**201. Question, 2 days old**
@@ -92,6 +94,77 @@ def _write_exe(path: Path, body: str) -> Path:
 
 
 class MainReplyGuardPureTests(unittest.TestCase):
+    def test_quantities_do_not_name_open_questions(self) -> None:
+        cards = {8: CARD_1_RENDERED, 233: "**233. Question**\nShould the budget trial continue?",
+                 263: "**263. Question**\nShould reviewers read the whole change?"}
+        for reply in (
+            "How much the changes would have helped on 233 newer findings. Made impossible: about 8 of 233, or 3%.",
+            "Every finding we could recover is now sorted: 32,263 in all, 7,679 of them serious.",
+            "After merging copies, there are 32,263 findings.",
+            "We counted 263 submissions and then 233 more submissions. The cost was $32,263 on 2027-01-08, up 233%.",
+            "The revised estimate was 263 euros, with 8.233% left.",
+            "We need 32,263 in all. We need 233 more submissions.",
+            "The team is waiting on 263 submissions.",
+            "We need 32,263. Of those, 32,263 are ready.",
+            "All except 32,263 passed.",
+            "Items: 32,263. The number 32,263. Requests: 32,263.",
+            "## 32,263 in all",
+            "See `example 233 yes` or https://example.org/233",
+            "We need 233 to 263 more submissions.",
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(g.find_missing_cards(reply, cards)[1], [])
+
+    def test_known_false_alarms_for_plain_counts_and_vote_tallies(self) -> None:
+        cards = {233: "**233. Question**\nShould the budget trial continue?",
+                 263: "**263. Question**\nShould reviewers read the whole change?"}
+        for reply, missing in (
+            ("We counted 263 and then 233. The cost was $32,263 on 2027-01-08, up 233%.", [233, 263]),
+            ("We need 32,263 in all. We need 233 more.", [233]),
+            ("We saw 233 yes votes and 263 no votes.", [233, 263]),
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(g.find_missing_cards(reply, cards)[1], missing)
+
+    def test_named_questions_still_need_their_text_among_counts(self) -> None:
+        cards = {201: "**201. Question**\nMay the repair that lets us pause jobs run now?\nYes or no.",
+                 233: "**233. Question**\nShould the budget trial continue?\nYes or no."}
+        for reply, expected in (
+            ("8 of 233 passed. Question 201 is open.", [201]),
+            ("**201. May the repair that lets us pause jobs run now?**", [201]),
+            ("## 201.\nMay the repair that lets us pause jobs run now?", [201]),
+            ('Reply "233 yes".', [233]),
+            ("Questions 201,233 need answers.", [201, 233]),
+            ("Cards 201 and 233 are pending.", [201, 233]),
+            ("233. Budget trial", [233]),
+            ("233: Budget trial", [233]),
+            ("Decision 233 needs your answer.", [233]),
+            ("Did you mean **233 yes** or “201 no”?", [201, 233]),
+            ("Reply `233 approve` or `201 block`.", [201, 233]),
+            ("Reply 233 yes to continue.", [233]),
+            ("Say 233 approve.", [233]),
+            ("Reply 233 block.", [233]),
+            ("One has a close deadline: 233, whether to extend the trial.", [233]),
+            ("One of them, 233, is about the trial.", [233]),
+            ("One of them, 233, asks whether to continue.", [233]),
+            ("I didn't catch that — reply \"233 yes\" or \"201 no\".", [201, 233]),
+            ("That's unclear, reply `233 approve`.", [233]),
+            ("Did you mean 233 yes or 201 no?", [201, 233]),
+            ("Reply 233 approve or 201 block.", [201, 233]),
+            ("201 or 233.", [201, 233]),
+            ("201,233", [201, 233]),
+            ("Questions 209,233 need answers.", [233]),
+            ("We saw 233 yes or 201 no.", [201, 233]),
+            ("We need 233 more.", [233]),
+            ("- 233: Budget trial", [233]),
+            ("**233** — Budget trial", [233]),
+            ("## 233. Follow-up", [233]),
+            ("Still waiting on 201 before merging.", [201]),
+            ("We still need 201 to proceed.", [201]),
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(g.find_missing_cards(reply, cards)[1], expected)
+
     def test_step_numbers_do_not_name_questions_by_a_shared_word(self) -> None:
         cards = {
             2: "**2. Question**\nGet a phone notice when a question is waiting\nMore details",
@@ -331,6 +404,43 @@ sys.exit(1)
             timeout=20,
             check=False,
         )
+
+    def test_main_silent_claims_still_requires_full_decision_text(self):
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            env, _ = self._make_env(td)
+            config = json.loads((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text())
+            config["reply_chats"] = {"main": "count", "coordinator": "once"}
+            route = td / "routing.json"
+            route.write_text(json.dumps(config))
+            env["AGENT_CHECK_ROUTING_FILE"] = str(route)
+            result = self._run_agent_check_stop(env, {"session_id": "s1", "last_assistant_message": "Question 201 is open."})
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("## 201.", result.stderr)
+
+    def test_native_main_session_requires_decision_text_on_first_stop_and_logs_retry(self):
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw)
+            env, log = self._make_env(td)
+            env.pop("T3CODE_THREAD_ID", None)
+            home = td / "t3"
+            env["T3CODE_HOME"] = str(home)
+            t3_store.add(home, "orchestration_v2_projection_provider_threads",
+                         provider_thread_id="provider-main", thread_id="main-tid-123", driver="codex",
+                         provider_instance_id="codex", updated_at="2026-12-29T00:00:00Z",
+                         payload_json=json.dumps({"nativeThreadRef": {"nativeId": "native-main"}}))
+            config = json.loads((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text())
+            config["reply_chats"] = {"main": "count", "coordinator": "once"}
+            route = td / "routing.json"
+            route.write_text(json.dumps(config))
+            env["AGENT_CHECK_ROUTING_FILE"] = str(route)
+            payload = {"session_id": "native-main", "last_assistant_message": "Question 201 is open."}
+            result = self._run_agent_check_stop(env, payload)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("## 201.", result.stderr)
+            retry = self._run_agent_check_stop(env, {**payload, "stop_hook_active": True})
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(json.loads(log.read_text().splitlines()[-1])["outcome"], "retry-still-missing")
 
     def test_agent_check_stop_refuses_incomplete_passes_corrected_retry_and_matches_cursor_regex(self) -> None:
         spec = importlib.util.spec_from_file_location(

@@ -687,24 +687,16 @@ class Placement(unittest.TestCase):
             with self.assertRaises(self.sync["NotNow"]):
                 reserve(start, "caller", changed)
 
-    def test_two_offers_before_a_reading_cannot_both_start_on_the_same_plan(self):
-        check = self.sync["check_other_starts"]
-        original = dict(key="codex", run="a", link=dict(sentAt=10, reading=8))
-        second = dict(key="codex", run="b", link=dict(reading=10))
-        check(original, [original, second])
-        with self.assertRaises(self.sync["NotNow"]):
-            check(second, [original, second])
-        check(dict(second, key="other"), [original, second])
-        second["link"]["reading"] = 11
-        check(second, [original, second])
-
     def test_send_uses_current_pace_and_only_an_authorized_override(self):
         check = self.sync["check_budget"]
-        request = dict(revision=3, top=False, expires=10)
+        request = dict(revision=3, top=False, expires=10, plans=["codex", "review"])
         start = dict(key="codex", link=dict(admission=request))
         reading = dict(revision=3, confirmed_revision=3, agent_host="confirmed", stopped_plans=[],
                        off=False, paces=[dict(plan="codex", over_pace=False)])
         check(start, reading, 1)
+        check(start, dict(reading, stopped_plans=[dict(plan="other")]), 1)
+        with self.assertRaises(self.sync["NotNow"]):
+            check(start, dict(reading, stopped_plans=[dict(plan="review")]), 1)
         reading["paces"][0]["over_pace"] = True
         with self.assertRaises(self.sync["NotNow"]):
             check(start, reading, 2)
@@ -755,13 +747,15 @@ class Placement(unittest.TestCase):
             self.sync["memory_room"](Path(folder), 1, desktop=True)
 
     def test_stop_receipt_must_cover_this_host_and_this_revision(self):
-        ready = self.sync["stop_received"]
+        ready = lambda queue, host, revision: self.sync["stop_received"](queue, host, revision, ["a"])
         queue = dict(confirmed_environment="host", revision=2, confirmed_revision=2, stopped_plans=[])
         self.assertTrue(ready(queue, "host", 2))
         self.assertFalse(ready(queue, "other", 2))
         self.assertFalse(ready(queue, "host", 1))
         self.assertFalse(ready(dict(queue, confirmed_revision=1), "host", 2))
         self.assertFalse(ready(dict(queue, stopped_plans=["a"]), "host", 2))
+        self.assertFalse(ready(dict(queue, stopped_plans=[dict(plan="a")]), "host", 2))
+        self.assertTrue(ready(dict(queue, stopped_plans=[dict(plan="b")]), "host", 2))
 
     def test_the_selected_host_must_match_the_installed_programs_and_project(self):
         check = self.sync["checked_target"]

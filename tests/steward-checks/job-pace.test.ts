@@ -1,4 +1,4 @@
-import { announce, jobLog, rotation, eligibleModels, modelStatus, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
+import { launchBrief, ticketKey, announce, jobLog, rotation, eligibleModels, modelStatus, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
 import { readFileSync, mkdtempSync, rmSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,19 @@ import { it } from "node:test";
 import { account, choose, forecast, pool, availableAccounts, fillEstimates, nextSlot, comparison } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { Turn } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { Judged } from "../../dot_local/share/steward-checks/allowances.ts";
+
+it("uses the board spelling for tickets without merging distinct keys", () => {
+  assert.equal(ticketKey("work2-001"), "WORK2-1");
+  assert.equal(ticketKey("WORK2-0"), "WORK2-0");
+  assert.equal(ticketKey("WORK2-12345678901234567890"), "WORK2-12345678901234567890");
+  for (const bad of [undefined, "work-1, work-2", "work-", "2-1"]) assert.equal(ticketKey(bad), undefined);
+});
+
+it("writes one launch header and leaves the task examples alone", () => {
+  const input = "Seat: Test Player\nBoard item: work-007\nJob: WORK-7\n\nTry this handover:\nJob: WORK-8";
+  assert.equal(launchBrief(input, "WORK-7", "player", "model", false),
+    "Seat: Test Player — model\nJob: WORK-7\nBoard item: WORK-7\n\nTry this handover:\nJob: WORK-8");
+});
 
 const hour = 3600000;
 const now = Date.parse("2026-12-26T07:00:00Z");

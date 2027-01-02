@@ -19,7 +19,7 @@ sys.path.insert(0, str(REPO / "dot_local/share/agent-harness"))
 import inproc  # noqa: E402
 import t3_store  # noqa: E402
 from test_agent_check import CLI, _StubHandler  # noqa: E402
-from agent_check.adapters.storage import stop_seat_skip  # noqa: E402
+from agent_check.adapters.storage import stop_thread  # noqa: E402
 
 
 def _make_t3_db(t3_home: Path) -> Path:
@@ -127,6 +127,86 @@ class StopSeatSkipTests(unittest.TestCase):
         p = self.state / "agent-check.jsonl"
         return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()] if p.exists() else []
 
+    def test_split_counts_only_in_main_and_undo_keeps_model_settings(self):
+        self.state.mkdir(parents=True)
+        (self.state / "main-thread-id").write_text("t-main")
+        (self.state / "coordinator-thread-id").write_text("t-coord")
+        route = self.root / "routing.json"
+        original = json.loads((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text())
+        route.write_text(json.dumps(original))
+        modes = {"intent-preservation": "off", "unverified-assertion": "always"}
+        (self.state / "modes.json").write_text(json.dumps(modes))
+        self.base_env["AGENT_CHECK_ROUTING_FILE"] = str(route)
+        _add_provider_thread(self.db, "t-main", "native-main")
+        _add_thread(self.db, "t-review", payload={"workflowRun": {"workflow": "review"}})
+        for action in ("split", "split"):
+            result = inproc.run(CLI, "replies", action, env=self.base_env, isolated=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(route.read_text()), {**original, "reply_chats": {"main": "count", "coordinator": "once"}})
+        main = self._run_stop("t-main")
+        self.assertEqual((main.returncode, main.stdout, main.stderr), (0, "", ""))
+        self.assertEqual(self._logs()[-1]["outcome"], "counted")
+        payload = json.dumps({"session_id": "native-main", "last_assistant_message": "Unsupported. SCORE=0.95"})
+        self.assertEqual(inproc.run(CLI, "stop", env=self.base_env, input=payload, isolated=False).returncode, 0)
+        self.assertEqual(self._logs()[-1]["outcome"], "counted")
+        for tid in ("t-coord", "t-lead"):
+            claim = f"{tid} claim. SCORE=0.95"
+            self.assertEqual(self._run_stop(tid, claim).returncode, 2)
+            self.assertEqual(self._logs()[-1]["outcome"], "refused")
+            repeated = self._run_stop(tid, claim)
+            if tid == "t-coord":
+                self.assertEqual((repeated.returncode, repeated.stdout, repeated.stderr), (0, "", ""))
+                self.assertEqual(self._logs()[-1]["outcome"], "let-through")
+            else:
+                self.assertEqual(repeated.returncode, 2)
+                self.assertEqual(self._logs()[-1]["outcome"], "refused")
+        self.assertEqual(self._run_stop("t-review").returncode, 0)
+        self.assertEqual(self._logs()[-1]["outcome"], "skipped-reviewer")
+        self.assertEqual(inproc.run(CLI, "replies", "undo", env=self.base_env, isolated=False).returncode, 0)
+        self.assertEqual(json.loads(route.read_text()), original)
+        self.assertEqual(json.loads((self.state / "modes.json").read_text()), modes)
+        for tid in ("t-main", "t-coord"):
+            for _ in range(2):
+                self.assertEqual(self._run_stop(tid, f"{tid} after undo. SCORE=0.95").returncode, 2)
+                self.assertEqual(self._logs()[-1]["outcome"], "refused")
+
+    def test_flagged_reply_with_open_decision_counts_in_main_and_refuses_once_in_coordinator(self):
+        self.state.mkdir(parents=True)
+        (self.state / "main-thread-id").write_text("t-main")
+        (self.state / "coordinator-thread-id").write_text("t-coord")
+        route = self.root / "routing.json"
+        route.write_bytes((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_bytes())
+        cards = self.root / "fleet-view"
+        cards.write_text("#!/bin/sh\ncat <<'EOF'\n" + json.dumps({"cards": {"201": "**201. Question, 2 days old**\nAllow it?\n"}}) + "\nEOF\n")
+        cards.chmod(0o755)
+        self.base_env.update(AGENT_CHECK_ROUTING_FILE=str(route), MAIN_REPLY_GUARD_FLEET_VIEW_BIN=str(cards),
+                             MAIN_REPLY_GUARD_LOG=str(self.root / "main-guard.jsonl"))
+        self.assertEqual(inproc.run(CLI, "replies", "split", env=self.base_env, isolated=False).returncode, 0)
+        reply = "Question 201 is open and the fix is live. SCORE=0.95"
+        main = self._run_stop("t-main", reply)
+        self.assertEqual(main.returncode, 2)
+        self.assertIn("## 201.", main.stderr)
+        self.assertNotIn("unverified-assertion", main.stderr)
+        self.assertEqual(self._logs()[-1]["outcome"], "counted")
+        coord = self._run_stop("t-coord", reply)
+        self.assertEqual(coord.returncode, 2)
+        self.assertNotIn("## 201.", coord.stderr)
+        self.assertEqual(self._logs()[-1]["outcome"], "refused")
+        self.assertEqual(self._run_stop("t-coord", reply).returncode, 0)
+        self.assertEqual(self._logs()[-1]["outcome"], "let-through")
+
+    def test_split_cannot_reenable_global_count_or_off(self):
+        self.state.mkdir(parents=True)
+        (self.state / "coordinator-thread-id").write_text("t-coord")
+        route = self.root / "routing.json"
+        route.write_bytes((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_bytes())
+        self.base_env["AGENT_CHECK_ROUTING_FILE"] = str(route)
+        self.assertEqual(inproc.run(CLI, "replies", "split", env=self.base_env, isolated=False).returncode, 0)
+        for mode, outcome in (("count", "counted"), ("off", "skipped-off")):
+            (self.state / "modes.json").write_text(json.dumps({"unverified-assertion": mode}))
+            self.assertEqual(self._run_stop("t-coord").returncode, 0)
+            self.assertEqual(self._logs()[-1]["outcome"], outcome)
+
     def test_reviewer_threads_are_skipped_before_classifier(self):
         _add_thread(self.db, "t-rev-seat", payload={"createdBy": "agent"}, first_user_text="Seat: Reviewer — Opus 4.7.\nCheck PR #1.")
         _add_thread(self.db, "t-rev-wf", payload={"createdBy": "agent", "workflowRun": {"workflow": "review", "step": "review-opus"}}, first_user_text="Review this PR.")
@@ -226,8 +306,8 @@ class StopSeatSkipTests(unittest.TestCase):
         prev = os.environ.get("T3CODE_HOME")
         os.environ["T3CODE_HOME"] = str(self.root / "nonexistent")
         try:
-            self.assertIsNone(stop_seat_skip("t-unknown"))
-            self.assertIsNone(stop_seat_skip(""))
+            self.assertIsNone(stop_thread("t-unknown", None)[1])
+            self.assertIsNone(stop_thread("", None)[1])
         finally:
             if prev is None:
                 os.environ.pop("T3CODE_HOME", None)

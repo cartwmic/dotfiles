@@ -463,16 +463,22 @@ def model_ready(cache, provider, model):
     return cache["enabled"] and cache["status"] == "ready" and authorized and any(m["slug"] == model for m in cache["models"])
 
 
-def stop_received(queue, target, revision):
+def plans_open(stops, plans):
+    return isinstance(stops, list) and all(isinstance(stop, dict) and isinstance(stop.get("plan"), str)
+                                           and stop["plan"] and stop["plan"] not in plans for stop in stops)
+
+
+def stop_received(queue, target, revision, plans):
     return (queue["confirmed_environment"] == target and revision > 0
-            and queue["revision"] == queue["confirmed_revision"] == revision and not queue["stopped_plans"])
+            and queue["revision"] == queue["confirmed_revision"] == revision and plans_open(queue["stopped_plans"], plans))
 
 
 def lead_target(request):
     home = Path(HOME)
     queue = load(home / ".local/state/pace-check/queue.json")
-    if (queue["desktop_revision"] != request["revision"] or queue["desktop_draining"]
-            or queue["desktop_stops"] or queue["stopped_plans"]):
+    if (queue["desktop_revision"] != request["revision"] or set(queue["desktop_draining"]).intersection(request["plans"])
+            or not plans_open(queue["desktop_stops"], request["plans"])
+            or not plans_open(queue["stopped_plans"], request["plans"])):
         return {"wait": "host stops"}
     if not memory_room(Path("/sys/fs/cgroup"), HOST_BYTES * (1 + request["pending"])):
         return {"wait": "host memory"}
@@ -514,7 +520,7 @@ def placement(request):
     home = Path(HOME)
     target = linked_agent_host(for_lead=True)
     queue = load(home / ".local/state/pace-check/queue.json")
-    if not stop_received(queue, target, request["revision"]):
+    if not stop_received(queue, target, request["revision"], request["plans"]):
         return {"wait": "stop receipt"}
     with closing(sqlite3.connect((home / ".t3/userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
         (root,), = db.execute("SELECT workspace_root FROM projection_projects WHERE project_id=? AND archived_at IS NULL AND deleted_at IS NULL", (request["projectId"],))
@@ -526,7 +532,7 @@ def placement(request):
     else:
         return {"wait": "no matching project"}
     probe = dict(project=name, commit=revision, provider=request["provider"], model=request["model"],
-                 revision=queue["revision"], pending=request["remote"])
+                 plans=request["plans"], revision=queue["revision"], pending=request["remote"])
     answer = on_agent_host(45, "there-lead", target, json.dumps(probe))
     here = look()
     here["things"]["commit"] = to_send()[0]
@@ -572,7 +578,7 @@ def check_budget(start, reading, now):
         raise NotNow("allowance expired")
     if type(reading["revision"]) is not int or not isinstance(reading["stopped_plans"], list):
         raise NotNow("unknown stops")
-    if reading["revision"] != request["revision"] or reading["stopped_plans"]:
+    if reading["revision"] != request["revision"] or not plans_open(reading["stopped_plans"], request["plans"]):
         raise NotNow("stop state changed")
     if reading["agent_host"] != "confirmed" or reading["confirmed_revision"] != request["revision"]:
         raise NotNow("unconfirmed stop receipt")
@@ -619,24 +625,29 @@ def lead_notice(began, target, item, request, environment):
         return bool(report_received(db, target, message)) or send_report(db, began, target, message, request, action="unconfirmed-start") == "received"
 
 
-def check_other_starts(start, starts):
-    for other in starts:
-        link = other.get("link")
-        if link and other["key"] == start["key"] and other["run"] != start["run"]:
-            if link.get("sentAt", 0) >= start["link"]["reading"]:
-                raise NotNow("read the plan again after its last start")
-
-
 def admit_lead(caller, call):
     root = dispatch_root()
+    path = root / "dispatch.json"
+    check_pin(caller)
+    raw = path.read_bytes()
+    state = json.loads(raw)
+    start, = [s for s in state["starts"] if s["run"] == call["clientRequestId"]]
+    request = reserved_call(start, caller, call)
+    # The scheduler holds dispatch.lock while pricing. Reject any intervening
+    # change, including another admission, a manual clear or a child receipt.
+    result = run("node", "--experimental-strip-types", Path(HOME, ".local/share/steward-checks/allowance-check.ts"),
+                 "--funds", start["run"], timeout=20, check=True)
+    if not result.stdout.startswith("{"):
+        raise NotNow("waiting for current funds")
+    funds = json.loads(result.stdout)
+    if funds["digest"] != hashlib.sha256(raw).hexdigest() or start["key"] not in funds["plans"]:
+        raise NotNow("reservation changed during pricing")
+    request.update(plans=funds["plans"], expires=funds["expires"], revision=funds["revision"])
+    start["link"]["reading"] = funds["reading"]
     with closing(sqlite3.connect(root / "dispatch.lock", timeout=3)) as lock:
         lock.execute("BEGIN EXCLUSIVE")
-        path = root / "dispatch.json"
-        state = load(path)
-        start, = [s for s in state["starts"] if s["run"] == call["clientRequestId"]]
-        check_pin(caller)
-        request = reserved_call(start, caller, call)
-        check_other_starts(start, state["starts"])
+        if path.read_bytes() != raw:
+            raise NotNow("reservation changed during pricing")
         def current_budget():
             result = run(Path(HOME, ".local/share/blood/bin/pace-check"), "list", "--json", timeout=5, check=True)
             check_budget(start, json.loads(result.stdout), time.time() * 1000)
@@ -944,9 +955,11 @@ def questions():
 
 def main(argv):
     if len(argv) == 5 and argv[0] == "lead-notice":
+        began = time.time()
         try:
-            return int(not lead_notice(time.time(), *argv[1:]))
-        except REPORT_ERRORS:
+            return int(not lead_notice(began, *argv[1:]))
+        except REPORT_ERRORS as error:
+            log(began, "lead-notice", outcome="failed", reason=type(error).__name__)
             return 1
     if len(argv) == 3 and argv[0] == "clear-lead":
         began = time.time()
@@ -977,10 +990,11 @@ def main(argv):
             answer = on_agent_host(12, "there-activity", *argv[1:])
             if answer["environmentId"] != argv[1]:
                 raise NotNow("link changed")
+            log(began, "lead-activity", host=argv[1], outcome="read", count=len(answer["intervals"]))
             print(json.dumps(answer["intervals"]))
             return 0
         except REPORT_ERRORS as error:
-            log(began, "lead-activity", outcome="unavailable", reason=type(error).__name__)
+            log(began, "lead-activity", host=argv[1], outcome="unavailable", reason=type(error).__name__)
             return 1
     if len(argv) == 5 and argv[0] == "lead-rank":
         began = time.time()

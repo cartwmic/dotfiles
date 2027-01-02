@@ -37,6 +37,27 @@ class CorrectionLinks(unittest.TestCase):
                               input="".join(json.dumps(pair) + "\n" for pair in pairs), text=True,
                               env={**os.environ, "T3CODE_HOME": "/wrong"}, capture_output=True)
 
+    def test_daily_counts_owner_messages_once_and_separates_uncertain_and_unread(self):
+        w = self.main_world()
+        w.msg(world.iso(w.window(0)[0]), "chat", "Earlier reply", role="assistant")
+        first = f"m{w.n}"
+        w.msg(world.iso(w.window(0)[0]), "chat", "Second reply", role="assistant")
+        second = f"m{w.n}"
+        w.msg("2030-01-02T23:59:59.999Z", "chat")
+        w.msg("2030-01-03T00:00:00.000Z", "chat")
+        for _ in range(3):
+            w.chat(1, "chat")
+        info = w.inputs(1)
+        a, b, c, d, _ = self.listed(info)
+        w.assertion_ok(self.capture(info, (a, ["linked", first, second]), (b, ["linked", second]),
+                                    (c, ["not certain"]), (d, None)))
+        command = info["text"].split("Use standing.py ")[1].replace("--list", "--daily")
+        daily = json.loads(world.stand(*shlex.split(command)).stdout)
+        self.assertEqual(daily, {
+            "2030-01-02": dict(messages=1, linked=1, uncertain=0, dismissed=0, unread=0),
+            "2030-01-03": dict(messages=4, linked=1, uncertain=1, dismissed=1, unread=1),
+        })
+
     def test_abandoned_replaced_twice_and_storage_outages(self):
         for failures in range(3):
             with self.subTest(failures=failures):
