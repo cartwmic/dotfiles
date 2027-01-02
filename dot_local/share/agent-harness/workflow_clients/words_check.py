@@ -603,8 +603,11 @@ def prepare_card(payload, *, checked=False, preview=False, body=None):
         append_log(rec)
     story = card_story.format_story(card_story.extract_story(payload))
     background = payload.get("background") or ""
+    raw_ctx = (payload.get("digest") or {}).get("context", "") if isinstance(payload.get("digest"), dict) else ""
     fields = [body, "## Decision as recorded", payload["decision"], story,
-              background if flat(background) != flat(story) else "", payload["recommendation"]]
+              background if flat(background) != flat(story) else "",
+              raw_ctx if raw_ctx and flat(raw_ctx) not in flat(body) else "",
+              payload["recommendation"]]
     if payload.get("correction"):
         original = (payload.get("original") or "").strip()
         fields.append("Correction. Original: " + original if original else "Correction (original not given).")

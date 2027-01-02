@@ -132,7 +132,7 @@ else: print(json.dumps({"event":"result","result":{"status":"SUCCESS","response"
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
-for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py','card_story.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
+for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py','card_story.py','plain_sentence.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
 Object.assign(process.env,{PATH:bin+':'+ghDirForLand+':'+process.env.PATH,
   MERGE_GATE_WAIT_MS:'5000',AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',OPENROUTER_API_KEY:'test-land',AGENT_CHECK_DISABLE_OP:'1'});
 const server = require('node:http').createServer((req,res)=>{
@@ -1148,7 +1148,7 @@ await reject('',/owner's comments.*#7 .*Resolve any thread/);
 await reject('red',/^Main is red: /,[7,8]);
 await reject('race',/Fix-forward/);
 const fixCard=JSON.parse(fs.readFileSync(file('decision')));
-assert.match(fixCard.readerText,/\*\*Repair the unexpected merge in dotfiles now\?\*\*[\s\S]*Price[\s\S]*differs from the tested version[\s\S]*Full record/);
+assert.match(fixCard.readerText,/Price[\s\S]*differs from the tested version[\s\S]*\*\*Repair the unexpected merge in dotfiles now\?\*\*[\s\S]*Full record/);
 checkQuestion('Price','differs from the tested version');
 const snap7=JSON.parse(fs.readFileSync(file('snapshot')))[7];
 assert.equal(fixCard.key,'land-fix-'+snap7.merge_commit_sha);
@@ -1512,7 +1512,7 @@ reviewed(7,withFinding({serious:true}));
 const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner','--question','Keep this behavior as it is?','--context','The reviewer found a change in the search order.','--approve','Merge now with this behavior','--reject','Hold the merge and change it','--happened','2026-01-02 Reviewer flagged keeping line 2 behavior.','--today','Waiting for your decision on keeping this behavior.'],{cwd:projectPath,env:{...process.env,...env}});
 settle({T3CODE_THREAD_ID:'lead-thread'});
 checkQuestion(record.story.what,'It loses a space.','It is meant to.','change in the search order');
-assert.match(asked().readerText,/\*\*Keep this behavior as it is\?\*\*[\s\S]*change in the search order[\s\S]*Full record/);
+assert.match(asked().readerText,/change in the search order[\s\S]*\*\*Keep this behavior as it is\?\*\*[\s\S]*Full record/);
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
 assert.match(asked().background,/Order search keeps spaces.*2026-01-02 Reviewer flagged keeping line 2 behavior/);
 settle({});
@@ -2029,7 +2029,7 @@ for(const actions of ['spend','one-way-door','spend, one-way-door']){
  assert.equal(card.decision,'Allow '+actions+' for this change?');
  same(card.choices,[{value:'approve',description:'Allow '+actions+' and continue'},
                     {value:'reject',description:'Block '+actions+' and hold this change'}]);
- assert(!card.readerText);
+ assert.match(card.readerText,new RegExp('\\*\\*Allow '+actions+' for this change\\?\\*\\*[\\s\\S]*Allow '+actions+' and continue[\\s\\S]*Full record'));
 }
 """)
 

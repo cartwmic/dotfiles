@@ -860,7 +860,7 @@ class WordsCheckOnTheCard(Base):
         self.assertIn("Which test?", r.stderr)
         self.assertEqual(len(self.checks()), 1)
         raw = self.sent()
-        self.assertIn("**Will this help?**\n\nOne test failed.\n\n- **Yes:** Retry", raw["readerText"])
+        self.assertIn("One test failed.\n\n**Will this help?**\n\n- **Yes:** Retry", raw["readerText"])
         self.assertNotIn(raw["story"]["happened"], raw["readerText"])
         self.assertIn(raw["story"]["happened"], (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text())
 
@@ -879,8 +879,12 @@ fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify({...request
 """)
         request = json.loads(capture.read_text())
         link = request["links"][0]
-        visible = f'**{request["title"]}**\n\n{request["data"]["body"]}\n\n[{link["label"]}]({link["url"]})'
-        self.assertEqual(visible, sent["readerText"])
+        self.assertEqual(request["title"], "Pause the copy?")
+        self.assertIn("The last copy stopped early.", request["data"]["body"])
+        self.assertIn("- **Advice:**", request["data"]["body"])
+        self.assertEqual(request["data"]["readerText"], sent["readerText"])
+        self.assertEqual(link["label"], "Full record")
+        self.assertIn(f'[{link["label"]}]({link["url"]})', sent["readerText"])
         entry = runpy.run_path(str(REPO / "dot_local/bin/executable_open-items"))["entry"]
         card = entry(dict(name="decision", kind="decision", runId="copy", askedAt="2027-01-01T12:00:00Z", request=request), None)
         fleet = REPO / "dot_local/bin/executable_fleet-view"
@@ -1028,33 +1032,23 @@ fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify(questions))
                 with self.subTest(name=name, urgent=urgent):
                     expected = not urgent if name in changed else urgent or name in ("correction", "repair")
                     older = need("older", dict(request, data=dict(request["data"], key="older", urgent=False)), "2027-01-01T12:00:00Z")
-                    release = name in ("purchase", "irreversible", "both")
-                    if release and not urgent:
-                        self.assertNotIn("urgent", cards[name])
-                    else:
-                        self.assertIs(cards[name].get("urgent"), urgent if name == "correction" else expected)
+                    self.assertIs(cards[name].get("urgent"), urgent if name == "correction" else expected)
                     current = need(name, request, "2027-01-01T13:00:00Z")
                     self.assertIs(current["urgent"], expected)
                     self.assertEqual(fleet["order_needs"]([older, current])[0]["runId"], name if expected else "older")
                     shown = "\n".join(fleet["need_lines"](dict(current, n=1), fleet["fs"].parse_time("2027-01-01T14:00:00Z")))
-                    if release:
-                        self.assertNotIn("readerText", cards[name])
-                        self.assertIn(cards[name]["background"], shown)
-                        self.assertNotIn("urgent", shown.splitlines()[0])
-                        if urgent:
-                            competing = dict(older, urgent=True, readerText=deadline)
-                            self.assertEqual(fleet["order_needs"]([current, competing])[0]["runId"], "older")
-                        for choice in cards[name]["choices"]:
-                            self.assertIn(choice["value"] + ": " + choice["description"], shown)
-                        now = fleet["fs"].parse_time("2027-01-01T14:00:00Z")
-                        material = "\n".join(fleet["check_in_lines"]([dict(current, n=1)], 1, dict(since=None), [], now))
-                        self.assertIn(shown, material)
-                        self.assertEqual("This permission is urgent. Apply the same deadline order" in material.split(shown)[0], urgent)
-                        continue
                     self.assertIn(cards[name]["readerText"], shown)
                     self.assertEqual("urgent" in shown.splitlines()[0], expected)
                     self.assertIn("Full record", current["readerText"])
                     self.assertIn("differs from the tested version" if name == "repair" else deadline, current["readerText"])
+                    if name in ("purchase", "irreversible", "both"):
+                        self.assertIn("PR #7", current["readerText"])
+                        if urgent:
+                            competing = dict(older, urgent=True, readerText="Decide by 2027-01-01 3:00 pm Pacific.")
+                            self.assertEqual(fleet["order_needs"]([current, competing])[0]["runId"], "older")
+                        now = fleet["fs"].parse_time("2027-01-01T14:00:00Z")
+                        material = "\n".join(fleet["check_in_lines"]([dict(current, n=1)], 1, dict(since=None), [], now))
+                        self.assertIn(shown, material)
 
     def test_build_deadline_goes_ahead_of_routine_questions(self):
         path = self.tmp / "build.json"

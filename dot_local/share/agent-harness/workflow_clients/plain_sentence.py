@@ -7,7 +7,11 @@ tests/fleet-view/test_plain_sentence.py holds the two to one table of examples.
 import re
 
 LONGEST = 120  # characters
-SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z\"'`(])")
+SENTENCE_END = re.compile(
+    r"(?<!\b[A-Z]\.)(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)"
+    r"(?<!\bInc\.)(?<!\bLtd\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bNo\.)"
+    r"(?<=[.!?])\s+(?=[A-Z\"'`(])"
+)
 
 # What makes a sentence unreadable for somebody who was not there.
 NOT_PLAIN = re.compile("|".join((

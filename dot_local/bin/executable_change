@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, checkAsk, hashIntent, LONGEST, planeLine, question, questionUrgency, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkAsk, hashIntent, LONGEST, planeLine, question, questionUrgency, sameLegacyIntent, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 const thread = (process.env.T3CODE_THREAD_ID || "").trim();
@@ -137,6 +137,11 @@ function fillIn(record, file) {
   record.plane = planeLine(record.plane);
   if (record.repo + record.plane !== was) console.log("Filled in: " + record.repo + ", " + record.plane);
 }
+function loadStored(sha) {
+  if (typeof sha !== "string" || !/^[a-f0-9]{64}$/.test(sha)) return null;
+  try { return JSON.parse(fs.readFileSync(path.join(state, "intents", sha + ".json"), "utf8")); }
+  catch { return null; }
+}
 /** Where review and land find the request. A stored request is not an approved one: they look at the card's answer. */
 function store(record) {
   const dir = path.join(state, "intents");
@@ -202,9 +207,10 @@ function askCard(ask, digest, origin, { priority, review }) {
  * and on the card stands one short Missing line only when something is still missing after --send-with-missing, nothing when nothing is. */
 function askOwner(record, sendWithMissing, file) {
   const ask = question(record);
-  const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
+  const key = "land-intent-" + record.sha256;
+  const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === key);
   if (open) return open.runId;
-  const existing = evidence("decision-key", ask.key);
+  const existing = evidence("decision-key", key);
   if (existing) return existing.runId;
   checkAsk(record);
   if (!record.digest) throw Error("Give digest.question and digest.context for a new question, plus approve and reject.");
@@ -489,12 +495,13 @@ async function settle() {
       if (owner) {
         if (given.card === "asking") {
           const background = formatStory(settleStory);
+          const punct = s => (s = String(s || "").replace(/\s+/g, " ").trim()) ? (/[.?!\"'”’)]$/.test(s) ? s : s + ".") : "";
           const context = [
-            settleStory.what, intentDoc.digest?.context && "About the build: " + intentDoc.digest.context,
-            storyFlags.context || settleStory.today,
-            "Reviewer finding: " + finding.breaks,
-            given.cut && "What you lose: " + given.cut.loss,
-            "Why: " + given.reason,
+            punct(intentDoc.digest?.context),
+            punct(storyFlags.context || settleStory.today),
+            punct("Reviewer finding: " + finding.breaks),
+            given.cut && punct("What you lose: " + given.cut.loss),
+            punct("Why: " + given.reason),
           ].filter(Boolean).join(" ");
           given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background },
             { question: given.question, context }, intentDoc, { priority: settlementUrgent });
@@ -667,13 +674,14 @@ function main() {
     }
     if (!fs.existsSync(file)) {
       write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], urgent: false, digest: { question: "", context: "" }, approve: "", reject: "", what: "", happened: "", his_words: "", today: "", recommendation: "" });
-      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, add digest with question and context (why, current state, evidence and risk, preferably in one or two sentences), approve and reject (what each does), a recommendation and the four story fields: what (what it is and does), happened (what happened and when, with real YYYY-MM-DD dates), his_words (his words with a t3-citation:// or t3-thread:// link, or \"he has not said anything on this, looked in <places>\"), and today (what is true today). Set urgent to true for a time-sensitive decision. Put any deadline in digest.context in Pacific time. Never drop the effect, cost or way back to make it shorter. Run change intent " + file + " (add --ask for shared work, except for a small repair: see CONTRACT.md).");
+      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, add digest with question (one short sentence) and context (what happened, why it matters, evidence and risk; the card already opens with the first sentence of what, so do not repeat it), approve and reject (one line each), a recommendation and the four story fields: what (first sentence says what it is and does for the owner — shown first on the card), happened (what happened and when, with real YYYY-MM-DD dates), his_words (his words with a t3-citation:// or t3-thread:// link, or \"he has not said anything on this, looked in <places>\"), and today (what is true today). Set urgent to true for a time-sensitive decision. Put any deadline in digest.context in Pacific time. Never drop the effect, cost or way back to make it shorter. Run change intent " + file + " (add --ask for shared work, except for a small repair: see CONTRACT.md).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
     fillIn(record, file);
     if (!ask && record.digest && !record.digest.question && !record.digest.context) delete record.digest;
-    const sha256 = hashIntent(record);
+    const keptLegacy = sameLegacyIntent(record, loadStored(record.sha256));
+    const sha256 = keptLegacy ? record.sha256 : hashIntent(record);
     if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;
