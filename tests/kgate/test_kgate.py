@@ -8421,9 +8421,12 @@ for case in ('test_failure', 'test_a', 'test_b'):
         def check(payload, state=None):
             return K.idle_health(lambda args: payload, "here", "host", state=state)
 
-        # Query enforces fresh raw timestamps (< 60s) on disk I/O and etcd WAL buckets, ms scaling, 0.99 quantile, distinct 1m/5m WAL windows, and valid 2m sample count
+        # Query enforces fresh raw timestamps (< 60s), host/node/SSD filters, ms scaling, 0.99 quantile, distinct 1m/5m WAL windows, and valid 2m sample count
         q = K.idle_health_query("here", "host")
-        self.assertIn("and on(instance, job, device) (time() - timestamp(node_disk_io_time_seconds_total) < 60)", q)
+        self.assertIn('kube_node_status_condition{node="here",condition="Ready",status="true"} and (time() - timestamp(kube_node_status_condition{node="here",condition="Ready",status="true"}) < 60) and on(instance, job) (up == 1)', q)
+        self.assertIn('node_memory_MemAvailable_bytes and (time() - timestamp(node_memory_MemAvailable_bytes) < 60) and on(instance, job) (up == 1) and on(instance) node_uname_info{nodename="here"}', q)
+        self.assertIn('node_hwmon_temp_celsius and (time() - timestamp(node_hwmon_temp_celsius) < 60) and on(instance, job) (up == 1) and on(instance) node_uname_info{nodename="host"}', q)
+        self.assertIn('rate(node_disk_io_time_seconds_total[5m]) and on(instance, job, device) (time() - timestamp(node_disk_io_time_seconds_total) < 60) and on(instance, job) (up == 1) and on(instance,device) (node_disk_info{model=~".*(?i:ssd|nvme).*"} and on(instance) node_uname_info{nodename="host"})', q)
         self.assertIn('max by (pod) (time() - timestamp(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"})) < 60', q)
         self.assertIn('label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) and on(pod)', q)
         self.assertIn('label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m]))) and on(pod)', q)
@@ -8522,9 +8525,32 @@ case "$last" in
     python3 -c '
 import json, os, re, sys, urllib.parse
 payload = json.loads(open(sys.argv[1]).read())
-if os.path.exists(sys.argv[2]):
-    m = re.search(r"query=([^ \x27\"]+)", sys.argv[3])
-    q = urllib.parse.unquote(m.group(1)) if m else ""
+ready = os.path.exists(sys.argv[2])
+mode = os.environ.get("FAULT_MODE", "wal5")
+m = re.search(r"query=([^ \x27\"]+)", sys.argv[3])
+q = urllib.parse.unquote(m.group(1)) if m else ""
+arms = q.split(" or ")
+# Evaluate the sent disk arm against synthetic host/device series (another host SSD + target HDD stay healthy)
+disk_arm = next((a for a in arms if "\"kind\", \"disk\"" in a), "")
+dm_host = re.search(r"node_uname_info\{nodename=\"([^\"]+)\"\}", disk_arm)
+dm_model = re.search(r"node_disk_info\{model=~\"([^\"]+)\"\}", disk_arm)
+dm_fresh = re.search(r"time\(\) - timestamp\(node_disk_io_time_seconds_total\) < (\d+)", disk_arm)
+target_ssd_lost = (mode == "disk-pre") or (mode == "disk-mid" and ready)
+disks = [
+    {"host": "other-host", "model": "NVMe SSD", "age": 5, "val": 0.05},
+    {"host": "host", "model": "PERC HDD", "age": 5, "val": 0.05},
+    {"host": "host", "model": "Samsung SSD 870 EVO", "age": 120 if target_ssd_lost else 5, "val": 0.04},
+]
+matched_disks = [
+    d["val"] for d in disks
+    if (not dm_host or d["host"] == dm_host.group(1))
+    and (not dm_model or re.fullmatch(dm_model.group(1), d["model"]))
+    and (not dm_fresh or d["age"] < int(dm_fresh.group(1)))
+]
+payload["data"]["result"] = [r for r in payload["data"]["result"] if r["metric"].get("kind") != "disk"]
+if matched_disks:
+    payload["data"]["result"].append({"metric": {"kind": "disk"}, "value": [0, f"{max(matched_disks):.4f}"]})
+if mode == "wal5" and ready:
     # Synthetic cumulative WAL buckets for etcd-node: slow tail in minutes 2..5 ago (5m p99=121.0ms, 5m p50=15.3ms), recovered in last 1m (1m p99=15.9ms)
     snaps = {
         300: [(0.008, 0), (0.016, 0), (0.032, 0), (0.064, 0), (0.128, 0)],
@@ -8542,7 +8568,7 @@ if os.path.exists(sys.argv[2]):
             prev_le, prev_c = le, c
         return scale * deltas[-1][0]
     parsed = {}
-    for arm in q.split(" or "):
+    for arm in arms:
         km = re.search(r"\"kind\",\s*\"(wal[15])\"", arm)
         qm = re.search(r"histogram_quantile\(\s*([0-9.]+)\s*,", arm)
         wm = re.search(r"etcd_disk_wal_fsync_duration_seconds_bucket\{[^}]*\}\[(\d+)m\]", arm)
@@ -8594,23 +8620,37 @@ esac
 """)
             for f in ("ssh", "systemctl"):
                 (root / f).chmod(0o755)
-            deadline = int(time.time()) + 120
-            log = root / "job.log"
-            env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake",
-                       LIVE_READY=str(root / "worker-running"),
-                       PATH=tmp + ":" + os.environ["PATH"])
-            result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(deadline), log],
-                                    env=env, cwd=repo, capture_output=True, text=True, timeout=60)
-            job_log = log.read_text()
-            self.assertEqual(result.returncode, 75, result.stderr + "\nLOG:\n" + job_log)
-            self.assertTrue((root / "worker-running").exists(), result.stderr + "\nLOG:\n" + job_log)
-            self.assertTrue((root / "stop-delivered").exists(), result.stderr)
-            self.assertIn("database 5m p99 121.0 ms over 50 ms on node", result.stderr)
-            running_pod = (root / "running-pod").read_text()
-            self.assertRegex(job_log, rf"kgate\[{re.escape(running_pod)}\]: end \d+ exit 75")
-            self.assertNotIn("nightly deadline reached", job_log)
-            self.assertNotIn("nightly case:", job_log)
-            self.assertNotIn("SIGTERM", job_log)
+            for mode, expect_started, expected_reason in (
+                ("disk-pre", False, "safety reading missing: disk on host"),
+                ("disk-mid", True, "safety reading missing: disk on host"),
+                ("wal5", True, "database 5m p99 121.0 ms over 50 ms on node"),
+            ):
+                with self.subTest(mode=mode):
+                    for marker in ("worker-running", "stop-delivered", "running-pod"):
+                        (root / marker).unlink(missing_ok=True)
+                    for child in (root / "pod_out").iterdir():
+                        child.unlink()
+                    deadline = int(time.time()) + 120
+                    log = root / f"job-{mode}.log"
+                    env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake",
+                               LIVE_READY=str(root / "worker-running"), FAULT_MODE=mode,
+                               PATH=tmp + ":" + os.environ["PATH"])
+                    result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(deadline), log],
+                                            env=env, cwd=repo, capture_output=True, text=True, timeout=60)
+                    job_log = log.read_text() if log.exists() else ""
+                    self.assertEqual(result.returncode, 75, result.stderr + "\nLOG:\n" + job_log)
+                    self.assertIn(expected_reason, result.stderr)
+                    if not expect_started:
+                        self.assertFalse((root / "worker-running").exists(), result.stderr + "\nLOG:\n" + job_log)
+                        self.assertFalse((root / "stop-delivered").exists(), result.stderr)
+                    else:
+                        self.assertTrue((root / "worker-running").exists(), result.stderr + "\nLOG:\n" + job_log)
+                        self.assertTrue((root / "stop-delivered").exists(), result.stderr)
+                        running_pod = (root / "running-pod").read_text()
+                        self.assertRegex(job_log, rf"kgate\[{re.escape(running_pod)}\]: end \d+ exit 75")
+                        self.assertNotIn("nightly deadline reached", job_log)
+                        self.assertNotIn("nightly case:", job_log)
+                        self.assertNotIn("SIGTERM", job_log)
 
     @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
     def test_waiting_command_takes_the_slot_released_by_the_night_worker(self):
