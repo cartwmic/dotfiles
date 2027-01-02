@@ -489,12 +489,13 @@ async function settle() {
       if (owner) {
         if (given.card === "asking") {
           const background = formatStory(settleStory);
+          const punct = s => (s = String(s || "").replace(/\s+/g, " ").trim()) ? (/[.?!\"'”’)]$/.test(s) ? s : s + ".") : "";
           const context = [
-            intentDoc.digest?.context,
-            storyFlags.context || settleStory.today,
-            finding.breaks,
-            given.cut && given.cut.loss,
-            given.reason,
+            punct(intentDoc.digest?.context),
+            punct(storyFlags.context || settleStory.today),
+            punct("Reviewer finding: " + finding.breaks),
+            given.cut && punct("What you lose: " + given.cut.loss),
+            punct("Why: " + given.reason),
           ].filter(Boolean).join(" ");
           given.card = askCard({ ...markQuestion(record, id, given), story: settleStory, background },
             { question: given.question, context }, intentDoc, { priority: settlementUrgent });

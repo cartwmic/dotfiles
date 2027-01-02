@@ -74,9 +74,11 @@ export function landReady(p: { repo: string; projectPath: string; objectionUrgen
     }
     const background = formatStory(story);
     const urgent = questionUrgency(item.intent, kind === "objection" ? p.objectionUrgent : undefined);
-    if (kind === "release") return await openCard({ ...request, story, background, urgent });
     const [question, ...detail] = request.decision.split(/(?<=\?)\s+/);
-    const context = [...new Set([story.what, item.intent.small?.repaired, item.intent.digest?.context && "About the build: " + item.intent.digest.context, "The release is paused until you settle the objection.", ...detail].filter(Boolean))].join(" ");
+    const reasonLine = kind === "release"
+      ? "This release needs your separate permission before merging."
+      : "The release is paused until you settle the objection.";
+    const context = [...new Set([story.what, item.intent.small?.repaired, item.intent.digest?.context, reasonLine, ...detail].filter(Boolean))].join(" ");
     return await openCard({ ...request, story, background, urgent, digest: { question, context } });
   };
   // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.

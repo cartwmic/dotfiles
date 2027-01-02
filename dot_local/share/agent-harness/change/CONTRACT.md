@@ -54,19 +54,22 @@ intent without it. `change brief` prints the examples first, and
 (`what`, `happened`, `his_words`, `today`). `recommendation` gives your advice and why on one line,
 preferably in one sentence, for example "Yes: the
 page gets shorter and one revert undoes it." `what` says what the thing is and
-does for the owner; `happened` says what happened and when (with real
-`YYYY-MM-DD` dates); `his_words` quotes the owner with a `t3-citation://` or
-`t3-thread://` message link, or says `"he has not said anything on this, looked in …"` (or
+does for the owner (its first sentence is shown first on the card, so keep
+internal dates, codes and commands out of that sentence); `happened` says what
+happened and when (with real `YYYY-MM-DD` dates); `his_words` quotes the owner
+with a `t3-citation://` or `t3-thread://` message link, or says
+`"he has not said anything on this, looked in …"` (or
 `"Origin not found in the records, looked in …"`) after checking; `today` says
 what is true today. Keep the owner's words in `lines` verbatim, even when
 they start with a long sentence. Write the short question in `digest.question`.
-Its first sentence can have up to 120 characters. Put the background in
-`digest.context`.
+Its first sentence can have up to 120 characters. Put what happened, why it
+matters and evidence in `digest.context` without repeating `what`.
 
-For a formatted request, changing the question, context, either consequence
-or the recommendation changes the approval key. Run `change intent <file> --ask`
-again for the revised request. Editing only the four story fields leaves
-the key unchanged. Reusing a key leaves the existing card as it was.
+For a formatted request, changing the first sentence of `what`, the question,
+context, either consequence or the recommendation changes the approval key. Run
+`change intent <file> --ask` again for the revised request. Editing only
+`happened`, `his_words`, `today`, or later sentences of `what` leaves the key
+unchanged. Reusing a key leaves the existing card as it was.
 
 When opening a new question, set the top-level `urgent` field to `true` for
 a time-sensitive decision or leave it `false` for a routine one. Put any
@@ -79,7 +82,7 @@ who tells Main. Do not open a second question.
 | --- | --- |
 | `decision-open` with ordinary or custom choices | The writer sets `urgent`. A correction is always urgent. |
 | `change intent FILE --ask` | The request's `urgent` value. |
-| `land PR` for spending, an irreversible action or both | The approved request's priority affects ordering only. Keep the existing release question and permission choices unchanged. |
+| `land PR` for spending, an irreversible action or both | The approved request's priority affects ordering only. Uses the same readable card form while keeping the release question and permission choices. |
 | `land PR` for an objection to a change or a small repair | The request's priority. Use `--objection-urgent` or `--objection-routine` to change it for this objection alone. |
 | `change settle PR FINDING` for a cut, declined finding or follow-up | The request's priority. Use `--urgent` or `--routine` to change it for this question alone. Put a new deadline in `--context`. |
 | `land PR` after the merge differs from what was tested | Always urgent. |

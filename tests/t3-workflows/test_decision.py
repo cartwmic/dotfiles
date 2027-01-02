@@ -1074,6 +1074,12 @@ same(corrected.links, formatted.links, 'correction has the record');
 for (const field of [corrected.data.body, corrected.data.readerText]) {
   if (!field.includes('Correction (previous wording is in the Full record).') || field.includes('Wait until Monday.') || !field.includes('Missing: One cost.')) fail('bad correction note or lost warning: ' + field);
 }
+fresh();
+await sim.start('corrected-no-orig', base({readerText, correction:true}));
+const correctedNoOrig = sim.questions('decision')[0].request;
+for (const field of [correctedNoOrig.data.body, correctedNoOrig.data.readerText]) {
+  if (!field.includes('Correction (original not given).') || field.includes('previous wording is in the Full record')) fail('missing original lied about Full record: ' + field);
+}
 // structured intent card keeps readable plain title and carries intent in request.data
 fresh();
 const sampleIntent = { repo: 'example/repo', lines: ['1. First line.', '2. Second line.'], exclusions: ['No extra hooks'], examples: ['First example.', 'Second example.'], exceptions: [] };

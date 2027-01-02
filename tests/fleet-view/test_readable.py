@@ -51,30 +51,43 @@ class Readable(unittest.TestCase):
 
     def test_steps_in_heading_move_to_action_choice_and_heading_stays_one_sentence(self):
         payload = dict(
-            decision="Swipe 30 words on your phone and share your score. Steps: 1. Open the app. 2. Tap Start practice. 3. Tell us the score out of 30. Nothing leaves your phone.",
+            decision="Swipe 30 words on your phone and share your score. Steps: 1. Open the app. 2. Tap Start practice. 3. Open Settings. Tap Save.",
             story=dict(what="Fold Keyboard is your Android keyboard with a 30-word swipe practice page."),
             digest=dict(context="Fold Keyboard is your Android keyboard with a 30-word swipe practice page. Version 17 is out."),
             recommendation="Do it once before the next change.",
-            choices=[dict(value="done", description="I did it.", requireReason=True), dict(value="skip", description="Skip for now.")],
+            choices=[dict(value="later", description="Wait until tomorrow."), dict(value="done", description="I did it.", requireReason=True), dict(value="skip", description="Skip for now.")],
         )
         out = card_story.reader_text(payload)
         self.assertIn("\n\n**Swipe 30 words on your phone and share your score.**\n\n", out)
-        self.assertIn("- **Done:** I did it. Give a reason. Steps: 1. Open the app. 2. Tap Start practice. 3. Tell us the score out of 30.", out)
-        self.assertIn("Nothing leaves your phone.", out.split("\n\n")[0])
+        self.assertIn("- **Later:** Wait until tomorrow.\n", out)
+        self.assertIn("- **Done:** I did it. Give a reason. Steps: 1. Open the app. 2. Tap Start practice. 3. Open Settings. Tap Save.", out)
+        self.assertNotIn("Tap Save.", out.split("\n\n")[0])
 
-    def test_boilerplate_labels_and_third_person_are_cleaned(self):
+    def test_steps_without_affirmative_choice_stay_in_background(self):
         payload = dict(
-            decision="May a stopped chat answer one word?",
-            story=dict(what="A full stop saves your allowance."),
-            digest=dict(context="A full stop saves your allowance. Reviewer finding: It changes what the owner sees. What you lose: One short call per wake."),
-            recommendation="Yes. One short call.",
-            choices=[dict(value="approve", description="Reply held once. I advise this."), dict(value="reject", description="Keep retrying.")],
+            decision="Try the new mode? Steps: 1. Open settings. 2. Pick fast.",
+            digest=dict(context="Fast mode is ready."),
+            recommendation="Wait if unsure.",
+            choices=[dict(value="later", description="Wait."), dict(value="cannot", description="Cannot test.")],
         )
         out = card_story.reader_text(payload)
-        self.assertNotIn("Reviewer finding:", out)
-        self.assertNotIn("What you lose:", out)
-        self.assertNotIn("the owner", out)
-        self.assertIn("what you see", out)
+        self.assertIn("Steps: 1. Open settings. 2. Pick fast.\n\n**Try the new mode?**", out)
+        self.assertIn("- **Later:** Wait.\n", out)
+
+    def test_exact_dedup_keeps_currency_unicode_and_writer_prose_untouched(self):
+        payload = dict(
+            decision="Approve the budget?",
+            story=dict(what="Ask the owner of the building before the owner was asked."),
+            digest=dict(context="Cost: $5. Cost: €5. 日本語の文。 Reviewer finding: The owner approves this."),
+            recommendation="Yes. Clear pricing.",
+            choices=[dict(value="approve", description="Approve it. I advise this."), dict(value="reject", description="Keep waiting.")],
+        )
+        out = card_story.reader_text(payload)
+        self.assertIn("Ask the owner of the building before the owner was asked.", out)
+        self.assertIn("Cost: $5.", out)
+        self.assertIn("Cost: €5.", out)
+        self.assertIn("日本語の文。", out)
+        self.assertIn("Reviewer finding: The owner approves this.", out)
         self.assertNotIn("I advise this.", out)
 
     def test_context_reason_is_kept_when_choice_uses_similar_words(self):
@@ -133,12 +146,18 @@ class Readable(unittest.TestCase):
             recommendation="Do it once.",
             choices=[
                 dict(value="done", description="I did it. My score out of 30 is in the note.", requireReason=True),
-                dict(value="later", description="Wait another day. Note that this delays release.", requireReason=True),
+                dict(value="later", description="Send a note to the team.", requireReason=True),
             ],
         )
         out = card_story.reader_text(payload)
         self.assertIn("- **Done:** I did it. My score out of 30 is in the note.\n", out)
-        self.assertIn("- **Later:** Wait another day. Note that this delays release. Give a reason.\n", out)
+        self.assertIn("- **Later:** Send a note to the team. Give a reason.\n", out)
+
+    def test_correction_note_respects_original_and_record_presence(self):
+        self.assertEqual(card_story.correction_note("Old question.", has_record=True), card_story.CORRECTION_NOTE)
+        self.assertEqual(card_story.correction_note("Old question.", has_record=False), "Correction. Original: Old question.")
+        self.assertEqual(card_story.correction_note("", has_record=True), "Correction (original not given).")
+        self.assertEqual(card_story.correction_note(None, has_record=False), "Correction (original not given).")
 
     def test_shared_release_title_is_not_a_request_for_every_release(self):
         other = BODY.replace(CONTEXT, "Another release is paused.").replace(RECORD, RECORD + "2")
@@ -152,8 +171,12 @@ class Readable(unittest.TestCase):
 
     def test_import_with_topic_or_question_as_heading(self):
         old_body = f"**{QUESTION}**\n\n{CONTEXT}\n\n- **Yes:** {YES}\n- **No:** {NO}\n- **Advice:** {ADVICE}\n\n[Full record]({RECORD})"
-        for title, body in [("Topic", BODY), ("Topic", old_body), (old_body.splitlines()[0], old_body.split("\n\n", 1)[1])]:
-            expected = BODY if body is BODY else old_body
+        for title, body, expected in [
+            ("Topic", BODY, BODY),
+            ("Topic", old_body, old_body),
+            ("Topic", f"Topic\n\n{old_body}", old_body),
+            (old_body.splitlines()[0], old_body.split("\n\n", 1)[1], old_body),
+        ]:
             mapping, errors = card_story.resolve_story_imports(f"### {title} <!-- abcdef12 -->\n{body}", ["abcdef1234"])
             self.assertEqual(errors, [])
             self.assertEqual(mapping["abcdef1234"], expected)

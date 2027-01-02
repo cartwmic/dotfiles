@@ -306,7 +306,9 @@ workflow(
     const urgent = payload.urgent === true || payload.correction === true;
     const original = payload.original?.trim();
     const quote = original ? `Correction. Original: ${original}` : "Correction (original not given).";
-    const cardCorrection = "Correction (previous wording is in the Full record).";
+    const readerText = payload.readerText?.trim();
+    const hasRecord = Boolean(readerText && /\[Full record\]\(https?:\/\/[^\s]+\)/.test(readerText));
+    const cardCorrection = !original ? "Correction (original not given)." : hasRecord ? "Correction (previous wording is in the Full record)." : quote;
     const decision = payload.correction ? `${payload.decision}\n${quote}` : payload.decision;
     // The open item this card is about (S1, stalled-items.ts): the watchdog reads it back from `request.data.item` and then sends nothing more about that item while the card is open.
     const itemKey = String(payload.item ?? "").trim();
@@ -335,7 +337,6 @@ workflow(
     const wantReply = String(payload.replyThreadId ?? "").trim();
     const replyBad = wantReply !== "" && !THREAD_ID_SHAPE.test(wantReply);
     const replyThreadId = replyBad ? "" : wantReply || thread.threadId;
-    const readerText = payload.readerText?.trim();
     const fullText = (readerText ? readerText + (payload.correction ? "\n\n" + cardCorrection : "")
       : decision + " Recommendation: " + payload.recommendation) + (missing ? " Missing: " + missing : "");
     const noticeBackground = readerText ? "" : payload.background || (payload.story && typeof payload.story === "object"

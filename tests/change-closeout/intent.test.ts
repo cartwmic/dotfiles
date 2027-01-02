@@ -190,6 +190,8 @@ test("a request to the owner needs a recommendation and a first sentence of at m
   checkAsk(formatted);
   assert.equal(question(formatted).intent.lines[0], sentence(121));
   assert.notEqual(hashIntent(formatted), hashIntent({...formatted, recommendation: "No, keep the paper trail."}));
+  assert.notEqual(hashIntent(formatted), hashIntent({...formatted, what: "SMS refunds let you request a refund by text."}));
+  assert.equal(hashIntent(formatted), hashIntent({...formatted, happened: "2026-01-02 Another date."}));
   assert.throws(() => checkAsk({...formatted, digest: {...formatted.digest, question: sentence(121)}}), /Shorten digest.question/);
   ask(" Yes. ", sentence(120))();
   assert.throws(ask("Yes.", sentence(121)), /The first sentence of line 1 is 121 characters and the limit is 120\./);

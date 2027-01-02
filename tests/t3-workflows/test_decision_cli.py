@@ -1029,29 +1029,11 @@ fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify(questions))
                 with self.subTest(name=name, urgent=urgent):
                     expected = not urgent if name in changed else urgent or name in ("correction", "repair")
                     older = need("older", dict(request, data=dict(request["data"], key="older", urgent=False)), "2027-01-01T12:00:00Z")
-                    release = name in ("purchase", "irreversible", "both")
-                    if release and not urgent:
-                        self.assertNotIn("urgent", cards[name])
-                    else:
-                        self.assertIs(cards[name].get("urgent"), urgent if name == "correction" else expected)
+                    self.assertIs(cards[name].get("urgent"), urgent if name == "correction" else expected)
                     current = need(name, request, "2027-01-01T13:00:00Z")
                     self.assertIs(current["urgent"], expected)
                     self.assertEqual(fleet["order_needs"]([older, current])[0]["runId"], name if expected else "older")
                     shown = "\n".join(fleet["need_lines"](dict(current, n=1), fleet["fs"].parse_time("2027-01-01T14:00:00Z")))
-                    if release:
-                        self.assertNotIn("readerText", cards[name])
-                        self.assertIn(cards[name]["background"], shown)
-                        self.assertNotIn("urgent", shown.splitlines()[0])
-                        if urgent:
-                            competing = dict(older, urgent=True, readerText=deadline)
-                            self.assertEqual(fleet["order_needs"]([current, competing])[0]["runId"], "older")
-                        for choice in cards[name]["choices"]:
-                            self.assertIn(choice["value"] + ": " + choice["description"], shown)
-                        now = fleet["fs"].parse_time("2027-01-01T14:00:00Z")
-                        material = "\n".join(fleet["check_in_lines"]([dict(current, n=1)], 1, dict(since=None), [], now))
-                        self.assertIn(shown, material)
-                        self.assertEqual("This permission is urgent. Apply the same deadline order" in material.split(shown)[0], urgent)
-                        continue
                     self.assertIn(cards[name]["readerText"], shown)
                     self.assertEqual("urgent" in shown.splitlines()[0], expected)
                     self.assertIn("Full record", current["readerText"])

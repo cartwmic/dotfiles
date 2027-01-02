@@ -143,14 +143,21 @@ class Text(unittest.TestCase):
         self.assertEqual(fleet_view.need_of(card, {"c": updated})["readerText"], updated)
 
     def test_chat_and_undelivered_preserve_correction_and_missing(self):
+        with_record = "**Release?**\n\n[Full record](https://example.org/view/r1)"
         item = dict(runId="q", key="k", title="Card", endedAt=None,
-                    asked=dict(readerText="**Release?**", correction=True, original="Wait", missing="Cost"))
+                    asked=dict(readerText=with_record, correction=True, original="Wait", missing="Cost"))
         need = fleet_view.need_of(fleet_view.undelivered_row(item))
         self.assertTrue(need["urgent"])
         for visible in [fleet_view.chat_decision_item(item), need["readerText"]]:
             self.assertIn("Correction (previous wording is in the Full record).", visible)
             self.assertNotIn("Correction. Original: Wait", visible)
             self.assertIn("Missing: Cost", visible)
+        no_orig = dict(runId="q2", key="k2", title="Card", endedAt=None,
+                       asked=dict(readerText=with_record, correction=True))
+        self.assertIn("Correction (original not given).", fleet_view.chat_decision_item(no_orig))
+        no_link = dict(runId="q3", key="k3", title="Card", endedAt=None,
+                       asked=dict(readerText="**Release?**", correction=True, original="Wait"))
+        self.assertIn("Correction. Original: Wait", fleet_view.chat_decision_item(no_link))
 
     def test_saved_question_keeps_urgency_answers_and_chat_text(self):
         body = "**Release?**\n\nWaiting for permission.\n\n- **Yes:** Release"

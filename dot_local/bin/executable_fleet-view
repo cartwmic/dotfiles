@@ -392,7 +392,7 @@ def need_of(row, paragraphs=None):
         "item": item_key,
         "background": stories,
         "readerText": visible,
-        "reserved_release": (row.get("card_key") or "").startswith("land-intent-reserved-"),
+        "reserved_release": (row.get("card_key") or "").startswith("land-intent-reserved-") and not visible,
         "has_story": has_story,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
@@ -409,8 +409,8 @@ def chat_question(asked):
     if not body:
         return None
     if asked.get("correction"):
-        note = card_story.CORRECTION_NOTE if card_story is not None else "Correction (previous wording is in the Full record)."
-        body += "\n\n" + note
+        has_record = bool(re.search(r"\[Full record\]\(https?://\S+\)", body))
+        body += "\n\n" + card_story.correction_note(asked.get("original"), has_record=has_record)
     if asked.get("missing"):
         body += " Missing: " + flat(asked["missing"])
     return body

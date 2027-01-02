@@ -161,7 +161,7 @@ export function planeLine(given: unknown): unknown {
   return key ? "Plane: " + key.toUpperCase() : given;
 }
 
-export function intentBody(input: Intent): string {
+function intentBodyWith(input: Intent, includeWhat: boolean): string {
   const { repo, source, lines, exclusions, plane, design, exceptions, examples, small } = input;
   requireText(repo, "owner/repo");
   if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo)) throw Error("Expected owner/repo");
@@ -194,19 +194,34 @@ export function intentBody(input: Intent): string {
     requireText(small.repaired, "one line in small.repaired: what was repaired, as the owner reads it afterwards");
     if (exceptions.length) throw Error("A request with exceptions is not small. Take out small and run change intent <file> --ask");
   }
+  const whatOne = includeWhat && input.digest ? firstSentence(extractStory(input as unknown as Record<string, unknown>).what) : "";
   // JSON.stringify drops an undefined field, so an intent without examples keeps its hash.
   return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples,
-    ...(input.digest ? { digest: { question: input.digest.question, context: input.digest.context,
+    ...(input.digest ? { digest: { ...(whatOne ? { what: whatOne } : {}), question: input.digest.question, context: input.digest.context,
       approve: input.approve, reject: input.reject, recommendation: input.recommendation } } : {}),
     small: small && { reason: small.reason, repaired: small.repaired } });
+}
+
+export function intentBody(input: Intent): string {
+  return intentBodyWith(input, true);
+}
+
+export function legacyIntentBody(input: Intent): string {
+  return intentBodyWith(input, false);
 }
 
 export function hashIntent(input: Intent): string {
   return createHash("sha256").update(intentBody(input)).digest("hex");
 }
 
+function legacyHashIntent(input: Intent): string {
+  return createHash("sha256").update(legacyIntentBody(input)).digest("hex");
+}
+
 export function verifyIntent(record: RecordFile, expected = record.sha256): void {
-  if (hashIntent(record) !== record.sha256 || record.sha256 !== expected) {
+  const current = hashIntent(record);
+  const legacy = legacyHashIntent(record);
+  if ((current !== record.sha256 && legacy !== record.sha256) || record.sha256 !== expected) {
     throw Error("Intent SHA-256 mismatch. Run change intent <file> and obtain approval again.");
   }
 }
@@ -325,9 +340,13 @@ export function answered(card: Card, id: string, key: string, choice: string): v
 export function authorize(record: RecordFile, card: Card): void {
   verifyIntent(record);
   const request = question(record);
-  answered(card, record.card, request.key, "approve");
+  const key = record.sha256 === legacyHashIntent(record) && record.sha256 !== hashIntent(record)
+    ? "land-intent-" + record.sha256
+    : request.key;
+  answered(card, record.card, key, "approve");
   const legacy = "Approve this intent? " + intentBody(record);
-  if (card.decision !== request.decision && card.decision !== legacy) throw Error("Card does not contain the approved intent");
+  const legacyOld = "Approve this intent? " + legacyIntentBody(record);
+  if (card.decision !== request.decision && card.decision !== legacy && card.decision !== legacyOld) throw Error("Card does not contain the approved intent");
 }
 
 type Result = { evidence: string[]; not_done: string };

@@ -132,7 +132,7 @@ else: print(json.dumps({"event":"result","result":{"status":"SUCCESS","response"
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
-for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py','card_story.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
+for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py','card_story.py','plain_sentence.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
 Object.assign(process.env,{PATH:bin+':'+ghDirForLand+':'+process.env.PATH,
   MERGE_GATE_WAIT_MS:'5000',AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',OPENROUTER_API_KEY:'test-land',AGENT_CHECK_DISABLE_OP:'1'});
 const server = require('node:http').createServer((req,res)=>{
@@ -2029,7 +2029,7 @@ for(const actions of ['spend','one-way-door','spend, one-way-door']){
  assert.equal(card.decision,'Allow '+actions+' for this change?');
  same(card.choices,[{value:'approve',description:'Allow '+actions+' and continue'},
                     {value:'reject',description:'Block '+actions+' and hold this change'}]);
- assert(!card.readerText);
+ assert.match(card.readerText,new RegExp('\\*\\*Allow '+actions+' for this change\\?\\*\\*[\\s\\S]*Allow '+actions+' and continue[\\s\\S]*Full record'));
 }
 """)
 
