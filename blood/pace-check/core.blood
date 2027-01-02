@@ -221,8 +221,22 @@ priv fn t3_tool_prefix() -> str {
     "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
 }
 
+priv fn unwrap_t3_user_request(prompt: str) -> str {
+    let text = prompt.trim()
+    let inner = try { std.text.strip_prefix(text, "<user_request>\n")? } catch { std.NotFound { .. } => return text.clone() }
+    let parts = inner.split("\n</user_request>")
+    if parts.len() <= 1u64 { return text.clone() }
+    let tail = parts[parts.len() - 1u64].trim()
+    if !tail.is_empty() && !tail.starts_with("<t3_code_instructions>") { return text.clone() }
+    let end = inner.len() - parts[parts.len() - 1u64].len() - "\n</user_request>".len()
+    inner[0u64..end].trim().clone()
+}
+
 pub fn release_after_context(prompt: str, recorded: str) -> str {
-    if recorded.starts_with("[pace-check-release:") && prompt.trim().ends_with("\n\nUser message:\n${t3_tool_prefix()}\n\n${recorded.trim()}") {
+    if !recorded.starts_with("[pace-check-release:") { return prompt.clone() }
+    let body = unwrap_t3_user_request(prompt)
+    let rec = recorded.trim()
+    if body == "${t3_tool_prefix()}\n\n$rec" || body.ends_with("\n\nUser message:\n${t3_tool_prefix()}\n\n$rec") {
         return recorded.clone()
     }
     prompt.clone()
