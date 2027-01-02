@@ -5725,13 +5725,44 @@ def is_manual_sample_restore(job):
     if (meta.get("labels") or {}).get("backup.cartwmic.com/stoppable") != "true":
         return False
     pod_spec = (job.get("spec") or {}).get("template", {}).get("spec") or {}
-    inits = pod_spec.get("initContainers") or []
-    if any(c.get("envFrom") for c in inits):
+    if pod_spec.get("hostNetwork") or pod_spec.get("hostPID") or pod_spec.get("hostIPC"):
         return False
+    volumes = {}
+    for vol in pod_spec.get("volumes") or []:
+        name = vol.get("name")
+        if not name or name in volumes:
+            return False
+        kinds = [k for k in vol if k != "name"]
+        if len(kinds) != 1 or kinds[0] not in ("emptyDir", "configMap", "persistentVolumeClaim"):
+            return False
+        if kinds[0] == "configMap" and not (vol["configMap"] or {}).get("name", "").startswith("rustic-config-"):
+            return False
+        if kinds[0] == "persistentVolumeClaim" and not (vol["persistentVolumeClaim"] or {}).get("readOnly"):
+            return False
+        volumes[name] = kinds[0]
+    inits = pod_spec.get("initContainers") or []
+    if len(inits) > 1:
+        return False
+    if len(inits) == 1:
+        init = inits[0]
+        mounts = init.get("volumeMounts") or []
+        if (init.get("name") != "fetch-rustic" or init.get("env") or init.get("envFrom")
+                or len(mounts) != 1 or mounts[0].get("mountPath") != "/tools"
+                or volumes.get(mounts[0].get("name")) != "emptyDir"):
+            return False
     containers = pod_spec.get("containers") or []
     if len(containers) != 1 or containers[0].get("command") != ["sh", "/config/sample-restore.sh"] or containers[0].get("args"):
         return False
-    if any((e.get("valueFrom") or {}).get("secretKeyRef") for c in [*containers, *inits] for e in (c.get("env") or [])):
+    if any((e.get("valueFrom") or {}).get("secretKeyRef") for e in (containers[0].get("env") or [])):
+        return False
+    has_config = False
+    for mount in containers[0].get("volumeMounts") or []:
+        kind = volumes.get(mount.get("name"))
+        if kind is None or (kind == "persistentVolumeClaim" and not mount.get("readOnly")):
+            return False
+        if mount.get("mountPath") == "/config" and kind == "configMap":
+            has_config = True
+    if not has_config:
         return False
     env_from = containers[0].get("envFrom") or []
     return (len(env_from) == 1
@@ -5792,23 +5823,25 @@ def idle_fan(read, sensor):
 
 
 def idle_health_query(node, sensor):
+    wal_fresh = 'and on(pod) (max by (pod) (time() - timestamp(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"})) < 60)'
     return " or ".join([
-        'label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))), "kind", "wal1", "", "")',
-        'label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m]))), "kind", "wal5", "", "")',
-        'label_replace(1000 * min_over_time(histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m])))[2m:15s]), "kind", "wal2m", "", "")',
-        'label_replace(up{job="kube-etcd"}, "kind", "up", "", "")',
-        'label_replace(etcd_server_has_leader{job="kube-etcd"}, "kind", "has", "", "")',
-        'label_replace(etcd_server_is_leader{job="kube-etcd"}, "kind", "leader", "", "")',
-        'label_replace(min(kube_node_status_condition{node="%s",condition="Ready",status="true"} and on(instance, job) (up == 1)), "kind", "ready", "", "")' % node,
-        'label_replace(min(node_memory_MemAvailable_bytes and on(instance, job) (up == 1) and on(instance) node_uname_info{nodename="%s"}) / 2^30, "kind", "mem", "", "")' % node,
-        'label_replace(max(node_hwmon_temp_celsius and on(instance, job) (up == 1) and on(instance) node_uname_info{nodename="%s"}), "kind", "temp", "", "")' % sensor,
-        'label_replace(max(rate(node_disk_io_time_seconds_total[5m]) and on(instance, job) (up == 1) and on(instance,device) (node_disk_info{model=~".*(?i:ssd|nvme).*"} and on(instance) node_uname_info{nodename="%s"})), "kind", "disk", "", "")' % sensor,
+        'label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) %s, "kind", "wal1", "", "")' % wal_fresh,
+        'label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m]))) %s, "kind", "wal5", "", "")' % wal_fresh,
+        'label_replace(1000 * min_over_time(histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m])))[2m:15s]) %s, "kind", "wal2m", "", "")' % wal_fresh,
+        'label_replace(count_over_time((histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) >= 0)[2m:15s]) %s, "kind", "wal2m_n", "", "")' % wal_fresh,
+        'label_replace(up{job="kube-etcd"} and (time() - timestamp(up{job="kube-etcd"}) < 60), "kind", "up", "", "")',
+        'label_replace(etcd_server_has_leader{job="kube-etcd"} and (time() - timestamp(etcd_server_has_leader{job="kube-etcd"}) < 60), "kind", "has", "", "")',
+        'label_replace(etcd_server_is_leader{job="kube-etcd"} and (time() - timestamp(etcd_server_is_leader{job="kube-etcd"}) < 60), "kind", "leader", "", "")',
+        'label_replace(min(kube_node_status_condition{node="%s",condition="Ready",status="true"} and (time() - timestamp(kube_node_status_condition{node="%s",condition="Ready",status="true"}) < 60) and on(instance, job) (up == 1)), "kind", "ready", "", "")' % (node, node),
+        'label_replace(min(node_memory_MemAvailable_bytes and (time() - timestamp(node_memory_MemAvailable_bytes) < 60) and on(instance, job) (up == 1) and on(instance) node_uname_info{nodename="%s"}) / 2^30, "kind", "mem", "", "")' % node,
+        'label_replace(max(node_hwmon_temp_celsius and (time() - timestamp(node_hwmon_temp_celsius) < 60) and on(instance, job) (up == 1) and on(instance) node_uname_info{nodename="%s"}), "kind", "temp", "", "")' % sensor,
+        'label_replace(max(rate(node_disk_io_time_seconds_total[5m]) and on(instance, job, device) (time() - timestamp(node_disk_io_time_seconds_total) < 60) and on(instance, job) (up == 1) and on(instance,device) (node_disk_info{model=~".*(?i:ssd|nvme).*"} and on(instance) node_uname_info{nodename="%s"})), "kind", "disk", "", "")' % sensor,
     ])
 
 
-def idle_health(read, node, sensor, state=None, clock=time.monotonic):
+def idle_health(read, node, sensor, state=None):
     result = read(["--raw", PROMETHEUS_QUERY_URL + urllib.parse.quote(idle_health_query(node, sensor), safe="")])["data"]["result"]
-    per_pod = {k: {} for k in ("up", "has", "leader", "wal1", "wal5", "wal2m")}
+    per_pod = {k: {} for k in ("up", "has", "leader", "wal1", "wal5", "wal2m", "wal2m_n")}
     scalars = {}
     for item in result:
         metric = item.get("metric") or {}
@@ -5830,7 +5863,7 @@ def idle_health(read, node, sensor, state=None, clock=time.monotonic):
     if len(up) < 3 or target not in up:
         return f"database members missing on {node}: {len(up)} up"
     members = set(up)
-    for kind in ("has", "leader", "wal1", "wal5", "wal2m"):
+    for kind in ("has", "leader", "wal1", "wal5", "wal2m", "wal2m_n"):
         if set(per_pod[kind]) != members:
             return f"database reading missing: {kind}"
     for key in ("ready", "mem", "temp", "disk"):
@@ -5858,17 +5891,10 @@ def idle_health(read, node, sensor, state=None, clock=time.monotonic):
                 return f"database {label} p99 {per_pod[kind][pod]:.1f} ms at or over 1000 ms on {pod}"
     if per_pod["wal5"][target] > 50:
         return f"database 5m p99 {per_pod['wal5'][target]:.1f} ms over 50 ms on {node}"
+    if per_pod["wal2m_n"][target] < 8:
+        return f"database 2m history incomplete: {int(per_pod['wal2m_n'][target])} samples on {node}"
     if per_pod["wal2m"][target] > 100:
         return f"database 1m p99 {per_pod['wal2m'][target]:.1f} ms over 100 ms for 2m on {node}"
-    if state is not None:
-        if per_pod["wal1"][target] > 100:
-            now = clock()
-            if state.get("high_wal_since") is None:
-                state["high_wal_since"] = now
-            elif now - state["high_wal_since"] >= 120:
-                return f"database 1m p99 {per_pod['wal1'][target]:.1f} ms over 100 ms for 2m on {node}"
-        else:
-            state["high_wal_since"] = None
     if scalars["ready"] != 1:
         return f"node not ready: {node}"
     if scalars["mem"] < 16:

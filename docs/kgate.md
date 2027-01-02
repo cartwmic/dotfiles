@@ -730,11 +730,11 @@ names the blocking job and its machine when known.
 Before launch and during the run, the guard also checks the cluster database
 and physical host using the same safety limits as a watched manual run: all
 three etcd members up with one unchanging leader, the target member's 5-minute
-p99 WAL fsync at most 50 ms and 1-minute p99 not over 100 ms for two continuous
-minutes, no member at or over 1 s, the target node Ready with at least 16 GiB
-of free memory, host temperature under 85 °C, and a valid physical SSD busy
-reading on the host (missing or invalid readings stop the run; disk busy alone
-has no cutoff). A sample restore can start downloading and writing before a
+p99 WAL fsync at most 50 ms and 1-minute p99 not over 100 ms for a full two
+minutes of history, no member at or over 1 s, the target node Ready with at
+least 16 GiB of free memory, host temperature under 85 °C, and a fresh (< 60 s)
+valid physical SSD busy reading on the host (missing, stale, or invalid
+readings stop the run; disk busy alone has no cutoff). A sample restore can start downloading and writing before a
 slow disk is detected, and the database limits stop the check if it slows etcd.
 Ordinary tests can run alongside it. It
 checks again during the run and yields when a test needs space on its
