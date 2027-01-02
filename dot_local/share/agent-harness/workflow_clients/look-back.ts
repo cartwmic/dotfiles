@@ -1,6 +1,44 @@
 // How the look-back jobs of stewards.ts read the other linked computers: the list, what the helper on each one is asked, whether its numbers are used, and what a report says about it. No T3 calls here.
 import { createHash } from "node:crypto";
 
+export function numberedReport(report: string) {
+  const clauses: string[] = [];
+  const number = (text: string) => clauses.push(text);
+  const lines = report.split("\n").map(line => {
+    const fix = /\b(?:suggested )?fix: +/i.exec(line);
+    if (!fix) return { line, id: line.trim() ? number(line) : 0 };
+    const start = fix.index + fix[0].length;
+    const suffix = line.match(/[.!?]?\s*$/)![0];
+    const parts = line.slice(start, line.length - suffix.length).split(/(, (?:and|then) |; )/);
+    const items = parts.flatMap((text, i) => i % 2 ? [] : [{ id: number(text), text, join: parts[i - 1] ?? "" }]);
+    return { line, prefix: line.slice(0, start), evidence: line.slice(0, fix.index), suffix, items };
+  });
+  const brief = lines.map(row => row.items
+    ? row.prefix + row.items.map(item => item.join + "[" + item.id + "] " + item.text).join("") + row.suffix
+    : row.id ? "[" + row.id + "] " + row.line : row.line).join("\n");
+  function apply(matches: readonly { clause: number; answer: number; mixed: number }[], refs: readonly string[]) {
+    const selected = new Map<number, { decision: string; mixed: number }>();
+    for (const { clause, answer, mixed } of matches) {
+      if (!Number.isInteger(clause) || !clauses[clause - 1] || selected.has(clause) ||
+          !Number.isInteger(answer) || !refs[answer - 1] || (mixed !== 0 && mixed !== 1)) return null;
+      selected.set(clause, { decision: refs[answer - 1], mixed });
+    }
+    const mark = (id: number) => {
+      const match = selected.get(id);
+      return match ? " [declined on " + match.decision.slice(0, 10) + "]" : "";
+    };
+    const text = lines.map(row => {
+      if (!row.items) return row.line + mark(row.id);
+      const kept = row.items.filter(item => selected.get(item.id)?.mixed !== 0);
+      if (!kept.length) return row.evidence.trimEnd();
+      return row.prefix + kept.map((item, i) => (i ? item.join : "") + item.text + mark(item.id)).join("") + row.suffix;
+    }).join("\n");
+    const matched = Array.from(selected, ([clause, { decision }]) => ({ clause, proposal: clauses[clause - 1], decision }));
+    return { text, matched };
+  }
+  return { brief, apply };
+}
+
 // One computer of `look_back_computers` in schedule-approvals.yaml. `id`: its T3 environment id (`t3 environment list`). `folder`: where the helper's thread opens there.
 // `model`: for a computer without the app of this machine's model row for scheduled reads (`scout` in seat-models.json).
 export interface LinkedComputer {
