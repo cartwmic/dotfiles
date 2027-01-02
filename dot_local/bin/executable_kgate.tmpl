@@ -2447,6 +2447,18 @@ def state_dir():
     return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "kgate")
 
 
+def open_package_file(work_dir, state_dir, env=None):
+    """Unlinked temporary file for the shipping archive: KGATE_PACKAGE_DIR when set and writable, else work_dir, falling back to state_dir on OSError."""
+    env = os.environ if env is None else env
+    preferred = env.get("KGATE_PACKAGE_DIR") or work_dir
+    if preferred:
+        try:
+            return tempfile.TemporaryFile(dir=preferred)
+        except OSError:
+            pass
+    return tempfile.TemporaryFile(dir=state_dir)
+
+
 def proc_identity(pid):
     """(start, command) of the live process `pid`, or None when it is gone (a zombie counts as gone).
     Both are compared as opaque text: the same process always gives the same pair, and a recycled pid does not."""
@@ -3871,13 +3883,13 @@ class Job:
     # -- the whole job
 
     def run(self):
-        with tempfile.TemporaryFile(dir=self.state) as snapshot:
-            return self.run_snapshot(snapshot)
-
-    def run_snapshot(self, snapshot):
-        o = self.o
         skipped = []
         wt, common, files = worktree(os.getcwd(), skipped)
+        with open_package_file(wt, self.state) as snapshot:
+            return self.run_snapshot(snapshot, wt, common, files, skipped)
+
+    def run_snapshot(self, snapshot, wt, common, files, skipped):
+        o = self.o
         self.rec["repo"] = repo_name(wt, common)
         head = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.rec["head"] = head.stdout.decode().strip() or None

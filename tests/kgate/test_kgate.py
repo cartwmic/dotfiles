@@ -8322,5 +8322,154 @@ print('started')
             child.terminate.assert_called_once()
 
 
+class PackageDir(unittest.TestCase):
+    """The temporary shipping archive opens in KGATE_PACKAGE_DIR (when set and writable), else the work folder,
+    falling back to self.state on OSError; logs, active markers, and outputs stay in self.state, and the package
+    stays unlinked so a crash leaves nothing behind."""
+    for _name in ("setUp", "profile", "op_env", "kgate", "kgate_popen", "launcher", "records"):
+        locals()[_name] = getattr(Black, _name)
+
+    def _deleted_package_fds(self, pid):
+        """Non-empty unlinked open files held by `pid` (Linux /proc/<pid>/fd)."""
+        fd_dir = Path("/proc/%d/fd" % pid)
+        found = []
+        for entry in fd_dir.iterdir():
+            try:
+                target = os.readlink(entry)
+                size = os.stat(entry).st_size
+            except OSError:
+                continue
+            if target.endswith(" (deleted)") and size > 0:
+                found.append(target)
+        return found
+
+    def _pending_client(self, env=None):
+        proc = self.kgate_popen("--", "true", env={"FAKE_POD": "pending", **(env or {})})
+        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, signal.SIGKILL), proc.wait(), proc.stdout.close()))
+        seen = ""
+        for line in proc.stdout:
+            seen += line
+            if "waiting for the pod: " in line:
+                break
+        self.assertIn("waiting for the pod: ", seen)
+        return proc
+
+    def test_open_package_file_prefers_env_then_work_dir_then_state(self):
+        pkg_dir = self.tmp / "pkg"
+        work_dir = self.tmp / "work"
+        state_dir = self.tmp / "state-only"
+        for d in (pkg_dir, work_dir, state_dir):
+            d.mkdir()
+        state_dir.chmod(0o555)
+        self.addCleanup(state_dir.chmod, 0o755)
+
+        with K.open_package_file(str(work_dir), str(state_dir), env={"KGATE_PACKAGE_DIR": str(pkg_dir)}) as f:
+            self.assertEqual(os.fstat(f.fileno()).st_dev, os.stat(pkg_dir).st_dev)
+            if Path("/proc/self/fd").is_dir():
+                self.assertTrue(os.readlink("/proc/self/fd/%d" % f.fileno()).startswith(str(pkg_dir.resolve()) + "/"))
+            self.assertEqual(os.listdir(pkg_dir), [])
+
+        with K.open_package_file(str(work_dir), str(state_dir), env={}) as f:
+            self.assertEqual(os.fstat(f.fileno()).st_dev, os.stat(work_dir).st_dev)
+            if Path("/proc/self/fd").is_dir():
+                self.assertTrue(os.readlink("/proc/self/fd/%d" % f.fileno()).startswith(str(work_dir.resolve()) + "/"))
+            self.assertEqual(os.listdir(work_dir), [])
+
+        state_dir.chmod(0o755)
+        ro_dir = self.tmp / "ro"
+        ro_dir.mkdir()
+        ro_dir.chmod(0o555)
+        self.addCleanup(ro_dir.chmod, 0o755)
+
+        for bad_env in ({"KGATE_PACKAGE_DIR": str(ro_dir)}, {"KGATE_PACKAGE_DIR": str(self.tmp / "missing")}):
+            with K.open_package_file(str(work_dir), str(state_dir), env=bad_env) as f:
+                if Path("/proc/self/fd").is_dir():
+                    self.assertTrue(os.readlink("/proc/self/fd/%d" % f.fileno()).startswith(str(state_dir.resolve()) + "/"))
+                self.assertEqual(os.listdir(state_dir), [])
+
+        with K.open_package_file(str(ro_dir), str(state_dir), env={}) as f:
+            if Path("/proc/self/fd").is_dir():
+                self.assertTrue(os.readlink("/proc/self/fd/%d" % f.fileno()).startswith(str(state_dir.resolve()) + "/"))
+            self.assertEqual(os.listdir(state_dir), [])
+
+    def test_package_uses_work_folder_and_keeps_state_files(self):
+        before_repo = sorted(os.listdir(self.repo))
+        proc = self._pending_client()
+        kgate_state = (self.state / "kgate").resolve()
+        repo_real = self.repo.resolve()
+        if Path("/proc/self/fd").is_dir():
+            fds = self._deleted_package_fds(proc.pid)
+            self.assertTrue(any(p.startswith(str(repo_real) + "/") for p in fds), fds)
+            self.assertFalse(any(p.startswith(str(kgate_state) + "/") for p in fds), fds)
+        self.assertEqual(sorted(os.listdir(self.repo)), before_repo)
+        self.assertTrue(list((kgate_state / "active").glob("*.json")))
+        self.assertTrue(list(kgate_state.glob("*.log")))
+
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+        self.assertEqual(sorted(os.listdir(self.repo)), before_repo)
+        self.assertEqual([p.name for p in kgate_state.iterdir() if p.name.startswith("tmp")], [])
+
+        done = self.kgate("--", "sh", "-c", 'ls -a; echo ok > "$KGATE_OUT/result.txt"')
+        self.assertEqual(done.returncode, 0, done.stdout)
+        rec = self.records()[-1]
+        self.assertTrue((kgate_state / "log.jsonl").is_file())
+        self.assertTrue((kgate_state / (rec["id"] + ".log")).is_file())
+        self.assertEqual((kgate_state / (rec["id"] + ".out") / "result.txt").read_text(), "ok\n")
+        shipped_lines = [line.strip() for line in done.stdout.splitlines()]
+        self.assertFalse(any(line.startswith("tmp") for line in shipped_lines), shipped_lines)
+
+    def test_package_uses_env_dir_when_set_and_writable(self):
+        pkg_dir = self.tmp / "pkg"
+        pkg_dir.mkdir()
+        proc = self._pending_client(env={"KGATE_PACKAGE_DIR": str(pkg_dir)})
+        kgate_state = (self.state / "kgate").resolve()
+        pkg_real = pkg_dir.resolve()
+        if Path("/proc/self/fd").is_dir():
+            fds = self._deleted_package_fds(proc.pid)
+            self.assertTrue(any(p.startswith(str(pkg_real) + "/") for p in fds), fds)
+            self.assertFalse(any(p.startswith(str(kgate_state) + "/") for p in fds), fds)
+        self.assertEqual(os.listdir(pkg_dir), [])
+
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+        self.assertEqual(os.listdir(pkg_dir), [])
+
+    def test_package_falls_back_to_state_when_env_dir_unwritable_or_missing(self):
+        ro_pkg = self.tmp / "ro-pkg"
+        ro_pkg.mkdir()
+        ro_pkg.chmod(0o555)
+        self.addCleanup(ro_pkg.chmod, 0o755)
+        kgate_state = (self.state / "kgate").resolve()
+
+        for bad in (self.tmp / "missing-pkg", ro_pkg):
+            proc = self._pending_client(env={"KGATE_PACKAGE_DIR": str(bad)})
+            if Path("/proc/self/fd").is_dir():
+                fds = self._deleted_package_fds(proc.pid)
+                self.assertTrue(any(p.startswith(str(kgate_state) + "/") for p in fds), fds)
+            os.kill(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=30)
+            self.assertEqual([p.name for p in kgate_state.iterdir() if p.name.startswith("tmp")], [])
+
+        done = self.kgate("--", "true", env={"KGATE_PACKAGE_DIR": str(ro_pkg)})
+        self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_package_falls_back_to_state_when_work_folder_unwritable(self):
+        self.repo.chmod(0o555)
+        self.addCleanup(self.repo.chmod, 0o755)
+        kgate_state = (self.state / "kgate").resolve()
+
+        proc = self._pending_client()
+        if Path("/proc/self/fd").is_dir():
+            fds = self._deleted_package_fds(proc.pid)
+            self.assertTrue(any(p.startswith(str(kgate_state) + "/") for p in fds), fds)
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=30)
+        self.assertEqual([p.name for p in kgate_state.iterdir() if p.name.startswith("tmp")], [])
+
+        done = self.kgate("--", "true")
+        self.assertEqual(done.returncode, 0, done.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
