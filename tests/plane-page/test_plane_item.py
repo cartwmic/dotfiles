@@ -1390,52 +1390,21 @@ class PlaneItemTests(unittest.TestCase):
         self.assertNotIn("secret-miss-detail", log_text)
         self.assertNotIn("secret-category-text", log_text)
 
-    def test_comment_combines_handoff_and_parts_without_a_place_refusal_without_mutation(self):
+    def test_comment_handoff_refusal_does_not_call_reader(self):
         self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone</p>"
         note = 'Michael said: "my wife should be able to use it too"\nWaits for: blocked, until WORK-3'
         r = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual(r.stderr.count("WORK-3 is in Todo (not In Progress)."), 1, r.stderr)
-        self.assertEqual(r.stderr.count("these parts have no place in WORK-1 yet"), 1, r.stderr)
-        self.assertEqual(r.stderr.count("plane-item:"), 1, r.stderr)
+        self.assertIn("WORK-3 is in Todo (not In Progress).", r.stderr)
         self.assertIn("Name the new try with 'Given to: THREAD'", r.stderr)
-        self.assertIn("his wife can start it", r.stderr)
+        self.assertIsNone(self.asked())
         self.assertFalse(self.state["comments"])
         self.assertFalse(self.state["patches"])
-        self.assertEqual(len(self.rows()), 1)
         row = self.rows()[-1]
         self.assertEqual(row["outcome"], "failed")
         self.assertEqual(row["handoff_reason"], "target_not_in_progress")
-        self.assertEqual(row["comparison"], "missing")
-        self.assertIn("missing next try or outside wait", row["error"])
-        self.assertIn("parts without a place", row["error"])
-        self.assertNotIn("words_sha256", row)
+        self.assertEqual(row["error"], "missing next try or outside wait")
         self.assertNotIn("his wife", self.log.read_text())
-
-        self.state["items"][1]["state"] = "s-prog"
-        fixed_handoff = 'Michael said: "my wife should be able to use it too"\nWaits for: blocked, until WORK-2'
-        r2 = self.run_script("comment", "WORK-1", "--text", fixed_handoff, **self.reader("his wife can start it"))
-        self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
-        self.assertIn("these parts have no place in WORK-1 yet", r2.stderr)
-        self.assertFalse(self.state["comments"])
-        self.assertFalse(self.state["patches"])
-
-        self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone and shares access</p>"
-        r3 = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
-        self.assertEqual(r3.returncode, 1, r3.stdout + r3.stderr)
-        self.assertEqual(r3.stderr.count("WORK-3 is in Todo (not In Progress)."), 1, r3.stderr)
-        self.assertEqual(r3.stderr.count("these parts have no place in WORK-1 yet"), 1, r3.stderr)
-        self.assertIn("his wife can start it", r3.stderr)
-        self.assertIn("parts without a place", self.rows()[-1]["error"])
-        self.assertFalse(self.state["comments"])
-        self.assertFalse(self.state["patches"])
-
-        self.state["items"][2]["state"] = "s-prog"
-        r4 = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
-        self.assertEqual(r4.returncode, 1, r4.stdout + r4.stderr)
-        self.assertIn("these parts have no place in WORK-1 yet", r4.stderr)
-        self.assertFalse(self.state["comments"])
-        self.assertFalse(self.state["patches"])
 
     def test_comment_transport_failure_on_wait_target_does_not_call_reader(self):
         self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone</p>"

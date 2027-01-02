@@ -1998,15 +1998,14 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False, incl
     return rows if prior is None else read_handoffs(plane, project_id, rows, prior)
 
 
-def check_quote(plane, item_ref, item, text, extra, finishing=False, readonly=False):
+def check_quote(plane, item_ref, item, text, extra, finishing=False):
     """Refuses a comment that quotes the owner while the item leaves out a part of what they say in it. When an honest try did not clear the hold, the open parts go into the item, except from a comment that finishes it."""
     if not quotes_owner(text):
         return
     line = finish_line(item)
     missing, record = unplaced("Only what the owner himself is quoted as saying in this note counts%s: %s" % (", with everything after \"%s\", and his word that this task may be closed is carried out by this note" % SIGNED if finishing else "", text), "", line, [part + " (named on the item as open)" for part in line.splitlines() if part.startswith(OPEN_PART)])
     extra.update(record)
-    hold = True if readonly else (first_hold(item_ref.upper(), text, line, extra) or finishing)
-    if missing and hold:
+    if first_hold(item_ref.upper(), text, line, extra) and missing or missing and finishing:
         raise Failure("the comment was not saved: it quotes the owner, and these parts have no place in %s yet. Put their words and the wider finish line into the item first (plane-item add %s --help), then try again:\n- %s" % (
             item_ref, item_ref, "\n- ".join(missing)), "parts without a place")
     if missing:
@@ -2111,19 +2110,7 @@ def comment(plane, item_ref, text, extra):
     if not switched_off() and any(parse_message_pointers(line) for line in SAID_LINE.findall(text)):
         raise Usage("the owner's words go into the item, not into a comment: plane-item add %s --said REF [--words WORDS] [--finished-when WHAT THE ITEM NOW ALSO DELIVERS]" % item_ref)
     project_id, item = plane.lookup(item_ref)
-    handoff_exc = None
-    try:
-        check_handoff(plane, item_ref, text, extra)
-    except Failure as exc:
-        handoff_exc = exc
-    if handoff_exc is not None:
-        if extra.get("handoff_reason"):
-            try:
-                check_quote(plane, item_ref, item, text, extra, readonly=True)
-            except Failure as quote_exc:
-                logged = f"{handoff_exc.logged}; {quote_exc.logged}" if handoff_exc.logged and quote_exc.logged else (handoff_exc.logged or quote_exc.logged)
-                raise Failure(f"{handoff_exc}\n\n{quote_exc}", logged) from handoff_exc
-        raise handoff_exc
+    check_handoff(plane, item_ref, text, extra)
     check_quote(plane, item_ref, item, text, extra)
     plane.add_comment(project_id, item["id"], comment_to_html(text))
     return "commented"
