@@ -8413,12 +8413,12 @@ for case in ('test_failure', 'test_a', 'test_b'):
         def check(payload, state=None):
             return K.idle_health(lambda args: payload, "here", "host", state=state)
 
-        # Query enforces fresh raw timestamps (< 60s) on disk I/O and etcd WAL buckets, distinct 1m/5m WAL windows, and valid 2m sample count
+        # Query enforces fresh raw timestamps (< 60s) on disk I/O and etcd WAL buckets, ms scaling, 0.99 quantile, distinct 1m/5m WAL windows, and valid 2m sample count
         q = K.idle_health_query("here", "host")
         self.assertIn("and on(instance, job, device) (time() - timestamp(node_disk_io_time_seconds_total) < 60)", q)
         self.assertIn('max by (pod) (time() - timestamp(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"})) < 60', q)
-        self.assertIn('rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) and on(pod)', q)
-        self.assertIn('rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m]))) and on(pod)', q)
+        self.assertIn('label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) and on(pod)', q)
+        self.assertIn('label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m]))) and on(pod)', q)
         self.assertIn('"kind", "wal5"', q)
         self.assertIn("count_over_time((histogram_quantile(", q)
         self.assertIn(">= 0)[2m15s:15s])", q)
@@ -8516,58 +8516,62 @@ payload = json.loads(open(sys.argv[1]).read())
 if os.path.exists(sys.argv[2]):
     m = re.search(r"query=([^ \x27\"]+)", sys.argv[3])
     q = urllib.parse.unquote(m.group(1)) if m else ""
-    # Synthetic cumulative WAL buckets for etcd-node: slow in minutes 2..5 ago, recovered in the last 1m
+    # Synthetic cumulative WAL buckets for etcd-node: slow tail in minutes 2..5 ago (5m p99=121.0ms, 5m p50=15.3ms), recovered in last 1m (1m p99=15.9ms)
     snaps = {
         300: [(0.008, 0), (0.016, 0), (0.032, 0), (0.064, 0), (0.128, 0)],
-        60:  [(0.008, 0), (0.016, 0), (0.032, 0), (0.064, 100), (0.128, 120)],
-        0:   [(0.008, 0), (0.016, 100), (0.032, 100), (0.064, 200), (0.128, 220)],
+        60:  [(0.008, 0), (0.016, 20), (0.032, 20), (0.064, 100), (0.128, 120)],
+        0:   [(0.008, 0), (0.016, 120), (0.032, 120), (0.064, 200), (0.128, 220)],
     }
-    def hq99_ms(window_s):
-        start = snaps[window_s]
-        end = snaps[0]
+    def eval_hq(scale, quant, window_s):
+        start, end = snaps[window_s], snaps[0]
         deltas = [(le, e - s) for (le, s), (_, e) in zip(start, end)]
-        total = deltas[-1][1]
-        rank = 0.99 * total
+        rank = quant * deltas[-1][1]
         prev_le, prev_c = 0.0, 0
         for le, c in deltas:
             if c >= rank:
-                return 1000.0 * (prev_le + (rank - prev_c) / (c - prev_c) * (le - prev_le))
+                return scale * (prev_le + (rank - prev_c) / (c - prev_c) * (le - prev_le))
             prev_le, prev_c = le, c
-        return 1000.0 * deltas[-1][0]
-    windows = {}
+        return scale * deltas[-1][0]
+    parsed = {}
     for arm in q.split(" or "):
         km = re.search(r"\"kind\",\s*\"(wal[15])\"", arm)
+        qm = re.search(r"histogram_quantile\(\s*([0-9.]+)\s*,", arm)
         wm = re.search(r"etcd_disk_wal_fsync_duration_seconds_bucket\{[^}]*\}\[(\d+)m\]", arm)
-        if km and wm:
-            windows[km.group(1)] = int(wm.group(1)) * 60
+        sm = re.search(r"label_replace\(\s*([0-9.]+)\s*\*\s*histogram_quantile", arm)
+        if km and qm and wm:
+            parsed[km.group(1)] = (float(sm.group(1)) if sm else 1.0, float(qm.group(1)), int(wm.group(1)) * 60)
     for item in payload["data"]["result"]:
         kind = item["metric"].get("kind")
         if kind in ("wal1", "wal5") and item["metric"].get("pod") == "etcd-node":
-            item["value"][1] = f"{hq99_ms(windows[kind]):.2f}"
+            item["value"][1] = f"{eval_hq(*parsed[kind]):.4f}"
 print(json.dumps(payload))
 ' "$HOME/health-base" "$LIVE_READY" "$last" ;;
   *'apply -f -'*) cat >/dev/null; echo "pod created" ;;
   *'get pod '*' -o json'*) echo '{"metadata":{"name":"job"},"spec":{"nodeName":"node"},"status":{"phase":"Running","containerStatuses":[{"name":"job","ready":true,"state":{"running":{}}}]}}' ;;
   *'get pod '*) echo "Running" ;;
   *'exec -i '*kgate.py*)
-    # Run the real nightly_command worker inside this fake pod with /out mapped to $HOME/pod_out
-    cat >/dev/null
+    # Unpack the real transmitted tar archive and execute the transmitted kgate.py --pod job.json entry point
     pod=$(printf '%s\n' "$last" | sed -n 's/.*exec -i \([^ ]*\) .*/\1/p')
     printf '%s' "$pod" > "$HOME/running-pod"
     python3 -c '
-import os, runpy, sys
-k = runpy.run_path(sys.argv[1])
-env = dict(os.environ, KGATE_OUT=sys.argv[2], CI_NIGHTLY_DEADLINE=str(int(sys.argv[4])))
-pod = sys.argv[5]
-sys.stdout.write(f"kgate[{pod}]: running [scripts/ci-linux.sh]\n")
-sys.stdout.flush()
-lines = []
-rc = k["nightly_command"](["sh", "scripts/ci-linux.sh"], sys.argv[3], env, {}, lines.append)
-sys.stdout.write("".join(lines))
-sys.stdout.write(f"kgate[{pod}]: end 1 exit {rc}\n")
-sys.stdout.flush()
-sys.exit(rc)
-' "$KGATE_SCRIPT" "$HOME/pod_out" "$REPO_DIR" "$DEADLINE" "$pod" ;;
+import json, os, subprocess, sys
+home, pod = sys.argv[1], sys.argv[2]
+data = sys.stdin.buffer.read()
+jobroot = os.path.join(home, "jobroot")
+os.makedirs(jobroot, exist_ok=True)
+subprocess.run(["tar", "-xf", "-", "--no-same-owner", "--warning=no-timestamp", "-C", jobroot, "tmp/" + pod], input=data, check=True)
+jobfile = os.path.join(jobroot, "tmp", pod, "job.json")
+spec = json.load(open(jobfile))
+root_path = spec["root"]
+subprocess.run(["tar", "-xf", "-", "--no-same-owner", "--warning=no-timestamp", "-C", jobroot, root_path.lstrip("/")], input=data, check=True)
+spec["root"] = jobroot + root_path
+spec["cwd"] = jobroot + spec["cwd"]
+if spec.get("cache"):
+    spec["cache"]["root"] = os.path.join(home, "no-node-cache")
+json.dump(spec, open(jobfile, "w"))
+env = dict(os.environ, KGATE_OUT=os.path.join(home, "pod_out"), KGATE_NODE="node")
+sys.exit(subprocess.call([sys.executable, os.path.join(jobroot, "tmp", pod, "kgate.py"), "--pod", jobfile], env=env))
+' "$HOME" "$pod" ;;
   *'exec '*touch*/out/nightly-stop*)
     target=$(printf '%s\n' "$last" | sed -n 's/.*exec \([^ ]*\) -- touch.*/\1/p')
     test "$target" = "$(cat "$HOME/running-pod")" || exit 1
@@ -8584,8 +8588,7 @@ esac
             deadline = int(time.time()) + 120
             log = root / "job.log"
             env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake",
-                       LIVE_READY=str(root / "worker-running"), KGATE_SCRIPT=os.path.abspath(SCRIPT),
-                       REPO_DIR=str(repo), DEADLINE=str(deadline),
+                       LIVE_READY=str(root / "worker-running"),
                        PATH=tmp + ":" + os.environ["PATH"])
             result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(deadline), log],
                                     env=env, cwd=repo, capture_output=True, text=True, timeout=60)
@@ -8595,7 +8598,7 @@ esac
             self.assertTrue((root / "stop-delivered").exists(), result.stderr)
             self.assertIn("database 5m p99 121.0 ms over 50 ms on node", result.stderr)
             running_pod = (root / "running-pod").read_text()
-            self.assertIn(f"kgate[{running_pod}]: end 1 exit 75", job_log)
+            self.assertRegex(job_log, rf"kgate\[{re.escape(running_pod)}\]: end \d+ exit 75")
             self.assertNotIn("nightly deadline reached", job_log)
             self.assertNotIn("nightly case:", job_log)
             self.assertNotIn("SIGTERM", job_log)
