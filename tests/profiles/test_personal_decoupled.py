@@ -33,6 +33,7 @@ COORDINATOR_PATHS = re.compile(r"git/coordinator|share/coordinator|\.local/state
 
 # Source files that still name a coordinator path, each with why (other work owns them, or the work profile needs them).
 ALLOWLIST = {
+    "dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/standing.py.tmpl": "the hourly check reads the saved approved request of a change, which `change` keeps in this folder, to find the task of a withdrawn merge question; when the folder is missing it matches by words",
     # the work profile's own text, gated on the profile at run time or by the template
     "dot_local/share/agent-harness/hooks/bash_rules.py.tmpl": "work-profile rules and refusal text; the personal profile skips them at run time (tests/agent-kill-guard)",
     "dot_local/bin/executable_ci-main-status": "work profile ledger and journal; the personal journal and owner log under ~/.local/state/coordinator-ci stay",

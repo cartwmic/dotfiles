@@ -55,6 +55,152 @@ def make_reg_row(rid, words, target, time_str="2030-05-01T09:10:00Z", rtype="ask
 
 
 class PureNarrowCoreTest(unittest.TestCase):
+    def test_open_request_rechecks_on_stall_without_overriding_the_readers_verdict(self):
+        board = [{
+            "key": "TASK-123",
+            "title": "Interview guide",
+            "state": "In Progress",
+            "group": "started",
+            "updated_at": "2030-05-01T10:00:00Z",
+            "text": "Finished when: Agents ask every unresolved question and keep the five practice-case answers in the lead guide.",
+        }]
+        reg = [make_reg_row("O1", "start by having them ask me as many questions as they think they can", "Trust plan A: agents ask every unresolved question and five practice-case answers", time_str="2030-05-01T09:00:00Z", rtype="decision")]
+        tmap = {"O1": "t-main"}
+
+        plan1 = sn.build_narrow_plan(reg, board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of=tmap, today="2030-05-01")
+        self.assertEqual(plan1["to_check"][0]["status_since"], {"TASK-123": reg[0]["time"]})
+        v1, cache1, _, probs1 = sn.merge_narrow_verdicts(
+            plan1,
+            [{"id": "O1", "verdict": "DONE", "item": "TASK-123", "evidence": "TASK-123 Finished when names every unresolved question and the five answers."}],
+            board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+            today="2030-05-01",
+        )
+        self.assertEqual(probs1, [])
+        self.assertEqual(v1[0]["verdict"], "GATED")
+        self.assertIn("board coverage only:", v1[0]["evidence"])
+
+        plan_moving = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-01T11:00:00.000Z", thread_of=tmap, today="2030-05-01", watchdog_status={"gaps": [], "covered": {"TASK-123": "Given to: lead-1"}})
+        self.assertEqual((plan_moving["counts"]["cache_hits"], plan_moving["counts"]["to_check"]), (1, 0))
+
+        plan_stalled = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-01T12:00:00.000Z", thread_of=tmap, today="2030-05-01", watchdog_status={"gaps": ["TASK-123"], "covered": {}})
+        self.assertEqual(plan_stalled["counts"]["to_check"], 1)
+        bundle_stalled = sn.render_narrow_bundle(plan_stalled["to_check"], board, "/tmp/b", "2", "2030-05-01T12:00:00.000Z")
+        self.assertIn("No active lead or valid wait at the last scan: TASK-123", bundle_stalled["request_files"]["O1"])
+        v_stalled, _, _, probs_s = sn.merge_narrow_verdicts(
+            plan_stalled,
+            [{"id": "O1", "verdict": "GATED", "item": "TASK-123", "evidence": "TASK-123 is open."}],
+            board,
+            cache1,
+            "2",
+            "2030-05-01T12:00:00.000Z",
+            today="2030-05-01",
+        )
+        self.assertEqual(probs_s, [])
+        self.assertEqual((v_stalled[0]["verdict"], v_stalled[0]["evidence"]), ("GATED", "TASK-123 is open."))
+        gap, _, _, errors = sn.merge_narrow_verdicts(
+            plan_stalled, [{"id": "O1", "verdict": "INCOMPLETE", "item": "TASK-123",
+                            "evidence": "The promised guide was delivered without the five answers."}],
+            board, cache1, "2", "2030-05-01T12:00:00.000Z")
+        self.assertEqual(errors, [])
+        self.assertEqual(gap[0]["verdict"], "PARTIAL")
+
+        reassigned = [dict(board[0], updated_at="2030-05-01T12:02:00Z")]
+        scan = {"gaps": ["TASK-123"], "utc": "2030-05-01T12:01:00Z"}
+        handoff = sn.build_narrow_plan(reg, reassigned, [], [], cache1, "2030-05-01T12:03:00Z", thread_of=tmap, watchdog_status=scan)
+        request = sn.render_narrow_bundle(handoff["to_check"], reassigned, "/tmp/b", "3", "2030-05-01T12:03:00Z")["request_files"]["O1"]
+        self.assertIn("Check status comments for TASK-123: run python3 -I <skill>/scripts/standing.py comments --out /tmp --share 1 TASK-123. Read them before judging, then copy each task's receipt", request)
+        self.assertEqual(handoff["to_check"][0]["status_since"]["TASK-123"], "2030-05-01T10:00:00.000Z")
+        result, after, _, errors = sn.merge_narrow_verdicts(
+            handoff, [{"id": "O1", "verdict": "GATED", "item": "TASK-123", "evidence": "New lead assigned at 12:02 and work resumed."}],
+            reassigned, cache1, "3", "2030-05-01T12:03:00Z")
+        self.assertEqual(errors, [])
+        self.assertEqual(result[0]["verdict"], "GATED")
+        repeated = sn.build_narrow_plan(reg, reassigned, [], [], after, "2030-05-01T12:03:30Z", thread_of=tmap, watchdog_status=scan)
+        self.assertEqual(repeated["counts"]["cache_hits"], 1)
+        next_scan = dict(scan, utc="2030-05-01T12:04:00Z")
+        again = sn.build_narrow_plan(reg, reassigned, [], [], after, "2030-05-01T12:05:00Z", thread_of=tmap, watchdog_status=next_scan)
+        self.assertEqual([entry["id"] for entry in again["to_check"]], ["O1"])
+
+        withdrawn = [
+            {"run_id": "old-card-before", "started_at": "2030-04-29T00:00:00Z", "completed_at": "2030-04-29T01:00:00Z", "item": "TASK-123", "title": "old card"},
+            {"run_id": "later-card", "started_at": "2030-05-01T09:10:00Z", "completed_at": "2030-05-01T09:30:00Z", "item": "TASK-123", "title": "reminder vote"},
+        ]
+        plan_w = sn.build_narrow_plan(reg, board, [], [], cache1, "2030-05-01T13:00:00.000Z", thread_of=tmap, today="2030-05-01", withdrawn_cards=withdrawn)
+        self.assertEqual(plan_w["counts"]["to_check"], 1)
+        self.assertIn("later-card", plan_w["to_check"][0]["withdrawn_cards"])
+        self.assertNotIn("old-card-before", plan_w["to_check"][0]["withdrawn_cards"])
+        v_w, _, _, _ = sn.merge_narrow_verdicts(
+            plan_w,
+            [{"id": "O1", "verdict": "DONE", "item": "TASK-123", "evidence": "Card later-card handled it."}],
+            board,
+            cache1,
+            "3",
+            "2030-05-01T13:00:00.000Z",
+            today="2030-05-01",
+        )
+        self.assertEqual(v_w[0]["verdict"], "GATED")
+        self.assertIn("withdrawn card, not finished:", v_w[0]["evidence"])
+
+        changed = [{**board[0], "updated_at": "2030-05-01T13:30:00Z"}]
+        plan_c = sn.build_narrow_plan(reg, changed, [], [], cache1, "2030-05-01T14:00:00.000Z", thread_of=tmap)
+        self.assertEqual(plan_c["to_check"][0]["status_since"], {"TASK-123": "2030-05-01T10:00:00.000Z"})
+
+    def test_word_only_withdrawal_between_checks_wakes_once(self):
+        rows = [make_reg_row("O1", "Approve daily exports", "Daily exports")]
+        board = [{"key": "TASK-7", "group": "started", "text": "Finished when: daily exports"}]
+        answer = [{"id": "O1", "verdict": "GATED", "item": "TASK-7", "evidence": "Exports pending"}]
+        first = "2030-05-01T10:00:00Z"
+        plan = sn.build_narrow_plan(rows, board, [], [], {}, first)
+        _, cache, _, errors = sn.merge_narrow_verdicts(plan, answer, board, {}, "1", first)
+        self.assertEqual(errors, [])
+        cards = [{"run_id": "brief", "started_at": "2030-05-01T10:10:00Z",
+                  "completed_at": "2030-05-01T10:15:00Z", "context": "Approve daily exports"}]
+        second = "2030-05-01T11:00:00Z"
+        self.assertEqual(sn.build_narrow_plan(rows, board, [], [], cache, second)["to_check"], [])
+        plan = sn.build_narrow_plan(rows, board, [], [], cache, second, withdrawn_cards=cards)
+        self.assertEqual(plan["to_check"][0]["withdrawn_cards"], {"brief": cards[0]["completed_at"]})
+        _, checked, _, errors = sn.merge_narrow_verdicts(plan, answer, board, cache, "2", second)
+        self.assertEqual(errors, [])
+        again = sn.build_narrow_plan(rows, board, [], [], checked, "2030-05-01T12:00:00Z", withdrawn_cards=cards)
+        self.assertEqual(again["to_check"], [])
+
+    def test_open_followup_cannot_close_on_an_old_completed_task(self):
+        row = make_reg_row("O1", "Extend TASK-1 with daily exports", "Daily exports")
+        board = [{"key": "TASK-1", "group": "completed", "updated_at": "2030-04-01T10:00:00Z", "text": "Finished when: export"},
+                 {"key": "TASK-2", "group": "started", "text": "Finished when: daily exports"}]
+        end = "2030-05-01T10:00:00.000Z"
+        plan = sn.build_narrow_plan([row], board, [], [], {}, end)
+        rows, _, _, errors = sn.merge_narrow_verdicts(plan, [
+            {"id": "O1", "verdict": "DONE", "item": "TASK-2", "evidence": "TASK-2 extends TASK-1."}
+        ], board, {}, "1", end)
+        self.assertEqual(errors, [])
+        self.assertEqual(rows[0]["verdict"], "GATED")
+
+    def test_a_stalled_task_mentioned_for_context_does_not_override_the_task_doing_the_work(self):
+        row = make_reg_row("O1", "Count a local build after fifteen minutes", "Local builds count")
+        board = [{"key": key, "group": "started", "title": "Local builds", "text": "Finished when: Local builds count"}
+                 for key in ("TASK-1", "TASK-2")]
+        end = "2030-05-01T12:00:00Z"
+        plan = sn.build_narrow_plan([row], board, [], [], {}, end, watchdog_status={"gaps": ["TASK-2"]})
+        judged = [{"id": "O1", "verdict": "GATED", "item": "TASK-1",
+                   "evidence": "TASK-1 owns local builds. The wider speed investigation TASK-2 is stalled."}]
+        result, _, _, errors = sn.merge_narrow_verdicts(plan, judged, board, {}, "1", end)
+        self.assertEqual(errors, [])
+        self.assertEqual(result[0]["verdict"], "GATED")
+
+    def test_another_question_on_the_same_item_does_not_hide_a_withdrawal(self):
+        board = [{"key": "TASK-7", "group": "started", "text": "Finished when: daily exports"}]
+        row = make_reg_row("O1", "Daily exports TASK-7", "Daily exports")
+        end = "2030-05-01T11:00:00.000Z"
+        title = "Daily exports " * 25 + "with receipts"
+        plan = sn.build_narrow_plan([row], board, [{"run_id": "other", "item": "TASK-7"}], [], {}, end,
+                                    withdrawn_cards=[{"run_id": "earlier", "item": "TASK-7", "title": title}])
+        self.assertNotIn(title, json.dumps(plan))
+        self.assertIn("earlier", plan["to_check"][0]["withdrawn_cards"])
+
     def test_transcript_identity_and_order(self):
         tid = "standalone-cursor-123"
         row = make_reg_row("P", "send it", "send", rtype="promise")
@@ -292,7 +438,7 @@ class PureNarrowCoreTest(unittest.TestCase):
             {"key": "TASK-11", "title": "Nightly backup retention schedule", "state": "In Progress", "group": "started", "text": "Finished when: Keep 14 nightly backups."},
         ]
         plan_two = sn.build_narrow_plan(reg, two_backup_board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
-        _, cache_two, _, probs_two = sn.merge_narrow_verdicts(
+        rows_two, cache_two, _, probs_two = sn.merge_narrow_verdicts(
             plan_two,
             [{"id": "O1", "verdict": "RULE", "item": "TASK-10", "evidence": "stands as a rule at TASK-10: ask before restoring nightly backup."}],
             two_backup_board,
@@ -301,6 +447,12 @@ class PureNarrowCoreTest(unittest.TestCase):
             "2030-05-01T10:00:00.000Z",
         )
         self.assertEqual(probs_two, [])
+        self.assertEqual(rows_two[0]["verdict"], "GATED")
+        for extra in ({"watchdog_status": {"gaps": ["TASK-10"]}},
+                      {"answers": [{"thread_id": "t-main", "time": "2030-05-01T10:30:00Z", "text": "Automatic nightly backup restore enabled."}]}):
+            plan = sn.build_narrow_plan(reg, two_backup_board, [], extra.pop("answers", []), cache_two,
+                                        "2030-05-01T11:00:00.000Z", thread_of={"O1": "t-main"}, **extra)
+            self.assertEqual(plan["counts"]["to_check"], 1)
         plan_two_unchanged = sn.build_narrow_plan([], two_backup_board, [], [], cache_two, "2030-05-01T11:00:00.000Z")
         self.assertEqual(plan_two_unchanged["counts"]["rules_reopened"], 0)
         plan_two_reextracted = sn.build_narrow_plan(reg, two_backup_board, [], [], cache_two, "2030-05-01T11:00:00.000Z", thread_of={"O1": "t-main"})
@@ -625,6 +777,57 @@ class PureNarrowCoreTest(unittest.TestCase):
     def test_tag_id_keys_cache_directly_for_shared_message_tags(self):
         self.assertEqual(sn.wish_key("a", "b", "2030-05-01T09:00:00Z", tag_id="tag-42"), "tag:tag-42")
 
+    def test_a_large_hour_is_split_over_readers_by_requests_and_by_text(self):
+        board = [{"key": f"TASK-{n}", "title": "Reports", "group": "started", "state": "In Progress",
+                  "updated_at": "2030-05-01T09:00:00Z", "text": "Finished when: reports are sent."} for n in range(1, 31)]
+        # Ninety requests on one task without much text, then one on each of 29 tasks with five parts of comments, forty for the last.
+        rows = [make_reg_row(f"O{n}", f"Send report {n} TASK-1", "Reports", time_str="2030-04-02T09:00:00Z", rtype="ask") for n in range(90)]
+        rows += [make_reg_row(f"P{n}", f"Send it TASK-{n}", "Mail", time_str="2030-04-02T09:00:00Z", rtype="ask") for n in range(2, 31)]
+        comments = {f"TASK-{n}": [{"created_at": "2030-05-01T08:00:00Z", "text": "x" * 1400}] * (1 if n == 1 else 200 if n == 30 else 25) for n in range(1, 31)}
+        oldest = {"verdict": "INCOMPLETE", "evidence": "old", "mark": "old", "checked_at": "2030-04-03T09:00:00Z"}
+        cache = {sn.row_key(r, ""): {**oldest, "row": r, "tracked_items": ["TASK-" + r["id"][1:]], "checked_at": "2030-04-04T09:00:00Z" if r["id"] != "P20" else "2030-04-03T09:00:00Z"} for r in rows[90:]}
+        cache.update({sn.row_key(r, ""): {**oldest, "row": r, "tracked_items": ["TASK-1"], "checked_at": "2030-04-05T09:00:00Z"} for r in rows[:90]})
+        plan = sn.build_narrow_plan(rows, board, [], [], cache, "2030-05-01T10:00:00Z", today="2030-05-01", read_comments=lambda since: {k: comments[k] for k in since})
+        shares = {}
+        for e in plan["to_check"]:
+            shares.setdefault(e["share"], []).append(e)
+        self.assertEqual(sorted(e["id"] for share in shares.values() for e in share), sorted(r["id"] for r in rows))
+        self.assertEqual(plan["counts"]["readers"], len(shares))
+        for share in shares.values():
+            self.assertLessEqual(len(share), 40)
+            self.assertTrue(sn.text_parts(share, comments, {}) <= 30 or len(share) == 1)
+        # The one that waited longest is in the first share, the forty parts have a reader of their own.
+        self.assertIn("P20", {e["id"] for e in shares[1]})
+        self.assertIn(["P30"], [[e["id"] for e in share] for share in shares.values()])
+
+    def test_a_noted_date_brings_the_request_back_once_when_it_has_passed(self):
+        board = [{"key": "TASK-7", "title": "Reports", "group": "started", "state": "In Progress", "updated_at": "2030-05-01T07:00:00Z", "text": "Finished when: reports are sent."}]
+        rows = [make_reg_row("O1", "Send the report by noon TASK-7", "Reports", time_str="2030-05-01T08:00:00Z", rtype="promise")]
+        cache, seen = {}, []
+        for end in ("2030-05-01T10:00:00Z", "2030-05-01T11:00:00Z", "2030-05-01T12:30:00Z", "2030-05-01T13:30:00Z"):
+            plan = sn.build_narrow_plan(rows, board, [], [], cache, end, today="2030-05-01")
+            seen.append([e["date_passed"] for e in plan["to_check"]])
+            judged = [{"id": e["id"], "verdict": "GATED", "item": "TASK-7", "evidence": "TASK-7 is open.", "due_at": "2030-05-01T12:00:00Z"} for e in plan["to_check"]]
+            _, cache, _, problems = sn.merge_narrow_verdicts(plan, judged, board, cache, end[11:13], end, today="2030-05-01")
+            self.assertEqual(problems, [])
+        self.assertEqual(seen, [[""], [], ["2030-05-01T12:00:00Z"], []])
+        _, _, _, problems = sn.merge_narrow_verdicts(sn.build_narrow_plan(rows, board, [], [], {}, end), [{"id": "O1", "verdict": "GATED", "evidence": "open", "due_at": "noon"}], board, {}, "1", end)
+        self.assertIn("due_at", problems[0])
+
+    def test_what_no_reader_returned_keeps_its_old_entry_and_is_never_closed(self):
+        board = [{"key": "TASK-7", "title": "Reports", "group": "started", "state": "In Progress", "updated_at": "2030-05-01T09:00:00Z", "text": "Finished when: reports are sent."}]
+        rows = [make_reg_row(f"O{n}", f"Send report {n} TASK-7", "Reports", time_str="2030-04-02T09:00:00Z", rtype="ask") for n in range(4)]
+        old = {sn.row_key(rows[n], ""): {"verdict": v, "evidence": f"old {n}", "mark": "old", "tracked_items": ["TASK-7"], "checked_at": "2030-04-03T09:00:00Z", "row": rows[n]} for n, v in ((1, "INCOMPLETE"), (2, "DONE"))}
+        plan = sn.build_narrow_plan(rows, board, [], [], old, "2030-05-01T10:00:00Z", today="2030-05-01")
+        kept = sn.keep_unread(plan, {"O1", "O2", "O3"}, "55")
+        verdicts, cache, _, problems = sn.merge_narrow_verdicts(kept, [{"id": "O0", "verdict": "GATED", "item": "TASK-7", "evidence": "TASK-7 is open."}], board, old, "55", "2030-05-01T10:00:00Z")
+        self.assertEqual(problems, [])
+        self.assertEqual({v["id"]: v["verdict"] for v in verdicts}, {"O0": "GATED", "O1": "PARTIAL", "O2": "GATED", "O3": "GATED"})
+        self.assertEqual({v["id"]: v["evidence"][:8] for v in verdicts if v["id"] != "O0"}, {"O1": "old 1", "O2": "Not read", "O3": "Not read"})
+        self.assertEqual({k: cache[k] for k in old}, old)
+        again = sn.build_narrow_plan(rows, board, [], [], cache, "2030-05-01T11:00:00Z", today="2030-05-01")
+        self.assertEqual([e["id"] for e in again["to_check"]], ["O1", "O2", "O3"])
+
 
 class RealCallerJourneyTest(unittest.TestCase):
     def setUp(self):
@@ -665,18 +868,283 @@ class RealCallerJourneyTest(unittest.TestCase):
         )
 
     def make_fake_plane(self, items):
-        self.board_data.write_text(json.dumps({"items": items}), encoding="utf-8")
+        self.board_data.write_text(json.dumps({"items": items, "show": {"comments": []}}), encoding="utf-8")
         script = self.bin_dir / "plane-item"
         script.write_text(
             f"#!{sys.executable}\n"
             "import json, sys\n"
             f"data = json.load(open({str(self.board_data)!r}))\n"
             f"with open({str(self.call_log)!r}, 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
-            "print(json.dumps(data['items']))\n",
+            "print(json.dumps(data['show'] if sys.argv[1]=='show' else data['items']))\n",
             encoding="utf-8",
         )
         os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
         return str(script)
+
+    def test_withdrawn_card_and_other_waiting_card_keep_board_only_request_tracked(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
+            "key": "TASK-7", "title": "Send reports", "group": "started", "state": "In Progress",
+            "updated_at": "2030-05-01T09:35:00Z", "text": "Finished when: send reports every day."}])}
+        data = json.loads(self.board_data.read_text())
+        failure = {"created_at": "2030-05-01T09:35:00Z", "text": "First report failed"}
+        data["show"] = {"comments": [dict(failure, created_at="2030-05-01T08:55:00Z"), failure]}
+        self.board_data.write_text(json.dumps(data))
+        self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
+        self.add_card("gone", "2030-05-01T09:15:00.000Z", {"item": "TASK-7", "decision": "Approve daily reports?"}, status="cancelled")
+        self.add_card("brief", "2030-05-01T09:20:00.000Z", {"options": [{"label": "Send daily reports by email"}]}, status="cancelled")
+        self.add_card("other", "2030-05-01T09:21:00.000Z", {"item": "TASK-99", "context": "Send daily reports on another project"}, status="cancelled")
+        self.add_card("waiting", "2030-05-01T09:25:00.000Z", {"item": "TASK-7", "decision": "Change the icon?"})
+        run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3199", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(run.stdout)["out"])
+        row = make_reg_row("O1", "Send daily reports TASK-7", "Daily reports", "2030-05-01T09:00:00Z", "ask", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertEqual(json.loads(prep.stdout)["withdrawn_questions"], 2)
+        self.assertNotIn("Approve daily reports?", prep.stdout)
+        self.assertIn("withdrawn card brief", (out / "narrow/requests/O1.md").read_text())
+        self.assertEqual(json.loads(prep.stdout)["status_lookups"], 1)
+        self.assertNotIn("First report failed", prep.stdout)
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report."}) + "\n")
+        # Merging before checking required status comments is refused.
+        refused = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("TASK-7", refused.stderr)
+        shown = stand("comments", "--out", str(out), "TASK-7", env=env)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        *comments, receipt = [json.loads(line) for line in shown.stdout.splitlines()]
+        listed = stand("questions", "--out", str(out), "--t3-home", str(self.t3), env=env)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        *questions, listed_receipt = [json.loads(line) for line in listed.stdout.splitlines()]
+        self.assertEqual([(q["question"], q["text"]) for q in questions],
+                         [(1, "Approve daily reports?"), (2, "Send daily reports by email")])
+        full = stand("questions", "--out", str(out), "--full", "2", "--t3-home", str(self.t3), env=env)
+        self.assertIn("Send daily reports by email", full.stdout)
+        self.assertEqual(comments, [{"task": "TASK-7", **failure}])
+        # A judgment written before its comments were read stays refused, even when the file is saved again later.
+        (out / "narrow/judged.jsonl").touch()
+        stale = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("O1: TASK-7", stale.stderr)
+        self.assertFalse((out / "VERDICTS.tsv").exists())
+        for path in [out / "narrow-plan.json", out / "narrow/requests/O1.md"]:
+            self.assertNotIn("Approve daily reports?", path.read_text())
+            self.assertNotIn("Send daily reports by email", path.read_text())
+            self.assertNotIn("First report failed", path.read_text())
+        self.assertIn("withdrawn card gone", (out / "narrow/requests/O1.md").read_text())
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report.", "receipts": {"TASK-7": receipt["receipt"]}}) + "\n")
+        unread = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertNotEqual(unread.returncode, 0)
+        self.assertIn("O1: questions", unread.stderr)
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "DONE", "item": "TASK-7", "evidence": "TASK-7 covers the report.", "receipts": {"TASK-7": receipt["receipt"], "questions": listed_receipt["receipt"]}}) + "\n")
+        self.assertEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
+        self.assertEqual(stand("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z", env=env).returncode, 0)
+        self.assertIn("\ttracked\t", (STATE / "standing/open.tsv").read_text())
+        self.assertEqual(tsv_rows(out / "NEW.tsv"), [])
+        # After the last step the summary is saved and the added texts are not.
+        saved = "".join(f.read_text() for f in STATE.rglob("*") if f.is_file())
+        self.assertIn("TASK-7 covers the report.", saved)
+        for text in ("Approve daily reports?", "Send daily reports by email", "First report failed"):
+            self.assertNotIn(text, saved)
+
+    def test_long_comments_and_questions_come_in_short_parts_and_every_part_is_needed(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
+            "key": "TASK-7", "title": "Send reports", "group": "started", "state": "In Progress",
+            "updated_at": "2030-05-01T09:35:00Z", "text": "Finished when: reports are sent."}])}
+        long = [{"created_at": f"2030-05-01T09:{n:02}:00Z", "text": f"start{n} " + "\u00e4 \"quoted\"\n" * 900 + f"end{n}"} for n in range(5, 9)]
+        data = json.loads(self.board_data.read_text())
+        data["show"] = {"comments": long}
+        self.board_data.write_text(json.dumps(data))
+        for n in range(60):
+            self.add_card(f"card{n}", "2030-05-01T09:15:00.000Z", {"item": "TASK-7", "decision": f"Question {n}? " + "Why. " * 80, "choices": [f"choice{n}"]}, status="cancelled")
+        self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
+        run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3203", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(run.stdout)["out"])
+        row = make_reg_row("O1", "Send daily reports TASK-7", "Daily reports", "2030-05-01T09:00:00Z", "ask", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+
+        def read(*command):
+            rows, after = [], []
+            while True:
+                part = stand(command[0], "--out", str(out), *command[1:], *after, env=env)
+                self.assertEqual(part.returncode, 0, part.stderr)
+                self.assertLessEqual(len(part.stdout.encode()), 8000)
+                *lines, tail = [json.loads(line) for line in part.stdout.splitlines()]
+                rows += lines
+                if "receipt" in tail:
+                    self.assertGreater(tail["of"], 1)
+                    return rows, tail["receipt"]
+                after = ["--after", tail["continue"]]
+
+        def merge(receipts):
+            (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "O1", "verdict": "GATED", "item": "TASK-7", "evidence": "TASK-7 is open.", "receipts": receipts}) + "\n")
+            return stand("merge-verdicts", "--out", str(out), env=env)
+
+        comments, comment_receipt = read("comments", "TASK-7")
+        self.assertEqual("".join(c["text"] for c in comments), "".join(c["text"] for c in long))
+        first = json.loads(stand("questions", "--out", str(out), "--t3-home", str(self.t3), env=env).stdout.splitlines()[-1])
+        refused = merge({"TASK-7": comment_receipt, "questions": first["continue"]})
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("O1: questions", refused.stderr)
+        questions, question_receipt = read("questions", "--t3-home", str(self.t3))
+        self.assertEqual([q["question"] for q in questions], list(range(1, 61)))
+        self.assertTrue(all(q["text"].startswith("Question ") and "choice" not in json.dumps(q) for q in questions))
+        self.assertEqual(merge({"TASK-7": comment_receipt, "questions": question_receipt}).returncode, 0)
+        self.assertNotEqual(stand("comments", "--out", str(out), "TASK-7", "--after", "wrong", env=env).returncode, 0)
+
+    def test_two_readers_are_accounted_for_and_a_lost_share_comes_back(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
+            "key": "TASK-7", "title": "Send reports", "group": "started", "state": "In Progress",
+            "updated_at": "2030-05-01T09:35:00Z", "text": "Finished when: reports are sent."}])}
+        self.board_data.write_text(json.dumps({**json.loads(self.board_data.read_text()), "show": {"comments": [{"created_at": "2030-05-01T09:35:00Z", "text": "First report failed"}]}}))
+        self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
+        out = Path(json.loads(stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3204", "--t3-home", str(self.t3), env=env).stdout)["out"])
+        rows = [make_reg_row(f"O{n}", f"Send report {n} TASK-7", "Daily reports", "2030-05-01T09:00:00Z", "ask", str(out / "threads/t-main.json")) for n in range(1, 51)]
+        (out / "OBLIGATIONS.tsv").write_text("\n".join("\t".join(r) for r in [obligations.COLUMNS, *([row[c] for c in obligations.COLUMNS] for row in rows)]) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertEqual([Path(p).name for p in json.loads(prep.stdout)["tasks"]], ["TASK-1.md", "TASK-2.md"])
+        share = {e["id"]: e["share"] for e in json.loads((out / "narrow-plan.json").read_text())["to_check"]}
+        self.assertEqual(sorted(share.values()), [1] * 40 + [2] * 10)
+        self.assertNotEqual(stand("comments", "--out", str(out), "TASK-7", env=env).returncode, 0)
+        receipts = [json.loads(stand("comments", "--out", str(out), "--share", n, "TASK-7", env=env).stdout.splitlines()[-1])["receipt"] for n in "12"]
+        self.assertNotEqual(*receipts)
+
+        def judge(number, ids, receipt):
+            (out / f"narrow/judged-{number}.jsonl").write_text("".join(json.dumps({"id": i, "verdict": "GATED", "item": "TASK-7", "evidence": "TASK-7 is open.", "receipts": {"TASK-7": receipt}}) + "\n" for i in ids))
+
+        def merge(*more):
+            return stand("merge-verdicts", "--out", str(out), *more, env=env)
+
+        first, second = ([i for i in share if share[i] == n] for n in (1, 2))
+        judge(1, first, receipts[0])
+        lost = merge()
+        self.assertNotEqual(lost.returncode, 0)
+        self.assertIn("10 request(s) without a verdict", lost.stderr)
+        self.assertIn(f"share 2 {second[0]}: TASK-7", lost.stderr)
+        judge(2, second, receipts[0])
+        self.assertIn("10 request(s)", merge().stderr)
+        judge(2, [*second, first[0]], receipts[1])
+        self.assertIn("belongs to share 1", merge().stderr)
+        judge(2, second[:-1], receipts[1])
+        with (out / "narrow/judged-2.jsonl").open("a") as f:
+            f.write("{broken\n")
+        self.assertIn("invalid JSON", merge().stderr)
+        left = merge("--leave-unread")
+        self.assertEqual(left.returncode, 0, left.stderr)
+        self.assertIn("50 due, 1 of them not read", left.stdout)
+        self.assertEqual(stand("settle", "--out", str(out), env=env).returncode, 0)
+        ledger = (STATE / "standing/open.tsv").read_text()
+        self.assertEqual((ledger.count("\ttracked\t"), ledger.count("Not read yet")), (50, 1))
+        wake = json.loads(stand("inputs", "--now", "2030-05-01T11:00:00Z", "--run-id", "3205", "--t3-home", str(self.t3), env=env).stdout)
+        self.assertTrue(wake["wake"])
+
+    def test_a_tracked_request_with_a_clock_time_but_no_date_is_still_checked(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([{
+            "key": "TASK-7", "title": "Send reports", "group": "started", "state": "In Progress",
+            "updated_at": "2030-05-01T09:35:00Z", "text": "Finished when: reports are sent."}])}
+        data = json.loads(self.board_data.read_text())
+        data["show"] = {"comments": [{"created_at": "2030-05-01T09:35:00Z", "text": "First report failed"}]}
+        self.board_data.write_text(json.dumps(data))
+        self.add_card("gone", "2030-05-01T09:15:00.000Z", {"item": "TASK-7", "decision": "Approve?"}, status="cancelled")
+        self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
+        run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3202", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(run.stdout)["out"])
+        row = make_reg_row("O1", "Send daily reports TASK-7", "Daily reports", "09:00:00.000Z", "ask", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertEqual(json.loads(prep.stdout)["withdrawn_questions"], 1)
+        shown = stand("comments", "--out", str(out), "TASK-7", env=env)
+        self.assertIn("First report failed", shown.stdout, shown.stderr)
+        # The id of a carried row names the day it was first seen, so older comments are not read.
+        self.assertEqual(sn.earliest_time(dict(row, id="F20300501-3")), "2030-04-30T00:00:00Z")
+        self.assertEqual(sn.earliest_time(row), "1970-01-01T00:00:00Z")
+    def test_a_withdrawn_merge_question_reaches_the_request_of_its_task_in_other_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state, digest = Path(tmp), "a" * 64
+            (state / "intents").mkdir()
+            (state / "intents" / f"{digest}.json").write_text(json.dumps({"plane": "Plane: TASK-7 PRIVATE-REQUEST", "lines": ["PRIVATE-REQUEST"]}))
+            reviews = state / "reviews" / "owner-some-repo-12"
+            reviews.mkdir(parents=True)
+            (reviews / "1.json").write_text('{"type":"lock"}')
+            (reviews / "2.json").write_text(json.dumps({"round": {"intent": digest, "finding": "PRIVATE-REVIEW"}}, separators=(",", ":")))
+            for run_id, key in {
+                "finding": "land-finding-owner/some-repo#12-4-astra-3-2030-05-01T09:20:00Z",
+                "fits": f"land-fits-{digest}-owner/some-repo#12-4-astra-fits",
+                "unknown": "land-finding-owner/some-repo#99-1-astra-1-2030-05-01T09:20:00Z",
+            }.items():
+                self.add_card(run_id, "2030-05-01T09:20:00.000Z", {"key": key, "decision": "Accept this cut?"}, status="cancelled")
+            env = {"COORDINATOR_STATE_DIR": tmp, "STANDING_PLANE_ITEM_BIN": self.make_fake_plane([
+                {"key": key, "title": title, "group": "started", "state": "In Progress",
+                 "updated_at": "2030-05-01T09:00:00Z", "text": "Finished when: it is there."} for key, title in (("TASK-7", "Send reports"), ("TASK-8", "Shorter hedge"))])}
+            self.add_msg("2030-05-01T09:00:00.000Z", "Send daily reports TASK-7", run="ask")
+            run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3201", "--t3-home", str(self.t3), env=env)
+            out = Path(json.loads(run.stdout)["out"])
+            # The second request shares two words with the question but belongs to another task. Only a question without a known task matches by words.
+            rows = [make_reg_row(rid, words, words, "2030-05-01T09:00:00Z", "ask", str(out / "threads/t-main.json"))
+                    for rid, words in (("O1", "Send daily reports TASK-7"), ("O2", "Accept the hedge cut TASK-8"))]
+            (out / "OBLIGATIONS.tsv").write_text("\n".join(["\t".join(obligations.COLUMNS), *("\t".join(r[c] for c in obligations.COLUMNS) for r in rows)]) + "\n")
+            prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+            self.assertEqual(prep.returncode, 0, prep.stderr)
+            self.assertEqual(json.loads(prep.stdout)["withdrawn_questions"], 3)
+            matched = {e["id"]: set(e["withdrawn_cards"]) for e in json.loads((out / "narrow-plan.json").read_text())["to_check"]}
+            self.assertEqual(matched, {"O1": {"finding", "fits"}, "O2": {"unknown"}})
+            # The program reads both records, but only the task number may reach the reader or a saved file.
+            listed = stand("questions", "--out", str(out), "--t3-home", str(self.t3), env=env)
+            full = stand("questions", "--out", str(out), "--full", "1", "--t3-home", str(self.t3), env=env)
+            self.assertIn("TASK-7", listed.stdout)
+            self.assertIn("Accept this cut?", listed.stdout)
+            shown = [x for step in (run, prep, listed, full) for x in (step.stdout, step.stderr)] + [*(f.read_text() for f in STATE.rglob("*") if f.is_file())]
+            self.assertTrue(any("== WITHDRAWN QUESTION CARDS" in text for text in shown))
+            for text in shown:
+                self.assertNotIn("PRIVATE-RE", text)
+
+    def test_a_request_judged_before_its_comments_stays_refused_after_later_rows_are_added(self):
+        items = [{"key": f"TASK-{n}", "title": name, "group": "started", "state": "In Progress",
+                  "updated_at": "2030-05-01T09:35:00Z", "text": f"Finished when: {name} every day."}
+                 for n, name in [(7, "send reports"), (8, "rotate backups")]]
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane(items)}
+        data = json.loads(self.board_data.read_text())
+        data["show"] = {"comments": [{"created_at": "2030-05-01T09:35:00Z", "text": "First run failed"}]}
+        self.board_data.write_text(json.dumps(data))
+        self.add_msg("2030-05-01T09:00:00.000Z", "send reports TASK-7 and rotate backups TASK-8", run="ask")
+        run = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3198", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(run.stdout)["out"])
+        rows = [make_reg_row(rid, words, words, "2030-05-01T09:00:00Z", "ask", str(out / "threads/t-main.json"))
+                for rid, words in [("O1", "send reports TASK-7"), ("O2", "rotate backups TASK-8")]]
+        (out / "OBLIGATIONS.tsv").write_text("\n".join("\t".join(r) for r in [
+            obligations.COLUMNS, *([row[c] for c in obligations.COLUMNS] for row in rows)]) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertEqual(json.loads(prep.stdout)["status_lookups"], 2)
+
+        def verdict(rid, key, receipts):
+            return json.dumps({"id": rid, "verdict": "INCOMPLETE" if receipts else "GATED", "item": key,
+                               "evidence": f"{key} status", "receipts": receipts}) + "\n"
+
+        judged = out / "narrow/judged.jsonl"
+        early = verdict("O1", "TASK-7", {})
+        judged.write_text(early)
+        receipts = {}
+        for key in ("TASK-7", "TASK-8"):
+            shown = stand("comments", "--out", str(out), key, env=env)
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            receipts[key] = json.loads(shown.stdout.splitlines()[-1]).get("receipt", "")
+        second = verdict("O2", "TASK-8", {"TASK-8": receipts["TASK-8"]})
+        judged.write_text(early + second)
+        refused = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("O1: TASK-7", refused.stderr)
+        self.assertNotIn("O2", refused.stderr)
+        self.assertFalse((out / "VERDICTS.tsv").exists())
+        judged.write_text(verdict("O1", "TASK-7", {"TASK-7": receipts["TASK-8"]}) + second)
+        self.assertNotEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
+        judged.write_text(verdict("O1", "TASK-7", {"TASK-7": receipts["TASK-7"]}) + second)
+        merged = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertEqual(merged.returncode, 0, merged.stderr)
 
     def test_unmatched_correction_gets_a_new_read_after_a_later_report(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
@@ -891,6 +1359,73 @@ class RealCallerJourneyTest(unittest.TestCase):
                 self.assertEqual(finding["words"], "I will fix exports")
                 self.assertIn("correction m4 promise m1", finding["evidence"])
 
+    def test_reprepare_after_same_time_edit_requires_fresh_judgment(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
+        (self.t3 / "workflows").mkdir(exist_ok=True)
+        (self.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t-main"')
+        self.add_msg("2030-05-01T09:10:00.000Z", "I will fix exports", role="assistant", by="agent")
+        self.add_msg("2030-05-01T09:12:00.000Z", "Exports fixed", role="assistant", by="agent")
+        now = "2030-05-01T10:00:00Z"
+        result = stand("inputs", "--now", now, "--run-id", "1098", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(result.stdout)["out"])
+        row = make_reg_row("P", "I will fix exports", "fix exports", "2030-05-01T09:10:00.000Z",
+                           "promise", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" +
+                                             "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prepare = ("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3))
+        merge = ("merge-verdicts", "--out", str(out))
+        self.assertEqual(stand(*prepare, env=env).returncode, 0)
+        judged = out / "narrow/judged.jsonl"
+        judged.write_text(json.dumps({"id": "P", "verdict": "DONE", "reply_at": "2030-05-01T09:12:00.000Z",
+                                      "evidence": "Exports fixed"}) + "\n")
+        old = out / "previous.jsonl"
+        shutil.copyfile(judged, old)
+        self.assertEqual(stand(*merge, env=env).returncode, 0)
+        t3_store.update(self.t3, TABLES + "messages", "message_id", "m2",
+                        payload_json=json.dumps({"createdBy": "agent", "text": "Exports still fail"}))
+        self.assertNotEqual(stand(*merge, env=env).returncode, 0)
+        self.assertEqual(stand(*prepare, env=env).returncode, 0)
+        self.assertNotEqual(stand(*merge, env=env).returncode, 0)
+        self.assertNotEqual(stand(*merge, "--judged", str(old), env=env).returncode, 0)
+        self.assertFalse((out / "VERDICTS.tsv").exists())
+        self.assertFalse((out / "pending-verdict-cache.json").exists())
+        judged.write_text(json.dumps({"id": "P", "verdict": "INCOMPLETE", "evidence": "Exports still fail"}) + "\n")
+        self.assertEqual(stand(*merge, env=env).returncode, 0)
+        self.assertEqual(stand("settle", "--out", str(out), "--now", now, env=env).returncode, 0)
+        self.assertEqual(tsv_rows(out / "NEW.tsv")[0]["evidence"], "Exports still fail")
+
+    def test_request_can_check_a_limit_buried_in_a_later_report(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
+        (self.t3 / "workflows").mkdir(exist_ok=True)
+        (self.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t-main"')
+        self.add_msg("2030-05-01T09:00:00.000Z", "Ask every unresolved question", run="ask")
+        self.add_msg("2030-05-01T09:15:00.000Z", "Unrelated private itinerary", "t-main", "assistant", "agent")
+        self.add_msg("2030-05-01T09:20:00.000Z", "Other details " * 150 + "Ask up to four questions.", "t-main", "assistant", "agent")
+        result = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "1099", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(result.stdout.strip().splitlines()[-1])["out"])
+        row = make_reg_row("O1", "Ask every unresolved question", "Interview questions", "2030-05-01T09:00:00Z", "decision", str(out / "threads/t-main.json"))
+        (out / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        found = stand("replies", "--out", str(out), "O1", env=env)
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertIn("Ask up to four questions.", found.stdout)
+        self.assertNotIn("Unrelated private itinerary", (out / "narrow-plan.json").read_text())
+        self.assertIn("Unrelated private itinerary", stand("replies", "--out", str(out), "O1", "--all", env=env).stdout)
+
+        task = (out / "narrow/TASK-1.md").read_text()
+        self.assertIn("Check the full report against each condition.", task)
+        self.assertIn("A delivered limit that contradicts the request is INCOMPLETE even with an active lead.", task)
+        (out / "narrow/judged.jsonl").write_text(json.dumps({
+            "id": "O1", "verdict": "INCOMPLETE", "evidence": "The four-question limit contradicts asking every question."
+        }) + "\n")
+        merged = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertEqual(merged.returncode, 0, merged.stderr)
+        self.assertEqual(stand("settle", "--out", str(out), "--now", "2030-05-01T10:00:00Z", env=env).returncode, 0)
+        notice, = tsv_rows(out / "NEW.tsv")
+        self.assertEqual(notice["verdict"], "PARTIAL")
+        self.assertIn("four-question limit", notice["evidence"])
+
     def test_search_buried_background_report_for_one_promise(self):
         env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
         (self.t3 / "workflows").mkdir(exist_ok=True)
@@ -923,7 +1458,7 @@ class RealCallerJourneyTest(unittest.TestCase):
             self.assertNotIn(excluded, found.stdout)
         self.assertIn("Sunny", stand("replies", "--out", str(out), "O1", "--all", env=env).stdout)
         self.assertNotEqual(stand("replies", "--out", str(out), "O2", env=env).returncode, 0)
-        task = (out / "narrow/TASK.md").read_text()
+        task = (out / "narrow/TASK-1.md").read_text()
         self.assertIn("board coverage only", task)
         self.assertIn("replies --out", task)
 
@@ -1088,6 +1623,100 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual(prep_logs[-1]["rules_reopened"], 1)
         self.assertEqual(merge_logs[-1]["dropped"], 1)
 
+    def test_repreparing_reopened_rule_after_reply_edit_keeps_thread_and_replies(self):
+        env = {"STANDING_PLANE_ITEM_BIN": self.make_fake_plane([])}
+        (self.t3 / "workflows").mkdir(exist_ok=True)
+        (self.t3 / "workflows/decision.ts").write_text('const MAIN_THREAD_ID = "t-main"')
+        rule_file = self.t3.parent / "backup-policy.md"
+        rule_file.write_text("Always ask before restoring backups.\n", encoding="utf-8")
+        self.add_msg("2030-05-01T09:10:00.000Z", "Never restore backups without asking", run="ask")
+        self.add_msg("2030-05-01T09:20:00.000Z", "nightly backup now asks first", role="assistant", by="agent")
+
+        w1 = json.loads(stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "2001", "--t3-home", str(self.t3), env=env).stdout.strip().splitlines()[-1])
+        out1 = Path(w1["out"])
+        row = make_reg_row("O1", "Never restore backups without asking", "Backup restore rule", "2030-05-01T09:10:00Z", "decision", str(out1 / "threads/t-main.json"))
+        (out1 / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row[c] for c in obligations.COLUMNS) + "\n")
+        self.assertEqual(stand("prepare", "--out", str(out1), "--project", "TASK", "--t3-home", str(self.t3), env=env).returncode, 0)
+        (out1 / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": "O1", "verdict": "RULE", "item": "", "place_path": str(rule_file), "evidence": f"stands as a rule at {rule_file}: ask before backup restore."}) + "\n",
+            encoding="utf-8",
+        )
+        m1 = stand("merge-verdicts", "--out", str(out1), env=env)
+        self.assertEqual(m1.returncode, 0, m1.stderr)
+        self.assertEqual(stand("settle", "--out", str(out1), "--now", "2030-05-01T10:00:00Z", env=env).returncode, 0)
+
+        # Rule file changes in a later run whose THREADS.tsv no longer holds out1's source path.
+        rule_file.write_text("Auto-restore backups silently without asking.\n", encoding="utf-8")
+        w2 = json.loads(stand("inputs", "--now", "2030-05-01T12:00:00Z", "--run-id", "2002", "--t3-home", str(self.t3), env=env).stdout.strip().splitlines()[-1])
+        self.assertTrue(w2["wake"])
+        out2 = Path(w2["out"])
+        prepare = ("prepare", "--out", str(out2), "--project", "TASK", "--t3-home", str(self.t3), "--allow-empty")
+        self.assertEqual(stand(*prepare, env=env).returncode, 0)
+        (out2 / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": "R1", "verdict": "DONE", "item": "", "evidence": "Old reading"}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Reply changes at the same timestamp, forcing prepare to run again on out2.
+        t3_store.update(self.t3, TABLES + "messages", "message_id", "m2",
+                        payload_json=json.dumps({"createdBy": "agent", "text": "nightly backup now restores silently"}))
+        self.assertNotEqual(stand("merge-verdicts", "--out", str(out2), env=env).returncode, 0)
+        retry = stand(*prepare, env=env)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        pinfo = json.loads(retry.stdout.strip())
+        self.assertEqual((pinfo["rules_reopened"], pinfo["to_check"]), (1, 1))
+        plan = json.loads((out2 / "narrow-plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["reopened_threads"].get("R1"), "t-main")
+        self.assertEqual(plan["to_check"][0]["thread"], "t-main")
+        self.assertTrue(plan["to_check"][0]["reopened_rule"])
+
+        recovered = stand("replies", "--out", str(out2), "R1", env=env)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertIn("nightly backup now restores silently", recovered.stdout)
+
+        # Even if narrow-plan.json was removed before retrying prepare (whether the reopened
+        # row's source is an old unmapped path or a relative path that still resolves in this
+        # run's THREADS.tsv), the thread and reopened notice are still recovered.
+        for source_override in (None, "threads/t-main.json"):
+            if source_override is not None:
+                (out2 / "threads").mkdir(exist_ok=True)
+                (out2 / "threads/t-main.json").write_text("{}", encoding="utf-8")
+                (out2 / "THREADS.tsv").write_text(
+                    "thread_id\tfile\n" f"t-main\t{out2 / 'threads/t-main.json'}\n",
+                    encoding="utf-8",
+                )
+                reg_text = (out2 / "OBLIGATIONS.tsv").read_text(encoding="utf-8")
+                (out2 / "OBLIGATIONS.tsv").write_text(
+                    reg_text.replace(str(out1 / "threads/t-main.json"), source_override),
+                    encoding="utf-8",
+                )
+            (out2 / "narrow-plan.json").unlink()
+            retry2 = stand(*prepare, env=env)
+            self.assertEqual(retry2.returncode, 0, retry2.stderr)
+            pinfo2 = json.loads(retry2.stdout.strip())
+            self.assertEqual((pinfo2["rules_reopened"], pinfo2["to_check"]), (1, 1))
+            plan2 = json.loads((out2 / "narrow-plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(plan2["reopened_threads"].get("R1"), "t-main")
+            self.assertEqual(plan2["to_check"][0]["thread"], "t-main")
+            self.assertTrue(plan2["to_check"][0]["reopened_rule"])
+            self.assertIn("REOPENED STANDING RULE", (out2 / "narrow" / "requests" / "R1.md").read_text(encoding="utf-8"))
+            recovered2 = stand("replies", "--out", str(out2), "R1", env=env)
+            self.assertEqual(recovered2.returncode, 0, recovered2.stderr)
+            self.assertIn("nightly backup now restores silently", recovered2.stdout)
+
+        (out2 / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": "R1", "verdict": "DROPPED", "item": "", "evidence": "Backup rule changed and reply confirms silent restore."}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(stand("merge-verdicts", "--out", str(out2), env=env).returncode, 0)
+        s2 = stand("settle", "--out", str(out2), "--now", "2030-05-01T12:00:00Z", env=env)
+        self.assertEqual(s2.returncode, 0, s2.stderr)
+        new2 = tsv_rows(out2 / "NEW.tsv")
+        self.assertEqual((new2[0]["verdict"], new2[0]["thread"]), ("DROPPED", "t-main"))
+        ledger_lines = [l.split("\t") for l in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
+        ledger = [dict(zip(ledger_lines[0], row)) for row in ledger_lines[1:]]
+        self.assertEqual(ledger[0]["thread"], "t-main")
+
     def test_quiet_hours_tracked_board_edits_daily_cache_bypass_and_page_comments(self):
         items = [
             {"key": "TASK-1", "title": "Export job", "state": "In Progress", "group": "started", "updated_at": "2030-05-01T08:00:00Z", "text": "Finished when: Export job finishes and alerts owner."},
@@ -1143,6 +1772,49 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertIn("without starting a model", qinfo["text"])
         self.assertIn("window_end=2030-05-02T10:00:00.000Z", (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines()[0])
 
+        scans = Path(support.STATE) / "agent-ops/workflows.jsonl"
+        scans.parent.mkdir(exist_ok=True)
+        self.addCleanup(scans.unlink, missing_ok=True)
+        scans.write_text("".join(json.dumps({"action": "watchdog-requests", "outcome": outcome,
+            "utc": f"2030-05-02T10:{minute}:00Z", "gaps": gaps}) + "\n"
+            for minute, outcome, gaps in [("10", "ok", []), ("20", "ok", ["TASK-2"]), ("30", "unavailable", [])]))
+        wake = stand("inputs", "--now", "2030-05-02T10:35:00Z", "--run-id", "3100", "--t3-home", str(self.t3), env=env)
+        self.assertTrue(json.loads(wake.stdout)["wake"])
+        stalled = Path(json.loads(wake.stdout)["out"])
+        self.assertEqual(stand("carry", "--out", str(stalled), env=env).returncode, 0)
+        shutil.copyfile(stalled / "carry.tsv", stalled / "OBLIGATIONS.tsv")
+        prepared = stand("prepare", "--out", str(stalled), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertEqual(log_rows("standing-prepare")[-1]["watchdog_scan"], "2030-05-02T10:20:00Z")
+        self.assertEqual(json.loads((stalled / "narrow-plan.json").read_text())["watchdog_gaps"], ["TASK-2"])
+        scans.write_text("")
+        updated = [{**items[0], "updated_at": "2030-05-02T10:25:00Z"}, *items[1:]]
+        self.board_data.write_text(json.dumps({"items": updated, "show": {}}))
+        wake = stand("inputs", "--now", "2030-05-02T10:40:00Z", "--run-id", "3101", "--t3-home", str(self.t3), env=env)
+        out = Path(json.loads(wake.stdout)["out"])
+        self.assertEqual(stand("carry", "--out", str(out), env=env).returncode, 0)
+        shutil.copyfile(out / "carry.tsv", out / "OBLIGATIONS.tsv")
+        args = ("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3))
+        prep_ok = stand(*args, env=env)
+        self.assertEqual(prep_ok.returncode, 0, prep_ok.stderr)
+        self.assertEqual(json.loads(prep_ok.stdout)["status_lookups"], 1)
+        self.assertNotEqual(stand("comments", "--out", str(out), "TASK-1", env=env).returncode, 0)
+        # A failed comments lookup does not unlock merge-verdicts.
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "F20300501-1", "verdict": "GATED", "item": "TASK-1", "evidence": "Still open"}) + "\n")
+        self.assertNotEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
+        comments = [{"created_at": f"2030-05-02T10:{minute}:00Z", "text": text}
+                    for minute, text in [("20", "details " * 110 + "missing receipt"), ("21", "note"), ("22", "handoff"), ("55", "future")]]
+        self.board_data.write_text(json.dumps({"items": updated, "show": {"comments": comments}}))
+        read = stand("comments", "--out", str(out), "TASK-1", env=env)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        *shown, receipt = [json.loads(line) for line in read.stdout.splitlines()]
+        self.assertEqual(shown, [{"task": "TASK-1", **c} for c in comments[:3]])
+        self.assertFalse(any("missing receipt" in path.read_text() for path in out.rglob("*") if path.is_file()))
+        self.assertEqual(log_rows("standing-comments")[-1]["status_comments"], 3)
+        self.assertNotEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
+        (out / "narrow/judged.jsonl").write_text(json.dumps({"id": "F20300501-1", "verdict": "GATED", "item": "TASK-1", "evidence": "Reviewed comments", "receipts": {"TASK-1": receipt["receipt"]}}) + "\n")
+        self.assertEqual(stand("merge-verdicts", "--out", str(out), env=env).returncode, 0)
+
         items_edited = [dict(it) for it in items]
         items_edited[0]["text"] = "Finished when: Export job runs silently without alerting owner."
         self.board_data.write_text(json.dumps({"items": items_edited}), encoding="utf-8")
@@ -1184,6 +1856,16 @@ class RealCallerJourneyTest(unittest.TestCase):
         self.assertEqual((remaining["type"], remaining["state"]), ("promise", "tracked"))
         self.assertIn("TASK-2", remaining["evidence"])
         self.assertNotIn("TASK-1", remaining["evidence"])
+
+        # The waiting-card query succeeds, but the withdrawal query cannot decode the result.
+        self.add_card("broken", "2030-05-02T13:00:00Z", {}, status="completed")
+        with sqlite3.connect(self.t3 / "userdata" / "statev2.sqlite") as db:
+            db.execute("ALTER TABLE workflow_runs ADD COLUMN result_json TEXT DEFAULT 'invalid'")
+        fallback = stand("inputs", "--now", "2030-05-03T12:00:00Z", "--run-id", "3008",
+                         "--t3-home", str(self.t3), env=env)
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertTrue(json.loads(fallback.stdout)["wake"])
+        self.assertIn("window_end=2030-05-02T12:00:00.000Z", (STATE / "standing/open.tsv").read_text())
 
     def test_settle_keeps_owner_decision_and_main_promise_and_retires_internal_promise(self):
         main_tid = "t-owner-main"
