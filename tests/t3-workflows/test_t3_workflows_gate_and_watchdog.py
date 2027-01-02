@@ -733,6 +733,103 @@ for (const [hour, step] of [[0, 'seen'], [1, '1h'], [4, '4h'], [12, '12h'], [24,
 }
 """ + WATCHDOG_END)
 
+    def test_workflow_list_transient_timeout_recovers_on_single_retry(self):
+        run_harness("watchdog-workflow-list-retry-recovers", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+process.env.WATCHDOG_T3_LIST_FILE = '';
+const sig = await standInSignal();
+const callsFile = path.join(tmpRoot, 't3-retry-calls.log');
+const hangFlag = path.join(tmpRoot, 't3-hang-once.flag');
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-retry-once', `echo "$*" >> "${callsFile}"
+case "$1:$2:$3:$4" in
+  "workflow:list:--limit:"*)
+    if [ ! -e "${hangFlag}" ]; then
+      : > "${hangFlag}"
+      ${sig.call}
+      exec python3 -I -S -c 'import signal, sys; signal.signal(signal.SIGALRM, lambda *_: sys.exit(0)); signal.alarm(30); signal.pause()'
+    fi
+    printf '[{"runId":"ok-after-retry","workflow":"vouch","status":"completed"}]\n'
+    ;;
+  "workflow:list:--status:"*)
+    printf '[]\n'
+    ;;
+  *)
+    echo "unexpected args: $*" >&2; exit 9
+    ;;
+esac`);
+const before = sends().length;
+const pending = runAsync(WD, {});
+await sig.running(pending);
+fireTimer(5000);
+const { result } = await pending;
+sig.close();
+const scan = scans().pop();
+same([result.outcome, scan.crashedRuns], ['healthy', 0], 'transient timeout recovers on single retry with no crash alert');
+same(sends().slice(before).filter((s) => s.stdin.includes('`t3 workflow list` failed')), [], 'no t3 workflow list crash alert sent');
+same(timers.all.map((t) => t.ms), [5000, 5000, 5000, 5000, 5000], '4 initial queries plus 1 retry, each with 5000 ms timeout');
+const recorded = fs.readFileSync(callsFile, 'utf8').trim().split('\n');
+same(recorded.filter((l) => l === 'workflow list --limit 50 --json').length, 2, 'timed-out query retried once');
+same(recorded.length, 5, 'only the timed-out query retried');
+
+// Non-timeout errors must still fail closed immediately without retry (even if stderr mentions a timeout).
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+process.env.WATCHDOG_T3_LIST_FILE = '';
+const errCallsFile = path.join(tmpRoot, 't3-err-calls.log');
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-nonzero', `echo "$*" >> "${errCallsFile}"
+case "$1:$2:$3:$4" in
+  "workflow:list:--limit:"*) echo "upstream timed out after 5000 ms" >&2; exit 3 ;;
+  "workflow:list:--status:"*) printf '[]\n' ;;
+  *) exit 9 ;;
+esac`);
+const errBefore = sends().length;
+const errRes = await runAsync(WD, {});
+same([errRes.result.outcome, scans().pop().crashedRuns], ['told', 1], 'non-zero exit fails closed immediately');
+same(fs.readFileSync(errCallsFile, 'utf8').trim().split('\n').filter((l) => l === 'workflow list --limit 50 --json').length, 1, 'non-zero exit is not retried');
+same(sends().slice(errBefore).some((s) => s.stdin.includes('a watchdog check does not work: `t3 workflow list` failed')), true, 'non-zero exit alerts Coordinator');
+""" + WATCHDOG_END)
+
+    def test_workflow_list_two_consecutive_timeouts_fail_closed(self):
+        run_harness("watchdog-workflow-list-retry-exhausted", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+process.env.WATCHDOG_T3_LIST_FILE = '';
+const sig = await standInSignal();
+const callsFile = path.join(tmpRoot, 't3-hang-twice-calls.log');
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang-twice', `echo "$*" >> "${callsFile}"
+case "$1:$2:$3:$4" in
+  "workflow:list:--limit:"*)
+    ${sig.call}
+    exec python3 -I -S -c 'import signal, sys; signal.signal(signal.SIGALRM, lambda *_: sys.exit(0)); signal.alarm(30); signal.pause()'
+    ;;
+  "workflow:list:--status:"*)
+    printf '[]\n'
+    ;;
+  *)
+    echo "unexpected args: $*" >&2; exit 9
+    ;;
+esac`);
+const before = sends().length;
+const pending = runAsync(WD, {});
+await sig.running(pending);
+fireTimer(5000);
+await sig.running(pending);
+fireTimer(5000);
+const { result } = await pending;
+sig.close();
+const scan = scans().pop();
+same([result.outcome, scan.crashedRuns], ['told', 1], 'two consecutive timeouts fail closed');
+if (!scan.detail.includes('timed out after 5000 ms')) fail(`expected timeout detail, got: ${scan.detail}`);
+same(sends().slice(before).some((s) => s.stdin.includes('a watchdog check does not work: `t3 workflow list` failed') && s.stdin.includes('timed out after 5000 ms')), true, 'Coordinator receives t3 workflow list failed alert');
+same(timers.all.map((t) => t.ms), [5000, 5000, 5000, 5000, 5000], '4 initial queries plus 1 retry, each with 5000 ms timeout');
+const recorded = fs.readFileSync(callsFile, 'utf8').trim().split('\n');
+same(recorded.filter((l) => l === 'workflow list --limit 50 --json').length, 2, 'timed-out query retried at most once');
+""" + WATCHDOG_END)
+
 
 def tearDownModule():
     node_worker.close()

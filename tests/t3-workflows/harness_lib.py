@@ -1709,16 +1709,23 @@ timers.held = true;
 // A stand-in tells the test it is running by calling this server; the test waits on that call, never on the clock.
 async function standInSignal() {
   const http = require('node:http');
-  let signalled;
-  const started = new Promise((resolve) => { signalled = resolve; });
-  const server = http.createServer((req, res) => { res.end('ok'); signalled(); });
+  let pendingSignals = 0;
+  const waiters = [];
+  const server = http.createServer((req, res) => {
+    res.end('ok');
+    if (waiters.length > 0) waiters.shift()();
+    else pendingSignals += 1;
+  });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   // The 60 s bound is only for a deadlocked watchdog (a blocked event loop never answers): then the stand-in exits non-zero and the test fails. A healthy run
   // answers at once and never reaches it, however slow the machine is to start the stand-in.
   const call = `'${process.execPath}' -e "require('http').get('http://127.0.0.1:${server.address().port}/', { timeout: 60000 }, (r) => r.resume().on('end', () => process.exit(0))).on('timeout', function () { this.destroy(); }).on('error', () => process.exit(5))" || exit 5`;
+  const nextSignal = () => pendingSignals > 0
+    ? (pendingSignals -= 1, Promise.resolve())
+    : new Promise((resolve) => waiters.push(resolve));
   // Resolves when the stand-in has called back; fails if the watchdog's run ended without that call.
   const running = async (pending) => {
-    const first = await Promise.race([started.then(() => 'running'), pending.then(() => 'ended')]);
+    const first = await Promise.race([nextSignal().then(() => 'running'), pending.then(() => 'ended')]);
     if (first !== 'running') fail('the watchdog finished before the stand-in could call back: it blocked the event loop');
   };
   return { running, call, close: () => server.close() };
@@ -1935,6 +1942,8 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
   const pending = runAsync(WD, {});
   await sig.running(pending);
   same(timers.all.every((t) => t.ms === 5000), true, 'the watchdog gives each `t3 workflow list` query 5 s');
+  fireTimer(5000);
+  await sig.running(pending);
   fireTimer(5000);
   const hung = await pending; // settles only when the killed stand-in has gone
   sig.close();
