@@ -806,6 +806,15 @@ pub fn last_input(tail: str) -> Option<str> {
     previous
 }
 
+/// Google records each input inside an envelope, with its own notes after it, but hands the hook the bare text.
+pub fn unwrap_request(content: str) -> str {
+    let text = content.trim()
+    let inner = try { std.text.strip_prefix(text, "<USER_REQUEST>")? } catch { std.NotFound { .. } => return text.clone() }
+    let parts = inner.split("\n</USER_REQUEST>")
+    let end = if parts.len() > 1u64 { inner.len() - parts[parts.len() - 1u64].len() - "\n</USER_REQUEST>".len() } else { inner.len() }
+    inner[0u64..end].trim().clone()
+}
+
 pub fn format_hook_output(harness: str, hold_reason: Option<str>) -> str {
     match hold_reason {
         .None => if harness == "antigravity" { "{}" } else { "" }
