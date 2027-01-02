@@ -1177,6 +1177,70 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             finally:
                 fake_plane.close()
 
+    def test_consolidated_hidden_ids_and_separate_chore_question_flags(self):
+        """Consolidated unread blocks emit trailing invisible CommonMark [ur:m-xxxx]: # lines
+        and keep is_chore open even when .links.json has open_question=False, while clearing answered questions."""
+        items = [
+            {
+                "id": "m-0101", "status": "unread", "in_backlog": False, "subject": "Reading",
+                "kind": "doc", "title": "Architecture page", "request": "Read page",
+                "result": "Page ready.", "links": ["https://shartifacts.example.invalid/view/arch1"],
+                "updated_at": "2026-12-30T05:00:00Z",
+            },
+            {
+                "id": "m-0102", "status": "unread", "in_backlog": False, "subject": "Cables",
+                "kind": "chore", "title": "Plug in patch cable", "request": "Plug in cable",
+                "result": "Waiting on you.", "links": [], "is_chore": True, "updated_at": "2026-12-30T05:01:00Z",
+            },
+            {
+                "id": "m-0103", "status": "unread", "in_backlog": False, "subject": "Reading",
+                "kind": "news", "title": "Older eBay listing in same subject", "request": "Check listing",
+                "result": "Found listing.", "links": ["https://www.ebay.com/itm/389155587813"], "updated_at": "2026-12-30T04:00:00Z",
+            },
+            {
+                "id": "m-0104", "status": "unread", "in_backlog": False, "subject": "Status",
+                "kind": "answer", "title": "Answered question", "request": "Did it pass?",
+                "result": "Yes, passed.", "links": [], "open_question": True, "updated_at": "2026-12-30T04:30:00Z",
+            },
+        ]
+        unread_lines = [
+            "1. [m-0101] Architecture page — Read page",
+            "   Page ready. https://shartifacts.example.invalid/view/arch1",
+            "2. [m-0102] Plug in patch cable — Plug in cable",
+            "   Waiting on you.",
+            "3. [m-0103] Older eBay listing in same subject — Check listing",
+            "   Found listing. https://www.ebay.com/itm/389155587813",
+            "4. [m-0104] Answered question — Did it pass?",
+            "   Yes, passed.",
+        ]
+        ctx_bundle = {
+            "unread_items": items,
+            "unread_by_id": {it["id"]: it for it in items},
+            "unread_resolved_keys": {},
+            "links_map": {
+                "m-0102": {"open_question": False},
+                "m-0104": {"open_question": False},
+            },
+            "t3_messages": {},
+            "next_asst_by_msg": {},
+            "looked_up_mids": set(),
+            "pr_keys": {},
+            "allowed_projects": set(),
+            "contexts_for": lambda ks: [],
+            "plane_error": None,
+        }
+        out, _, _, _ = ic.consolidate_unread_lines(unread_lines, ctx_bundle)
+        text = "\n".join(out)
+        self.assertNotIn("Talk with author:", text)
+        self.assertIn("\n\n[ur:m-0101]: #\n[ur:m-0103]: #\n", text)
+        self.assertIn("\n\n[ur:m-0102]: #\n", text)
+        self.assertIn("\n\n[ur:m-0104]: #\n", text)
+        # Chore stays open despite open_question=False; answered question does not
+        cables_block = text.split("=== subject:cables@")[1].split("\n", 1)[1].split("=== subject:")[0]
+        status_block = text.split("=== subject:status@")[1].split("\n", 1)[1].split("=== subject:")[0]
+        self.assertIn("[not linked, judge from these", cables_block)
+        self.assertNotIn("[not linked, judge from these", status_block)
+
     def test_consolidation_merged_suppression_preamble_and_chat_for(self):
         """One entry per subject, duplicate Merged notice suppression + clear-hint inclusion,
         generic Saved news prefix grouping, Note: preamble preservation, concise default footer,

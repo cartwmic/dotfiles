@@ -3483,10 +3483,11 @@ def consolidate_unread_lines(
 
     def _is_open_item(it: dict) -> bool:
         uid = str(it.get("id") or "")
-        return is_unanswered_result(
-            flat(it.get("result")),
-            bool((links_map.get(uid) or {}).get("open_question")),
-        )
+        if bool(it.get("is_chore")) or str(it.get("kind") or "").strip().lower() in ("chore", "question", "unresolved"):
+            return True
+        lrec = links_map.get(uid) or {}
+        oq = bool(lrec["open_question"]) if "open_question" in lrec else bool(it.get("open_question"))
+        return is_unanswered_result(flat(it.get("result")), oq)
 
     # 1. Extract numbered items (`N. [m-xxxx] ...`), folded subjects, and preserve preamble/footer/unrecognized lines
     item_header_re = re.compile(r"^(\d+)\.\s+\[(m-\d+)\]\s+(.*)$")
@@ -3742,6 +3743,10 @@ def consolidate_unread_lines(
                             out.append(f"  {o_ctx}")
 
         out.append(f"To clear: {clear_hint}")
+        if all_group_ids:
+            out.append("")
+            for gid in all_group_ids:
+                out.append(f"[ur:{gid}]: #")
         out.append("")
 
     if unrecognized_lines:

@@ -35,6 +35,17 @@ priv struct LogRow {
 }
 
 @derive(std.Json)
+priv struct LinksItem {
+    @std.Json(omit_empty: true)
+    pub open_question: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct LinksDoc {
+    pub items: Map<str, LinksItem> = Map.new(),
+}
+
+@derive(std.Json)
 priv struct MsgPayload {
     pub text: Option<str> = .None,
     @std.Json(rename: "createdBy")
@@ -152,6 +163,22 @@ priv fn load_store(path: str) -> Store needs { std.sys.Fs } fails { DomainErr } 
     }
     if store.version != 1u64 {
         fail DomainErr { detail: "invalid store schema in ${path}", code: 1u8 }
+    }
+    if path.ends_with(".json") {
+        let lp = "${path[0u64..(path.len() - 5u64)]}.links.json"
+        let lp_raw = try { std.sys.Fs.read_text(lp)? } catch { _ => "" }
+        if !std.text.trim(lp_raw).is_empty() {
+            let parsed_ld: Option<LinksDoc> = try { .Some(std.json.decode<LinksDoc>(lp_raw)?) } catch { _ => .None }
+            if parsed_ld is .Some(ld) {
+                for i in 0u64..store.items.len() {
+                    if ld.items.lookup(store.items[i].id) is .Some(li) {
+                        if li.open_question is .Some(oq) {
+                            store.items[i].open_question = oq
+                        }
+                    }
+                }
+            }
+        }
     }
     store
 }

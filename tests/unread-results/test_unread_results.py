@@ -447,6 +447,7 @@ class JourneyAndParityTests(unittest.TestCase):
         blood = compiler()
         if blood:
             bdir = Path(tempfile.mkdtemp(prefix="ur-blood-bin-"))
+            cls.addClassCleanup(shutil.rmtree, bdir, True)
             out = bdir / "unread-results"
             done = subprocess.run(
                 [blood, "--db", str(bdir / "db"), "build", "--release", "-o", str(out)],
@@ -673,12 +674,12 @@ class JourneyAndParityTests(unittest.TestCase):
                 )
                 self.assertEqual(r_bp_set.returncode, 0, r_bp_set.stderr)
                 rec["backlog-set"] = (r_bp_set.returncode, r_bp_set.stdout)
-                self.assertIn("3 unread items", r_bp_set.stdout, "late item not in saved draft must NOT be marked in_backlog")
+                self.assertIn("2 unread items", r_bp_set.stdout, "late item and reading pages must NOT be marked in_backlog")
 
                 r_seen_bk = self.run_cli(runner, ["seen", "--backlog", "--owner-message", "message:mcp:client%3Avoice-client-99:v-bk"], state=st, log=lg)
                 self.assertEqual(r_seen_bk.returncode, 0, r_seen_bk.stderr)
                 rec["seen_backlog"] = (r_seen_bk.returncode, r_seen_bk.stdout)
-                self.assertEqual(r_seen_bk.stdout, "Cleared 3 items: What is TextFold, Homelab plan, Dell test speed.\n")
+                self.assertEqual(r_seen_bk.stdout, "Cleared 2 items: What is TextFold, Dell test speed.\n")
 
                 after_bk = json.loads(st.read_text(encoding="utf-8"))
                 m5 = next(it for it in after_bk["items"] if it["id"] == "m-0005")
@@ -1499,6 +1500,179 @@ else:
                 self.assertEqual(sorted(l2.get("ingested_notice_ids") or []), ["n-done-1", "n-new-2"])
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def test_separate_chore_question_flags_older_link_merges_and_consecutive_catchups(self):
+        runners = [[sys.executable, "-I", str(PY_SCRIPT)]]
+        if self.blood_bin:
+            runners.append([str(self.blood_bin)])
+
+        # 1. Existing page markers and extensions stay unchanged; ordinary/board links are not promoted to pages
+        for url in (
+            "https://shartifacts.example.invalid/view/a1",
+            "https://example.invalid/app/build.apk",
+            "https://example.invalid/docs/report.pdf",
+        ):
+            self.assertTrue(UR.is_doc_url(url), f"expected page URL: {url}")
+        self.assertFalse(UR.is_doc_url("https://example.invalid/status/123"))
+
+        # 2. Separate is_chore vs open_question lifetimes + older-link merge rules (3-astra-1, 3-astra-2)
+        mem_store = UR.empty_store()
+        UR.apply_ops(
+            mem_store,
+            {"updates": [], "adds": [
+                {
+                    "subject": "Chores", "kind": "chore", "title": "Cable checklist",
+                    "request": "Plug in rack cables", "result": "Waiting on you.",
+                    "links": ["https://shartifacts.example.invalid/view/cable-check"],
+                    "source_message_id": "s-ch1", "asked_at": "2026-12-20T01:00:00Z", "updated_at": "2026-12-20T01:05:00Z",
+                },
+                {
+                    "subject": "Homelab", "kind": "answer", "title": "Old fan check",
+                    "request": "Check fan", "result": "Fan ok.",
+                    "source_message_id": "s-ans1", "asked_at": "2026-12-20T01:00:00Z", "updated_at": "2026-12-20T01:05:00Z",
+                },
+                {
+                    "subject": "Questions", "kind": "answer", "title": "Direct question",
+                    "request": "Did deploy pass?", "result": "Waiting — no answer yet.",
+                    "open_question": True,
+                    "source_message_id": "s-q1", "asked_at": "2026-12-20T01:00:00Z", "updated_at": "2026-12-20T01:05:00Z",
+                },
+                {
+                    "subject": "BacklogItem", "kind": "answer", "title": "Backlogged item gets PDF",
+                    "request": "Find spec", "result": "Checking.",
+                    "links": ["https://example.invalid/status/42"],
+                    "in_backlog": True,
+                    "source_message_id": "s-bk1", "asked_at": "2026-12-20T02:00:00Z", "updated_at": "2026-12-20T02:05:00Z",
+                },
+            ]},
+            self.db,
+            self.sign_in,
+        )
+        UR.apply_ops(
+            mem_store,
+            {"updates": [
+                # Older-link merge onto chore keeps is_chore=True and never lets open_question=False clear it
+                {
+                    "id": "m-0001", "kind": "doc", "open_question": False,
+                    "links": ["https://shartifacts.example.invalid/view/cable-check-old"],
+                    "updated_at": "2026-12-19T01:00:00Z", "source_message_id": "s-ch-old",
+                },
+                # Newer finished answer clears open_question=False
+                {
+                    "id": "m-0003", "kind": "answer", "open_question": False,
+                    "result": "Yes, deploy passed cleanly.",
+                    "updated_at": "2026-12-20T01:10:00Z", "source_message_id": "s-q1-ans",
+                },
+                # 3-astra-2: older-timestamp link-only merge with waiting/chore flags must NOT reopen a newer finished answer
+                {
+                    "id": "m-0002", "kind": "chore", "open_question": True, "is_chore": True,
+                    "links": ["https://example.invalid/status/old-note"],
+                    "updated_at": "2026-12-19T01:00:00Z", "source_message_id": "s-ans1-old",
+                },
+                # 3-astra-1: older-timestamp PDF link merged onto backlogged item with an existing ordinary link puts PDF first & clears in_backlog
+                {
+                    "id": "m-0004", "kind": "answer",
+                    "links": ["https://example.invalid/docs/spec.pdf"],
+                    "updated_at": "2026-12-19T01:00:00Z", "source_message_id": "s-bk1-old",
+                },
+            ], "adds": []},
+            self.db,
+            self.sign_in,
+        )
+        by_id = {it["id"]: it for it in mem_store["items"]}
+        self.assertTrue(UR.is_doc_item(by_id["m-0001"]))
+        self.assertTrue(UR.is_open_work(by_id["m-0001"]), "chore stays open even after open_question=False")
+        self.assertFalse(UR.is_open_work(by_id["m-0002"]), "older-link merge must not reopen newer finished answer")
+        self.assertFalse(UR.is_open_work(by_id["m-0003"]), "answered question clears open_question")
+        self.assertTrue(UR.is_doc_item(by_id["m-0004"]))
+        self.assertEqual(by_id["m-0004"]["links"][0], "https://example.invalid/docs/spec.pdf")
+        self.assertFalse(by_id["m-0004"]["in_backlog"], "older page link merge clears in_backlog")
+
+        # 3. Python + native Blood parity: two catch-ups in a row, .links.json, and dismissal
+        add_msg(self.t3_home, "owner-seen-m5", "thread-main", "user", "2099-01-02T00:00:00Z", "seen m-0005", "user")
+        for runner in runners:
+            st = self.tmp / f"flags-{Path(runner[0]).name}.json"
+            lg = self.tmp / f"flags-{Path(runner[0]).name}.jsonl"
+            st_doc = json.loads(json.dumps(mem_store))
+            extra_pages = [
+                ("m-0005", "APK page", "https://example.invalid/app/build.apk"),
+                ("m-0006", "PDF page", "https://example.invalid/docs/report.pdf"),
+            ]
+            for eid, etitle, eurl in extra_pages:
+                st_doc["items"].append({
+                    "id": eid, "subject": "Pages", "kind": "news", "title": etitle,
+                    "request": "Read link", "result": "Link ready.",
+                    "links": [eurl], "asked_at": "2026-12-20T02:00:00Z", "asked_message_id": f"a-{eid}",
+                    "updated_at": "2026-12-20T02:05:00Z", "recorded_at": "2026-12-20T02:05:00Z",
+                    "source_message_id": f"s-{eid}", "in_backlog": False, "status": "unread",
+                })
+            st_doc["items"].append({
+                "id": "m-0010", "subject": "OpenQ", "kind": "answer", "title": "Still open Q",
+                "request": "Any news?", "result": "Checking with lead.",
+                "links": [], "asked_at": "2026-12-20T02:00:00Z", "asked_message_id": "a-q",
+                "updated_at": "2026-12-20T02:05:00Z", "recorded_at": "2026-12-20T02:05:00Z",
+                "source_message_id": "s-q", "in_backlog": False, "status": "unread",
+            })
+            st.write_text(json.dumps(st_doc, indent=2) + "\n", encoding="utf-8")
+            # .links.json open_question=False must NOT clear chore m-0001; open_question=True marks m-0010 open
+            st.with_suffix(".links.json").write_text(
+                json.dumps({"items": {"m-0001": {"open_question": False}, "m-0010": {"open_question": True}}}),
+                encoding="utf-8",
+            )
+
+            # Catch-up 1 (initial) and Catch-up 2 (subsequent --since after recorded_at)
+            r_c1 = self.run_cli(runner, ["render"], state=st, log=lg)
+            r_c2 = self.run_cli(runner, ["render", "--since", "2099-01-01T00:00:00Z"], state=st, log=lg)
+            self.assertEqual(r_c1.returncode, 0, r_c1.stderr)
+            self.assertEqual(r_c2.returncode, 0, r_c2.stderr)
+            for out in (r_c1.stdout, r_c2.stdout):
+                self.assertNotIn("Talk with author:", out)
+                self.assertIn("Cable checklist", out)
+                self.assertIn("Still open Q", out)
+                self.assertIn("Backlogged item gets PDF", out)
+                self.assertIn("https://example.invalid/docs/spec.pdf", out)
+                for _, etitle, _ in extra_pages:
+                    self.assertIn(etitle, out)
+            # Answered question m-0003 and ordinary answer m-0002 fold into Older unread answers on Catch-up 2
+            self.assertNotIn("Direct question", r_c2.stdout)
+            self.assertNotIn("Old fan check", r_c2.stdout)
+
+            # Dismiss m-0005 and verify Catch-up 3 omits it while keeping the rest
+            r_seen = self.run_cli(runner, ["seen", "--id", "m-0005", "--owner-message", "owner-seen-m5"], state=st, log=lg)
+            self.assertEqual(r_seen.returncode, 0, r_seen.stderr)
+            r_c3 = self.run_cli(runner, ["render", "--since", "2099-01-01T00:00:00Z"], state=st, log=lg)
+            self.assertEqual(r_c3.returncode, 0, r_c3.stderr)
+            self.assertNotIn("APK page", r_c3.stdout)
+            self.assertIn("PDF page", r_c3.stdout)
+            self.assertIn("Cable checklist", r_c3.stdout)
+
+            # Mark m-0006 in_backlog=True to verify backlog-page --set-url releases previously-backlogged pages
+            doc_pre = json.loads(st.read_text(encoding="utf-8"))
+            for it in doc_pre["items"]:
+                if it["id"] == "m-0006":
+                    it["in_backlog"] = True
+            st.write_text(json.dumps(doc_pre, indent=2) + "\n", encoding="utf-8")
+
+            # Backlog-page skips chore, open Q, and all pages; includes only answered/ordinary items (m-0002, m-0003)
+            r_bp = self.run_cli(runner, ["backlog-page", "--before", "2026-12-25T00:00:00Z", "--save-draft"], state=st, log=lg)
+            self.assertEqual(r_bp.returncode, 0, r_bp.stderr)
+            self.assertIn("Old fan check", r_bp.stdout)
+            self.assertIn("Direct question", r_bp.stdout)
+            self.assertNotIn("Cable checklist", r_bp.stdout)
+            self.assertNotIn("Still open Q", r_bp.stdout)
+            for _, etitle, _ in extra_pages:
+                self.assertNotIn(etitle, r_bp.stdout)
+
+            r_set = self.run_cli(runner, ["backlog-page", "--set-url", "https://shartifacts.example.invalid/view/bk-open"], state=st, log=lg)
+            self.assertEqual(r_set.returncode, 0, r_set.stderr)
+            self.assertIn("2 unread items", r_set.stdout)
+            after = {it["id"]: it for it in json.loads(st.read_text(encoding="utf-8"))["items"]}
+            self.assertFalse(after["m-0001"]["in_backlog"])
+            self.assertTrue(after["m-0001"]["is_chore"])
+            self.assertTrue(after["m-0002"]["in_backlog"])
+            self.assertTrue(after["m-0003"]["in_backlog"])
+            self.assertFalse(after["m-0010"]["in_backlog"])
+            self.assertFalse(after["m-0006"]["in_backlog"])
 
 
 if __name__ == "__main__":

@@ -67,6 +67,10 @@ pub struct Item {
     pub title: str = "",
     pub request: str = "",
     pub result: str = "",
+    @std.Json(omit_empty: true)
+    pub background: Option<str> = .None,
+    pub is_chore: bool = false,
+    pub open_question: bool = false,
     pub links: Vec<str> = [],
     pub asked_at: str = "",
     pub asked_message_id: str = "",
@@ -242,6 +246,21 @@ pub fn is_doc_item(item: Item) -> bool {
     false
 }
 
+pub fn is_open_work(item: Item) -> bool {
+    if item.is_chore || item.open_question { return true }
+    let k = ascii_lower(std.text.trim(item.kind))
+    if k == "chore" || k == "question" || k == "unresolved" { return true }
+    let low = ascii_lower(flat(item.result))
+    low.is_empty()
+        || low.starts_with("waiting — no answer yet")
+        || low.starts_with("waiting - no answer yet")
+        || low.starts_with("no answer yet")
+        || low.starts_with("not answered yet")
+        || low.starts_with("has not been answered")
+        || low.starts_with("still waiting")
+        || low.starts_with("unanswered")
+}
+
 pub fn first_sentence(text: str) -> str {
     let s = flat(text)
     if s.is_empty() { return "" }
@@ -392,7 +411,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
             .Some(s) if !s.is_empty() => (std.text.cmp(upd, s) is .Greater) || (!rec.is_empty() && (std.text.cmp(rec, s) is .Greater)),
             _ => true,
         }
-        if is_doc_item(it) {
+        if is_doc_item(it) || is_open_work(it) {
             if is_new { new_docs.push(it.clone()) } else { old_docs.push(it.clone()) }
         } else {
             if is_new { new_ans.push(it.clone()) } else { old_ans.push(it.clone()) }
@@ -558,7 +577,7 @@ pub fn render_backlog_page(store: Store, before: Option<str>) -> RenderOut {
     let versions = Map.new<str, str>()
     let shown_ids: Vec<str> = []
     for it in store.items {
-        if it.status != "unread" { continue }
+        if it.status != "unread" || is_open_work(it) || is_doc_item(it) { continue }
         let eligible = match before {
             .Some(cut) if !cut.is_empty() => !(std.text.cmp(item_time(it), cut) is .Greater),
             _ => true,
@@ -828,6 +847,10 @@ pub fn apply_backlog_set_url(mut store: Store, url: str, label: str) -> IdVersio
     let marked_versions = Map.new<str, str>()
     for i in 0u64..store.items.len() {
         if store.items[i].status != "unread" { continue }
+        if is_open_work(store.items[i]) || is_doc_item(store.items[i]) {
+            store.items[i].in_backlog = false
+            continue
+        }
         let .Some(draft_ver) = draft.versions.lookup(store.items[i].id) else { continue }
         if std.text.cmp(item_time(store.items[i]), draft_ver) is .Greater { continue }
         store.items[i].in_backlog = true
