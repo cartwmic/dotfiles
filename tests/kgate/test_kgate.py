@@ -8384,23 +8384,23 @@ class PackageDir(unittest.TestCase):
         self.addCleanup(work_dir.chmod, 0o755)
         self.addCleanup(state_dir.chmod, 0o755)
 
-        notes = []
+        fallbacks = []
         sentinel = 1_000_000_000
         os.utime(pkg_dir, (sentinel, sentinel))
-        with K.open_package_file(str(work_dir), str(state_dir), env={"KGATE_PACKAGE_DIR": str(pkg_dir)}, note=notes.append) as f:
+        with K.open_package_file(str(work_dir), str(state_dir), env={"KGATE_PACKAGE_DIR": str(pkg_dir)}, on_fallback=fallbacks.append) as f:
             self.assertEqual(os.fstat(f.fileno()).st_dev, os.stat(pkg_dir).st_dev)
             self._assert_package_dir(f, pkg_dir, mtime_sentinel=sentinel)
             self.assertEqual(os.listdir(pkg_dir), [])
-        self.assertEqual(notes, [])
+        self.assertEqual(fallbacks, [])
 
         # Make work_dir writable while state_dir stays read-only: only work_dir can succeed.
         work_dir.chmod(0o755)
         os.utime(work_dir, (sentinel, sentinel))
-        with K.open_package_file(str(work_dir), str(state_dir), env={}, note=notes.append) as f:
+        with K.open_package_file(str(work_dir), str(state_dir), env={}, on_fallback=fallbacks.append) as f:
             self.assertEqual(os.fstat(f.fileno()).st_dev, os.stat(work_dir).st_dev)
             self._assert_package_dir(f, work_dir, mtime_sentinel=sentinel)
             self.assertEqual(os.listdir(work_dir), [])
-        self.assertEqual(notes, [])
+        self.assertEqual(fallbacks, [])
 
         ro_dir = self.tmp / "ro"
         ro_dir.mkdir()
@@ -8414,24 +8414,26 @@ class PackageDir(unittest.TestCase):
 
         state_dir.chmod(0o755)
         for bad_env in ({"KGATE_PACKAGE_DIR": str(ro_dir)}, {"KGATE_PACKAGE_DIR": str(self.tmp / "missing")}):
-            notes.clear()
+            fallbacks.clear()
             os.utime(state_dir, (sentinel, sentinel))
             os.utime(work_dir, (sentinel, sentinel))
-            with K.open_package_file(str(work_dir), str(state_dir), env=bad_env, note=notes.append) as f:
+            with K.open_package_file(str(work_dir), str(state_dir), env=bad_env, on_fallback=fallbacks.append) as f:
                 self._assert_package_dir(f, state_dir, untouched_dirs=(work_dir,), mtime_sentinel=sentinel)
                 self.assertEqual(os.listdir(state_dir), [])
-            self.assertEqual(len(notes), 1)
-            self.assertIn(bad_env["KGATE_PACKAGE_DIR"], notes[0])
-            self.assertIn(str(state_dir), notes[0])
+            self.assertEqual(len(fallbacks), 1)
+            self.assertEqual(fallbacks[0]["preferred"], bad_env["KGATE_PACKAGE_DIR"])
+            self.assertEqual(fallbacks[0]["used"], str(state_dir))
+            self.assertTrue(fallbacks[0]["error"])
 
-        notes.clear()
+        fallbacks.clear()
         os.utime(state_dir, (sentinel, sentinel))
-        with K.open_package_file(str(ro_dir), str(state_dir), env={}, note=notes.append) as f:
+        with K.open_package_file(str(ro_dir), str(state_dir), env={}, on_fallback=fallbacks.append) as f:
             self._assert_package_dir(f, state_dir, mtime_sentinel=sentinel)
             self.assertEqual(os.listdir(state_dir), [])
-        self.assertEqual(len(notes), 1)
-        self.assertIn(str(ro_dir), notes[0])
-        self.assertIn(str(state_dir), notes[0])
+        self.assertEqual(len(fallbacks), 1)
+        self.assertEqual(fallbacks[0]["preferred"], str(ro_dir))
+        self.assertEqual(fallbacks[0]["used"], str(state_dir))
+        self.assertTrue(fallbacks[0]["error"])
 
     def test_package_uses_work_folder_and_keeps_state_files(self):
         before_repo = sorted(os.listdir(self.repo))
@@ -8452,8 +8454,8 @@ class PackageDir(unittest.TestCase):
 
         done = self.kgate("--", "sh", "-c", 'ls -a; echo ok > "$KGATE_OUT/result.txt"')
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertNotIn("could not open shipping package", done.stdout)
         rec = self.records()[-1]
+        self.assertNotIn("package_fallback", rec)
         self.assertTrue((kgate_state / "log.jsonl").is_file())
         self.assertTrue((kgate_state / (rec["id"] + ".log")).is_file())
         self.assertEqual((kgate_state / (rec["id"] + ".out") / "result.txt").read_text(), "ok\n")
@@ -8492,16 +8494,18 @@ class PackageDir(unittest.TestCase):
             if Path("/proc/self/fd").is_dir():
                 self._assert_package_dir(proc.pid, kgate_state, excluded_dirs=(self.repo,))
             self.assertEqual(os.stat(self.repo).st_mtime, sentinel)
-            self.assertIn("could not open shipping package in %s" % bad, seen)
-            self.assertIn("using %s" % state_str, seen)
+            self.assertNotIn("could not open shipping package", seen)
             os.kill(proc.pid, signal.SIGKILL)
             proc.wait(timeout=30)
             self.assertEqual([p.name for p in kgate_state.iterdir() if p.name.startswith("tmp")], [])
 
         done = self.kgate("--", "true", env={"KGATE_PACKAGE_DIR": str(ro_pkg)})
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertIn("could not open shipping package in %s" % ro_pkg, done.stdout)
-        self.assertIn("using %s" % state_str, done.stdout)
+        self.assertNotIn("could not open shipping package", done.stdout)
+        fb = self.records()[-1].get("package_fallback")
+        self.assertEqual(fb["preferred"], str(ro_pkg))
+        self.assertEqual(fb["used"], state_str)
+        self.assertTrue(fb["error"])
 
     def test_package_falls_back_to_state_when_work_folder_unwritable(self):
         self.repo.chmod(0o555)
@@ -8512,16 +8516,18 @@ class PackageDir(unittest.TestCase):
         proc, seen = self._pending_client()
         if Path("/proc/self/fd").is_dir():
             self._assert_package_dir(proc.pid, kgate_state, excluded_dirs=(self.repo,))
-        self.assertIn("could not open shipping package in %s" % self.repo.resolve(), seen)
-        self.assertIn("using %s" % state_str, seen)
+        self.assertNotIn("could not open shipping package", seen)
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=30)
         self.assertEqual([p.name for p in kgate_state.iterdir() if p.name.startswith("tmp")], [])
 
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertIn("could not open shipping package in %s" % self.repo.resolve(), done.stdout)
-        self.assertIn("using %s" % state_str, done.stdout)
+        self.assertNotIn("could not open shipping package", done.stdout)
+        fb = self.records()[-1].get("package_fallback")
+        self.assertEqual(fb["preferred"], str(self.repo.resolve()))
+        self.assertEqual(fb["used"], state_str)
+        self.assertTrue(fb["error"])
 
 
 if __name__ == "__main__":
