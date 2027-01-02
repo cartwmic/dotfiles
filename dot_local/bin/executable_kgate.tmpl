@@ -70,6 +70,9 @@ pod side is a POSIX sh script that prints the same markers. See "A second cluste
 
 Env: KGATE_SSH (default: ~/.config/kgate/host, rendered from the chezmoi data keys sshHosts.kgate and the optional sshHosts.kgateFallback), KGATE_SSH_KEY (default ~/.ssh/homelab).
 Either one is a single user@address or an ordered list (commas or lines). At job start kgate uses the first host that answers ssh and says which.
+{{- if eq .profile "personal" }}
+KGATE_PACKAGE_DIR (personal profile) optionally names the folder for the unlinked shipping archive (default: the worktree root, falling back to state on OSError, recorded as package_fallback in log.jsonl).
+{{- end }}
 The same file runs in the pod as `kgate.py --pod JOB.json`: it verifies the tree hash, checks the tool versions,
 runs CMD and reports peak memory. Needs python3 3.11+ in the image.
 """
@@ -2448,6 +2451,20 @@ def state_dir():
     return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "kgate")
 
 
+def open_package_file(work_dir, state_dir, env=None, on_fallback=None):
+    """Unlinked temporary file for the shipping archive: on personal, KGATE_PACKAGE_DIR when set and writable, else work_dir, falling back to state_dir on OSError; on other profiles, state_dir."""
+{{- if eq .profile "personal" }}
+    env = os.environ if env is None else env
+    preferred = env.get("KGATE_PACKAGE_DIR") or work_dir
+    try:
+        return tempfile.TemporaryFile(dir=preferred)
+    except OSError as e:
+        if on_fallback is not None:
+            on_fallback({"preferred": preferred, "used": state_dir, "error": e.strerror or str(e)})
+{{- end }}
+    return tempfile.TemporaryFile(dir=state_dir)
+
+
 def proc_identity(pid):
     """(start, command) of the live process `pid`, or None when it is gone (a zombie counts as gone).
     Both are compared as opaque text: the same process always gives the same pair, and a recycled pid does not."""
@@ -3872,13 +3889,13 @@ class Job:
     # -- the whole job
 
     def run(self):
-        with tempfile.TemporaryFile(dir=self.state) as snapshot:
-            return self.run_snapshot(snapshot)
-
-    def run_snapshot(self, snapshot):
-        o = self.o
         skipped = []
         wt, common, files = worktree(os.getcwd(), skipped)
+        with open_package_file(wt, self.state, on_fallback=lambda info: self.rec.__setitem__("package_fallback", info)) as snapshot:
+            return self.run_snapshot(snapshot, wt, common, files, skipped)
+
+    def run_snapshot(self, snapshot, wt, common, files, skipped):
+        o = self.o
         self.rec["repo"] = repo_name(wt, common)
         head = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.rec["head"] = head.stdout.decode().strip() or None
