@@ -1511,8 +1511,50 @@ def gh_json(*args):
         return None
 
 
-def gitea_pull(gf, slug, number, host=None):
-    """Read one pull request from Gitea in the same shape as `gh pr view`. Returns None only on authenticated 404; raises Failure on server/network/auth errors."""
+def pull_matches(pull, slug, number, expected_head):
+    """One rule for whether a pull answer (cached, forward, or fallback) belongs to (slug, number, expected_head)."""
+    if not isinstance(pull, dict):
+        return False
+    if str(pull.get("repo") or "").lower() != slug.lower():
+        return False
+    if pull.get("number") != int(number):
+        return False
+    if not expected_head:
+        return True
+    if pull.get("headRefOid") == expected_head:
+        return True
+    return expected_head in (pull.get("commits") or ())
+
+
+def github_pull(slug, number):
+    """Read one pull request from GitHub with its repo, number, head and commit ids."""
+    raw = gh_json("pr", "view", str(number), "-R", slug, "--json", "state,mergeCommit,files,headRefOid,commits,number,url")
+    if not isinstance(raw, dict):
+        return None
+    repo = slug
+    if isinstance(raw.get("url"), str):
+        m = re.match(r"https?://[^/]+/([^/]+/[^/]+)/pull/\d+", raw["url"])
+        if m:
+            repo = m.group(1)
+    pr_num = int(raw["number"]) if raw.get("number") is not None else int(number)
+    commits = [
+        c["oid"] if isinstance(c, dict) else c
+        for c in (raw.get("commits") or [])
+        if (isinstance(c, dict) and c.get("oid")) or isinstance(c, str)
+    ]
+    return {
+        "repo": repo,
+        "number": pr_num,
+        "state": raw.get("state"),
+        "mergeCommit": raw.get("mergeCommit"),
+        "headRefOid": str(raw.get("headRefOid") or ""),
+        "commits": commits,
+        "files": raw.get("files") or [],
+    }
+
+
+def gitea_pull(gf, slug, number, host=None, expected_head=""):
+    """Read one pull request from Gitea in the same shape as `github_pull`. Returns None only on authenticated 404; raises Failure on server/network/auth errors."""
     if gf is None:
         return None
     try:
@@ -1532,6 +1574,14 @@ def gitea_pull(gf, slug, number, host=None):
     else:
         state = "CLOSED"
     sha = pull.get("merge_commit_sha") or pull.get("merged_commit_sha") or ""
+    head_sha = str((pull.get("head") or {}).get("sha") or "")
+    commits = [head_sha] if head_sha else []
+    if expected_head and head_sha != expected_head:
+        try:
+            raw_commits = gf.paged("/repos/%s/pulls/%s/commits" % (slug, number), host=host)
+        except (gf.GiteaError, OSError, ValueError) as exc:
+            raise Failure("cannot read commits for pull %s %s from Gitea (%s)" % (slug, number, exc)) from exc
+        commits = [str(c.get("sha") or "") for c in raw_commits if isinstance(c, dict) and c.get("sha")]
     files = []
     if state == "MERGED" and IN_USE.get(slug) == "installed":
         try:
@@ -1539,55 +1589,44 @@ def gitea_pull(gf, slug, number, host=None):
         except (gf.GiteaError, OSError, ValueError) as exc:
             raise Failure("cannot read files for pull %s %s from Gitea (%s)" % (slug, number, exc)) from exc
         files = [{"path": f["filename"]} for f in raw_files if isinstance(f, dict) and f.get("filename")]
+    repo_name = str(((pull.get("base") or {}).get("repo") or {}).get("full_name") or slug)
+    pr_num = int(pull["number"]) if pull.get("number") is not None else int(number)
     return {
+        "repo": repo_name,
+        "number": pr_num,
         "state": state,
         "mergeCommit": {"oid": sha} if sha else None,
-        "headRefOid": str((pull.get("head") or {}).get("sha") or ""),
+        "headRefOid": head_sha,
+        "commits": commits,
         "files": files,
-        "_mirror": bool(((pull.get("base") or {}).get("repo") or {}).get("mirror")),
     }
 
 
 def kept_pull(repo, number, expected_head="", gf=None):
     """Read one pull request from GitHub or Gitea, keeping merged answers permanently and open ones for ten minutes."""
     name = "pull %s %s" % (repo, number)
+    forge, slug, host = repo_spec(repo, gf)
     path = log_path().parent / "plane-item-reads" / (quote(name) + ".json")
     with suppress(OSError, ValueError):
         saved = json.loads(path.read_text())
         mtime = path.stat().st_mtime
         lasts = float("inf") if saved.get("state") == "MERGED" else 600
-        same_head = not expected_head or expected_head in (saved.get("headRefOid"), saved.get("checked_head"))
-        if time.time() - mtime < lasts and same_head:
+        if time.time() - mtime < lasts and pull_matches(saved, slug, number, expected_head):
             return saved
-    forge, slug, host = repo_spec(repo, gf)
     if forge == "gitea":
-        found = gitea_pull(gf, slug, number, host)
-        if found is None:
-            raise Failure("cannot read %s from Gitea" % name)
+        found = gitea_pull(gf, slug, number, host, expected_head=expected_head)
     elif forge == "github":
-        found = gh_json("pr", "view", str(number), "-R", slug, "--json", "state,mergeCommit,files,headRefOid")
-        if found is None:
-            raise Failure("cannot read %s from GitHub" % name)
+        found = github_pull(slug, number)
     else:
-        gh_pull = gh_json("pr", "view", str(number), "-R", slug, "--json", "state,mergeCommit,files,headRefOid")
-        if gh_pull is None:
-            gt_pull = gitea_pull(gf, slug, number)
-            if gt_pull is None or (expected_head and gt_pull.get("headRefOid") != expected_head and gt_pull.get("_mirror")):
-                raise Failure("cannot read %s from GitHub or Gitea" % name)
-            found = gt_pull
-        elif expected_head and gh_pull.get("headRefOid") != expected_head and gf is not None:
-            gt_pull = gitea_pull(gf, slug, number)
-            if gt_pull is not None and (gt_pull.get("headRefOid") == expected_head or not gt_pull.get("_mirror")):
-                found = gt_pull
-            else:
-                found = gh_pull
-        else:
+        gh_pull = github_pull(slug, number)
+        if pull_matches(gh_pull, slug, number, expected_head):
             found = gh_pull
-    stored = {k: v for k, v in found.items() if k != "_mirror"}
-    if expected_head:
-        stored["checked_head"] = expected_head
-    keep(path, stored)
-    return stored
+        else:
+            found = gitea_pull(gf, slug, number, expected_head=expected_head)
+    if not pull_matches(found, slug, number, expected_head):
+        raise Failure("cannot read %s" % name)
+    keep(path, found)
+    return found
 
 
 def last_installation(root):

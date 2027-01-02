@@ -520,14 +520,20 @@ class PlaneItemTests(unittest.TestCase):
         (root / "dotfiles-apply/log.jsonl").write_text(json.dumps(dict(outcome="applied", dry_run=False, commit=commit, left=[])) + "\n")
 
         gitea_pulls = {
-            ("cartwmic/home-app", "2"): dict(state="closed", merged=True, merge_commit_sha="m-wp-2", head=dict(sha="head-wp-2"), base=dict(repo=dict(mirror=False))),
-            ("cartwmic/home-app", "3"): dict(state="open", merged=False, merge_commit_sha="", head=dict(sha="head-wp-3"), base=dict(repo=dict(mirror=False))),
-            ("cartwmic/home-app", "4"): dict(state="closed", merged=False, merge_commit_sha="", head=dict(sha="head-wp-4"), base=dict(repo=dict(mirror=False))),
-            ("cartwmic/migrated", "1"): dict(state="open", merged=False, merge_commit_sha="", head=dict(sha="new-gt-sha"), base=dict(repo=dict(mirror=False))),
-            ("cartwmic/dotfiles", "77"): dict(state="closed", merged=True, merge_commit_sha=commit, head=dict(sha="head-dot-77"), base=dict(repo=dict(mirror=False))),
-            ("cartwmic/mirrored-gh", "5"): dict(state="closed", merged=True, merge_commit_sha="m-old", head=dict(sha="stale-mirror-sha"), base=dict(repo=dict(mirror=True))),
+            ("cartwmic/home-app", "2"): dict(number=2, state="closed", merged=True, merge_commit_sha="m-wp-2", head=dict(sha="head-wp-2"), base=dict(repo=dict(full_name="cartwmic/home-app", mirror=False))),
+            ("cartwmic/home-app", "3"): dict(number=3, state="open", merged=False, merge_commit_sha="", head=dict(sha="head-wp-3"), base=dict(repo=dict(full_name="cartwmic/home-app", mirror=False))),
+            ("cartwmic/home-app", "4"): dict(number=4, state="closed", merged=False, merge_commit_sha="", head=dict(sha="head-wp-4"), base=dict(repo=dict(full_name="cartwmic/home-app", mirror=False))),
+            ("cartwmic/migrated", "1"): dict(number=1, state="open", merged=False, merge_commit_sha="", head=dict(sha="new-gt-sha"), base=dict(repo=dict(full_name="cartwmic/migrated", mirror=False))),
+            ("cartwmic/migrated", "6"): dict(number=6, state="closed", merged=True, merge_commit_sha="m-gt-6", head=dict(sha="other-gt-sha"), base=dict(repo=dict(full_name="cartwmic/migrated", mirror=False))),
+            ("cartwmic/dotfiles", "77"): dict(number=77, state="closed", merged=True, merge_commit_sha=commit, head=dict(sha="head-dot-77"), base=dict(repo=dict(full_name="cartwmic/dotfiles", mirror=False))),
+            ("cartwmic/mirrored-gh", "5"): dict(number=5, state="closed", merged=True, merge_commit_sha="m-old", head=dict(sha="stale-mirror-sha"), base=dict(repo=dict(full_name="cartwmic/mirrored-gh", mirror=True))),
         }
         gitea_files = {("cartwmic/dotfiles", "77"): [dict(filename="dot_local/bin/executable_plane-item")]}
+        gitea_commits = {
+            ("cartwmic/migrated", "6"): [dict(sha="other-gt-sha")],
+            ("cartwmic/mirrored-gh", "5"): [dict(sha="stale-mirror-sha")],
+            ("cartwmic/migrated", "1"): [dict(sha="new-gt-sha")],
+        }
         gitea_hits = []
         gitea_down = [False]
 
@@ -546,11 +552,13 @@ class PlaneItemTests(unittest.TestCase):
                     self.send_response(404)
                     self.end_headers()
                     return
-                m = re.fullmatch(r"/api/v1/repos/([^/]+/[^/]+)/pulls/(\d+)(/files)?", path)
+                m = re.fullmatch(r"/api/v1/repos/([^/]+/[^/]+)/pulls/(\d+)(/files|/commits)?", path)
                 if m:
                     key = (m.group(1), m.group(2))
-                    if m.group(3):
+                    if m.group(3) == "/files":
                         body = gitea_files.get(key)
+                    elif m.group(3) == "/commits":
+                        body = gitea_commits.get(key, [])
                     else:
                         body = gitea_pulls.get(key)
                     if body is not None:
@@ -577,8 +585,11 @@ class PlaneItemTests(unittest.TestCase):
                       "while [ $# -gt 0 ]; do if [ \"$1\" = \"-R\" ]; then repo=$2; break; fi; shift; done\n"
                       "printf '%s#%s\\n' \"$repo\" \"$num\" >> \"$here/gh_hits\"\n"
                       "case \"$repo#$num\" in\n"
-                      "  cartwmic/migrated#1) printf '%s\\n' '{\"state\":\"MERGED\",\"mergeCommit\":{\"oid\":\"old-gh-merge\"},\"headRefOid\":\"old-gh-sha\",\"files\":[]}' ;;\n"
-                      "  cartwmic/dotfiles#88) printf '%s\\n' '{\"state\":\"OPEN\",\"mergeCommit\":null,\"headRefOid\":\"newer-gh-sha\",\"files\":[]}' ;;\n"
+                      "  cartwmic/migrated#1) printf '%s\\n' '{\"number\":1,\"url\":\"https://github.com/cartwmic/migrated/pull/1\",\"state\":\"MERGED\",\"mergeCommit\":{\"oid\":\"old-gh-merge\"},\"headRefOid\":\"old-gh-sha\",\"commits\":[{\"oid\":\"old-gh-sha\"}],\"files\":[]}' ;;\n"
+                      "  cartwmic/migrated#6) [ -f \"$here/gh_down\" ] && exit 1; printf '%s\\n' '{\"number\":6,\"url\":\"https://github.com/cartwmic/migrated/pull/6\",\"state\":\"OPEN\",\"mergeCommit\":null,\"headRefOid\":\"real-gh-6-sha\",\"commits\":[{\"oid\":\"real-gh-6-sha\"}],\"files\":[]}' ;;\n"
+                      "  cartwmic/dotfiles#88) printf '%s\\n' '{\"number\":88,\"url\":\"https://github.com/cartwmic/dotfiles/pull/88\",\"state\":\"OPEN\",\"mergeCommit\":null,\"headRefOid\":\"newer-gh-sha\",\"commits\":[{\"oid\":\"reviewed-gh-sha\"},{\"oid\":\"newer-gh-sha\"}],\"files\":[]}' ;;\n"
+                      "  cartwmic/dotfiles#89) printf '%s\\n' '{\"number\":89,\"url\":\"https://github.com/cartwmic/dotfiles/pull/89\",\"state\":\"MERGED\",\"mergeCommit\":{\"oid\":\"m-89\"},\"headRefOid\":\"unrelated-merged-sha\",\"commits\":[{\"oid\":\"unrelated-merged-sha\"}],\"files\":[]}' ;;\n"
+                      "  cartwmic/dotfiles#90) printf '%s\\n' '{\"number\":999,\"url\":\"https://github.com/cartwmic/other/pull/999\",\"state\":\"MERGED\",\"mergeCommit\":{\"oid\":\"m-90\"},\"headRefOid\":\"head-90\",\"commits\":[{\"oid\":\"head-90\"}],\"files\":[]}' ;;\n"
                       "  *) exit 1 ;;\n"
                       "esac\n")
         gh.chmod(0o755)
@@ -598,17 +609,34 @@ class PlaneItemTests(unittest.TestCase):
         (records / "actions.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
         env = self.env(XDG_STATE_HOME=str(root), PATH="%s:%s" % (tools, os.environ["PATH"]),
                        GITEA_API_URL="http://127.0.0.1:%d/api/v1" % gitea.server_address[1])
-        # Legacy pre-upgrade cached GitHub MERGED file (no headRefOid/checked_head, newer mtime) must NOT shadow Gitea PR #1.
+        # Cache check: mismatched cached files (wrong repo, wrong number, wrong head, or legacy missing fields) must all miss and never shadow Gitea PR #1.
         cache_dir = self.log.parent / "plane-item-reads"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        (cache_dir / (urllib.parse.quote("pull cartwmic/migrated 1", safe="") + ".json")).write_text(
-            json.dumps(dict(state="MERGED", mergeCommit=dict(oid="old-gh-merge"), files=[])))
-        # Unauthenticated Gitea 404 (private repo hidden without token) must fail closed and NOT cache the stale GitHub merge.
+        migrated_cache = cache_dir / (urllib.parse.quote("pull cartwmic/migrated 1", safe="") + ".json")
+        for bad_saved in (
+            dict(repo="cartwmic/other", number=1, state="MERGED", mergeCommit=dict(oid="old-gh-merge"), headRefOid="new-gt-sha", commits=["new-gt-sha"], files=[]),
+            dict(repo="cartwmic/migrated", number=99, state="MERGED", mergeCommit=dict(oid="old-gh-merge"), headRefOid="new-gt-sha", commits=["new-gt-sha"], files=[]),
+            dict(state="MERGED", mergeCommit=dict(oid="old-gh-merge"), files=[]),
+            dict(repo="cartwmic/migrated", number=1, state="MERGED", mergeCommit=dict(oid="old-gh-merge"), headRefOid="old-gh-sha", commits=["old-gh-sha"], files=[]),
+        ):
+            migrated_cache.write_text(json.dumps(bad_saved))
+            gitea_down[0] = True
+            miss_run = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-2=2027-01-01T17:00:00Z", env=env)
+            gitea_down[0] = False
+            self.assertEqual(miss_run.returncode, 0, miss_run.stderr)
+            self.assertEqual(json.loads(miss_run.stdout), [], f"mismatched cache entry {bad_saved} must miss")
+        # Unauthenticated Gitea 404 (private repo hidden without token) must fail closed and NOT overwrite/cache the stale GitHub merge.
         no_tok_env = {**env, "GITEA_TOKEN": ""}
         unauth_run = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-2=2027-01-01T17:00:00Z", env=no_tok_env)
         self.assertEqual(unauth_run.returncode, 0, unauth_run.stderr)
         self.assertEqual(json.loads(unauth_run.stdout), [], "signed-out 404 on Gitea must fail closed")
         self.assertIn("AGENT-2", self.rows()[-1]["failed"][0])
+        # Authenticated Gitea 404 (e.g. token lacks repo access) with mismatched GitHub MERGED PR must ALSO fail closed and never store the wrong merge.
+        saved_migrated = gitea_pulls.pop(("cartwmic/migrated", "1"))
+        auth_404_run = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-2=2027-01-01T17:00:00Z", env=env)
+        self.assertEqual(auth_404_run.returncode, 0, auth_404_run.stderr)
+        self.assertEqual(json.loads(auth_404_run.stdout), [], "authenticated 404 must not accept mismatched GitHub merge")
+        gitea_pulls[("cartwmic/migrated", "1")] = saved_migrated
         # First read with Gitea temporarily returning 502: migrated repo AGENT-2 must fail cleanly and NOT cache the stale GitHub merge.
         gitea_down[0] = True
         down_run = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-2=2027-01-01T17:00:00Z", env=env)
@@ -623,16 +651,16 @@ class PlaneItemTests(unittest.TestCase):
         by_key = {f["key"]: tuple(f[k] for k in ("requested", "open", "merged", "live")) for f in json.loads(done.stdout)}
         self.assertEqual(by_key["AGENT-1"], (True, 1, 1, 0), "merged PR #2 + open PR #3 on Gitea, closed unmerged #4 ignored")
         self.assertEqual(by_key["AGENT-2"], (True, 1, 0, 0), "after Gitea recovers, migrated repo picks Gitea open PR #1 matching head, not stale GitHub merged PR #1")
-        self.assertEqual(by_key["AGENT-3"], (True, 1, 1, 1), "explicit Gitea host for dotfiles checks installed files and open GitHub PR pushed after review stays open")
+        self.assertEqual(by_key["AGENT-3"], (True, 1, 1, 1), "explicit Gitea host for dotfiles checks installed files and open GitHub PR pushed after review matches via commits")
         self.assertIn("/api/v1/repos/cartwmic/dotfiles/pulls/77/files", gitea_hits)
-        # Merged Gitea PR #2 and open GitHub PR #88 (pushed after review) both hit cache on a second read.
+        # Cache check: matching merged Gitea PR #2 and open GitHub PR #88 (matched via commits) both hit cache on a second read.
         hits_before = gitea_hits.count("/api/v1/repos/cartwmic/home-app/pulls/2")
         gh_hits_before = (tools / "gh_hits").read_text().count("cartwmic/dotfiles#88")
         done2 = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:00:00Z", "AGENT-3=2027-01-01T17:00:00Z", env=env)
         self.assertEqual(done2.returncode, 0, done2.stderr)
         self.assertEqual(gitea_hits.count("/api/v1/repos/cartwmic/home-app/pulls/2"), hits_before)
         self.assertEqual((tools / "gh_hits").read_text().count("cartwmic/dotfiles#88"), gh_hits_before)
-        # An explicit GitHub URL never falls back to Gitea when GitHub fails.
+        # Forward look: explicit GitHub URL never falls back to Gitea when GitHub fails.
         (records / "actions.jsonl").write_text(json.dumps(dict(
             ts="2027-01-01T17:01:00Z", action="review", stage="evidence", intent="a",
             repo="https://github.com/cartwmic/home-app", pr=2, head="head-wp-2",
@@ -642,14 +670,41 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(done3.returncode, 0, done3.stderr)
         self.assertEqual(json.loads(done3.stdout), [], "explicit GitHub URL fails instead of falling back to Gitea")
         self.assertEqual(gitea_hits.count("/api/v1/repos/cartwmic/home-app/pulls/2"), hits_explicit)
-        # When GitHub fails, a Gitea mirror PR with a different head must not be accepted as a fallback.
+        # Forward look: a MERGED PR with another head (or wrong repo/number) is rejected and NEVER stored in cache.
+        for bad_pr, bad_head, label in [(89, "expected-89-sha", "merged PR with another head"), (90, "head-90", "wrong repo/number")]:
+            (records / "actions.jsonl").write_text(json.dumps(dict(
+                ts="2027-01-01T17:02:30Z", action="review", stage="evidence", intent="a",
+                repo="https://github.com/cartwmic/dotfiles", pr=bad_pr, head=bad_head,
+            )) + "\n")
+            bad_cache = cache_dir / (urllib.parse.quote(f"pull https://github.com/cartwmic/dotfiles {bad_pr}", safe="") + ".json")
+            res = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:02:40Z", env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(res.stdout), [], f"{label} must be rejected")
+            self.assertFalse(bad_cache.exists(), f"{label} must never be stored in cache")
+        # Fallback: when GitHub fails on a migrated non-mirror repo, a same-number Gitea MERGED PR with another head must be rejected and NOT cached, then GitHub recovery reads the real PR.
+        (tools / "gh_down").write_text("1")
         (records / "actions.jsonl").write_text(json.dumps(dict(
             ts="2027-01-01T17:03:00Z", action="review", stage="evidence", intent="a",
+            repo="cartwmic/migrated", pr=6, head="real-gh-6-sha",
+        )) + "\n")
+        pr6_cache = cache_dir / (urllib.parse.quote("pull cartwmic/migrated 6", safe="") + ".json")
+        done4 = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:03:10Z", env=env)
+        self.assertEqual(done4.returncode, 0, done4.stderr)
+        self.assertEqual(json.loads(done4.stdout), [], "non-mirror Gitea merged PR with another head must not satisfy failed GitHub read")
+        self.assertFalse(pr6_cache.exists(), "mismatched fallback PR must never be stored in cache")
+        (tools / "gh_down").unlink()
+        done5 = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:03:20Z", env=env)
+        self.assertEqual(done5.returncode, 0, done5.stderr)
+        self.assertEqual(json.loads(done5.stdout)[0]["open"], 1, "after GitHub recovers, the real GitHub PR #6 is read")
+        self.assertEqual(json.loads(done5.stdout)[0]["merged"], 0)
+        # Fallback: when GitHub fails, a Gitea mirror PR with another head is also rejected and never cached.
+        (records / "actions.jsonl").write_text(json.dumps(dict(
+            ts="2027-01-01T17:03:30Z", action="review", stage="evidence", intent="a",
             repo="cartwmic/mirrored-gh", pr=5, head="real-gh-sha",
         )) + "\n")
-        done4 = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:04:00Z", env=env)
-        self.assertEqual(done4.returncode, 0, done4.stderr)
-        self.assertEqual(json.loads(done4.stdout), [], "mismatched Gitea mirror must not satisfy failed GitHub read")
+        done6 = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:04:00Z", env=env)
+        self.assertEqual(done6.returncode, 0, done6.stderr)
+        self.assertEqual(json.loads(done6.stdout), [], "mismatched Gitea mirror must not satisfy failed GitHub read")
 
     def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
         self.state.update(identifier="AGENT", items=items(2, "s-prog"))
