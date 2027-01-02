@@ -20,6 +20,7 @@ type Payload = {
   ready?: boolean;
   objectionUrgent?: boolean;
   notifyThreadId?: string;
+  silentNotice?: boolean;
 };
 // What the steps after the merge need of a PR, as it was when the merge was sent.
 const noteOf = (repo: string, { pr, head, title, branch, body, repaired }: Pin) => ({ pr, head, title, ...(repaired ? { repaired } : {}), plane: field(body, "Plane"),
@@ -285,18 +286,20 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     ...(merged ? [] : [detail || (mergeState.status === "unknown" ? "merge status unknown (" + mergeState.detail + ")" : "run did not complete before merge")]),
     nextLine,
   ].join(" | ");
-  const res = await endNoticeOnce(ownerRun, "land", runId, {
-    run: p.change_id,
-    threadId: notify.threadId,
-    threadSource: notify.source,
-    job: jobAt(notify.threadId, askedAt(p.change_id)),
-  }, { outcome, summary });
+  const res = p.silentNotice
+    ? { ok: false, detail: "silentNotice" }
+    : await endNoticeOnce(ownerRun, "land", runId, {
+        run: p.change_id,
+        threadId: notify.threadId,
+        threadSource: notify.source,
+        job: jobAt(notify.threadId, askedAt(p.change_id)),
+      }, { outcome, summary });
   const noticeRow = {
     ts: new Date().toISOString(),
     change_id: p.change_id,
     action: "end-notice",
     stage: "notify",
-    outcome: res.ok ? "sent" : (notify.threadId ? "failed" : "skipped"),
+    outcome: p.silentNotice ? "skipped" : (res.ok ? "sent" : (notify.threadId ? "failed" : "skipped")),
     duration_ms: Math.max(0, Date.now() - noticeStart),
     run: runId || "unknown",
     repo: p.repo,
@@ -326,7 +329,7 @@ workflow("land", {
     repo: Schema.String, project: Schema.String, projectPath: Schema.String,
     prs: Schema.Array(Schema.Number), heads: Schema.Array(Schema.String), override: Schema.String, change_id: Schema.String,
     notifyThreadId: Schema.optionalKey(Schema.String), ready: Schema.optionalKey(Schema.Boolean),
-    objectionUrgent: Schema.optionalKey(Schema.Boolean),
+    objectionUrgent: Schema.optionalKey(Schema.Boolean), silentNotice: Schema.optionalKey(Schema.Boolean),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
   // T3 runs onEnd only when a run actually terminates (cancelled/failed), never
@@ -542,6 +545,7 @@ workflow("land", {
     }
     const tell = (name: string, thread: () => Promise<string>, toOwner: boolean) => once(name, async () => {
       if (mergeStatusForRun(run.id).told) return;
+      if (p.silentNotice && !toOwner) return;
       // An override needs no review, but the message still says what a review found.
       const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
       const catchUp = noticeSetting() === "catch-up";

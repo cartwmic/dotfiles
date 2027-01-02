@@ -216,7 +216,8 @@ function askOwner(record, sendWithMissing, file) {
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
   const id = workflow(name, change_id, { repo, project: evidence("project", projectPath), projectPath, ...request, change_id,
-    ...(thread ? { notifyThreadId: thread } : {}) });
+    ...(thread ? { notifyThreadId: thread } : {}),
+    ...(process.env.CHANGE_SILENT_NOTICE === "1" ? { silentNotice: true } : {}) });
   console.log("Started. Read t3 workflow show " + id + " and change replay " + change_id);
   return { run: id, repo };
 }

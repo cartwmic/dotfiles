@@ -15,7 +15,7 @@ import { actionLines, addEntry, askedAt, landIo, openReport, readRecord, reviewE
 import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 
 const { workflow, agent } = T3;
-type Payload = { repo: string; project: string; projectPath: string; pr: number; change_id: string; notifyThreadId?: string };
+type Payload = { repo: string; project: string; projectPath: string; pr: number; change_id: string; notifyThreadId?: string; silentNotice?: boolean };
 // What one reviewer reads in this round: the diff from `from` to the head, and the fixes to recheck.
 // `settled` says what became of its last doubt and when to say it again, if the lead or the owner answered it.
 type Job = { seat: Reviewer; history?: string; kind: "full" | "fixes"; from: string; conflict: boolean; fixed: (Finding & { reason?: string })[]; before?: Reviewed; settled?: string; answered?: Answered[]; refused?: Finding[]; thread?: string };
@@ -118,6 +118,7 @@ export function brief(p: Payload, item: Loaded & { evidence?: string }, job: Job
 const keyOf = (item: Loaded) => item.intent.plane.slice("Plane: ".length);
 
 async function notify(p: Payload, runId: string | undefined, outcome: string, summary: string, job?: string) {
+  if (p.silentNotice) return;
   const { threadId, source } = readThreadId(p.notifyThreadId);
   await endNoticeOnce((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), "review", runId,
     { run: p.change_id, threadId, threadSource: source, job: job ?? jobAt(threadId, askedAt(p.change_id)) }, { outcome, summary: p.repo + "#" + p.pr + ": " + summary });
@@ -152,6 +153,7 @@ workflow("review", {
   payload: Schema.Struct({
     repo: Schema.String, project: Schema.String, projectPath: Schema.String, pr: Schema.Number,
     change_id: Schema.String, notifyThreadId: Schema.optionalKey(Schema.String),
+    silentNotice: Schema.optionalKey(Schema.Boolean),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
   onEnd: Effect.fn(function* (p: Payload, end: { id?: string; outcome?: string; reason?: string }) {
@@ -341,6 +343,7 @@ workflow("review", {
   let earlyCircles = "";
   const reading = new Set(jobs.map(job => job.seat.name));
   const tellFirst = (seat: Reviewer, count: number, linkReason: string) => attempt("first-serious" + s, "notice", async () => {
+    if (p.silentNotice) return false;
     const { threadId } = readThreadId(p.notifyThreadId);
     if (!threadId) return false;
     const linkNote = linkReason ? " This looks like it is going in circles: " + linkReason + "." : "";
@@ -352,6 +355,7 @@ workflow("review", {
     return true;
   });
   const tellCircles = (seat: Reviewer, linkReason: string) => attempt("first-circles" + s, "notice", async () => {
+    if (p.silentNotice) return false;
     const { threadId } = readThreadId(p.notifyThreadId);
     if (!threadId) return false;
     const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
