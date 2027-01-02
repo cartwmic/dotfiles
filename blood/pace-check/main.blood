@@ -470,7 +470,7 @@ priv fn read_last_nonempty_line(path: str) -> str needs { std.sys.Fs } {
     result.trim().clone()
 }
 
-priv fn previous_gemini_input(path: str, prompt: str, enveloped: bool) -> bool needs { std.sys.Fs } {
+priv fn previous_gemini_input(path: str, prompt: str) -> bool needs { std.sys.Fs } {
     if prompt.trim().is_empty() { return true }
     let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return false }
     let size = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => 0u64 }
@@ -479,8 +479,7 @@ priv fn previous_gemini_input(path: str, prompt: str, enveloped: bool) -> bool n
     while true {
         let .Some(tail) = read_tail(path, window) else { return false }
         if last_input(tail) is .Some(previous) {
-            let text = if enveloped { unwrap_request(previous) } else { previous }
-            return strip_t3_wrapper(text) == strip_t3_wrapper(prompt)
+            return strip_t3_wrapper(previous) == strip_t3_wrapper(prompt)
         }
         if window >= size { break }
         window *= 2u64
