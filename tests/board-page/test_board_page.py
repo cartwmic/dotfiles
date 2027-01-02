@@ -348,7 +348,7 @@ class PureCoreTests(unittest.TestCase):
         self.assertEqual(plan1["actions"][0]["patch"], {"priority": "medium"})
         self.assertEqual(plan1["actions"][0]["expected_content_sha"], "aaa1111111111111")
         self.assertEqual((plan1["actions"][1]["patch"], plan1["actions"][1]["new_group"]), ({}, "started"))
-        self.assertIn("Priority for the owner: medium.", plan1["actions"][1]["comment"])
+        self.assertIn("Priority for the owner: medium. Sent at 2026-12-25T01:00:00Z.", plan1["actions"][1]["comment"])
         low = {"AGENT-2": {**baseline["AGENT-2"], "priority": "low"}}
         raised = BP.plan_apply(low, {"schema": 2, "picks": {"AGENT-2": "now"}, "sentAt": "2026-12-25T01:00:00Z"}, [], "25 December 2026")
         self.assertEqual((raised["actions"][0]["patch"], raised["skipped"]), ({"priority": "medium"}, []))

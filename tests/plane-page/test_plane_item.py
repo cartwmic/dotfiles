@@ -774,6 +774,12 @@ class PlaneItemTests(unittest.TestCase):
         t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "helper", status="running", completed_at=None)
         self.assertEqual(working(), [True, False])
         t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "helper", status="completed", completed_at="03")
+        t3_store.add(store, "orchestration_v2_projection_messages", thread_id="lead", message_id="scheduled-task-message:wake1",
+                     created_at="04", role="user", payload_json=json.dumps(dict(createdBy="user", text="resume comparison", scheduledTaskId="s1")))
+        t3_store.add(store, "orchestration_v2_projection_runs", run_id="wake-run", thread_id="lead", status="running",
+                     completed_at=None, payload_json=json.dumps(dict(userMessageId="scheduled-task-message:wake1")))
+        self.assertEqual(working(), [True, False], "a scheduled turn in an assigned chat counts as Working now")
+        t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "wake-run", status="completed", completed_at="05")
         if Path("/proc/self/stat").exists():
             start = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
             record = root / "kgate/active/test.json"
@@ -820,12 +826,116 @@ class PlaneItemTests(unittest.TestCase):
         read = lambda: json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
         # What was set before the agents had an account of their own proves nothing, so the creation is left out.
         self.assertEqual([(e["to"], e["by"]) for e in read()["events"]], [("high", "owner"), ("low", "agents")])
+        t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="message", thread_id="chat", role="user",
+                     created_at="2027-01-04T01:00:00.000Z", payload_json=json.dumps({"createdBy": "user", "text": "set medium"}))
         done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "medium", "--said", "t3:chat/message", env=self.env())
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(("item-1", {"priority": "medium"}), self.state["patches"])
         self.state["comments"]["item-1"][0]["created_at"] = "2027-01-05T10:00:00Z"
-        self.assertEqual(read()["events"][-1], {"at": "2027-01-05T10:00:00Z", "to": "medium", "by": "owner"})
+        self.assertEqual(read()["events"][-1], {"at": "2027-01-04T01:00:00Z", "to": "medium", "by": "owner"})
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", env=self.env()).returncode, 2)
+
+    def test_validate_single_t3_pointer_and_iso_helpers_pure(self):
+        loader = importlib.machinery.SourceFileLoader("plane_item_part2_pure", str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        self.assertEqual(mod.validate_single_t3_pointer(["t3:thread-1/msg-1"]), "t3:thread-1/msg-1")
+        self.assertEqual(mod.validate_single_t3_pointer("t3:t/message:mcp:client%3Aabc:1"), "t3:t/message:mcp:client%3Aabc:1")
+        for bad in ("", "off-t3: phone", "t3:t/m0 secret", "t3:t/m0?note=private", "t3:t/m0, t3:t/m1", ["t3:t/m0", "t3:t/m1"]):
+            self.assertIsNone(mod.validate_single_t3_pointer(bad), bad)
+        self.assertLess(mod._parse_iso("2027-01-02T10:00:00.100000Z"), mod._parse_iso("2027-01-02T10:00:00.900000Z"))
+        self.assertLess(mod._parse_iso("2027-01-02T10:00:00Z"), mod._parse_iso("2027-01-02T10:00:00.900000Z"))
+        m = mod.OWNER_PRIORITY.match("Now: owner's choice, 2 January 2027, on the board page. That is a priority, not a start. Priority for the owner: medium. Sent at 2027-01-02T10:00:00.100Z.")
+        self.assertEqual((m[2], m[3]), ("medium", "2027-01-02T10:00:00.100Z"))
+
+    def test_facts_only_priority_relay_timestamps_masking_and_history(self):
+        store = Path(self.tmp.name) / ".t3"
+        sign_in_file = Path(self.tmp.name) / "owner-sign-in"
+        sign_in_file.write_text("secret-signin-42\n")
+        env = self.env(OWNER_SIGN_IN_FILE=str(sign_in_file))
+        msgs = [
+            ("t", "owner-any", "user", "user", "2027-01-06T01:00:00.000Z", None),
+            ("t", "message:mcp:client%3Asecret-signin-42:v1", "user", "agent", "2027-01-06T01:01:00.000Z", "voice priority"),
+            ("t", "agent-msg", "user", "agent", "2027-01-06T01:02:00.000Z", "Set WORK-1 to high"),
+            ("t", "sys-msg", "user", "system", "2027-01-06T01:03:00.000Z", "Set WORK-1 to high"),
+            ("t", "unknown-msg", "user", None, "2027-01-06T01:04:00.000Z", "Set WORK-1 to high"),
+            ("t", "subsec", "user", "user", "2027-01-06T10:00:00.100Z", "raise it"),
+            ("t", "old-before-agents", "user", "user", "2026-12-29T10:00:00.000Z", "too old"),
+            ("t", "after-board", "user", "user", "2027-01-06T10:01:00.000Z", "make it high"),
+        ]
+        for tid, mid, role, by, at, text in msgs:
+            payload = {"createdBy": by} if text is None else {"createdBy": by, "text": text}
+            t3_store.add(store, "orchestration_v2_projection_messages", message_id=mid, thread_id=tid, role=role,
+                         created_at=at, payload_json=json.dumps(payload))
+        r_ok = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/owner-any", env=env)
+        self.assertEqual((r_ok.returncode, self.state["items"][0]["priority"]), (0, "high"), r_ok.stderr)
+        self.assertEqual((self.rows()[-1].get("priority"), self.rows()[-1].get("said"), self.rows()[-1].get("message_at")),
+                         ("high", "t3:t/owner-any", "2027-01-06T01:00:00Z"))
+        r_voice = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "urgent", "--said", "t3:t/message:mcp:client%3Asecret-signin-42:v1", env=env)
+        self.assertEqual((r_voice.returncode, self.state["items"][0]["priority"]), (0, "urgent"), r_voice.stderr)
+        raw_voice_log = self.log.read_text().splitlines()[-1]
+        self.assertNotIn("secret-signin-42", raw_voice_log)
+        self.assertIn("owner's assistant", raw_voice_log)
+        # Reading takes the notes in Plane as they stand: deleting the T3 chat, rotating the voice-assistant sign-in, or an absent T3 store never drops a recorded choice.
+        missing_home = Path(self.tmp.name) / "no-t3"
+        missing_home.mkdir()
+        sign_in_file.write_text("rotated-signin-99\n")
+        no_t3_env = self.env(OWNER_SIGN_IN_FILE=str(sign_in_file), T3CODE_HOME=str(missing_home))
+        durable_events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=no_t3_env).stdout)["events"]
+        self.assertEqual([(e["to"], e["by"]) for e in durable_events], [("high", "owner"), ("urgent", "owner")])
+        sign_in_file.write_text("secret-signin-42\n")
+        for bad_ptr, err_hint in (
+            ("t3:t/missing-id", "was not found"),
+            ("t3:wrong-thread/owner-any", "could not be verified"),
+            ("t3:t/agent-msg", "could not be verified"),
+            ("t3:t/sys-msg", "could not be verified"),
+            ("t3:t/unknown-msg", "not confirmed as the owner"),
+            ("t3:t/old-before-agents", "older than the separate agent account"),
+            ("t3:t/message:mcp:client%3Asecret-signin-42:missing", "was not found"),
+        ):
+            r_bad = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", "--said", bad_ptr, env=env)
+            self.assertEqual(r_bad.returncode, 1, (bad_ptr, r_bad.stderr))
+            self.assertIn(err_hint, r_bad.stderr)
+            self.assertNotIn("secret-signin-42", self.log.read_text().splitlines()[-1])
+        r_missing_store = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", "--said", "t3:t/owner-any", env=no_t3_env)
+        self.assertEqual(r_missing_store.returncode, 1, r_missing_store.stderr)
+        self.assertIn("message store could not be read", r_missing_store.stderr)
+        for bad_said in ("off-t3: phone secret", "t3:t/owner-any secret", "t3:t/owner-any?note=secret", "t3:t/owner-any, t3:t/subsec"):
+            r_u = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", "--said", bad_said, env=env)
+            self.assertEqual(r_u.returncode, 2, bad_said)
+            raw_u = self.log.read_text().splitlines()[-1]
+            self.assertNotIn("secret", raw_u)
+            self.assertNotIn("said", json.loads(raw_u))
+        self.state["comments"].clear()
+        self.state["patches"].clear()
+        self.state["activities"] = []
+        self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/subsec", env=env).returncode, 0)
+        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-06T10:00:00.900000Z", "old_value": "high", "new_value": "none", "actor": "u-owner"}]
+        sub_events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=env).stdout)["events"]
+        self.assertEqual([(e["at"], e["to"]) for e in sub_events], [("2027-01-06T10:00:00.100000Z", "high"), ("2027-01-06T10:00:00.900000Z", "none")])
+        self.assertIn("chose again", inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/subsec", env=env).stderr)
+        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-06T10:01:00.000000Z", "old_value": "high", "new_value": "low", "actor": "u-owner"}]
+        self.state["comments"]["item-1"] = [
+            {"id": "board-delayed", "created_at": "2027-01-06T10:02:00Z",
+             "comment_html": "<p>Now: owner's choice, 6 January 2027, on the board page. That is a priority, not a start. Priority for the owner: medium. Sent at 2027-01-06T10:00:00.100Z.</p>"},
+        ]
+        board_events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=env).stdout)["events"]
+        self.assertEqual([(e["at"], e["to"]) for e in board_events], [("2027-01-06T10:00:00.100Z", "medium"), ("2027-01-06T10:01:00.000000Z", "low")])
+        self.state["activities"] = []
+        self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/after-board", env=env).returncode, 0)
+        self.assertEqual(inproc.run(SCRIPT, "comment", "WORK-2", "--text", "Priority for the owner: urgent. t3:t/owner-any", env=env).returncode, 2)
+        # Pre-upgrade unstamped single-pointer, off-t3, and multi-pointer notes all count as they stand using comment created_at.
+        self.state["comments"]["item-2"] = [
+            {"id": "legacy-single", "created_at": "2027-01-01T09:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:old/msg</p>"},
+            {"id": "legacy-phone", "created_at": "2027-01-01T10:00:00Z", "comment_html": "<p>Priority for the owner: medium. off-t3: phone</p>"},
+            {"id": "legacy-multi", "created_at": "2027-01-01T11:00:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:a/b, t3:a/c</p>"},
+        ]
+        hist2 = json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=no_t3_env).stdout)["events"]
+        self.assertEqual([(e["at"], e["to"], e["by"]) for e in hist2], [
+            ("2027-01-01T09:00:00Z", "high", "owner"),
+            ("2027-01-01T10:00:00Z", "medium", "owner"),
+            ("2027-01-01T11:00:00Z", "urgent", "owner"),
+        ])
 
     def test_the_list_brings_the_history_of_each_open_item_changed_since_a_time(self):
         for n, item in enumerate(self.state["items"]):
@@ -898,6 +1008,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.state["comments"].get("item-1", []), [])
 
     def test_a_lost_answer_never_costs_a_saved_change_its_note(self):
+        t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="b", thread_id="a", role="user",
+                     created_at="2027-01-03T10:00:00.000Z", payload_json=json.dumps({"createdBy": "user", "text": "urgent"}))
         put_back = ("priority", "WORK-1", "--put-back", "high", "--from", "low")
         for wanted, command in (("high", put_back), ("urgent", ("priority", "WORK-1", "--set", "urgent", "--said", "t3:a/b"))):
             self.state["items"][0]["priority"] = "low"
@@ -924,6 +1036,7 @@ class PlaneItemTests(unittest.TestCase):
     def test_a_choice_that_was_never_saved_is_carried_out_and_blames_nobody(self):
         home = Path(self.tmp.name) / ".t3"
         t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id="earlier writer", type="dynamic_tool", status="completed", updated_at="2027-01-02T10:00:00Z", payload_json=json.dumps({"input": {"action": "update", "workitem_id": "item-1", "priority": "low"}}))
+        t3_store.add(home, "orchestration_v2_projection_messages", message_id="b", thread_id="a", role="user", created_at="2027-01-03T10:00:00.000Z", payload_json=json.dumps({"createdBy": "user", "text": "high"}))
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
         self.state["activities"] = [{"field": "priority", "created_at": "2027-01-02T10:00:00Z", "old_value": "none", "new_value": "low", "actor": "u-agents"}]
         self.state["comments"]["item-1"] = [{"id": "c-0", "created_at": "2027-01-03T10:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:a/b</p>"}]
@@ -947,7 +1060,8 @@ class PlaneItemTests(unittest.TestCase):
             base = {"WORK-1": {"writable": True, "project": "WORK", "uuid": "item-1", "priority": before, "state": "s-todo", "group": "unstarted", "content_sha": "x"}}
             done = page.plan_apply(base, {"schema": page.SCHEMA_VERSION, "picks": {"WORK-1": choice}, "sentAt": "2027-01-02T10:00:00Z"}, [], "2 January 2027")["actions"][0]
             self.assertEqual(done["new_priority"], after)
-            self.assertEqual(item.OWNER_PRIORITY.match(done["comment"])[2], after, (choice, before))
+            matched = item.OWNER_PRIORITY.match(done["comment"])
+            self.assertEqual((matched[2], matched[3]), (after, "2027-01-02T10:00:00Z"), (choice, before))
 
     def test_a_quoted_note_is_not_the_owners_word(self):
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
@@ -957,6 +1071,9 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([(e["to"], e["by"]) for e in read["events"]], [("low", "owner")])
 
     def test_a_note_in_a_block_quote_is_not_the_owners_word(self):
+        home = Path(self.tmp.name) / ".t3"
+        t3_store.add(home, "orchestration_v2_projection_messages", message_id="b", thread_id="a", role="user", created_at="2027-01-02T10:00:00.000Z", payload_json=json.dumps({"createdBy": "user", "text": "low"}))
+        t3_store.add(home, "orchestration_v2_projection_messages", message_id="c", thread_id="a", role="user", created_at="2027-01-03T10:00:00.000Z", payload_json=json.dumps({"createdBy": "user", "text": "urgent"}))
         self.state["items"][0].update(priority="urgent", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
         old = "<p>Priority for the owner: low. t3:a/b</p>"
         self.state["comments"]["item-1"] = [
