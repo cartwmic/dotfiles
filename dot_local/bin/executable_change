@@ -216,7 +216,8 @@ function askOwner(record, sendWithMissing, file) {
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
   const id = workflow(name, change_id, { repo, project: evidence("project", projectPath), projectPath, ...request, change_id,
-    ...(thread ? { notifyThreadId: thread } : {}) });
+    ...(thread ? { notifyThreadId: thread } : {}),
+    ...(process.env.CHANGE_SILENT_NOTICE === "1" ? { silentNotice: true } : {}) });
   console.log("Started. Read t3 workflow show " + id + " and change replay " + change_id);
   return { run: id, repo };
 }
@@ -635,7 +636,8 @@ change settle <pr> [<finding-id> fixed "repair" | wrong "rebuttal" "evidence" | 
 change circles-grade <pr> <round> right|wrong "<reason>" [--repo owner/repo]
 change circles-counts [--json]                     count review-circle alerts, right and wrong, per source
 change replay <id>                                 print what the log holds about one change
-land [--look | <pr> | --override <card-id>] [--objection-urgent | --objection-routine]`;
+land [--look | <pr> | --override <card-id>] [--objection-urgent | --objection-routine]
+Set CHANGE_SILENT_NOTICE=1 when starting review or land from a polling workflow to skip routine end-notice and merge-receipt chat messages (warnings, logs and owner cards stay on).`;
 function main() {
   // Before anything reads the word as a file name: intent writes a new file under a name it does not find.
   if ([command, arg].some(word => word === "--help" || word === "-h")) { console.log(USAGE); return { help: true }; }

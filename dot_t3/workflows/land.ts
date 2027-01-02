@@ -20,6 +20,7 @@ type Payload = {
   ready?: boolean;
   objectionUrgent?: boolean;
   notifyThreadId?: string;
+  silentNotice?: boolean;
 };
 // What the steps after the merge need of a PR, as it was when the merge was sent.
 const noteOf = (repo: string, { pr, head, title, branch, body, repaired }: Pin) => ({ pr, head, title, ...(repaired ? { repaired } : {}), plane: field(body, "Plane"),
@@ -209,12 +210,13 @@ export function clients(p: Payload) {
   return { ...io, integrate, cleanup, premerge, merge, confirm };
 }
 
-// `told` says that everyone who had to hear of the merge has the message.
-export type MergeLookup = { status: "merged" | "unmerged" | "unknown"; detail?: string; told?: boolean };
+// `told` says every merge message was delivered; `handled` also counts a deliberate silent skip.
+export type MergeLookup = { status: "merged" | "unmerged" | "unknown"; detail?: string; told?: boolean; handled?: boolean };
 
 export function mergeStatusFromLines(lines: string[], runId: string): MergeLookup {
   let corrupt = false, merged = false, sent = false;
   const done = new Set<unknown>();
+  const settled = new Set<unknown>();
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     if (!line || !line.includes(runId)) continue;
@@ -230,7 +232,12 @@ export function mergeStatusFromLines(lines: string[], runId: string): MergeLooku
     const row = parsed as Record<string, unknown>;
     if (row.run !== runId) continue;
     sent ||= row.outcome === "sending";
-    if (row.outcome === "ok") done.add(row.step);
+    if (row.outcome === "ok") {
+      done.add(row.step);
+      settled.add(row.step);
+    } else if (row.outcome === "skipped" && row.detail === "silentNotice") {
+      settled.add(row.step);
+    }
     const validSha = typeof row.merge_sha === "string" && /^[a-f0-9]{40}$/.test(row.merge_sha);
     if (row.action === "land" && row.stage === "merge" && row.outcome === "ok" && row.step === "merge") {
       merged = true;
@@ -244,8 +251,28 @@ export function mergeStatusFromLines(lines: string[], runId: string): MergeLooku
   }
   // A run from before the message went to the Coordinator told Main everything, in one step.
   const told = done.has("tell-main") || done.has("tell-coordinator") && done.has("tell-main-serious");
-  if (merged) return { status: "merged", told };
+  const handled = settled.has("tell-main") || settled.has("tell-coordinator") && settled.has("tell-main-serious");
+  if (merged) return { status: "merged", told, handled };
   return corrupt || sent ? { status: "unknown", detail: corrupt ? "corrupt-action-log-line" : "the merge was sent" } : { status: "unmerged" };
+}
+
+export function shouldSuppressNonMergeNotice(silentNotice: boolean | undefined, mergeStatus: MergeLookup["status"]): boolean {
+  return Boolean(silentNotice && mergeStatus === "unmerged");
+}
+
+export function shouldSkipMergeReceipt(opts: {
+  silentNotice?: boolean;
+  toOwner: boolean;
+  override: boolean;
+  hasLeftOut: boolean;
+  hasCloseNote: boolean;
+  hasOpen: boolean;
+}): boolean {
+  return Boolean(opts.silentNotice && !opts.toOwner && !opts.override && !opts.hasLeftOut && !opts.hasCloseNote && !opts.hasOpen);
+}
+
+export function tellStepOutcome(opts: { skippedSilent: boolean; delivered: boolean }): { outcome: "skipped"; detail: "silentNotice" } | { outcome: "ok" } {
+  return opts.skippedSilent && !opts.delivered ? { outcome: "skipped", detail: "silentNotice" } : { outcome: "ok" };
 }
 
 // This run and every other one started for any of these PRs. The launcher logs each start, so a run T3
@@ -272,7 +299,7 @@ function mergeStatusForRun(runId: string | undefined): MergeLookup {
 async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: string, detail: string) {
   const mergeState = mergeStatusForRun(runId);
   const merged = mergeState.status === "merged";
-  if (mergeState.told) return;
+  if (mergeState.handled) return;
   const ownerRun = (bin: string, args: string[], opts: { timeout: number; input?: string }) =>
     runCommand(bin, args, { ...opts, cwd: p.projectPath });
   const notify = readThreadId(p.notifyThreadId);
@@ -285,18 +312,34 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     ...(merged ? [] : [detail || (mergeState.status === "unknown" ? "merge status unknown (" + mergeState.detail + ")" : "run did not complete before merge")]),
     nextLine,
   ].join(" | ");
-  const res = await endNoticeOnce(ownerRun, "land", runId, {
-    run: p.change_id,
-    threadId: notify.threadId,
-    threadSource: notify.source,
-    job: jobAt(notify.threadId, askedAt(p.change_id)),
-  }, { outcome, summary });
+  const suppress = shouldSuppressNonMergeNotice(p.silentNotice, mergeState.status);
+  const res = suppress
+    ? { ok: false, detail: "silentNotice" }
+    : await endNoticeOnce(ownerRun, "land", runId, {
+        run: p.change_id,
+        threadId: notify.threadId,
+        threadSource: notify.source,
+        job: jobAt(notify.threadId, askedAt(p.change_id)),
+      }, { outcome, summary });
+  if (suppress) {
+    safeWorkflowRow({
+      workflow: "land",
+      run: p.change_id,
+      stage: "end-notice",
+      outcome: "notify-suppressed",
+      reason: "silentNotice",
+      run_id: runId ?? null,
+      thread_id: notify.threadId,
+      thread_source: notify.source,
+      run_outcome: outcome,
+    });
+  }
   const noticeRow = {
     ts: new Date().toISOString(),
     change_id: p.change_id,
     action: "end-notice",
     stage: "notify",
-    outcome: res.ok ? "sent" : (notify.threadId ? "failed" : "skipped"),
+    outcome: suppress ? "skipped" : (res.ok ? "sent" : (notify.threadId ? "failed" : "skipped")),
     duration_ms: Math.max(0, Date.now() - noticeStart),
     run: runId || "unknown",
     repo: p.repo,
@@ -326,7 +369,7 @@ workflow("land", {
     repo: Schema.String, project: Schema.String, projectPath: Schema.String,
     prs: Schema.Array(Schema.Number), heads: Schema.Array(Schema.String), override: Schema.String, change_id: Schema.String,
     notifyThreadId: Schema.optionalKey(Schema.String), ready: Schema.optionalKey(Schema.Boolean),
-    objectionUrgent: Schema.optionalKey(Schema.Boolean),
+    objectionUrgent: Schema.optionalKey(Schema.Boolean), silentNotice: Schema.optionalKey(Schema.Boolean),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
   // T3 runs onEnd only when a run actually terminates (cancelled/failed), never
@@ -540,82 +583,106 @@ workflow("land", {
         if (!noted || !moved.ok) throw Error("Plane " + key + ": comment " + (noted ? "added" : "failed") + ", state " + (moved.ok ? "moved" : moved.detail));
       });
     }
-    const tell = (name: string, thread: () => Promise<string>, toOwner: boolean) => once(name, async () => {
-      if (mergeStatusForRun(run.id).told) return;
-      // An override needs no review, but the message still says what a review found.
-      const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
-      const catchUp = noticeSetting() === "catch-up";
-      if (toOwner && !catchUp && !leftOpen(records, true).length && !pins.some(item => item.repaired)) return;
-      const usual = catchUp && toOwner ? "main" : await thread();
-      const main = !toOwner ? await io.evidence("main").catch(() => "") : "";
-      const groups = new Map<string, ReturnType<typeof noteOf>[]>();
-      const add = (target: string, item: ReturnType<typeof noteOf>) => {
-        if (!groups.has(target)) groups.set(target, []);
-        groups.get(target)!.push(item);
-      };
-      const warnings = new Set<number>();
-      const routeReceipts = !toOwner && !override && !left.length && collectNotices();
-      const isOther = (id: string) => {
-        const bare = bareId(id);
-        return !!bare && bare !== bareId(usual) && bare !== bareId(main);
-      };
-      const openLead = async (review?: string) => {
-        const fromReview = review ? await io.evidence("review-lead", review).catch(() => "") : "";
-        return isOther(fromReview) ? fromReview : "";
-      };
-      for (const item of pins) {
-        const record = records.find(r => r.pr === item.pr);
-        const review = record?.rounds.at(-1)?.run;
-        const unmarked = !toOwner && !override && !left.length && !!record && withMark(record).length > 0;
-        const routine = routeReceipts && record && review && !withMark(record).length &&
-          !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious);
-        const lead = unmarked || routine ? await openLead(review) : "";
-        if (lead) {
-          add(lead, item);
-          continue;
+    const tell = (name: string, thread: () => Promise<string>, toOwner: boolean) => {
+      let stepOutcome: { outcome: "ok" | "skipped"; detail?: string } = { outcome: "ok" };
+      const tellLog = (stage: string, outcome: string, start: number, extra?: object) =>
+        outcome === "ok" && stepOutcome.outcome === "skipped"
+          ? log(stage, "skipped", start, { ...extra, ...(stepOutcome.detail ? { detail: stepOutcome.detail } : {}) })
+          : log(stage, outcome, start, extra);
+      return steps(T3, { Effect, Schema }, tellLog)(name, "after-merge", async () => {
+        stepOutcome = { outcome: "ok" };
+        const prior = rows().find(row => row.step === name && (row.outcome === "ok" || row.outcome === "skipped"));
+        if (prior) {
+          if (prior.outcome === "skipped") stepOutcome = { outcome: "skipped", detail: prior.detail };
+          return;
         }
-        if (catchUp && !toOwner && record && record.rounds.at(-1)?.head === item.head &&
-            withMark(record).some(f => f.serious && f.round === record.rounds.length)) {
-          warnings.add(item.pr);
-        }
-        add(usual, item);
-      }
-      const failures: string[] = [];
-      for (const [target, items] of groups) {
-        const included = records.filter(r => items.some(item => item.pr === r.pr));
-        const job = [...new Set(items.map(item => item.plane))].join(", ");
-        const repairs = toOwner ? items.filter(item => item.repaired).map(item => "Small repair: " + item.repaired) : [];
-        const open = leftOpen(included, toOwner);
-        const message = toOwner && !catchUp && !open.length ? repairs.join("\n") : [
-          "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
-          ...(left.length && !toOwner ? [said(left)] : []),
-          ...(closeNote && !toOwner ? [closeNote] : []),
-          ...repairs,
-          ...open,
-        ].join("\n");
-        const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
-        if (catchUp && (toOwner || routineCoordinator)) {
-          const chat = toOwner ? "main" : "coordinator";
-          if (!await collectUpdate(ownerRun, chat, message, undefined, job)) {
-            failures.push("Could not save the merge for " + chat);
-            if (repairs.length) {
-              const { ok, detail } = await sendToThread(ownerRun, await thread(), repairs.join("\n"), job);
-              if (!ok) failures.push(detail);
-            }
+        if (mergeStatusForRun(run.id).handled) return;
+        // An override needs no review, but the message still says what a review found.
+        const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
+        const catchUp = noticeSetting() === "catch-up";
+        if (toOwner && !catchUp && !leftOpen(records, true).length && !pins.some(item => item.repaired)) return;
+        const usual = catchUp && toOwner ? "main" : await thread();
+        const main = !toOwner ? await io.evidence("main").catch(() => "") : "";
+        const groups = new Map<string, ReturnType<typeof noteOf>[]>();
+        const add = (target: string, item: ReturnType<typeof noteOf>) => {
+          if (!groups.has(target)) groups.set(target, []);
+          groups.get(target)!.push(item);
+        };
+        const warnings = new Set<number>();
+        const routeReceipts = !toOwner && !override && !left.length && collectNotices();
+        const isOther = (id: string) => {
+          const bare = bareId(id);
+          return !!bare && bare !== bareId(usual) && bare !== bareId(main);
+        };
+        const openLead = async (review?: string) => {
+          const fromReview = review ? await io.evidence("review-lead", review).catch(() => "") : "";
+          return isOther(fromReview) ? fromReview : "";
+        };
+        for (const item of pins) {
+          const record = records.find(r => r.pr === item.pr);
+          const review = record?.rounds.at(-1)?.run;
+          const unmarked = !toOwner && !override && !left.length && !!record && withMark(record).length > 0;
+          const routine = routeReceipts && record && review && !withMark(record).length &&
+            !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious);
+          const lead = unmarked || routine ? await openLead(review) : "";
+          if (lead) {
+            add(lead, item);
+            continue;
           }
-          continue;
+          if (catchUp && !toOwner && record && record.rounds.at(-1)?.head === item.head &&
+              withMark(record).some(f => f.serious && f.round === record.rounds.length)) {
+            warnings.add(item.pr);
+          }
+          add(usual, item);
         }
-        let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
-          ? { ok: false, detail: "lead chat closed before send" }
-          : await sendToThread(ownerRun, target, message, job);
-        if (target !== usual) {
-          safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
-          if (!sent.ok) sent = await sendToThread(ownerRun, usual, message, job);
+        const failures: string[] = [];
+        let delivered = false;
+        let skippedSilent = false;
+        for (const [target, items] of groups) {
+          const included = records.filter(r => items.some(item => item.pr === r.pr));
+          const job = [...new Set(items.map(item => item.plane))].join(", ");
+          const repairs = toOwner ? items.filter(item => item.repaired).map(item => "Small repair: " + item.repaired) : [];
+          const open = leftOpen(included, toOwner);
+          const message = toOwner && !catchUp && !open.length ? repairs.join("\n") : [
+            "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
+            ...(left.length && !toOwner ? [said(left)] : []),
+            ...(closeNote && !toOwner ? [closeNote] : []),
+            ...repairs,
+            ...open,
+          ].join("\n");
+          const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
+          if (catchUp && (toOwner || routineCoordinator)) {
+            const chat = toOwner ? "main" : "coordinator";
+            if (!await collectUpdate(ownerRun, chat, message, undefined, job)) {
+              failures.push("Could not save the merge for " + chat);
+              if (repairs.length) {
+                const { ok, detail } = await sendToThread(ownerRun, await thread(), repairs.join("\n"), job);
+                if (!ok) failures.push(detail);
+              }
+            } else {
+              delivered = true;
+            }
+            continue;
+          }
+          if (shouldSkipMergeReceipt({ silentNotice: p.silentNotice, toOwner, override: Boolean(override), hasLeftOut: left.length > 0, hasCloseNote: Boolean(closeNote), hasOpen: open.length > 0 })) {
+            safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: "skipped", reason: "silentNotice", thread_id: target, prs: items.map(item => item.pr) });
+            skippedSilent = true;
+            continue;
+          }
+          let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
+            ? { ok: false, detail: "lead chat closed before send" }
+            : await sendToThread(ownerRun, target, message, job);
+          if (target !== usual) {
+            safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
+            if (!sent.ok) sent = await sendToThread(ownerRun, usual, message, job);
+          }
+          if (!sent.ok) failures.push(sent.detail);
+          else delivered = true;
         }
-        if (!sent.ok) failures.push(sent.detail);
-      }
-      if (failures.length) throw Error("The message was not sent: " + failures.join(", "));
-    });
+        if (failures.length) throw Error("The message was not sent: " + failures.join(", "));
+        stepOutcome = tellStepOutcome({ skippedSilent, delivered });
+      });
+    };
     // Without the payload's thread: that can be the lead's own.
     yield* tell("tell-coordinator", async () => readThreadId().threadId, false);
     yield* tell("tell-main-serious", () => io.evidence("main"), true);
