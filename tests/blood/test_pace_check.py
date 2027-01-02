@@ -1665,6 +1665,162 @@ print(json.dumps({'structuredContent': out}))
                     self.assertEqual(sends.count(tid), 1)
                 self.assertEqual((outcome == "pass-release", pending), (tid != "quote", tid == "quote"))
 
+    def test_delivered_once_across_handoff_and_steered_release(self):
+        wrapper = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n"
+        agent_wrapper = '[T3 Code: the agent in T3 thread "mcp:coord" sent this message, not the user.]\n\n'
+        suffix = "\n</user_request>\n\n<t3_code_instructions>\n## T3 Code interaction mode: Default\n</t3_code_instructions>"
+
+        # S1 + S4 + S5: Google handoff wrapper confirms release once; hold right after brings nothing back;
+        # a new message with the exact same text as an old delivered message is still delivered.
+        tid1 = "google-handoff-once"
+        self._add_thread(tid1, "antigravity", "gemini-4-neon", tid1)
+        self.assertEqual(self.run_cli("hold", tid1).returncode, 0)
+        t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s1-1",
+                     thread_id=tid1, role="user", created_at="2026-12-28T06:00:01Z",
+                     payload_json=json.dumps({"text": "repeat me"}))
+        self.assertEqual(json.loads(self.run_cli("hook", "antigravity",
+                         stdin=json.dumps({"invocationNum": 0, "lastUserInput": "repeat me"}),
+                         extra_env={"T3CODE_THREAD_ID": tid1}).stdout)["terminationBehavior"], "terminate")
+        self.assertEqual(self.run_cli("release", tid1).returncode, 0)
+        rel1 = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        # Quoted release inside a handoff must stay unconfirmed.
+        quoted = f"Explain this:\n\nUser message:\n{wrapper}{rel1}"
+        t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s1-quote",
+                     thread_id=tid1, role="user", created_at="2026-12-28T06:00:02Z",
+                     payload_json=json.dumps({"text": quoted}))
+        quoted_handoff = f"<user_request>\nContext handoff (full_thread_summary):\nsum\n\nUser message:\n{wrapper}{quoted}{suffix}"
+        self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": quoted_handoff}),
+                     extra_env={"T3CODE_THREAD_ID": tid1})
+        self.assertTrue(any(c["thread"] == tid1 for c in json.loads((self.state_dir / "queue.json").read_text())["held"]))
+        # Real delivered release inside Google handoff wrapper confirms delivery and prunes queue.
+        t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s1-rel",
+                     thread_id=tid1, role="user", created_at="2026-12-28T06:00:03Z",
+                     payload_json=json.dumps({"text": rel1}))
+        real_handoff = f"<user_request>\nContext handoff (full_thread_summary):\nsum\n\nUser message:\n{wrapper}{rel1}{suffix}"
+        res_s1 = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": real_handoff}),
+                              extra_env={"T3CODE_THREAD_ID": tid1})
+        self.assertEqual(res_s1.returncode, 0, res_s1.stderr)
+        self.assertEqual(json.loads(res_s1.stdout), {})
+        self.assertEqual(json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"], "pass-release")
+        self.assertFalse(any(c["thread"] == tid1 for c in json.loads((self.state_dir / "queue.json").read_text())["held"]))
+        self.assertEqual(self.run_cli("tick", "--json", now="2026-12-28T06:10:00Z").returncode, 0)
+        self.assertEqual([json.loads(l)["thread"] for l in self.sends_log.read_text().splitlines()].count(tid1), 1)
+        # S4: Hold right after confirmed release -> new message -> second release carries only new message.
+        self.assertEqual(self.run_cli("hold", tid1).returncode, 0)
+        t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s4",
+                     thread_id=tid1, role="user", created_at="2026-12-28T06:10:05Z",
+                     payload_json=json.dumps({"text": "fresh after confirm"}))
+        self.assertEqual(json.loads(self.run_cli("hook", "antigravity",
+                         stdin=json.dumps({"invocationNum": 0, "lastUserInput": "fresh after confirm"}),
+                         extra_env={"T3CODE_THREAD_ID": tid1}).stdout)["terminationBehavior"], "terminate")
+        self.assertEqual(self.run_cli("release", tid1).returncode, 0)
+        rel_s4 = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        self.assertIn("fresh after confirm", rel_s4)
+        self.assertNotIn("repeat me", rel_s4)
+        t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s4-rel",
+                     thread_id=tid1, role="user", created_at="2026-12-28T06:10:06Z",
+                     payload_json=json.dumps({"text": rel_s4}))
+        self.assertEqual(json.loads(self.run_cli("hook", "antigravity",
+                         stdin=json.dumps({"invocationNum": 0, "lastUserInput": wrapper + rel_s4}),
+                         extra_env={"T3CODE_THREAD_ID": tid1}).stdout), {})
+        # S5: A real new message with the exact same text as the old delivered message is still delivered.
+        self.assertEqual(self.run_cli("hold", tid1).returncode, 0)
+        t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s5-same-text",
+                     thread_id=tid1, role="user", created_at="2026-12-28T06:10:10Z",
+                     payload_json=json.dumps({"text": "repeat me"}))
+        self.assertEqual(json.loads(self.run_cli("hook", "antigravity",
+                         stdin=json.dumps({"invocationNum": 0, "lastUserInput": "repeat me"}),
+                         extra_env={"T3CODE_THREAD_ID": tid1}).stdout)["terminationBehavior"], "terminate")
+        self.assertEqual(self.run_cli("release", tid1).returncode, 0)
+        rel_s5 = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        self.assertEqual(rel_s5.splitlines().count("repeat me"), 1)
+        self.assertNotIn("fresh after confirm", rel_s5)
+
+        # S2: Holding a provider-switched turn strips Context handoff down to latest_msg.text (no old releases),
+        # and keeps full prompt when latest_msg.text does not match (no guess, no silent drop).
+        for harness, driver, model, make_in in [
+            ("claude", "claudeAgent", "claude-opus-5-6", lambda p: {"prompt": p}),
+            ("codex", "codex", "gpt-6.3-astra", lambda p: {"prompt": p}),
+            ("antigravity", "antigravity", "gemini-4-neon", lambda p: {"invocationNum": 0, "lastUserInput": p}),
+        ]:
+            with self.subTest(s2=harness):
+                tid2 = f"handoff-hold-{harness}"
+                self._add_thread(tid2, driver, model, tid2)
+                self.assertEqual(self.run_cli("hold", tid2).returncode, 0)
+                new_order = f"Only this new order for {harness}"
+                t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id=f"m-s2-{harness}",
+                             thread_id=tid2, role="user", created_at="2026-12-28T06:11:00Z",
+                             payload_json=json.dumps({"text": new_order}))
+                raw_handoff = (
+                    "Context handoff (full_thread_summary):\n[Historical user]\n[pace-check-release:1580-1]\n"
+                    "[1] From agent: old delivered message\n\nUser message:\n" + agent_wrapper + new_order
+                )
+                prompt_in = f"<user_request>\n{raw_handoff}{suffix}" if harness == "antigravity" else raw_handoff
+                self.run_cli("hook", harness, stdin=json.dumps(make_in(prompt_in)), extra_env={"T3CODE_THREAD_ID": tid2})
+                # Mismatching DB text must NOT drop or guess: full prompt is preserved.
+                t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id=f"m-s2-mis-{harness}",
+                             thread_id=tid2, role="user", created_at="2026-12-28T06:11:05Z",
+                             payload_json=json.dumps({"text": "different db text"}))
+                mismatch_handoff = (
+                    "Context handoff (full_thread_summary):\nkeep-on-mismatch\n\nUser message:\n" + agent_wrapper + "unmatched order"
+                )
+                self.run_cli("hook", harness, stdin=json.dumps(make_in(mismatch_handoff)), extra_env={"T3CODE_THREAD_ID": tid2})
+                held = [c for c in json.loads((self.state_dir / "queue.json").read_text())["held"] if c["thread"] == tid2][0]
+                self.assertEqual(len(held["messages"]), 2)
+                self.assertEqual(held["messages"][0]["prompt"], new_order)
+                self.assertNotIn("old delivered message", held["messages"][0]["prompt"])
+                self.assertIn("keep-on-mismatch", held["messages"][1]["prompt"])
+
+        # S3: Steered release on Google invocationNum > 0 confirms delivery, prunes pending_max_seq,
+        # carries over later messages, leaves non-releases/quotes alone, and keeps disobeys enforcement.
+        tid3 = "google-steered-release"
+        self._add_thread(tid3, "antigravity", "gemini-4-neon", tid3)
+        self.assertEqual(self.run_cli("hold", tid3).returncode, 0)
+        self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "msg-1992"}),
+                     extra_env={"T3CODE_THREAD_ID": tid3})
+        self.assertEqual(self.run_cli("release", tid3).returncode, 0)
+        rel3 = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        # Non-release and quoted release on invocationNum=1 must leave pending_nonce untouched.
+        for noise in ("ordinary tool step", f"Quoted: {rel3}"):
+            r_noise = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 1, "lastUserInput": noise}),
+                                   extra_env={"T3CODE_THREAD_ID": tid3})
+            self.assertEqual(json.loads(r_noise.stdout), {})
+            self.assertTrue(any(c["thread"] == tid3 and c["pending_nonce"] for c in json.loads((self.state_dir / "queue.json").read_text())["held"]))
+        # Extra message arrives after pending_max_seq before steered confirmation.
+        q_state = json.loads((self.state_dir / "queue.json").read_text())
+        for c in q_state["held"]:
+            if c["thread"] == tid3:
+                c["messages"].append({"seq": q_state["next_seq"], "ts": "2026-12-28T06:12:00Z", "sender": "agent", "prompt": "carry-me", "source_id": "m-extra"})
+                q_state["next_seq"] += 1
+        (self.state_dir / "queue.json").write_text(json.dumps(q_state))
+        # Steered release on invocationNum=1 confirms delivery, prunes queue, and injects carryover.
+        r_steer = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 1, "lastUserInput": wrapper + rel3}),
+                               extra_env={"T3CODE_THREAD_ID": tid3})
+        self.assertEqual(r_steer.returncode, 0, r_steer.stderr)
+        self.assertIn("carry-me", r_steer.stdout)
+        self.assertEqual(json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"], "pass-release")
+        self.assertFalse(any(c["thread"] == tid3 for c in json.loads((self.state_dir / "queue.json").read_text())["held"]))
+        # S4 after S3: holding right after steered confirmation brings nothing from rel3 back.
+        self.assertEqual(self.run_cli("hold", tid3).returncode, 0)
+        self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "after-steer"}),
+                     extra_env={"T3CODE_THREAD_ID": tid3})
+        self.assertEqual(self.run_cli("release", tid3).returncode, 0)
+        rel3_next = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        self.assertIn("after-steer", rel3_next)
+        self.assertNotIn("msg-1992", rel3_next)
+        # Disobeys check on invocationNum=1 still terminates when chat is held and used a tool after wake refusal.
+        self.assertEqual(self.run_cli("hold", tid3).returncode, 0)
+        tr = self.dir / "disobey.jsonl"
+        tr.write_text(
+            json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "note: pace-check: this chat is held. Use no tools. Reply with the one word: held."}) + "\n"
+            + json.dumps({"step_index": 1, "type": "GENERIC", "content": "tool result"}) + "\n"
+        )
+        r_dis = self.run_cli("hook", "antigravity",
+                             stdin=json.dumps({"invocationNum": 1, "lastUserInput": wrapper + rel3_next, "transcriptPath": str(tr)}),
+                             extra_env={"T3CODE_THREAD_ID": tid3})
+        self.assertEqual(json.loads(r_dis.stdout)["terminationBehavior"], "terminate")
+        self.assertEqual(json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"], "blocked-step-after-wake-answer")
+
     def test_named_hold_survives_off_and_top_until_single_release(self):
         self._add_thread("one", "codex", "gpt-6.3-astra", "One")
         self.assertEqual(self.run_cli("hold", "one").returncode, 0)
