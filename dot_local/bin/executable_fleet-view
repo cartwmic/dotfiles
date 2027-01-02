@@ -792,6 +792,22 @@ def state_dir():
     return Path(os.environ.get("FLEET_VIEW_STATE") or root / "agent-ops")
 
 
+def unconfirmed_leads():
+    path = state_dir().parent / "steward-checks/allowances/dispatch.json"
+    try:
+        starts = json.loads(path.read_text(encoding="utf-8"))["starts"]
+        return [
+            f"{s['item']} has no confirmed start on the agent host since {s['at']}. Status unclear. "
+            f"Check request {s['run']} in {s['link']['parent']} and on {s['link']['environmentId']}. "
+            "Only the original Coordinator may retry the identical request. Do not start another copy."
+            for s in starts if s.get("link") and not s.get("id") and not s.get("reported")
+        ]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ["Cannot check unconfirmed leads. Inspect the starter’s dispatch record before retrying."]
+
+
 def last_day(now):
     """(cutoff, until) of the 24 hours up to and including `now`, for fs.in_window. `until` is exclusive, so it is the next instant after `now`."""
     return now - WINDOW, now + timedelta.resolution
@@ -846,7 +862,7 @@ def read_t3(now, errors, closed_since=None):
     cutoff, until = last_day(now)
     try:
         db = fs.read_threads_db(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), now, cutoff,
-                                coordinator_id=coordinator_id or None, steward_ids=steward_ids, until=until, closed_since=closed_since)
+                                state=state_dir(), coordinator_id=coordinator_id or None, steward_ids=steward_ids, until=until, closed_since=closed_since)
     except Exception as error:  # a missing file, a locked or changed database: all mean the same to the reader
         errors["threads"] = "statev2.sqlite: %s" % one_line(error, 200)
         return NO_DB
@@ -1831,6 +1847,7 @@ def check_in(now, row, start, save_shown=True, *, questions_only=False, include_
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     lines += in_flight_lines
     lines += linked
+    lines += unconfirmed_leads()
     if main or thread == "cli":
         entry, read_error = last_allowances(state_dir() / "workflows.jsonl")
         row["pace_scan"] = entry.get("checkedAt") or entry.get("utc")

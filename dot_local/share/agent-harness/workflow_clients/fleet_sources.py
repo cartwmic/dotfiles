@@ -515,7 +515,11 @@ def _thread_dict(thread_id, title, updated_at, payload, workspace_root, status, 
 LAND_INTENT = re.compile(r"land-intent-([0-9a-f]{64})")
 
 
-def open_linked_questions(con, coordinator_id):
+def question_id(job, key, parent):
+    return hashlib.sha256(json.dumps([*job, key, parent]).encode()).hexdigest()
+
+
+def open_linked_questions(con, coordinator_id, state=None):
     waiting, sent, cancelled = {}, set(), {}
     for parent, raw in con.execute("""
         SELECT thread_id, payload_json FROM orchestration_v2_projection_subagents
@@ -536,15 +540,17 @@ def open_linked_questions(con, coordinator_id):
     for (job, key, parent), when in waiting.items():
         if (job, key, parent) in sent or (job, key, coordinator_id) in sent or (when and cancelled.get(job, "") > when):
             continue
+        if state and (Path(state, "held-questions/answered") / question_id(job, key, parent)).is_file():
+            continue
         yield job, key, parent, when
 
 
-def linked_questions(con, coordinator_id):
+def linked_questions(con, coordinator_id, state=None):
     return [f"Question from job {job[1]} on {job[0]}, passed to {parent}, since {when}. No answer sent yet. {key}"
-            for job, key, parent, when in open_linked_questions(con, coordinator_id)]
+            for job, key, parent, when in open_linked_questions(con, coordinator_id, state)]
 
 
-def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
+def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, state=None, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
     """Read leads, runs and answered decisions from statev2.sqlite in read-only mode.
 
     Ended decisions start at cutoff, closed leads at closed_since or cutoff. Both exclude until.
@@ -829,7 +835,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "active_runs": active_runs,
             "running_threads": running_threads,
             "running_subagents": running_subagents,
-            "linked_questions": linked_questions(con, coordinator_id),
+            "linked_questions": linked_questions(con, coordinator_id, state),
             "unsettled_thread_meta": unsettled_thread_meta,
             "failures": failures,
             "uncertain": uncertain,

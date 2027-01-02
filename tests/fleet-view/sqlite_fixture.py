@@ -129,10 +129,10 @@ def add_thread(con, tid, project_id, title, prov, updated_at, *, created_by="age
         )
 
 
-def add_message(con, tid, message_id, role, created_at, text, created_by="agent"):
+def add_message(con, tid, message_id, role, created_at, text, created_by="agent", **metadata):
     con.execute("INSERT INTO fixture_rows VALUES ('message', ?)", (json.dumps({
         "message_id": message_id, "thread_id": tid, "role": role, "created_at": created_at,
-        "payload_json": json.dumps({"text": text, "createdBy": created_by}),
+        "payload_json": json.dumps({"text": text, "createdBy": created_by, **metadata}),
     }),))
 
 
