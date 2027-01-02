@@ -1476,18 +1476,31 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         let _ = write_json_atomic("${paths.queue_file}.backup", q_stop)
     }
     if harness == "antigravity" && payload.invocation_num is .Some(inv) && inv != 0 {
-        if is_plan_stopped(q_stop.clone(), plan).is_none() && !stopped_chat_ids(q_stop.clone()).contains(thread_id) && strip_t3_wrapper(prompt).starts_with("[pace-check-release:") {
-            if find_held(q_stop.held.view_of(), thread_id) is .Some(chat) {
-                if is_pending_resume(chat.clone(), prompt) && (chat.pending_plan.is_empty() || plan.is_empty() || chat.pending_plan == plan) {
-                    let (accepted, output) = accept_pending_release(paths, mut q_stop, thread_id, harness, prompt, latest_msg, chat, pass_text)
-                    std.sys.Fs.Lock.release(move lk_stop)
-                    let row = simple_log(utc, "hook", if accepted { "pass-release" } else { "steered-release-write-failed" }, timer.elapsed_ms())
-                    row.thread = .Some(thread_id.clone())
-                    row.plan = .Some(plan.clone())
-                    row.detail = .Some("steered-step")
-                    append_log(paths, row)
-                    let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
-                    return 0
+        if !payload.prompt.is_empty() && strip_t3_wrapper(prompt).starts_with("[pace-check-release:") {
+            if !inherit_stop(paths, mut q_stop, thread_id) {
+                std.sys.Fs.Lock.release(move lk_stop)
+                return queue_fault(paths, utc, harness, thread_id, coord_id, "cannot verify helper ancestry", wake, timer)
+            }
+            if is_plan_stopped(q_stop.clone(), plan).is_none() && !stopped_chat_ids(q_stop.clone()).contains(thread_id) {
+                if find_held(q_stop.held.view_of(), thread_id) is .Some(chat) {
+                    if is_pending_resume(chat.clone(), prompt) && (chat.pending_plan.is_empty() || plan.is_empty() || chat.pending_plan == plan) {
+                        let (accepted, next_out) = accept_pending_release(paths, mut q_stop, thread_id, harness, prompt, latest_msg, chat, pass_text)
+                        std.sys.Fs.Lock.release(move lk_stop)
+                        let row = simple_log(utc, "hook", if accepted { "pass-release" } else { "blocked-release" }, timer.elapsed_ms())
+                        row.thread = .Some(thread_id.clone())
+                        row.plan = .Some(plan.clone())
+                        row.detail = .Some("steered-step")
+                        let output = if accepted {
+                            next_out
+                        } else {
+                            let reason = "Cannot save release receipt. Work remains held."
+                            row.error = .Some(reason.clone())
+                            format_refusal(harness, reason, false)
+                        }
+                        append_log(paths, row)
+                        let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
+                        return 0
+                    }
                 }
             }
         }

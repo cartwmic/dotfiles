@@ -1755,16 +1755,26 @@ print(json.dumps({'structuredContent': out}))
                 tid2 = f"handoff-hold-{harness}"
                 self._add_thread(tid2, driver, model, tid2)
                 self.assertEqual(self.run_cli("hold", tid2).returncode, 0)
-                new_order = f"Only this new order for {harness}"
+                new_order = f"Only this new order for {harness}\n\nUser message:\nquoted line"
+                att = json.dumps([{"id": "att-1", "name": "shot.png", "mimeType": "image/png"}])
                 t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id=f"m-s2-{harness}",
                              thread_id=tid2, role="user", created_at="2026-12-28T06:11:00Z",
-                             payload_json=json.dumps({"text": new_order}))
+                             payload_json=json.dumps({"text": new_order, "attachments": json.loads(att)}))
                 raw_handoff = (
                     "Context handoff (full_thread_summary):\n[Historical user]\n[pace-check-release:1580-1]\n"
                     "[1] From agent: old delivered message\n\nUser message:\n" + agent_wrapper + new_order
                 )
                 prompt_in = f"<user_request>\n{raw_handoff}{suffix}" if harness == "antigravity" else raw_handoff
                 self.run_cli("hook", harness, stdin=json.dumps(make_in(prompt_in)), extra_env={"T3CODE_THREAD_ID": tid2})
+                # Bare Google <user_request> without Context handoff also strips wrapper and preserves attachment.
+                if harness == "antigravity":
+                    bare_order = "Fresh Google session with screenshot"
+                    t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s2-bare-ag",
+                                 thread_id=tid2, role="user", created_at="2026-12-28T06:11:02Z",
+                                 payload_json=json.dumps({"text": bare_order, "attachments": json.loads(att)}))
+                    bare_in = f"<user_request>\n{agent_wrapper}{bare_order}{suffix}"
+                    self.run_cli("hook", harness, stdin=json.dumps(make_in(bare_in)), extra_env={"T3CODE_THREAD_ID": tid2})
+                    self.run_cli("hook", harness, stdin=json.dumps(make_in(bare_in)), extra_env={"T3CODE_THREAD_ID": tid2})
                 # Mismatching DB text must NOT drop or guess: full prompt is preserved.
                 t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id=f"m-s2-mis-{harness}",
                              thread_id=tid2, role="user", created_at="2026-12-28T06:11:05Z",
@@ -1774,13 +1784,20 @@ print(json.dumps({'structuredContent': out}))
                 )
                 self.run_cli("hook", harness, stdin=json.dumps(make_in(mismatch_handoff)), extra_env={"T3CODE_THREAD_ID": tid2})
                 held = [c for c in json.loads((self.state_dir / "queue.json").read_text())["held"] if c["thread"] == tid2][0]
-                self.assertEqual(len(held["messages"]), 2)
-                self.assertEqual(held["messages"][0]["prompt"], new_order)
+                expected_n = 3 if harness == "antigravity" else 2
+                self.assertEqual(len(held["messages"]), expected_n)
+                self.assertIn(new_order, held["messages"][0]["prompt"])
+                self.assertIn("shot.png", held["messages"][0]["prompt"])
                 self.assertNotIn("old delivered message", held["messages"][0]["prompt"])
-                self.assertIn("keep-on-mismatch", held["messages"][1]["prompt"])
+                if harness == "antigravity":
+                    self.assertIn(bare_order, held["messages"][1]["prompt"])
+                    self.assertIn("shot.png", held["messages"][1]["prompt"])
+                    self.assertNotIn("<t3_code_instructions>", held["messages"][1]["prompt"])
+                self.assertIn("keep-on-mismatch", held["messages"][-1]["prompt"])
 
-        # S3: Steered release on Google invocationNum > 0 confirms delivery, prunes pending_max_seq,
-        # carries over later messages, leaves non-releases/quotes alone, and keeps disobeys enforcement.
+        # S3: Steered release on Google invocationNum > 0 (wrapped in <user_request> while an older run is active)
+        # confirms delivery, prunes pending_max_seq, carries over later messages; empty input / non-releases /
+        # quotes / stopped-parent helper leave pending_nonce untouched; disobeys still terminates.
         tid3 = "google-steered-release"
         self._add_thread(tid3, "antigravity", "gemini-4-neon", tid3)
         self.assertEqual(self.run_cli("hold", tid3).returncode, 0)
@@ -1788,7 +1805,21 @@ print(json.dumps({'structuredContent': out}))
                      extra_env={"T3CODE_THREAD_ID": tid3})
         self.assertEqual(self.run_cli("release", tid3).returncode, 0)
         rel3 = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
-        # Non-release and quoted release on invocationNum=1 must leave pending_nonce untouched.
+        # Empty lastUserInput on invocationNum=1 must NOT confirm using SQLite's latest release row.
+        t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s3-rel-db",
+                     thread_id=tid3, role="user", created_at="2026-12-28T06:11:50Z",
+                     payload_json=json.dumps({"text": rel3}))
+        self.assertEqual(json.loads(self.run_cli("hook", "antigravity",
+                         stdin=json.dumps({"invocationNum": 1, "lastUserInput": ""}),
+                         extra_env={"T3CODE_THREAD_ID": tid3}).stdout), {})
+        self.assertTrue(any(c["thread"] == tid3 and c["pending_nonce"] for c in json.loads((self.state_dir / "queue.json").read_text())["held"]))
+        # Active running turn in T3 means lookup_latest_user_message returns the running turn's prompt, not rel3.
+        t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="m-s3-active",
+                     thread_id=tid3, role="user", created_at="2026-12-28T06:11:40Z",
+                     payload_json=json.dumps({"text": "active running turn order"}))
+        t3_store.add(self.t3_home, "orchestration_v2_projection_runs", run_id="run-s3-active", thread_id=tid3,
+                     provider_instance_id="antigravity", requested_at="2026-12-28T06:11:40Z", completed_at=None,
+                     status="running", payload_json=json.dumps({"startedAt": "2026-12-28T06:11:40Z", "userMessageId": "m-s3-active"}))
         for noise in ("ordinary tool step", f"Quoted: {rel3}"):
             r_noise = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 1, "lastUserInput": noise}),
                                    extra_env={"T3CODE_THREAD_ID": tid3})
@@ -1801,13 +1832,29 @@ print(json.dumps({'structuredContent': out}))
                 c["messages"].append({"seq": q_state["next_seq"], "ts": "2026-12-28T06:12:00Z", "sender": "agent", "prompt": "carry-me", "source_id": "m-extra"})
                 q_state["next_seq"] += 1
         (self.state_dir / "queue.json").write_text(json.dumps(q_state))
-        # Steered release on invocationNum=1 confirms delivery, prunes queue, and injects carryover.
-        r_steer = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 1, "lastUserInput": wrapper + rel3}),
+        # Steered release wrapped in <user_request>...<t3_code_instructions> on invocationNum=1 confirms delivery.
+        wrapped_rel3 = f"<user_request>\n{wrapper}{rel3}{suffix}"
+        r_steer = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 1, "lastUserInput": wrapped_rel3}),
                                extra_env={"T3CODE_THREAD_ID": tid3})
         self.assertEqual(r_steer.returncode, 0, r_steer.stderr)
         self.assertIn("carry-me", r_steer.stdout)
         self.assertEqual(json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"], "pass-release")
         self.assertFalse(any(c["thread"] == tid3 for c in json.loads((self.state_dir / "queue.json").read_text())["held"]))
+        # Cross-plan Google helper whose parent's plan is stopped must NOT confirm a steered release.
+        parent_id, helper_id = "codex-parent-stop", "google-helper-stop"
+        self._add_thread(parent_id, "codex", "gpt-6.3-astra", parent_id)
+        self._add_thread(helper_id, "antigravity", "gemini-4-neon", helper_id, parent_thread_id=parent_id)
+        self.assertEqual(self.run_cli("hold", helper_id).returncode, 0)
+        self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "helper-msg"}),
+                     extra_env={"T3CODE_THREAD_ID": helper_id})
+        self.assertEqual(self.run_cli("release", helper_id).returncode, 0)
+        rel_h = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
+        q_h = json.loads((self.state_dir / "queue.json").read_text())
+        q_h["stopped_plans"] = [{"plan": "codex", "stopped_at": "2026-12-28T06:12:30Z"}]
+        (self.state_dir / "queue.json").write_text(json.dumps(q_h))
+        self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 1, "lastUserInput": f"<user_request>\n{wrapper}{rel_h}{suffix}"}),
+                     extra_env={"T3CODE_THREAD_ID": helper_id})
+        self.assertTrue(any(c["thread"] == helper_id and c["pending_nonce"] for c in json.loads((self.state_dir / "queue.json").read_text())["held"]))
         # S4 after S3: holding right after steered confirmation brings nothing from rel3 back.
         self.assertEqual(self.run_cli("hold", tid3).returncode, 0)
         self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "after-steer"}),

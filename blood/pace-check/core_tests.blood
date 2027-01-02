@@ -644,6 +644,7 @@ test "only the complete recorded release after inline context is unwrapped" {
     assert release_after_context(wrapped_with_quote, body_with_quote) == body_with_quote
     let bare_wrapped = "<user_request>\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$body$suffix"
     assert release_after_context(bare_wrapped, body) == body
+    assert release_after_context(bare_wrapped, "earlier running turn order") == body
     let quoted_text = "Explain this quote:\n\nUser message:\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$body"
     let wrapped_quote = "<user_request>\nContext handoff (full_thread_summary):\nsummary\n\nUser message:\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$quoted_text$suffix"
     assert release_after_context(wrapped_quote, quoted_text) == wrapped_quote
@@ -656,7 +657,7 @@ test "only the complete recorded release after inline context is unwrapped" {
     assert release_after_context(bad_inner, body) == bad_inner
 }
 
-test "message_after_context strips verified context handoffs without guessing" {
+test "message_after_context strips verified context handoffs and bare Google wrappers without guessing" {
     let order = "Do the next step."
     let agent_prefix = "[T3 Code: the agent in T3 thread \"mcp:coord\" sent this message, not the user.]"
     let handoff = "Context handoff (full_thread_summary):\n[Historical user]\n[pace-check-release:1580-1]\n[1] old\n\nUser message:\n$agent_prefix\n\n$order"
@@ -664,6 +665,13 @@ test "message_after_context strips verified context handoffs without guessing" {
     let suffix = "\n</user_request>\n\n<t3_code_instructions>\nrules\n</t3_code_instructions>"
     let google_handoff = "<user_request>\n$handoff$suffix"
     assert message_after_context(google_handoff, order) == order
+    let bare_google = "<user_request>\n$agent_prefix\n\n$order$suffix"
+    assert message_after_context(bare_google, order) == order
+    let bare_google_plain = "<user_request>\n$order$suffix"
+    assert message_after_context(bare_google_plain, order) == order
+    let quoted_heading = "See this:\n\nUser message:\ninner text"
+    let handoff_with_quoted_heading = "Context handoff (full_thread_summary):\nold\n\nUser message:\n$agent_prefix\n\n$quoted_heading"
+    assert message_after_context(handoff_with_quoted_heading, quoted_heading) == quoted_heading
     assert message_after_context(handoff, "different order") == handoff
     assert message_after_context(handoff, "") == handoff
     let plain = "Context handoff (note): just a user message"

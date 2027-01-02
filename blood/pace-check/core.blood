@@ -234,8 +234,12 @@ priv fn unwrap_t3_user_request(prompt: str) -> str {
 }
 
 pub fn release_after_context(prompt: str, recorded: str) -> str {
-    if !recorded.starts_with("[pace-check-release:") { return prompt.clone() }
     let body = unwrap_t3_user_request(prompt)
+    let tool_rel = "${t3_tool_prefix()}\n\n[pace-check-release:"
+    if body != prompt.trim() && body.starts_with(tool_rel) {
+        return strip_t3_wrapper(body)
+    }
+    if !recorded.starts_with("[pace-check-release:") { return prompt.clone() }
     let rec = recorded.trim()
     if body == "${t3_tool_prefix()}\n\n$rec" || body.ends_with("\n\nUser message:\n${t3_tool_prefix()}\n\n$rec") {
         return recorded.clone()
@@ -247,12 +251,24 @@ pub fn message_after_context(prompt: str, recorded: str) -> str {
     let rec = strip_t3_wrapper(recorded).trim()
     if rec.is_empty() { return prompt.clone() }
     let body = unwrap_t3_user_request(prompt)
-    if !body.starts_with("Context handoff (") { return prompt.clone() }
-    let parts = body.split("\n\nUser message:\n")
-    if parts.len() <= 1u64 { return prompt.clone() }
-    let last = parts[parts.len() - 1u64]
-    if strip_t3_wrapper(last).trim() == rec {
+    if strip_t3_wrapper(body).trim() == rec {
         return rec.clone()
+    }
+    if !body.starts_with("Context handoff (") { return prompt.clone() }
+    let sep = "\n\nUser message:\n"
+    if body.ends_with("$sep$rec") || body.ends_with("$sep${t3_tool_prefix()}\n\n$rec") {
+        return rec.clone()
+    }
+    let tail_suffix = "sent this message, not the user.]\n\n$rec"
+    if body.ends_with(tail_suffix) {
+        let before = body[0u64..body.len() - tail_suffix.len()].clone()
+        let parts = before.split(sep)
+        if parts.len() > 1u64 {
+            let hdr = parts[parts.len() - 1u64]
+            if hdr.starts_with("[T3 Code: the agent in T3 thread ") && !hdr.contains("\n") {
+                return rec.clone()
+            }
+        }
     }
     prompt.clone()
 }
