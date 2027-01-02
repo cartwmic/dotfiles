@@ -738,6 +738,49 @@ class Broken(Gate):
         (self.hooks.parent / "public-text-classes.json").unlink()
         self.refused_only_with_text("could not check the text (exit 2")
 
+    def test_older_vouch_adapter_reports_mismatch_and_logs_row(self):
+        adapter = self.hooks / "vouch_adapter.py"
+        adapter.write_text(adapter.read_text().replace("def log_row(", "def not_there_yet("))
+        for harness in self.HARNESSES:
+            with self.subTest(harness=harness):
+                before = len(self.rows())
+                self.assertEqual(set(self.call(harness, "pull_request_respond", {"number": 5, "body": KEY})), {None})
+                self.assertIn("t3-text-gate: warning:", self.output)
+                self.assertIn("vouch_adapter.py", self.output)
+                rows = self.rows()[before:]
+                self.assertTrue(rows, "expected a guard log row when stepping aside for older vouch_adapter.py")
+                self.assertEqual((rows[-1]["action"], rows[-1]["rule"], rows[-1]["harness"]), ("error", "t3-text-gate", harness))
+                self.assertIn("vouch_adapter.py", rows[-1]["reason"])
+                self.assert_text_kept_out(KEY)
+
+    def test_older_public_text_classes_without_key_class_refuses_and_reports_mismatch(self):
+        classes_file = self.hooks.parent / "public-text-classes.json"
+        table = json.loads(classes_file.read_text(encoding="utf-8"))
+        table["classes"] = [row for row in table["classes"] if row.get("name") != "key or token"]
+        classes_file.write_text(json.dumps(table), encoding="utf-8")
+        reason = 'public-text-classes.json is missing the "key or token" class'
+        self.refused_only_with_text(reason)
+        for harness in self.HARNESSES:
+            with self.subTest(harness=harness):
+                for refusal in self.call(harness, "pull_request_respond", {"number": 5, "body": KEY}):
+                    self.assertIn(reason, refusal)
+                row = self.rows()[-1]
+                self.assertEqual((row["action"], row["rule"], row["harness"]), ("error", "t3-text-leak", harness))
+                self.assertIn("key or token", row["reason"])
+                self.assert_text_kept_out(KEY)
+
+    def test_healthy_install_passes_without_mismatch_warning(self):
+        for harness in self.HARNESSES:
+            with self.subTest(harness=harness):
+                self.assertEqual(set(self.call(harness, "pull_request_respond", {"number": 5, "body": CLEAN})), {None})
+                self.assertNotIn("t3-text-gate: warning:", self.output)
+                self.assertNotIn("incomplete", self.output)
+                row = self.rows()[-1]
+                self.assertEqual((row["action"], row["rule"], row["harness"]), ("allow", "t3-text-leak", harness))
+                for refusal in self.call(harness, "pull_request_respond", {"number": 5, "body": KEY}):
+                    self.assertIn("key or token", refusal)
+                    self.assert_text_kept_out(KEY)
+
     def test_a_missing_check_file(self):
         (self.hooks / "t3_text_leak.py").unlink()
         self.refused_only_with_text("the check broke: ModuleNotFoundError")

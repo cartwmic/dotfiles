@@ -42,9 +42,34 @@ import vouch_adapter  # noqa: E402
 
 PASS = 10
 DEADLINE_S = 40  # one check: 5 s to ask git for the repository, then 25 s for public-text-check (t3_text_leak.py)
-# Reverted: a revert puts the older vouch_adapter.py back but leaves this file and its registration, so with the older file every call may go. The older file has
-# log_failure and no log_row; an empty or cut-off file has neither, and is refused like any other failure.
+def _report_older_adapter():
+    harness = sys.argv[sys.argv.index("--harness") + 1] if "--harness" in sys.argv and sys.argv.index("--harness") + 1 < len(sys.argv) else None
+    reason = "vouch_adapter.py is older than t3_text_gate.py (missing log_row; incomplete install or revert)"
+    path = os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(os.path.expanduser("~"), ".local/state/agent-harness/guard.jsonl")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "action": "error",
+                "rule": "t3-text-gate",
+                "tool": None,
+                "harness": harness,
+                "cwd": None,
+                "reason": reason,
+            }) + "\n")
+    except OSError:
+        pass
+    sys.stderr.write(
+        "t3-text-gate: warning: %s; skipping T3 text checks. Run chezmoi apply and ~/.local/user_scripts/verify_dotfiles.sh.\n" % reason
+    )
+    sys.stderr.flush()
+
+
+# Reverted or cut-off install: an older vouch_adapter.py has log_failure and no log_row; an empty or cut-off file has neither, and is refused like any other failure.
+# Step aside so a revert still lets calls through, but warn on stderr and write a guard-log row so an incomplete first apply is not silent.
 if hasattr(vouch_adapter, "log_failure") and not hasattr(vouch_adapter, "log_row"):
+    _report_older_adapter()
     sys.exit(PASS)
 
 SERVER = "t3-code"
@@ -161,6 +186,19 @@ def read_call(harness, raw):
     return Call(harness, tool, texts, payload["tool_input"], payload.get("cwd")) if texts else None
 
 
+def _check_leak_classes_table():
+    """Refuse when an existing public-text-classes.json lacks the personal-profile key class (incomplete first apply)."""
+    path = os.path.expanduser(os.environ.get("PUBLIC_TEXT_CLASSES_FILE") or "~/.local/share/agent-harness/public-text-classes.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            table = json.load(handle)
+    except (OSError, ValueError):
+        return  # missing or unreadable table is refused by public-text-check with exit 2
+    classes = table.get("classes") if isinstance(table, dict) else None
+    if isinstance(classes, list) and not any(isinstance(row, dict) and row.get("name") == "key or token" for row in classes):
+        raise CheckBroken('public-text-classes.json is missing the "key or token" class (incomplete install; apply the dotfiles)')
+
+
 def run_check(name, call, write=vouch_adapter.log_row, on=lambda: True):
     """The refusal text, or None. Always writes one log row, with WRITE."""
     rule, switch = "t3-text-" + name, "T3_TEXT_%s_OFF" % name.upper()
@@ -177,6 +215,8 @@ def run_check(name, call, write=vouch_adapter.log_row, on=lambda: True):
         log("allow", reason="switched-off")
         return None
     try:
+        if name == "leak":
+            _check_leak_classes_table()
         refusal, details = importlib.import_module("t3_text_" + name).check(call)
     except Exception as exc:  # a check that breaks refuses. Only the kind of error is told: its message could hold the text.
         why = str(exc) if isinstance(exc, CheckBroken) else type(exc).__name__
