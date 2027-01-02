@@ -223,7 +223,8 @@ priv fn t3_tool_prefix() -> str {
 
 priv fn unwrap_t3_user_request(prompt: str) -> str {
     let text = prompt.trim()
-    let inner = try { std.text.strip_prefix(text, "<user_request>\n")? } catch { std.NotFound { .. } => return text.clone() }
+    let body = try { std.text.strip_prefix(text, "/plan ")? } catch { std.NotFound { .. } => text }
+    let inner = try { std.text.strip_prefix(body.trim(), "<user_request>\n")? } catch { std.NotFound { .. } => return text.clone() }
     let parts = inner.split("\n</user_request>")
     if parts.len() <= 1u64 { return text.clone() }
     let tail = parts[parts.len() - 1u64].trim()

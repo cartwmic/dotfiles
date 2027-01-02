@@ -1620,9 +1620,10 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual((outcome == "pass-release", pending), (tid != "quote", tid == "quote"))
 
     def test_google_release_inside_handoff_wrapper_passes_and_quoted_stays_refused(self):
-        """Real 2027-01-02 01:01Z shape (359a3bba / 72c648df): a held chat switches to Google and receives
-        its release inside <user_request>...</user_request> followed by <t3_code_instructions>; a message
-        that merely quotes a release line inside the same wrapper must stay refused."""
+        """Real 2027-01-02 01:01Z shape (359a3bba / 72c648df): a chat held on Codex switches to Google and
+        receives its first release inside <user_request>...</user_request> followed by <t3_code_instructions>
+        (both Default mode and Plan mode '/plan <user_request>...'); messages that merely quote a release line
+        or paste an entire wrapped handoff must stay refused."""
         wrapper = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n"
         handoff_head = (
             "<user_request>\n"
@@ -1637,22 +1638,63 @@ print(json.dumps({'structuredContent': out}))
             "</t3_code_instructions><runtime_info>antigravity</runtime_info>\n"
             "<workspace_folders>\n- /tmp/work\n</workspace_folders>"
         )
-        for tid, quoted in [("handoff-release", False), ("quoted-release", True)]:
+        for tid, mode in [
+            ("handoff-release", "default"),
+            ("handoff-plan", "plan"),
+            ("quoted-release", "quoted"),
+            ("pasted-wrapper", "pasted"),
+        ]:
             with self.subTest(tid=tid):
-                self._add_thread(tid, "antigravity", "gemini-4-neon", tid)
-                self.assertEqual(self.run_cli("hold", tid).returncode, 0)
+                # Start and hold the chat on Codex, then move it to Google before releasing.
+                self._add_thread(tid, "codex", "gpt-6.3-astra", tid)
+                if mode == "plan":
+                    queue = self.state_dir / "queue.json"
+                    queue.parent.mkdir(exist_ok=True)
+                    queue.write_text(json.dumps({
+                        "held": [],
+                        "stopped_plans": [
+                            {"plan": "codex", "stopped_at": "2026-12-28T06:00:00Z"},
+                            {"plan": "antigravity", "stopped_at": "2026-12-28T06:00:00Z"},
+                        ],
+                    }))
+                else:
+                    self.assertEqual(self.run_cli("hold", tid).returncode, 0)
                 self.assertEqual(self.run_cli("mark", tid, "--rank", "1").returncode, 0)
-                held = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "first order"}),
+                held = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": "first order"}),
                                     extra_env={"T3CODE_THREAD_ID": tid})
-                self.assertEqual(json.loads(held.stdout)["terminationBehavior"], "terminate")
-                self.assertEqual(self.run_cli("release", tid).returncode, 0)
+                self.assertEqual(json.loads(held.stdout)["decision"], "block")
+                t3_store.update(
+                    self.t3_home, "orchestration_v2_projection_threads", "thread_id", tid,
+                    payload_json=json.dumps({
+                        "title": tid,
+                        "createdBy": "agent",
+                        "providerInstanceId": "antigravity",
+                        "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"},
+                    }),
+                )
+                if mode == "plan":
+                    self.assertEqual(self.run_cli("release-next", "gemini").returncode, 0)
+                    q_before = json.loads((self.state_dir / "queue.json").read_text())
+                    self.assertEqual(
+                        [c["pending_plan"] for c in q_before["held"] if c["thread"] == tid],
+                        ["antigravity"],
+                    )
+                else:
+                    self.assertEqual(self.run_cli("release", tid).returncode, 0)
                 body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
-                if quoted:
+                full_wrapped = handoff_head + wrapper + body + handoff_tail
+                if mode == "default":
+                    recorded = body
+                    delivered_prompt = full_wrapped
+                elif mode == "plan":
+                    recorded = body
+                    delivered_prompt = "/plan " + full_wrapped
+                elif mode == "quoted":
                     recorded = "Explain this quote:\n\nUser message:\n" + wrapper + body
                     delivered_prompt = handoff_head + wrapper + recorded + handoff_tail
                 else:
-                    recorded = body
-                    delivered_prompt = handoff_head + wrapper + body + handoff_tail
+                    recorded = full_wrapped
+                    delivered_prompt = full_wrapped
                 t3_store.add(self.t3_home, "orchestration_v2_projection_messages", message_id="msg-" + tid,
                              thread_id=tid, role="user", created_at="2027-01-02T01:01:33Z",
                              payload_json=json.dumps({"text": recorded}))
@@ -1663,14 +1705,17 @@ print(json.dumps({'structuredContent': out}))
                 outcome = json.loads((self.state_dir / "log.jsonl").read_text().splitlines()[-1])["outcome"]
                 queue_state = json.loads((self.state_dir / "queue.json").read_text())
                 still_held = tid in queue_state["held_threads"]
-                if quoted:
+                has_held_entry = any(c["thread"] == tid for c in queue_state["held"])
+                if mode in ("quoted", "pasted"):
                     self.assertEqual(json.loads(delivered.stdout)["terminationBehavior"], "terminate")
                     self.assertEqual(outcome, "hold-stopped")
                     self.assertTrue(still_held)
+                    self.assertTrue(has_held_entry)
                 else:
                     self.assertEqual(json.loads(delivered.stdout), {})
                     self.assertEqual(outcome, "pass-release")
                     self.assertFalse(still_held)
+                    self.assertFalse(has_held_entry)
 
     def test_named_hold_survives_off_and_top_until_single_release(self):
         self._add_thread("one", "codex", "gpt-6.3-astra", "One")
