@@ -80,6 +80,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -5678,7 +5679,7 @@ def idle_quota(quotas, nodes, starting):
     return None
 
 
-def idle_room(cluster, sensor, node, starting=True):
+def idle_room(cluster, sensor, node, starting=True, health_state=None):
     """The scheduler checks CPU and memory requests. SCHED_IDLE yields CPU to running jobs."""
     backup = subprocess.run(["systemctl", "--user", "show", "mac-backup.service", "-p", "ActiveState", "--value"],
                             capture_output=True, text=True, timeout=4, check=True)
@@ -5707,7 +5708,174 @@ def idle_room(cluster, sensor, node, starting=True):
         reason = idle_quota(quotas, read(["nodes", "-o", "json"])["items"], starting)
         if reason:
             return reason
-    return idle_maintenance(read) or idle_fan(read, sensor)
+    return idle_maintenance(read) or idle_fan(read, sensor) or idle_health(read, node, sensor, state=health_state)
+
+
+SAMPLE_RESTORE_CRONJOBS = ("rustic-sample-restore", "rustic-omarchy-sample")
+ALLOWED_RUSTIC_CRONJOBS = ("rustic-stop-guard",) + SAMPLE_RESTORE_CRONJOBS
+MANUAL_SAMPLE_PREFIXES = tuple(name + "-" for name in SAMPLE_RESTORE_CRONJOBS)
+SAMPLE_ENV_NAMES = frozenset(("PATH", "HOME", "RUSTIC_CACHE_DIR", "AWS_REGION", "AWS_DEFAULT_REGION", "WARMUP_DAYS", "WARMUP_TIER"))
+SAMPLE_PATH = "/tools:/config:/usr/local/bin:/usr/bin:/bin"
+# Temporary one-off exception for the live manual sample started before its CronJob landed; remove after 2027-01-03T14:30Z (AGENT-337).
+TEMPORARY_MANUAL_SAMPLE_EXCEPTION = {
+    "job": "rustic-omarchy-sample-manual-20270101",
+    "uid": "b1a9515b-fb55-45b7-855b-54d125c01ced",
+    "configmap": "rustic-config-sample-1cf76b28",
+    "sha256": "fc2430529335a1281a97b6ec8d3797bd7a5a434b3996f7a61004c882a619c6f7",
+    "remove_after": "2027-01-03T14:30Z",
+}
+PROMETHEUS_QUERY_URL = "/api/v1/namespaces/kube-prometheus-stack/services/kube-prometheus-stack-prometheus:9090/proxy/api/v1/query?query="
+
+
+def _norm_container(container):
+    return {
+        "name": container.get("name") or "",
+        "image": container.get("image") or "",
+        "command": list(container.get("command") or []),
+        "args": list(container.get("args") or []),
+        "workingDir": container.get("workingDir") or "",
+        "env": sorted(
+            ((e.get("name") or "", e.get("value") or "", e.get("valueFrom")) for e in (container.get("env") or [])),
+            key=lambda x: x[0],
+        ),
+        "envFrom": list(container.get("envFrom") or []),
+        "volumeMounts": sorted(
+            ((m.get("name") or "", m.get("mountPath") or "", bool(m.get("readOnly")),
+              m.get("subPath") or "", m.get("subPathExpr") or "")
+             for m in (container.get("volumeMounts") or [])),
+            key=lambda x: (x[1], x[0]),
+        ),
+        "lifecycle": container.get("lifecycle") or None,
+        "livenessProbe": container.get("livenessProbe") or None,
+        "readinessProbe": container.get("readinessProbe") or None,
+        "startupProbe": container.get("startupProbe") or None,
+    }
+
+
+def _norm_pod_workload(pod_spec):
+    vols = []
+    for vol in pod_spec.get("volumes") or []:
+        kinds = [k for k in vol if k != "name"]
+        if len(kinds) != 1:
+            return None
+        kind = kinds[0]
+        val = vol.get(kind) or {}
+        if kind == "emptyDir":
+            vols.append((vol.get("name") or "", "emptyDir", "", False))
+        elif kind == "configMap":
+            vols.append((vol.get("name") or "", "configMap", val.get("name") or "", bool(val.get("items"))))
+        elif kind == "persistentVolumeClaim":
+            vols.append((vol.get("name") or "", "persistentVolumeClaim", val.get("claimName") or "", bool(val.get("readOnly"))))
+        else:
+            return None
+    return {
+        "host": any(pod_spec.get(k) for k in ("hostNetwork", "hostPID", "hostIPC", "hostUsers", "shareProcessNamespace", "ephemeralContainers")),
+        "volumes": sorted(vols),
+        "initContainers": [_norm_container(c) for c in (pod_spec.get("initContainers") or [])],
+        "containers": [_norm_container(c) for c in (pod_spec.get("containers") or [])],
+    }
+
+
+def configmap_content_sha256(configmap):
+    if configmap.get("binaryData"):
+        return None
+    canon = json.dumps(configmap.get("data") or {}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canon).hexdigest()
+
+
+def is_sample_restore_workload(job, live_specs, allowed_configmaps):
+    if not live_specs or not allowed_configmaps:
+        return False
+    pod_spec = (job.get("spec") or {}).get("template", {}).get("spec") or {}
+    if any(pod_spec.get(k) for k in ("hostNetwork", "hostPID", "hostIPC", "hostUsers", "shareProcessNamespace", "ephemeralContainers")):
+        return False
+    volumes = {}
+    for vol in pod_spec.get("volumes") or []:
+        name = vol.get("name")
+        if not name or name in volumes:
+            return False
+        kinds = [k for k in vol if k != "name"]
+        if len(kinds) != 1 or kinds[0] not in ("emptyDir", "configMap", "persistentVolumeClaim"):
+            return False
+        if kinds[0] == "configMap":
+            cm = vol["configMap"] or {}
+            if (cm.get("name") or "") not in allowed_configmaps or cm.get("items"):
+                return False
+        if kinds[0] == "persistentVolumeClaim" and not (vol["persistentVolumeClaim"] or {}).get("readOnly"):
+            return False
+        volumes[name] = kinds[0]
+    inits = pod_spec.get("initContainers") or []
+    allowed_inits = [[_norm_container(c) for c in (s.get("initContainers") or [])] for s in live_specs]
+    if [_norm_container(c) for c in inits] not in allowed_inits:
+        return False
+    for init in inits:
+        mounts = init.get("volumeMounts") or []
+        if (init.get("name") != "fetch-rustic" or init.get("env") or init.get("envFrom")
+                or any(init.get(k) for k in ("lifecycle", "livenessProbe", "readinessProbe", "startupProbe"))
+                or len(mounts) != 1 or mounts[0].get("mountPath") != "/tools"
+                or mounts[0].get("subPath") or mounts[0].get("subPathExpr")
+                or volumes.get(mounts[0].get("name")) != "emptyDir"):
+            return False
+    containers = pod_spec.get("containers") or []
+    if len(containers) != 1:
+        return False
+    main = containers[0]
+    allowed_images = {(s.get("containers") or [{}])[0].get("image") for s in live_specs if (s.get("containers") or [{}])[0].get("image")}
+    if main.get("image") not in allowed_images:
+        return False
+    if main.get("command") != ["sh", "/config/sample-restore.sh"] or main.get("args") or main.get("workingDir"):
+        return False
+    if any(main.get(k) for k in ("lifecycle", "livenessProbe", "readinessProbe", "startupProbe")):
+        return False
+    for entry in main.get("env") or []:
+        ename = entry.get("name") or ""
+        if entry.get("valueFrom") or not (ename in SAMPLE_ENV_NAMES or ename.startswith("SAMPLE_")):
+            return False
+        if ename == "PATH" and entry.get("value") != SAMPLE_PATH:
+            return False
+    config_mounts = 0
+    for mount in main.get("volumeMounts") or []:
+        kind = volumes.get(mount.get("name"))
+        mpath = os.path.normpath(mount.get("mountPath") or "")
+        if kind is None or mount.get("subPath") or mount.get("subPathExpr"):
+            return False
+        if kind == "persistentVolumeClaim" and not mount.get("readOnly"):
+            return False
+        if mpath == "/config":
+            if kind != "configMap":
+                return False
+            config_mounts += 1
+        elif mpath.startswith("/config/"):
+            return False
+    if config_mounts != 1:
+        return False
+    env_from = main.get("envFrom") or []
+    return (len(env_from) == 1
+            and (env_from[0].get("secretRef") or {}).get("name") == "rustic-sampler"
+            and not env_from[0].get("configMapRef"))
+
+
+def is_manual_sample_restore(job, live_specs, live_configmaps, read=None):
+    meta = job.get("metadata") or {}
+    if meta.get("ownerReferences"):
+        return False
+    if not meta.get("name", "").startswith(MANUAL_SAMPLE_PREFIXES):
+        return False
+    if (meta.get("labels") or {}).get("backup.cartwmic.com/stoppable") != "true":
+        return False
+    allowed_cms = set(live_configmaps)
+    exc = TEMPORARY_MANUAL_SAMPLE_EXCEPTION
+    if meta.get("name") == exc["job"] and meta.get("uid") == exc["uid"] and read is not None:
+        pod_vols = ((job.get("spec") or {}).get("template", {}).get("spec") or {}).get("volumes") or []
+        uses_exc_cm = any((v.get("configMap") or {}).get("name") == exc["configmap"] for v in pod_vols)
+        if uses_exc_cm:
+            try:
+                live_cm = read(["configmap", "-n", "rustic", exc["configmap"], "-o", "json"])
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, Unavailable):
+                return False
+            if configmap_content_sha256(live_cm) == exc["sha256"]:
+                allowed_cms.add(exc["configmap"])
+    return is_sample_restore_workload(job, live_specs, allowed_cms)
 
 
 def idle_maintenance(read):
@@ -5720,27 +5888,59 @@ def idle_maintenance(read):
         return f"maintenance or backup: {namespace}/{name} on {', '.join(nodes) or 'node unknown'}"
 
     schedules = read(["cronjobs", "-A", "-o", "json"])["items"]
-    monitor_uid = None
+    allowed_uids = {}
+    sample_specs = {}
     for item in schedules:
         meta = item["metadata"]
         ns, name = meta["namespace"], meta["name"]
         if ns == "rustic":
-            if name == "rustic-stop-guard":
-                monitor_uid = meta["uid"]
+            if name in ALLOWED_RUSTIC_CRONJOBS and meta.get("uid"):
+                allowed_uids[name] = meta["uid"]
+                if name in SAMPLE_RESTORE_CRONJOBS:
+                    tmpl = (item.get("spec") or {}).get("jobTemplate", {}).get("spec", {}).get("template", {}).get("spec")
+                    if tmpl:
+                        sample_specs[name] = tmpl
             if item.get("spec", {}).get("suspend") and meta.get("annotations", {}).get("backup.cartwmic.com/stop-latched") == "true":
                 return f"backup stop latched: {ns}/{name} on cluster"
+    for item in schedules:
+        meta = item["metadata"]
+        ns, name = meta["namespace"], meta["name"]
         if ns == "rustic" or name == "failover-check" or name.endswith("-backup"):
-            if (ns, name) != ("rustic", "rustic-stop-guard"):
+            if not (ns == "rustic" and name in ALLOWED_RUSTIC_CRONJOBS):
                 for job in item.get("status", {}).get("active", []):
                     return blocked(ns, job["name"])
     if not any(item["metadata"]["name"] == "failover-check" for item in schedules):
         return "maintenance status missing"
+    live_specs = list(sample_specs.values())
+    live_configmaps = {
+        (v.get("configMap") or {}).get("name")
+        for spec in live_specs for v in (spec.get("volumes") or [])
+        if "configMap" in v and (v.get("configMap") or {}).get("name") and not (v.get("configMap") or {}).get("items")
+    }
     for job in read(["jobs", "-n", "rustic", "-o", "json"])["items"]:
         if not job.get("status", {}).get("active"):
             continue
         meta = job["metadata"]
-        if not any(ref.get("controller") and ref["kind"] == "CronJob" and ref["name"] == "rustic-stop-guard"
-                   and monitor_uid and ref["uid"] == monitor_uid for ref in meta.get("ownerReferences", [])):
+        refs = meta.get("ownerReferences", [])
+        owned_monitor = any(
+            ref.get("controller") and ref.get("kind") == "CronJob"
+            and ref.get("name") == "rustic-stop-guard" and ref.get("uid") == allowed_uids.get("rustic-stop-guard")
+            for ref in refs
+        )
+        sample_ref = next((
+            ref for ref in refs
+            if ref.get("controller") and ref.get("kind") == "CronJob"
+            and ref.get("name") in sample_specs and ref.get("uid") == allowed_uids.get(ref["name"])
+        ), None)
+        owned_sample = False
+        if sample_ref is not None:
+            job_norm = _norm_pod_workload((job.get("spec") or {}).get("template", {}).get("spec") or {})
+            owned_sample = (
+                job_norm is not None
+                and job_norm == _norm_pod_workload(sample_specs[sample_ref["name"]])
+                and is_sample_restore_workload(job, live_specs, live_configmaps)
+            )
+        if not (owned_monitor or owned_sample or is_manual_sample_restore(job, live_specs, live_configmaps, read)):
             return blocked("rustic", meta["name"])
     return None
 
@@ -5749,10 +5949,91 @@ def idle_fan(read, sensor):
     query = ('(ipmi_fancontrol_target_pwm and on(instance) (ipmi_fancontrol_manual == 1) '
              'and on(instance) (time() - node_textfile_mtime_seconds{file=~".*fancontrol.*"} < 60) '
              'and on(instance) node_uname_info{nodename="%s"})' % sensor)
-    url = "/api/v1/namespaces/kube-prometheus-stack/services/kube-prometheus-stack-prometheus:9090/proxy/api/v1/query?query="
-    result = read(["--raw", url + urllib.parse.quote(query, safe="")])["data"]["result"]
+    result = read(["--raw", PROMETHEUS_QUERY_URL + urllib.parse.quote(query, safe="")])["data"]["result"]
     if len(result) != 1 or not 0 < float(result[0]["value"][1]) <= 40:
         return "fan command missing, stale, automatic or above 40%"
+    return None
+
+
+def idle_health_query(node, sensor):
+    wal_fresh = 'and on(pod) (max by (pod) (time() - timestamp(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"})) < 60)'
+    return " or ".join([
+        'label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) %s, "kind", "wal1", "", "")' % wal_fresh,
+        'label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m]))) %s, "kind", "wal5", "", "")' % wal_fresh,
+        'label_replace(1000 * min_over_time(histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m])))[2m15s:15s]) %s, "kind", "wal2m", "", "")' % wal_fresh,
+        'label_replace(count_over_time((histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) >= 0)[2m15s:15s]) %s, "kind", "wal2m_n", "", "")' % wal_fresh,
+        'label_replace(up{job="kube-etcd"} and (time() - timestamp(up{job="kube-etcd"}) < 60), "kind", "up", "", "")',
+        'label_replace(etcd_server_has_leader{job="kube-etcd"} and (time() - timestamp(etcd_server_has_leader{job="kube-etcd"}) < 60), "kind", "has", "", "")',
+        'label_replace(etcd_server_is_leader{job="kube-etcd"} and (time() - timestamp(etcd_server_is_leader{job="kube-etcd"}) < 60), "kind", "leader", "", "")',
+        'label_replace(min(kube_node_status_condition{node="%s",condition="Ready",status="true"} and (time() - timestamp(kube_node_status_condition{node="%s",condition="Ready",status="true"}) < 60) and on(instance, job) (up == 1)), "kind", "ready", "", "")' % (node, node),
+        'label_replace(min(node_memory_MemAvailable_bytes and (time() - timestamp(node_memory_MemAvailable_bytes) < 60) and on(instance, job) (up == 1) and on(instance) node_uname_info{nodename="%s"}) / 2^30, "kind", "mem", "", "")' % node,
+        'label_replace(max(node_hwmon_temp_celsius and (time() - timestamp(node_hwmon_temp_celsius) < 60) and on(instance, job) (up == 1) and on(instance) node_uname_info{nodename="%s"}), "kind", "temp", "", "")' % sensor,
+        'label_replace(max(rate(node_disk_io_time_seconds_total[5m]) and on(instance, job, device) (time() - timestamp(node_disk_io_time_seconds_total) < 60) and on(instance, job) (up == 1) and on(instance,device) (node_disk_info{model=~".*(?i:ssd|nvme).*"} and on(instance) node_uname_info{nodename="%s"})), "kind", "disk", "", "")' % sensor,
+    ])
+
+
+def idle_health(read, node, sensor, state=None):
+    result = read(["--raw", PROMETHEUS_QUERY_URL + urllib.parse.quote(idle_health_query(node, sensor), safe="")])["data"]["result"]
+    per_pod = {k: {} for k in ("up", "has", "leader", "wal1", "wal5", "wal2m", "wal2m_n")}
+    scalars = {}
+    for item in result:
+        metric = item.get("metric") or {}
+        kind = metric.get("kind")
+        val = float(item["value"][1])
+        if not math.isfinite(val) or val < 0:
+            return f"database or disk reading invalid: {kind or 'unknown'} on {metric.get('pod') or node}"
+        if kind in per_pod:
+            pod = metric.get("pod")
+            if not pod or pod in per_pod[kind]:
+                return f"database reading missing or ambiguous: {kind}"
+            per_pod[kind][pod] = val
+        elif kind in ("ready", "mem", "temp", "disk"):
+            if kind in scalars:
+                return f"database or disk reading ambiguous: {kind}"
+            scalars[kind] = val
+    target = "etcd-" + node
+    up = per_pod["up"]
+    if len(up) < 3 or target not in up:
+        return f"database members missing on {node}: {len(up)} up"
+    members = set(up)
+    for kind in ("has", "leader", "wal1", "wal5", "wal2m", "wal2m_n"):
+        if set(per_pod[kind]) != members:
+            return f"database reading missing: {kind}"
+    for key in ("ready", "mem", "temp", "disk"):
+        if key not in scalars:
+            where = sensor if key in ("temp", "disk") else node
+            return f"safety reading missing: {key} on {where}"
+    for pod in sorted(members):
+        if up[pod] != 1:
+            return f"database member down: {pod}"
+        if per_pod["has"][pod] != 1:
+            return f"database member has no leader: {pod}"
+        if per_pod["leader"][pod] not in (0, 1):
+            return f"database leader reading invalid: {pod}"
+    leaders = [pod for pod in sorted(members) if per_pod["leader"][pod] == 1]
+    if len(leaders) != 1:
+        return "database leader missing or split"
+    leader = leaders[0]
+    if state is not None:
+        if state.get("leader") is not None and state["leader"] != leader:
+            return f"database leader changed: {state['leader']} -> {leader}"
+        state["leader"] = leader
+    for kind, label in (("wal1", "1m"), ("wal5", "5m")):
+        for pod in sorted(members):
+            if per_pod[kind][pod] >= 1000:
+                return f"database {label} p99 {per_pod[kind][pod]:.1f} ms at or over 1000 ms on {pod}"
+    if per_pod["wal5"][target] > 50:
+        return f"database 5m p99 {per_pod['wal5'][target]:.1f} ms over 50 ms on {node}"
+    if per_pod["wal2m_n"][target] < 9:
+        return f"database 2m history incomplete: {int(per_pod['wal2m_n'][target])} samples on {node}"
+    if per_pod["wal1"][target] > 100 and per_pod["wal2m"][target] > 100:
+        return f"database 1m p99 {per_pod['wal1'][target]:.1f} ms over 100 ms for 2m on {node}"
+    if scalars["ready"] != 1:
+        return f"node not ready: {node}"
+    if scalars["mem"] < 16:
+        return f"free memory {scalars['mem']:.1f} GiB under 16 GiB on {node}"
+    if scalars["temp"] >= 85:
+        return f"temperature {scalars['temp']:.1f} C at or over 85 C on {sensor}"
     return None
 
 
@@ -5771,13 +6052,14 @@ def idle_run(node, sensor, deadline, log):
     """Ask the worker to drain its journal before closing the stream."""
     cluster = Cluster(HOSTS, KEY)
     child = None
+    health_state = {}
     stops = []
     old = {s: signal.signal(s, lambda number, frame: stops.append(number))
            for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN}
     try:
         cluster.pick()
         while not stops:
-            reason = idle_room(cluster, sensor, node, starting=child is None)
+            reason = idle_room(cluster, sensor, node, starting=child is None, health_state=health_state)
             if stops:
                 break
             if child and child.poll() is not None:
@@ -5847,7 +6129,8 @@ def main(argv):
         return prune_main(argv[1:])
 {{- if eq .profile "personal" }}
     if argv[:1] == ["idle"]:
-        if len(argv) != 5 or not re.fullmatch(r"[a-zA-Z0-9.-]+", argv[2]) or not argv[3].isdigit():
+        if (len(argv) != 5 or not re.fullmatch(r"[a-zA-Z0-9.-]+", argv[1])
+                or not re.fullmatch(r"[a-zA-Z0-9.-]+", argv[2]) or not argv[3].isdigit()):
             return USAGE
         with open(argv[4], "w") as log:
             return idle_run(argv[1], argv[2], int(argv[3]), log)
