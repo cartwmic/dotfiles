@@ -238,8 +238,12 @@ def existing_decision(key):
 def imported_question(text: str) -> str | None:
     if "\n- **Advice:**" not in text or "[Full record](" not in text:
         return None
-    body = text if text.startswith("**") else text.partition("\n\n")[2]
-    return body if body.startswith("**") else None
+    _, sep, rest = text.partition("\n\n")
+    if sep and rest.startswith("**"):
+        _, q_sep, after_q = rest.partition("\n\n")
+        if q_sep and not after_q.startswith("- **"):
+            return rest
+    return text if question_heading(text) else None
 
 
 def resolve_story_imports(md_text: str, run_ids: list[str]) -> tuple[dict[str, str], list[str]]:
@@ -337,10 +341,109 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
 
 
 CHOICE_LABELS = {"approve": "Yes", "yes": "Yes", "reject": "No", "no": "No"}
+CORRECTION_NOTE = "Correction (previous wording is in the Full record)."
+CORRECTION_NO_ORIGINAL = "Correction (original not given)."
+
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)"
+    r"(?<!\ba\.m\.)(?<!\bp\.m\.)(?<!\bA\.M\.)(?<!\bP\.M\.)(?<!\bU\.S\.)(?<!\bU\.K\.)"
+    r"(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bNo\.)"
+    r"(?<=[.!?])\s+(?=[A-Z0-9\"'`(])"
+)
+_BOLD_LINE_RE = re.compile(r"^\*\*[^*\n].*\*\*$")
+_ACTION_CHOICE_VALUES = frozenset({"yes", "approve", "done"})
+
+
+def correction_note(original: str | None, *, has_record: bool = True) -> str:
+    """Return the visible correction line matching whether original text and a Full record link exist."""
+    orig = (original or "").strip()
+    if not orig:
+        return CORRECTION_NO_ORIGINAL
+    if has_record:
+        return CORRECTION_NOTE
+    return f"Correction. Original: {orig}"
+
+
+def question_heading(text: str) -> str:
+    """Return the bold question line from a formatted card (whether first or after background), or ''."""
+    for line in str(text or "").splitlines():
+        s = line.strip()
+        if _BOLD_LINE_RE.match(s):
+            return s
+    return ""
+
+
+def _split_sentences(text: str) -> list[str]:
+    flat = " ".join(str(text or "").split()).strip()
+    if not flat:
+        return []
+    raw = [p.strip() for p in _SENTENCE_SPLIT_RE.split(flat) if p.strip()]
+    out: list[str] = []
+    for part in raw:
+        if out and re.fullmatch(r"\d+\.", out[-1]):
+            out[-1] = out[-1] + " " + part
+        else:
+            out.append(part)
+    return out
+
+
+def _first_what_sentence(text: str) -> str:
+    flat = re.sub(r"^\d+\.(?!\d)\s*", "", " ".join(str(text or "").split()).strip())
+    parts = _split_sentences(flat)
+    return parts[0] if parts else ""
+
+
+def _sentence_key(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _format_paragraphs(groups: list[list[str]]) -> str:
+    """Join background sentence groups into short scannable paragraphs without adding words."""
+    paras: list[str] = []
+    for group in groups:
+        if not group:
+            continue
+        words = sum(len(s.split()) for s in group)
+        if words > 95 and len(group) >= 5:
+            half = words // 2
+            cur: list[str] = []
+            acc = 0
+            for i, s in enumerate(group):
+                cur.append(s)
+                acc += len(s.split())
+                if acc >= half and i < len(group) - 1:
+                    paras.append(" ".join(cur))
+                    cur = []
+                    acc = 0
+            if cur:
+                paras.append(" ".join(cur))
+        else:
+            paras.append(" ".join(group))
+    return "\n\n".join(paras)
+
+
+def _split_heading(raw_question: str) -> tuple[str, str, str]:
+    """Split a question into (one_sentence_heading, moved_steps, extra_prose)."""
+    flat = " ".join(str(raw_question or "").split()).strip()
+    step_m = re.search(r"(?<=[.!?])\s+Steps:\s*(1\.\s+.+)$", flat, re.I)
+    if step_m:
+        body = step_m.group(1)
+        expected = 1
+        for sm in re.finditer(r"(?:^|\s)(\d+)\.\s+", body):
+            if int(sm.group(1)) == expected:
+                expected += 1
+        if expected >= 3:
+            return flat[:step_m.start()].strip(), body, ""
+    q_m = re.search(r"\?\s+", flat)
+    if q_m:
+        head = flat[:q_m.start() + 1].strip()
+        tail = flat[q_m.end():].strip()
+        return head, "", tail
+    return flat, "", ""
 
 
 def reader_text(payload: dict) -> str:
-    """Build the visible decision once. The original decision and choice keys stay intact."""
+    """Build the visible decision once: what it is + what happened, bold one-sentence question, choices, advice."""
     digest = payload["digest"]
     if not isinstance(digest, dict):
         raise ValueError("digest needs a question and context")
@@ -350,13 +453,15 @@ def reader_text(payload: dict) -> str:
             raise ValueError(f"Give a plain {field} for the reader")
         return " ".join(value.split())
 
-    question = sentence(digest.get("question", payload.get("decision")), "question")
+    raw_question = sentence(digest.get("question", payload.get("decision")), "question")
     context = sentence(digest.get("context"), "background with the current situation and evidence")
+    q_head, q_steps, q_prose = _split_heading(raw_question)
+
     labels = CHOICE_LABELS
     custom = digest.get("labels", {})
     if not isinstance(custom, dict) or custom.keys() & labels.keys():
         raise ValueError("Use custom labels only for choices other than yes and no")
-    options = []
+    options: list[list[str]] = []
     for choice in payload["choices"]:
         value = choice if isinstance(choice, str) else choice["value"]
         if value in ("dismissed", "other"):
@@ -365,16 +470,57 @@ def reader_text(payload: dict) -> str:
         if not isinstance(choice, dict):
             raise ValueError(f"Give a plain consequence for {label} for the reader")
         meaning = sentence(choice.get("description"), f"consequence for {label}")
-        if choice.get("requireReason"):
+        meaning = re.sub(r"\s*I advise this\.$", "", meaning).strip() or meaning
+        if choice.get("requireReason") and not re.search(r"give a reason\.?$", meaning, re.I):
             meaning += " Give a reason."
-        options.append((label, meaning))
-    if not options or len({label.casefold() for label, _ in options}) != len(options):
+        options.append([label, meaning, value])
+    if not options or len({label.casefold() for label, _, _ in options}) != len(options):
         raise ValueError("Give each choice a different label")
-    if {label for label, _ in options} == {"Yes", "No"}:
-        options.sort(reverse=True)
-    options.append(("Advice", sentence(payload.get("recommendation"), "recommendation and reason")))
-    bullets = "\n".join(f"- **{label}:** {meaning}" for label, meaning in options)
-    return f"**{question}**\n\n{context}\n\n{bullets}"
+    if {label for label, _, _ in options} == {"Yes", "No"}:
+        options.sort(key=lambda item: item[0], reverse=True)
+    unattached_steps = ""
+    if q_steps:
+        attached = False
+        for opt in options:
+            if opt[2].casefold() in _ACTION_CHOICE_VALUES:
+                opt[1] = f"{opt[1]} Steps: {q_steps}"
+                attached = True
+                break
+        if not attached:
+            unattached_steps = f"Steps: {q_steps}"
+
+    advice = sentence(payload.get("recommendation"), "recommendation and reason")
+
+    what_keys: set[str] = set()
+    first_group: list[str] = []
+    story = extract_story(payload)
+    if story.get("what") and not is_filler(story["what"]):
+        what_one = _ensure_sentence(_first_what_sentence(story["what"]))
+        if what_one:
+            first_group.append(what_one)
+            what_keys.add(_sentence_key(what_one))
+
+    groups: list[list[str]] = [first_group]
+    blocks = (q_prose, context) if q_prose else (context,)
+    for idx, raw_block in enumerate(blocks):
+        target = groups[0] if idx == 0 else []
+        is_prose = bool(q_prose) and idx == 0
+        for s in _split_sentences(raw_block):
+            s_clean = s.strip()
+            key = _sentence_key(s_clean)
+            if not key or key in what_keys:
+                continue
+            if is_prose:
+                what_keys.add(key)
+            target.append(s_clean)
+        if idx > 0 and target:
+            groups.append(target)
+    if unattached_steps:
+        groups.append([unattached_steps])
+
+    background = _format_paragraphs(groups) or context
+    bullets = "\n".join(f"- **{label}:** {meaning}" for label, meaning, _ in options) + f"\n- **Advice:** {advice}"
+    return f"{background}\n\n**{q_head}**\n\n{bullets}"
 
 
 def with_record(body: str, record_url: str) -> str:
