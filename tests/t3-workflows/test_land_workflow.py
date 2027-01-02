@@ -162,6 +162,7 @@ fs.mkdirSync(path.dirname(database),{recursive:true});
 const alias=path.join(tmpRoot,'project-alias');
 fs.symlinkSync(projectPath,alias);
 delete process.env.T3CODE_THREAD_ID;
+delete process.env.CHANGE_SILENT_NOTICE;
 const sql = text => command('sqlite3','-bail',database,text);
 sql(`
 PRAGMA journal_mode=WAL;
