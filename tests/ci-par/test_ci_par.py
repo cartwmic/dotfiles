@@ -1408,6 +1408,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                 (bindir / cmd).symlink_to(target)
         if "python3" not in excluded:
             (bindir / "python3").symlink_to(sys.executable)
+        (bindir / "git").symlink_to(shutil.which("git", path="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"))   # not the wrapper in scripts/ci-offline
         return bindir
 
     def _run_header_sh(self, body, cwd, env, timeout=60, header_path=None):
@@ -1574,7 +1575,9 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         checkout = self.root / "checkout"
         skill = checkout / "dot_local/share/agent-harness/canonical/skills/one/scripts"
         skill.mkdir(parents=True)
+        (checkout / "tests/one").mkdir(parents=True)
         (checkout / "shared_mod.py").write_text("X = 7\n", encoding="utf-8")
+        (checkout / "tests/one/fake_mod.py").write_text("X = 7\n", encoding="utf-8")   # a helper a test's own fake program imports
         (skill / "skill_mod.py").write_text("X = 8\n", encoding="utf-8")
         subprocess.run(["git", "init", "-q", str(checkout)], check=True)
         subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
@@ -1583,24 +1586,39 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
             return {str(p.relative_to(checkout)): (p.stat().st_ino, p.stat().st_mtime_ns) for p in checkout.rglob("*.pyc")}
 
         def start_programs():
-            code = "import sys; sys.path.insert(0, '.'); import shared_mod; print(shared_mod.X)"
+            code = "import sys; sys.path[:0] = ['.', 'tests/one']; import fake_mod, shared_mod; print(shared_mod.X)"
             for flags in ([], ["-I"]):
                 done = subprocess.run([sys.executable, *flags, "-c", code], cwd=checkout, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=60)
                 self.assertEqual(done.stdout.strip(), "7", done.stderr)
 
         start_programs()
-        self.assertEqual(len(bytecode()), 1, "without the preparation the program writes into the checkout")
-        shutil.rmtree(checkout / "__pycache__")
+        self.assertEqual(len(bytecode()), 2, "without the preparation the program writes into the checkout")
+        for cache in list(checkout.rglob("__pycache__")):
+            shutil.rmtree(cache)
 
         env = {"PATH": "%s:%s" % (Path(sys.executable).parent, os.environ.get("PATH", "/usr/bin:/bin")), "TMPDIR": str(self.root), "PYTHONDONTWRITEBYTECODE": "1",
                "PYTHONPYCACHEPREFIX": str(self.root / "elsewhere")}
         done = self._run_header_sh("ci_linux_compile_checkout\n", cwd=checkout, env=env)
         self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertIn("compiled 2 modules of the checkout", done.stdout)
         ready = bytecode()
         self.assertTrue(ready)
         self.assertFalse([name for name in ready if "skills" in name])
         start_programs()
         self.assertEqual(bytecode(), ready)
+
+        (checkout / "broken_mod.py").write_text("X = (\n", encoding="utf-8")   # a module that cannot be compiled stops the check
+        subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
+        done = self._run_header_sh("ci_linux_compile_checkout\necho went on\n", cwd=checkout, env=env)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("went on", done.stdout)
+        self.assertIn("could not compile", done.stderr)
+        (checkout / ".git").rename(self.root / "no-git")   # and so does a checkout git cannot list
+        done = self._run_header_sh("ci_linux_compile_checkout\necho went on\n", cwd=checkout, env={**env, "GIT_CEILING_DIRECTORIES": str(self.root)})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("went on", done.stdout)
+        self.assertIn("could not list", done.stderr)
+
         script = (REPO / "scripts/ci-linux.sh").read_text(encoding="utf-8")
         self.assertLess(script.index("\nci_linux_compile_checkout\n"), script.index('\nci_linux_start_tools "$ci_pool_shard"\n'))
 

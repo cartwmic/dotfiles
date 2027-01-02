@@ -115,14 +115,21 @@ ci_linux_configure_pycache_env() {
 
 # A test that starts a Python program of the checkout with a small environment of its own, or with -I, loses PYTHONPYCACHEPREFIX, and Python then
 # writes the module's bytecode into the checkout: first under a temporary name, then renamed. chezmoi reads the whole source in other tests at the
-# same moment and stops when that temporary file is gone. With the bytecode there before the tests start, nothing writes it later. The skills are
-# left out: they never write bytecode (tests/skill-scripts).
+# same moment and stops when that temporary file is gone. With the bytecode there before the tests start, nothing writes it later. Left out are
+# the skills, which never write bytecode (tests/skill-scripts), and the test files, which only the test runner loads. A failure stops the check.
 ci_linux_compile_checkout() {
+  _ci_modules=$(git ls-files -- '*.py' ':!tests/**/test_*.py' ':!dot_local/share/agent-harness/canonical/skills') && [ -n "$_ci_modules" ] || {
+    echo "[ci-linux] ERROR: could not list the Python modules of the checkout" >&2
+    exit 1
+  }
   for _ci_python in python3 /usr/bin/python3; do
     command -v "$_ci_python" >/dev/null 2>&1 || continue
-    git ls-files -- '*.py' ':!tests' ':!dot_local/share/agent-harness/canonical/skills' | "$_ci_python" -I -m compileall -q -i - \
-      || echo "[ci-linux] $_ci_python could not compile every module of the checkout" >&2
+    printf '%s\n' "$_ci_modules" | "$_ci_python" -I -m compileall -q -i - || {
+      echo "[ci-linux] ERROR: $_ci_python could not compile every Python module of the checkout" >&2
+      exit 1
+    }
   done
+  echo "[ci-linux] compiled $(printf '%s\n' "$_ci_modules" | wc -l | tr -d ' ') modules of the checkout"
 }
 
 ci_linux_pwsh_version_ok() {
