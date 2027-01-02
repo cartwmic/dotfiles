@@ -1478,6 +1478,7 @@ def load_gitea():
             if folder not in sys.path:
                 sys.path.insert(0, folder)
             import gitea_forge
+            gitea_forge._TOKEN_CACHE.clear()
             return gitea_forge
     return None
 
