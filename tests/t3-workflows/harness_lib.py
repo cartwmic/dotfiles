@@ -1188,19 +1188,50 @@ const T3 = {
 // The workflows' own timers (the watchdog's 5 s and 30 s command timeouts) belong to the test, not to the clock. In `held` mode setTimeout only records the
 // timer, and it fires when `fireTimer` says so; in the default mode it is the real one.
 const timers = { held: false, all: [] };
+const timerWaiters = [];
+const notifyTimers = () => {
+  for (let i = timerWaiters.length - 1; i >= 0; i -= 1) {
+    if (timerWaiters[i].check()) {
+      const [{ resolve }] = timerWaiters.splice(i, 1);
+      resolve();
+    }
+  }
+};
 const realSetTimeout = globalThis.setTimeout;   // handed on as it is when the timers are not held: the workflow's own timer, not a wait of the test
 const heldSetTimeout = (fn, ms) => {
   if (!timers.held) return realSetTimeout(fn, ms);
   const t = { fn, ms, cleared: false, fired: false };
   timers.all.push(t);
+  notifyTimers();
   return t;
 };
-const heldClearTimeout = (t) => { if (t && typeof t === 'object' && 'cleared' in t) t.cleared = true; else clearTimeout(t); };
+const heldClearTimeout = (t) => {
+  if (t && typeof t === 'object' && 'cleared' in t) {
+    t.cleared = true;
+    notifyTimers();
+  } else clearTimeout(t);
+};
 const armedTimers = (ms) => timers.all.filter((t) => t.ms === ms && !t.cleared && !t.fired);
+const waitOnlyArmedTimer = async (ms, pending) => {
+  const check = () => armedTimers(ms).length === 1;
+  if (check()) return;
+  const waiter = { check, resolve: null };
+  const ready = new Promise((resolve) => { waiter.resolve = resolve; });
+  timerWaiters.push(waiter);
+  try {
+    const first = await Promise.race([ready.then(() => 'ready'), pending.then(() => 'ended')]);
+    if (first !== 'ready') fail(`run finished while waiting for a single armed ${ms} ms timer; armed: ${JSON.stringify(timers.all.filter((x) => !x.cleared && !x.fired).map((x) => x.ms))}`);
+  } finally {
+    const idx = timerWaiters.indexOf(waiter);
+    if (idx !== -1) timerWaiters.splice(idx, 1);
+  }
+};
 const fireTimer = (ms) => {
-  const [t] = armedTimers(ms);
-  if (!t) fail(`no armed ${ms} ms timer to fire; armed: ${JSON.stringify(timers.all.filter((x) => !x.cleared && !x.fired).map((x) => x.ms))}`);
+  const armed = armedTimers(ms);
+  if (armed.length !== 1) fail(`expected 1 armed ${ms} ms timer to fire, found ${armed.length}; armed: ${JSON.stringify(timers.all.filter((x) => !x.cleared && !x.fired).map((x) => x.ms))}`);
+  const [t] = armed;
   t.fired = true;
+  notifyTimers();
   t.fn();
 };
 const _realChildProcess = require('node:child_process');
@@ -1709,16 +1740,23 @@ timers.held = true;
 // A stand-in tells the test it is running by calling this server; the test waits on that call, never on the clock.
 async function standInSignal() {
   const http = require('node:http');
-  let signalled;
-  const started = new Promise((resolve) => { signalled = resolve; });
-  const server = http.createServer((req, res) => { res.end('ok'); signalled(); });
+  let pendingSignals = 0;
+  const waiters = [];
+  const server = http.createServer((req, res) => {
+    res.end('ok');
+    if (waiters.length > 0) waiters.shift()();
+    else pendingSignals += 1;
+  });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   // The 60 s bound is only for a deadlocked watchdog (a blocked event loop never answers): then the stand-in exits non-zero and the test fails. A healthy run
   // answers at once and never reaches it, however slow the machine is to start the stand-in.
   const call = `'${process.execPath}' -e "require('http').get('http://127.0.0.1:${server.address().port}/', { timeout: 60000 }, (r) => r.resume().on('end', () => process.exit(0))).on('timeout', function () { this.destroy(); }).on('error', () => process.exit(5))" || exit 5`;
+  const nextSignal = () => pendingSignals > 0
+    ? (pendingSignals -= 1, Promise.resolve())
+    : new Promise((resolve) => waiters.push(resolve));
   // Resolves when the stand-in has called back; fails if the watchdog's run ended without that call.
   const running = async (pending) => {
-    const first = await Promise.race([started.then(() => 'running'), pending.then(() => 'ended')]);
+    const first = await Promise.race([nextSignal().then(() => 'running'), pending.then(() => 'ended')]);
     if (first !== 'running') fail('the watchdog finished before the stand-in could call back: it blocked the event loop');
   };
   return { running, call, close: () => server.close() };
@@ -1934,7 +1972,11 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
   process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `case "$1:$2:$3:$4" in "workflow:list:--limit:"*) ${sig.call}; exec python3 -I -S -c 'import signal, sys; signal.signal(signal.SIGALRM, lambda *_: sys.exit(0)); signal.alarm(30); signal.pause()';; "workflow:list:--status:"*) printf '[]\n'; exit 0;; *) echo "t3-hang: only workflow list" >&2; exit 1;; esac`);
   const pending = runAsync(WD, {});
   await sig.running(pending);
+  await waitOnlyArmedTimer(5000, pending);
   same(timers.all.every((t) => t.ms === 5000), true, 'the watchdog gives each `t3 workflow list` query 5 s');
+  fireTimer(5000);
+  await sig.running(pending);
+  await waitOnlyArmedTimer(5000, pending);
   fireTimer(5000);
   const hung = await pending; // settles only when the killed stand-in has gone
   sig.close();
