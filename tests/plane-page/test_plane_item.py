@@ -876,18 +876,13 @@ class PlaneItemTests(unittest.TestCase):
         raw_voice_log = self.log.read_text().splitlines()[-1]
         self.assertNotIn("secret-signin-42", raw_voice_log)
         self.assertIn("owner's assistant", raw_voice_log)
-        # Durable verification: a T3 store without those messages AND a rotated voice-assistant sign-in keep both verified relays intact,
-        # while copying WORK-1's note onto WORK-2 does not match WORK-2's digest.
-        deleted_home = Path(self.tmp.name) / "after-delete"
-        t3_store.add(deleted_home, "orchestration_v2_projection_messages", message_id="other", thread_id="other", role="user",
-                     created_at="2027-01-06T00:00:00.000Z", payload_json=json.dumps({"createdBy": "user"}))
+        # Reading takes the notes in Plane as they stand: deleting the T3 chat, rotating the voice-assistant sign-in, or an absent T3 store never drops a recorded choice.
+        missing_home = Path(self.tmp.name) / "no-t3"
+        missing_home.mkdir()
         sign_in_file.write_text("rotated-signin-99\n")
-        deleted_env = self.env(OWNER_SIGN_IN_FILE=str(sign_in_file), T3CODE_HOME=str(deleted_home))
-        durable_events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=deleted_env).stdout)["events"]
+        no_t3_env = self.env(OWNER_SIGN_IN_FILE=str(sign_in_file), T3CODE_HOME=str(missing_home))
+        durable_events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=no_t3_env).stdout)["events"]
         self.assertEqual([(e["to"], e["by"]) for e in durable_events], [("high", "owner"), ("urgent", "owner")])
-        self.state["comments"]["item-2"] = list(self.state["comments"]["item-1"])
-        self.assertEqual(json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=deleted_env).stdout)["events"], [])
-        self.state["comments"]["item-2"] = []
         sign_in_file.write_text("secret-signin-42\n")
         for bad_ptr, err_hint in (
             ("t3:t/missing-id", "was not found"),
@@ -902,6 +897,9 @@ class PlaneItemTests(unittest.TestCase):
             self.assertEqual(r_bad.returncode, 1, (bad_ptr, r_bad.stderr))
             self.assertIn(err_hint, r_bad.stderr)
             self.assertNotIn("secret-signin-42", self.log.read_text().splitlines()[-1])
+        r_missing_store = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", "--said", "t3:t/owner-any", env=no_t3_env)
+        self.assertEqual(r_missing_store.returncode, 1, r_missing_store.stderr)
+        self.assertIn("message store could not be read", r_missing_store.stderr)
         for bad_said in ("off-t3: phone secret", "t3:t/owner-any secret", "t3:t/owner-any?note=secret", "t3:t/owner-any, t3:t/subsec"):
             r_u = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", "--said", bad_said, env=env)
             self.assertEqual(r_u.returncode, 2, bad_said)
@@ -926,31 +924,18 @@ class PlaneItemTests(unittest.TestCase):
         self.state["activities"] = []
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/after-board", env=env).returncode, 0)
         self.assertEqual(inproc.run(SCRIPT, "comment", "WORK-2", "--text", "Priority for the owner: urgent. t3:t/owner-any", env=env).returncode, 2)
+        # Pre-upgrade unstamped single-pointer, off-t3, and multi-pointer notes all count as they stand using comment created_at.
         self.state["comments"]["item-2"] = [
-            {"id": "missing-msg", "created_at": "2027-01-06T02:00:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:t/does-not-exist</p>"},
-            {"id": "agent-msg", "created_at": "2027-01-06T02:01:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:t/agent-msg</p>"},
+            {"id": "legacy-single", "created_at": "2027-01-01T09:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:old/msg</p>"},
             {"id": "legacy-phone", "created_at": "2027-01-01T10:00:00Z", "comment_html": "<p>Priority for the owner: medium. off-t3: phone</p>"},
             {"id": "legacy-multi", "created_at": "2027-01-01T11:00:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:a/b, t3:a/c</p>"},
         ]
-        hist2 = json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=env).stdout)["events"]
-        self.assertEqual([(e["to"], e["by"]) for e in hist2], [("medium", "owner"), ("urgent", "owner")])
-        # Recovery after an interrupted save: a stamped note not yet in verified-priority-relays.jsonl gets persisted when history verifies it, so later chat deletion keeps it.
-        self.state["comments"]["item-2"] = [
-            {"id": "recovered", "created_at": "2027-01-06T10:05:00Z", "comment_html": "<p>Priority for the owner: high. t3:t/after-board at 2027-01-06T10:01:00Z</p>"},
-        ]
-        self.assertEqual([(e["to"], e["by"]) for e in json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=env).stdout)["events"]], [("high", "owner")])
-        self.assertEqual([(e["to"], e["by"]) for e in json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=deleted_env).stdout)["events"]], [("high", "owner")])
-        missing_home = Path(self.tmp.name) / "no-t3"
-        missing_home.mkdir()
-        self.state["comments"]["item-1"] = [{"id": "unrecorded", "created_at": "2027-01-06T11:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:t/subsec</p>"}]
-        self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env(T3CODE_HOME=str(missing_home))).returncode, 1)
-        bad_home = Path(self.tmp.name) / "corrupt-t3"
-        (bad_home / "userdata").mkdir(parents=True)
-        (bad_home / "userdata/statev2.sqlite").write_bytes(b"not a sqlite db")
-        self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env(T3CODE_HOME=str(bad_home))).returncode, 1)
-        self.state["items"][0]["updated_at"] = "2027-01-06T12:00:00Z"
-        listed = json.loads(inproc.run(SCRIPT, "list", "WORK", "--leads", "--json", "--priorities-since", "2027-01-06T00:00:00Z", env=self.env(T3CODE_HOME=str(bad_home))).stdout)
-        self.assertTrue({row["key"]: row for row in listed}["WORK-1"].get("history_failed"))
+        hist2 = json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=no_t3_env).stdout)["events"]
+        self.assertEqual([(e["at"], e["to"], e["by"]) for e in hist2], [
+            ("2027-01-01T09:00:00Z", "high", "owner"),
+            ("2027-01-01T10:00:00Z", "medium", "owner"),
+            ("2027-01-01T11:00:00Z", "urgent", "owner"),
+        ])
 
     def test_the_list_brings_the_history_of_each_open_item_changed_since_a_time(self):
         for n, item in enumerate(self.state["items"]):
