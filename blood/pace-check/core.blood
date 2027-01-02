@@ -800,7 +800,7 @@ pub fn last_input(tail: str) -> Option<str> {
         let cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
         let kind = try { cursor.field("type")?.as_str()? } catch { std.json.Bad { .. } => "" }
         if kind == "USER_INPUT" {
-            previous = try { .Some(cursor.field("content")?.as_str()?.clone()) } catch { std.json.Bad { .. } => .None }
+            previous = try { .Some(unwrap_request(cursor.field("content")?.as_str()?)) } catch { std.json.Bad { .. } => .None }
         }
     }
     previous
@@ -815,6 +815,25 @@ pub fn unwrap_request(content: str) -> str {
     inner[0u64..end].trim().clone()
 }
 
+pub fn wake_refusal_note() -> str {
+    "pace-check: this chat is held. Use no tools. Reply with the one word: held."
+}
+
+pub fn worked_after_wake_refusal(tail: str) -> bool {
+    let told = false
+    for line in tail.lines() {
+        if line.contains("\"USER_INPUT\"") { told = false }
+        else if line.contains("SYSTEM_MESSAGE") && line.contains(wake_refusal_note()) { told = true }
+    }
+    told
+}
+
+pub fn format_refusal(harness: str, reason: str, wake: bool) -> str {
+    if !wake || harness != "antigravity" { return format_hook_output(harness, .Some(reason.clone())) }
+    let note = std.json.encode(wake_refusal_note())
+    let shown = std.json.encode(reason)
+    "{\"terminationBehavior\":\"\",\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":$note,\"metadata\":{\"user_markdown\":$shown}}}]}"
+}
 pub fn format_hook_output(harness: str, hold_reason: Option<str>) -> str {
     match hold_reason {
         .None => if harness == "antigravity" { "{}" } else { "" }
