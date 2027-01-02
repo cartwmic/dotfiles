@@ -1322,7 +1322,7 @@ def assign_chats(rows, chats, extra):
         for key in reviewed.values():
             if key in tickets:
                 tickets[key]["working"] = True
-        busy = ordinary | {t for t in linked_processes(root) if t}
+        busy = running | {t for t in linked_processes(root) if t}
         busy |= {t for change, t in changes.items() if t and reviewed.get(change) not in tickets}
         names = {}
         def stored_name(thread):

@@ -742,12 +742,6 @@ class PlaneItemTests(unittest.TestCase):
         t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "helper", status="running", completed_at=None)
         self.assertEqual(working(), [True, False])
         t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "helper", status="completed", completed_at="03")
-        t3_store.add(store, "orchestration_v2_projection_messages", thread_id="lead", message_id="scheduled-task-message:rem1",
-                     created_at="04", role="user", payload_json=json.dumps(dict(createdBy="user", text="check", scheduledTaskId="s1")))
-        t3_store.add(store, "orchestration_v2_projection_runs", run_id="rem-run", thread_id="lead", status="running",
-                     completed_at=None, payload_json=json.dumps(dict(userMessageId="scheduled-task-message:rem1")))
-        self.assertEqual(working(), [False, False], "a scheduled reminder in an assigned chat does not show Working now")
-        t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "rem-run", status="completed", completed_at="05")
         if Path("/proc/self/stat").exists():
             start = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
             record = root / "kgate/active/test.json"

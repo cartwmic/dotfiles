@@ -28,7 +28,7 @@ For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD
 
 Each minute the reader labels the open tickets. Agents and people do not set these by hand, because the next read puts them right.
 
-- **Working now**: one of its chats has a turn, a `kgate` test run or an installation running, or its change is in review or landing. Reminders and waiting loops do not count. A review counts for the ticket of its change, also when the chat has moved on.
+- **Working now**: one of its chats has a turn, a `kgate` test run or an installation running, or its change is in review or landing. Waiting loops do not count; a scheduled turn in an assigned job's chat does (real work can start from a scheduled wake), while a scheduled reminder in an unassigned chat does not trigger a missing-assignment alert. A review counts for the ticket of its change, also when the chat has moved on.
 - **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. Without a lead, its other chats count. The ticket names each hold. Plain **Paused** stands in for a hold whose label does not exist in Plane yet:
   - **Paused until there is room**: the pace holds it until its plan has room.
   - **Paused by hand**: somebody held this chat.
