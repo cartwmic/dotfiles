@@ -92,6 +92,7 @@ class UnitTest(unittest.TestCase):
         # The embed must not starve etcd on a homelab node: at most 2 cores, idle-only scheduling.
         self.assertIn("CPUQuota=200%", lines)
         self.assertIn("CPUSchedulingPolicy=idle", lines)
+        self.assertIn("MemoryHigh=1G", lines)
 
     def test_timer_shape(self):
         lines = [l for l in self.timer().splitlines() if l and not l.startswith("#")]
