@@ -73,6 +73,11 @@ def hash16(rec):
     return hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()[:16]
 
 
+def incomplete16(rec):
+    """The marker of an item whose labels could not all be put on: not hash16, so the item does not count as fully mirrored (no task is completed on it)."""
+    return hashlib.sha256(("incomplete:" + hash16(rec)).encode()).hexdigest()[:16]
+
+
 def plane_group(rec):
     """open | completed | cancelled."""
     if rec["state"] != "closed":
