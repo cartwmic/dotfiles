@@ -13,15 +13,23 @@ from pathlib import Path
 from test_agent_check import CLI, PKG, _StubHandler
 
 sys.path.insert(0, str(PKG.parent))
-from agent_check.domain.models import STOP_RULES, stop_claims, stop_skip, refusal_guidance
+from agent_check.domain.models import CheckMode, STOP_RULES, stop_claims, stop_skip, refusal_guidance
 from agent_check.domain.routing import default_routing_config, parse_routing_config, routing_config_to_dict
-from agent_check.usecases.engine import scrub_secrets
+from agent_check.usecases.engine import effective_stop_mode, scrub_secrets
 from agent_check.usecases.utility_sample import Grade, summarize, recent_refusals, retries
 
 ASSERTION = "unverified-assertion"
 
 
 class StopPolicy(unittest.TestCase):
+    def test_chat_override_only_changes_active_claim_warnings(self):
+        for mode in CheckMode:
+            self.assertEqual(effective_stop_mode(ASSERTION, mode, None), mode)
+            for override in (CheckMode.COUNT, CheckMode.ONCE):
+                expected = mode if mode in (CheckMode.COUNT, CheckMode.OFF) else override
+                self.assertEqual(effective_stop_mode(ASSERTION, mode, override), expected)
+                self.assertEqual(effective_stop_mode("another-rule", mode, override), mode)
+
     def test_first_hand_clause_after_relay_still_needs_both_checks(self):
         claims = stop_claims("The reviewer reports 6 passes, so I deployed 3 services.")
         self.assertIn("I deployed 3 services.", claims)

@@ -357,7 +357,6 @@ pub fn compute_plan_pace(
         i += 1
     }
     let short_start = std.num.max(now_ms - SHORT_WINDOW_MS, latest_reset_ms)
-    let short_span_hours = std.num.max(1.0 / 60.0, (now_ms - short_start).to_f64() / 3_600_000.0)
     let short_ms: i64 = 0
     let day_start = now_ms - DAY_MS
     let day_ms: i64 = 0
@@ -367,7 +366,7 @@ pub fn compute_plan_pace(
             day_ms += overlap_ms(t.start_ms, t.end_ms, day_start, now_ms)
         }
     }
-    let short_agent_h_per_h = (short_ms.to_f64() / 3_600_000.0) / short_span_hours
+    let short_agent_h_per_h = (short_ms.to_f64() / 3_600_000.0) / SHORT_WINDOW_HOURS
     let rolling_24h_hours = day_ms.to_f64() / 3_600_000.0
     // After a long quiet stretch or refill to 0%, no positive delta exists in the 3-day window;
     // keep the plan visible with 0 burn so held chats can release once allowance returns.
@@ -563,6 +562,33 @@ pub fn thread_held(q: HoldQueue, id: str) -> bool {
     false
 }
 
+@derive(std.Json)
+pub struct PausedChat {
+    pub thread: str
+    /// Each thing that must end before the chat goes on: "by hand", "plan stopped" or "room".
+    pub reasons: Vec<str> = []
+}
+
+/// Why each chat may not go on now, by the same tests that hold its next turn. A saved message alone is no reason: it is there after every kind of hold.
+pub fn paused_chats(q: HoldQueue) -> Vec<PausedChat> {
+    let ids = q.held_threads.clone()
+    for id in stopped_chat_ids(q) { if !ids.contains(id) { ids.push(id.clone()) } }
+    for h in q.held { if !ids.contains(h.thread) { ids.push(h.thread.clone()) } }
+    let out: Vec<PausedChat> = []
+    for id in ids {
+        let reasons: Vec<str> = []
+        if q.held_threads.contains(id) { reasons.push("by hand") }
+        // After a linked stop clears, its other chats stay reserved: each needs its own release-next too.
+        let stopped = q.ranked_waiters.contains(id)
+        for sp in effective_stops(q) { if sp.threads.contains(id) { stopped = true } }
+        if find_held(q.held.view_of(), id) is .Some(h) && is_plan_stopped(q, h.plan).is_some() { stopped = true }
+        if stopped { reasons.push("plan stopped") }
+        if reasons.is_empty() { reasons.push("room") }
+        out.push(PausedChat { thread: id.clone(), reasons })
+    }
+    out
+}
+
 pub fn stopped_chat_ids(q: HoldQueue) -> Vec<str> {
     let ids = q.ranked_waiters.clone()
     for sp in effective_stops(q) {
@@ -751,6 +777,10 @@ pub fn format_carryover_context(chat: HeldChat) -> str {
         idx += 1
     }
     out
+}
+
+pub fn reply_reminders() -> str {
+    "Check this turn’s result before saying approved, installed, live or running. A send shows delivery only.\nGive the period, scope and exclusions for totals. Confirm the disk or account measured.\nCall a cause or saving proven only after a test or comparison.\nCheck the board for an owner and trigger before promising what happens next."
 }
 
 pub fn format_hook_pass_with_context(harness: str, context: str) -> str {

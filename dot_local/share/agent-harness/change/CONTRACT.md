@@ -141,7 +141,7 @@ The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouc
 rewrites the owner's words. The card shows the short question, context,
 choices and advice. Full record opens the underlying request. The answer goes to the thread that ran `--ask`. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
-`decision-answer send --owner-message <id>` using a nonblank user message
+`decision-answer send --question <card-key> --owner-message <id>` using a nonblank user message
 sent in Main from mobile or web, or by the outside sign-in whose id is in
 `~/.config/agent-harness/owner-sign-in` (the owner's voice assistant). T3
 writes the sign-in into the message ID. Without that private file, or once it

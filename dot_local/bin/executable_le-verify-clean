@@ -63,7 +63,13 @@ VPID=
 trap cleanup EXIT
 # $VPID is bwrap, which does not pass TERM on (it dies and kills verify outright). Send it to verify, bwrap's child, then wait for bwrap to end.
 # bwrap runs under setsid, outside this script's process group, so a TERM to the whole group (timeout, a tree kill) reaches only this handler.
+stopping=0
 forward() {
+  if [ -z "$VPID" ]; then
+    stopping=1
+    return
+  fi
+  trap '' TERM INT
   child=$(pgrep -P "$VPID" 2>/dev/null | head -n 1) || true
   kill -TERM "${child:-$VPID}" 2>/dev/null || true
   wait "$VPID" 2>/dev/null || true
@@ -74,6 +80,7 @@ trap forward TERM INT
 for v in $(env | grep -oE '^(T3|CLAUDE)[A-Z0-9_]*=' | tr -d =); do unset "$v"; done
 setsid bwrap --dev-bind / / --bind "$ROOT" /tmp --die-with-parent -- change verify < show-full.json > "$OUT" &
 VPID=$!
+if [ "$stopping" = 1 ]; then forward; fi
 status=0
 wait "$VPID" || status=$?
 exit "$status"

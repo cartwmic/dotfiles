@@ -335,6 +335,9 @@ class PaceCheckCli(unittest.TestCase):
             self.run_cli("mark", name, "--rank", str(rank))
             self.assertIn("held", self.run_cli("hook", "codex", stdin='{"prompt":"order"}',
                                               extra_env={"T3CODE_THREAD_ID": name}).stdout)
+        def paused():
+            return {p["thread"]: p["reasons"] for p in json.loads(self.run_cli("list", "--json").stdout)["paused"]}
+        self.assertEqual(paused(), {"manual": ["by hand", "plan stopped"], "first": ["plan stopped"], "second": ["plan stopped"]})
         self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
         self.assertEqual(self.run_cli("release", "manual").returncode, 0)
         for line in self.sends_log.read_text().splitlines():
@@ -342,6 +345,7 @@ class PaceCheckCli(unittest.TestCase):
             accepted = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": sent["body"]}),
                                     extra_env={"T3CODE_THREAD_ID": sent["thread"]})
             self.assertEqual(accepted.stdout, "")
+        self.assertEqual(paused(), {"second": ["plan stopped"]}, "the stop is gone, but this chat still needs its own release")
         (self.dir / ".config/agent-harness/agent-host-follow").write_text("off")
         self.assertEqual(self.run_cli("release-next", "codex").returncode, 0)
         self.assertEqual([json.loads(x)["thread"] for x in self.sends_log.read_text().splitlines()],
@@ -975,6 +979,64 @@ class PaceCheckCli(unittest.TestCase):
         self._add_run("main-run", "main-thread-1", "codex", "gpt", "2026-12-28T05:55:00Z", None)
         self._add_thread("main-thread-1", "codex", "gpt", "Renamed main", seat="Main")
         self._add_thread("coord-thread-1", "codex", "gpt", "Renamed coordinator", seat="Coordinator")
+
+    def test_reply_context_is_private_to_the_two_chats_and_first_invocation(self):
+        route = self.dir / "routing.json"
+        expected = 'Check this turn’s result before saying approved, installed, live or running. A send shows delivery only.\nGive the period, scope and exclusions for totals. Confirm the disk or account measured.\nCall a cause or saving proven only after a test or comparison.\nCheck the board for an owner and trigger before promising what happens next.'
+
+        def start(thread, harness="codex", step=0):
+            result = self.run_cli("hook", harness, stdin=json.dumps({
+                "invocationNum": step, "lastUserInput": "hello", "prompt": "hello",
+            }), extra_env={"T3CODE_THREAD_ID": thread, "AGENT_CHECK_ROUTING_FILE": str(route)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout or "{}")
+
+        def switch(action):
+            result = subprocess.run([sys.executable, "-IB", str(REPO / "dot_local/bin/executable_agent-check"), "replies", action],
+                                    capture_output=True, text=True, timeout=15,
+                                    env=self.cli_env(extra_env={"AGENT_CHECK_ROUTING_FILE": str(route),
+                                                                "AGENT_OPS_STATE_DIR": str(self.dir / "agent-ops")}))
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        original = (REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text()
+        self.assertEqual(start("main-thread-1"), {})
+        route.write_text("{")
+        self.assertEqual(start("coord-thread-1"), {})
+        route.write_text(original)
+        switch("split")
+        self.assertEqual(start("main-thread-1", "antigravity", 1), {})
+        self.assertEqual(start("ordinary-thread"), {})
+        for thread in ("main-thread-1", "coord-thread-1"):
+            for harness in ("claude", "codex"):
+                self.assertEqual(start(thread, harness), {"hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit", "additionalContext": expected,
+                }})
+            self.assertEqual(start(thread, "antigravity"), {"terminationBehavior": "", "injectSteps": [
+                {"systemMessage": {"systemMessage": expected}},
+            ]})
+        switch("undo")
+        self.assertEqual(json.loads(route.read_text()), json.loads(original))
+        self.assertEqual(start("main-thread-1"), {})
+        self.assertEqual(start("coord-thread-1", "antigravity"), {})
+
+    def test_reminder_log_matches_the_turn_without_logging_prompt_text(self):
+        route = self.dir / "routing.json"
+        route.write_text(json.dumps({"reply_chats": {"main": "count"}}))
+        thread = "main-thread-1"
+        for n in range(3):
+            prompt = f"private request {n}"
+            if n < 2:
+                t3_store.add(self.t3_home, "orchestration_v2_projection_messages",
+                             message_id=f"turn-{n}", thread_id=thread, role="user",
+                             created_at=f"2026-12-28T05:0{n}:00Z", payload_json=json.dumps({"text": prompt}))
+            result = self.run_cli("hook", "codex", stdin=json.dumps({"prompt": prompt}),
+                                  extra_env={"T3CODE_THREAD_ID": thread, "AGENT_CHECK_ROUTING_FILE": str(route)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+        log = (self.state_dir / "log.jsonl").read_text()
+        self.assertNotIn("private request", log)
+        rows = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual([(r.get("thread"), r.get("message_id")) for r in rows if r["action"] == "reply-reminders"],
+                         [(thread, "turn-0"), (thread, "turn-1"), (thread, None)])
 
     def test_stop_validates_protected_chats_before_writing(self):
         self.protected_chats()
@@ -2573,6 +2635,36 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(len(self.sends_log.read_text().splitlines()), 2 if signal == "partial" else 1)
                 state = json.loads(mcp_state.read_text())
                 self.assertEqual(state["local_threads"], [])
+
+    def test_post_reset_hook_passes_light_use_and_holds_concurrent_burst(self) -> None:
+        self._add_thread("t-bg", "codex", "gpt-6.3-astra", "Background job")
+        self._write_history([
+            {"at": "2026-12-31T13:19:00Z", "account": "acc-codex", "usedPercent": 85, "resetsAt": "2027-01-06T01:48:16Z"},
+            {"at": "2027-01-01T01:09:00Z", "account": "acc-codex", "usedPercent": 97, "resetsAt": "2027-01-06T01:48:16Z"},
+            {"at": "2027-01-01T01:19:00Z", "account": "acc-codex", "usedPercent": 0, "resetsAt": "2027-01-08T01:19:01Z"},
+        ])
+        self._add_run("r-pre", "t-bg", "codex", "gpt-6.3-astra", "2026-12-31T13:19:00Z", "2026-12-31T23:19:00Z")
+        self._add_run("r-light", "t-bg", "codex", "gpt-6.3-astra", "2027-01-01T01:20:00Z", "2027-01-01T01:33:36Z")
+        self.assertEqual(self.run_cli("mark", "t-bg", "--rank", "3").returncode, 0)
+
+        h_light = self.run_cli("hook", "codex", now="2027-01-01T01:37:00Z",
+                               stdin=json.dumps({"prompt": "light post-reset turn"}),
+                               extra_env={"T3CODE_THREAD_ID": "t-bg"})
+        self.assertEqual(h_light.returncode, 0, h_light.stderr)
+        self.assertEqual(h_light.stdout, "")
+        self.assertFalse((self.state_dir / "queue.json").exists() and json.loads((self.state_dir / "queue.json").read_text()).get("held"))
+
+        for i in range(4):
+            peer = f"t-peer-{i}"
+            self._add_thread(peer, "codex", "gpt-6.3-astra", f"Peer job {i}")
+            self._add_run(f"r-burst-{i}", peer, "codex", "gpt-6.3-astra", "2027-01-01T01:38:00Z", "2027-01-01T01:53:00Z")
+        h_burst = self.run_cli("hook", "codex", now="2027-01-01T02:00:00Z",
+                               stdin=json.dumps({"prompt": "burst post-reset turn"}),
+                               extra_env={"T3CODE_THREAD_ID": "t-bg"})
+        self.assertEqual(h_burst.returncode, 0, h_burst.stderr)
+        self.assertEqual(json.loads(h_burst.stdout)["decision"], "block")
+        held = json.loads((self.state_dir / "queue.json").read_text())["held"]
+        self.assertEqual([m["prompt"] for h in held for m in h["messages"]], ["burst post-reset turn"])
 
 
 if __name__ == "__main__":

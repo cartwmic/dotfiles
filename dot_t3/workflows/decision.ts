@@ -159,7 +159,7 @@ async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
     return { mode: "failed" };
   };
   try {
-    const match = await runCommand(openItemsBin(), ["--match"], { timeout: 30000, input: JSON.stringify({ runId: p.runId, item: p.item, links: p.links }) });
+    const match = await runCommand(openItemsBin(), ["--match"], { timeout: 30000, input: JSON.stringify({ runId: p.runId, item: p.item, links: p.links, includeTitle: true }) });
     if (match.code !== 0) return fail(`open-items --match failed (exit ${match.code ?? "none"})`);
     let found: any;
     try {
@@ -175,7 +175,9 @@ async function forwardGateAnswer(p: ForwardInput): Promise<{ mode: string }> {
     if (at <= 0) return fail("gate key has no run id");
     const gateRun = gate.slice(0, at);
     const name = gate.slice(at + 1);
-    const sendLine = `decision-answer send --run ${gateRun} --wait ${name} --id ${p.key}-1 --choice ${p.choice} --reason-stdin`;
+    if (typeof found.title !== "string" || !found.title.trim()) return fail("missing gate title");
+    const title = "'" + found.title.replaceAll("'", "'\\''") + "'";
+    const sendLine = `decision-answer send --run ${gateRun} --wait ${name} --question ${title} --id ${p.key}-1 --choice ${p.choice} --reason-stdin`;
     if (p.coordinatorId === "") return fail("no coordinator thread id");
     const mode = p.coordinatorHasAnswer ? "route" : "full";
     const message = mode === "route"

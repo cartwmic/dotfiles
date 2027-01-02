@@ -5683,7 +5683,7 @@ def idle_room(cluster, sensor, node, starting=True):
     backup = subprocess.run(["systemctl", "--user", "show", "mac-backup.service", "-p", "ActiveState", "--value"],
                             capture_output=True, text=True, timeout=4, check=True)
     if backup.stdout.strip() != "inactive":
-        return "backup"
+        return "backup: mac-backup.service on " + os.uname().nodename
     def read(args):
         done = cluster.run(["get", *args], timeout=5)
         done.check_returncode()
@@ -5707,19 +5707,42 @@ def idle_room(cluster, sensor, node, starting=True):
         reason = idle_quota(quotas, read(["nodes", "-o", "json"])["items"], starting)
         if reason:
             return reason
-    columns = "jsonpath={range .items[*]}{.metadata.namespace}{' '}{.metadata.name}{' '}{.status.active[*].name}{'\\n'}{end}"
-    jobs = cluster.run(["get", "cronjobs", "-A", "-o", columns], timeout=5)
-    jobs.check_returncode()
-    schedules = [row.split() for row in jobs.stdout.decode().splitlines() if row.strip()]
-    if not any(len(row) >= 2 and row[1] == "failover-check" for row in schedules):
+    return idle_maintenance(read) or idle_fan(read, sensor)
+
+
+def idle_maintenance(read):
+    def blocked(namespace, name):
+        try:
+            pods = read(["pods", "-n", namespace, "-l", "job-name=" + name, "-o", "json"])["items"]
+            nodes = sorted({pod["spec"]["nodeName"] for pod in pods if pod.get("spec", {}).get("nodeName")})
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, Unavailable):
+            nodes = []
+        return f"maintenance or backup: {namespace}/{name} on {', '.join(nodes) or 'node unknown'}"
+
+    schedules = read(["cronjobs", "-A", "-o", "json"])["items"]
+    monitor_uid = None
+    for item in schedules:
+        meta = item["metadata"]
+        ns, name = meta["namespace"], meta["name"]
+        if ns == "rustic":
+            if name == "rustic-stop-guard":
+                monitor_uid = meta["uid"]
+            if item.get("spec", {}).get("suspend") and meta.get("annotations", {}).get("backup.cartwmic.com/stop-latched") == "true":
+                return f"backup stop latched: {ns}/{name} on cluster"
+        if ns == "rustic" or name == "failover-check" or name.endswith("-backup"):
+            if (ns, name) != ("rustic", "rustic-stop-guard"):
+                for job in item.get("status", {}).get("active", []):
+                    return blocked(ns, job["name"])
+    if not any(item["metadata"]["name"] == "failover-check" for item in schedules):
         return "maintenance status missing"
-    if any(len(row) > 2 and (row[0] == "rustic" or row[1] == "failover-check" or row[1].endswith("-backup")) for row in schedules):
-        return "maintenance or backup"
-    rustic = cluster.run(["get", "jobs", "-n", "rustic", "-o", "jsonpath={range .items[*]}{.status.active}{'\\n'}{end}"], timeout=5)
-    rustic.check_returncode()
-    if any(line.strip().isdigit() and int(line.strip()) > 0 for line in rustic.stdout.decode().splitlines()):
-        return "maintenance or backup"
-    return idle_fan(read, sensor)
+    for job in read(["jobs", "-n", "rustic", "-o", "json"])["items"]:
+        if not job.get("status", {}).get("active"):
+            continue
+        meta = job["metadata"]
+        if not any(ref.get("controller") and ref["kind"] == "CronJob" and ref["name"] == "rustic-stop-guard"
+                   and monitor_uid and ref["uid"] == monitor_uid for ref in meta.get("ownerReferences", [])):
+            return blocked("rustic", meta["name"])
+    return None
 
 
 def idle_fan(read, sensor):
@@ -5748,10 +5771,15 @@ def idle_run(node, sensor, deadline, log):
     """Ask the worker to drain its journal before closing the stream."""
     cluster = Cluster(HOSTS, KEY)
     child = None
+    stops = []
+    old = {s: signal.signal(s, lambda number, frame: stops.append(number))
+           for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN}
     try:
         cluster.pick()
-        while True:
+        while not stops:
             reason = idle_room(cluster, sensor, node, starting=child is None)
+            if stops:
+                break
             if child and child.poll() is not None:
                 return idle_result(child.returncode, log)
             remaining = int(deadline - time.time())
@@ -5763,6 +5791,8 @@ def idle_run(node, sensor, deadline, log):
             if child is None:
                 child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--node", node, "--wait", str(remaining),
                                           "--", "scripts/ci-linux.sh"], stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, KGATE_IDLE_UNTIL=str(deadline)))
+                if stops:
+                    break
             try:
                 return idle_result(child.wait(timeout=min(3, remaining)), log)
             except subprocess.TimeoutExpired:
@@ -5786,6 +5816,8 @@ def idle_run(node, sensor, deadline, log):
                     child.terminate()
                     child.wait()
         cluster.close()
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
     return idle_interruption_result(log)
 
 

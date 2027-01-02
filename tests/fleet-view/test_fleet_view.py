@@ -9,6 +9,7 @@ import json
 import os
 import re
 import runpy
+import shlex
 import stat
 import subprocess
 import sys
@@ -250,8 +251,10 @@ class Text(unittest.TestCase):
                 self.assertTrue(fleet_view.need_lines(dict(need, n=1), THEN))
 
     def test_an_answer_command_survives_a_quote_in_a_name(self):
-        need = {"runId": "it's", "name": "a b", "reply_to": None}
-        self.assertIn("--run 'it'\\''s' --wait 'a b' --id ans-it's-<n>", fleet_view.answer_lines(need, {"utc": NOW})[-1])
+        need = {"runId": "it's", "name": "a b", "reply_to": None, "answer_target": "Who's there?"}
+        self.assertEqual(shlex.split(fleet_view.answer_lines(need, {"utc": NOW})[-1]),
+                         ["decision-answer", "send", "--run", "it's", "--wait", "a b",
+                          "--question", "Who's there?", "--id", "ans-it's-<n>", "--choice", "<choice>"])
 
     def test_a_bad_open_items_file_is_rejected_whole(self):
         bad = {
@@ -353,7 +356,7 @@ class CheckIn(FleetCase):
     def busy_day(self):
         """More of everything than one screen holds."""
         self.oi["json"]["stdout"] = json.dumps(
-            [card_entry("r-pump", "pump: Start the pump tonight? It is dry.", recommendation="Yes: the tank is full.", asked="2026-12-08T09:00:00Z"),
+            [dict(card_entry("r-pump", "pump: Start the pump tonight? It is dry.", recommendation="Yes: the tank is full.", asked="2026-12-08T09:00:00Z"), card_key="pump"),
              card_entry("r-shed", "shed: Paint the shed green? It is grey.", recommendation="No: wait for spring.", asked="2026-12-08T10:00:00Z")]
             + [request_entry("r-q%d" % n, ["The beds are watered at seven."]) for n in range(5)]
             + [gate_entry("r-agent", "ask", "Which hose?", mover="agent", asked="2026-12-08T10:00:00Z")])
@@ -453,10 +456,44 @@ class CheckIn(FleetCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(result.stdout)
 
+    def test_missing_card_key_never_generates_an_answer_command(self):
+        entry = card_entry("missing", "Keep it?")
+        self.oi["json"]["stdout"] = json.dumps([entry])
+        self.view()
+        result = self.view("--item", "201")
+        self.assertIn("No verified target", result)
+        self.assertNotIn("decision-answer send", result)
+
+    def test_old_check_in_recovers_exact_key_without_renumbering(self):
+        original = dict(card_entry("saved", "Keep it?"), card_key="key with space ")
+        self.oi["json"]["stdout"] = json.dumps([original])
+        self.view()
+        file = next((self.state / "check-ins").glob("*.json"))
+        shot = json.loads(file.read_text())
+        del shot["needs"][0]["answer_target"]
+        file.write_text(json.dumps(shot))
+        self.oi["json"]["stdout"] = json.dumps([dict(original, runId="new", card_key="other"), original])
+        command = shlex.split(self.view("--item", "201").splitlines()[-1])
+        self.assertEqual(command[command.index("--run")+1], "saved")
+        self.assertEqual(command[command.index("--question")+1], "key with space ")
+        self.assertEqual(json.loads(file.read_text()), shot)
+        for entries in ([], [dict(original, question="Changed?")], [original, original]):
+            self.oi["json"]["stdout"] = json.dumps(entries)
+            result = self.run_view("--item", "201")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("decision-answer send", result.stdout)
+
+        self.oi["json"] = {"exit": 1, "stderr": "lookup unavailable"}
+        result = self.run_view("--item", "201")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lookup unavailable", result.stderr)
+        self.assertIn("lookup unavailable", json.loads(self.log.read_text().splitlines()[-1])["error"])
+        self.assertNotIn("decision-answer send", result.stdout)
+
     def test_a_number_means_the_list_that_was_shown_also_after_a_new_question(self):
         self.busy_day()
         self.view()
-        new = card_entry("r-new", "new: Call the plumber?", recommendation="Yes: it leaks.", asked="2026-12-01T09:00:00Z")
+        new = dict(card_entry("r-new", "new: Call the plumber?", recommendation="Yes: it leaks.", asked="2026-12-01T09:00:00Z"), card_key="new")
         self.oi["json"]["stdout"] = json.dumps([new] + json.loads(self.oi["json"]["stdout"]))
         self.assertIn("Call the plumber?", self.view(T3CODE_THREAD_ID="thread-other"))
         text = self.view("--item", "201")
@@ -464,7 +501,7 @@ class CheckIn(FleetCase):
         self.assertIn("From the check-in of 20:00.", text)
         self.assertIn("--owner-message '<messageId>'", text)
         self.assertEqual(self.rows()[-1]["item"], "r-pump")
-        self.assertIn("    decision-answer send --run 'r-pump' --wait 'decision' --id ans-r-pump-<n> --choice '<choice>'\n", text)
+        self.assertIn("    decision-answer send --run 'r-pump' --wait 'decision' --question 'pump' --id 'ans-r-pump-<n>' --choice '<choice>'\n", text)
         # With persistent fixed numbers starting at 201+, r-pump keeps #201 and newly added r-new gets #208
         self.assertIn("--run 'r-new' ", self.view("--item", "208", T3CODE_THREAD_ID="thread-other"))
         for n in ("0", "209"):
@@ -1317,7 +1354,7 @@ sys.exit(0)
         self.say("18:00", "status?", "owner")
         self.view(HOME=self.home(), FLEET_VIEW_NOW=hours_ago(2))
         self.say("18:01", "The fence is painted.")
-        self.oi["json"]["stdout"] = json.dumps([card_entry("second", "shed: Paint the shed?")])
+        self.oi["json"]["stdout"] = json.dumps([dict(card_entry("second", "shed: Paint the shed?"), card_key="shed")])
         self.say("19:59", "catch me up", "owner")
         text = self.view("--with-chat", HOME=self.home())
         self.assertIn("Is the well safe?", text)
@@ -1497,7 +1534,7 @@ The owner, 8 December 19:59:
         lines = ["1. The beds are watered at seven.", "2. The pump stops by itself."]
         self.oi["json"]["stdout"] = json.dumps(
             [request_entry("r-q%d" % n, lines, recommendation="Yes: the tank is full.") for n in range(9)]
-            + [card_entry("r-key", "key: Bring the shed key? It is with you.", recommendation="Bring it on Friday.")])
+            + [dict(card_entry("r-key", "key: Bring the shed key? It is with you.", recommendation="Bring it on Friday."), card_key="key")])
         self.say("19:59", "catch me up", "owner")
         text = self.material()
         self.assertIn("# Waits for the owner: 10\n", text)
@@ -2240,7 +2277,7 @@ class InFlightCLI(FleetCase):
         cs.assign_card_numbers(self.state, ["run-2"])  # run-1 closed, run-2 keeps fixed number 202
         self.oi["json"]["stdout"] = json.dumps([
             dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
-                 item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
+                 card_key="backup-window", item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
         ])
         pc = self.dir / "ok-pace-card-cli.py"
         pc.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'paces': [], 'held': []}))\n", encoding="utf-8")
@@ -2283,7 +2320,7 @@ class InFlightCLI(FleetCase):
         self.oi["json"]["stderr"] = ""
         self.oi["json"]["stdout"] = json.dumps([
             dict(card_entry("run-2", "Switch the nightly backup window?", recommendation="Yes: safe.", asked="2026-12-25T10:00:00Z"),
-                 item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
+                 card_key="backup-window", item="AGENT-801", missing="Need cost note", also_recommended=[{"text": "Also check logs"}]),
         ])
         r_retired = self.run_view("--card", "201", **extra_env)
         self.assertEqual(r_retired.returncode, 2)

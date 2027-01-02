@@ -107,6 +107,7 @@ class RoutingConfig:
     roles: Tuple[Tuple[str, RoleRoute], ...]
     model_limit_overrides: Tuple[Tuple[str, ModelLimits], ...] = ()
     has_model_limits: bool = False
+    reply_chats: Tuple[Tuple[str, str], ...] = ()
 
     def role_map(self) -> Dict[str, RoleRoute]:
         return dict(self.roles)
@@ -180,10 +181,16 @@ def parse_routing_config(raw: object) -> RoutingConfig:
     if not isinstance(raw, dict):
         raise ValueError("routing: config must be a JSON object")
     required_top = {"schema_version", "roles"}
-    allowed_top = {"schema_version", "roles", "model_limits"}
+    allowed_top = {"schema_version", "roles", "model_limits", "reply_chats"}
     keys = set(raw.keys())
     if not required_top.issubset(keys) or not keys.issubset(allowed_top):
-        raise ValueError("routing: config must contain schema_version, roles, and optional model_limits")
+        raise ValueError("routing: config must contain schema_version, roles, and optional model_limits or reply_chats")
+    chats = raw.get("reply_chats", {})
+    if not isinstance(chats, dict) or any(
+        seat not in ("main", "coordinator") or mode not in ("count", "once")
+        for seat, mode in chats.items()
+    ):
+        raise ValueError("routing: reply_chats accepts main and coordinator with count or once")
     if type(raw.get("schema_version")) is not int or raw.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"routing: schema_version must be {SCHEMA_VERSION}")
     has_model_limits = "model_limits" in raw
@@ -268,6 +275,7 @@ def parse_routing_config(raw: object) -> RoutingConfig:
         roles=tuple(parsed_roles),
         model_limit_overrides=overrides,
         has_model_limits=has_model_limits,
+        reply_chats=tuple(chats.items()),
     )
 
 
@@ -341,6 +349,8 @@ def score_is_positive(score: float, route: RoleRoute, *, strict_gt: bool = False
 def routing_config_to_dict(config: RoutingConfig) -> Dict[str, object]:
     """Serialize a validated RoutingConfig back to canonical System One v1 JSON shape."""
     out: Dict[str, object] = {"schema_version": config.schema_version}
+    if config.reply_chats:
+        out["reply_chats"] = dict(config.reply_chats)
     if config.has_model_limits:
         out["model_limits"] = {
             model_id: {
