@@ -517,6 +517,13 @@ test "last_input returns the latest user input across multiple turns" {
     assert last_input("").is_none()
 }
 
+test "a recorded Google input is compared without its envelope" {
+    assert unwrap_request("<USER_REQUEST>\nfirst\nsecond\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnoon\n</ADDITIONAL_METADATA>") == "first\nsecond"
+    assert unwrap_request("<USER_REQUEST>\nquoted\n</USER_REQUEST>\nmore\n</USER_REQUEST>\nnoon") == "quoted\n</USER_REQUEST>\nmore"
+    assert unwrap_request("<USER_REQUEST>\ncut off") == "cut off"
+    assert unwrap_request(" bare ") == "bare"
+}
+
 test "only a newer desktop decision or an identical retry can change a hold" {
     let stop = DesktopHolds { revision: 7, plans: ["codex"] }
     assert accepts_holds(.None, stop)
