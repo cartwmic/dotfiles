@@ -357,7 +357,6 @@ pub fn compute_plan_pace(
         i += 1
     }
     let short_start = std.num.max(now_ms - SHORT_WINDOW_MS, latest_reset_ms)
-    let short_span_hours = std.num.max(1.0 / 60.0, (now_ms - short_start).to_f64() / 3_600_000.0)
     let short_ms: i64 = 0
     let day_start = now_ms - DAY_MS
     let day_ms: i64 = 0
@@ -367,7 +366,7 @@ pub fn compute_plan_pace(
             day_ms += overlap_ms(t.start_ms, t.end_ms, day_start, now_ms)
         }
     }
-    let short_agent_h_per_h = (short_ms.to_f64() / 3_600_000.0) / short_span_hours
+    let short_agent_h_per_h = (short_ms.to_f64() / 3_600_000.0) / SHORT_WINDOW_HOURS
     let rolling_24h_hours = day_ms.to_f64() / 3_600_000.0
     // After a long quiet stretch or refill to 0%, no positive delta exists in the 3-day window;
     // keep the plan visible with 0 burn so held chats can release once allowance returns.
