@@ -875,19 +875,19 @@ class PlaneItemTests(unittest.TestCase):
         raw_voice_log = self.log.read_text().splitlines()[-1]
         self.assertNotIn("secret-signin-42", raw_voice_log)
         self.assertIn("owner's assistant", raw_voice_log)
-        # Durable verification: deleting the chat messages AND rotating the voice-assistant sign-in keeps both verified relays intact,
+        # Durable verification: a T3 store without those messages AND a rotated voice-assistant sign-in keep both verified relays intact,
         # while copying WORK-1's note onto WORK-2 does not match WORK-2's digest.
-        with sqlite3.connect(store / "userdata/statev2.sqlite") as db:
-            db.execute("DELETE FROM orchestration_v2_projection_messages WHERE message_id IN ('owner-any', 'message:mcp:client%3Asecret-signin-42:v1')")
+        deleted_home = Path(self.tmp.name) / "after-delete"
+        t3_store.add(deleted_home, "orchestration_v2_projection_messages", message_id="other", thread_id="other", role="user",
+                     created_at="2027-01-06T00:00:00.000Z", payload_json=json.dumps({"createdBy": "user"}))
         sign_in_file.write_text("rotated-signin-99\n")
-        durable_events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=env).stdout)["events"]
+        deleted_env = self.env(OWNER_SIGN_IN_FILE=str(sign_in_file), T3CODE_HOME=str(deleted_home))
+        durable_events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=deleted_env).stdout)["events"]
         self.assertEqual([(e["to"], e["by"]) for e in durable_events], [("high", "owner"), ("urgent", "owner")])
         self.state["comments"]["item-2"] = list(self.state["comments"]["item-1"])
-        self.assertEqual(json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=env).stdout)["events"], [])
+        self.assertEqual(json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=deleted_env).stdout)["events"], [])
         self.state["comments"]["item-2"] = []
         sign_in_file.write_text("secret-signin-42\n")
-        t3_store.add(store, "orchestration_v2_projection_messages", message_id="owner-any", thread_id="t", role="user",
-                     created_at="2027-01-06T01:00:00.000Z", payload_json=json.dumps({"createdBy": "user"}))
         for bad_ptr, err_hint in (
             ("t3:t/missing-id", "was not found"),
             ("t3:wrong-thread/owner-any", "could not be verified"),
