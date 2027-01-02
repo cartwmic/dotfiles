@@ -1419,10 +1419,12 @@ print(json.dumps({'structuredContent': out}))
                 turn(f"resume-{number}", body, 42 + number)
                 steps(("USER_INPUT", recorded(wrapper + body)))
                 self.assertEqual(hook(wrapper + body), ({}, "pass-release"))
-                t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", f"run-resume-{number}",
-                                status="completed", completed_at="2026-12-28T06:00:50Z")
+                self.assertTrue(any(r["thread"] == tid and r["message_id"] == f"msg-resume-{number}"
+                                    for r in json.loads(queue.read_text()).get("received", [])))
                 steps(("USER_INPUT", recorded(wrapper + body)), ("PLANNER_RESPONSE", "Done."))
                 self.assertEqual(hook(wrapper + body), ({}, "pass-reactive-wakeup"))
+                t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", f"run-resume-{number}",
+                                status="completed", completed_at="2026-12-28T06:00:50Z")
 
     def test_a_released_google_turn_can_use_a_helper_but_the_release_works_once(self):
         tid = "uses-helper"
@@ -2303,6 +2305,10 @@ print(json.dumps({'structuredContent': out}))
                                  [google_alerts.STOPPED if outcome.startswith("stopped") else google_alerts.UNKNOWN for outcome in outcomes if "unknown" in outcome])
             res = self.run_cli("hook", "antigravity", stdin=json.dumps({"rootConversationId": "nobody", "invocationNum": 0, "lastUserInput": "[pace-check-release: x] go"}), extra_env={"T3CODE_THREAD_ID": "", "GEMINI_HOME": t3})
             self.assertEqual(json.loads(res.stdout).get("terminationBehavior"), "terminate", "a release queued before the full stop")
+            unknown_transcript = self.dir / "unknown.jsonl"
+            unknown_transcript.write_text("\n".join(json.dumps({"type": kind, "content": text}) for kind, text in (("USER_INPUT", "<USER_REQUEST>\ngo\n</USER_REQUEST>"), ("PLANNER_RESPONSE", "Waiting."))) + "\n")
+            res = self.run_cli("hook", "antigravity", stdin=json.dumps({"rootConversationId": "nobody", "invocationNum": 0, "lastUserInput": "go", "transcriptPath": str(unknown_transcript)}), extra_env={"T3CODE_THREAD_ID": "", "GEMINI_HOME": t3})
+            self.assertEqual(json.loads(res.stdout).get("terminationBehavior"), "terminate", "an unidentified chat must not consume a wake without saving a reminder")
             self.assertEqual(self.run_cli("release-next", "antigravity").returncode, 0)
             self.assertEqual(json.loads((self.state_dir / "queue.json").read_text())["stopped_plans"], [])
 

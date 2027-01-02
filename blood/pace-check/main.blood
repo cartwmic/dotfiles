@@ -1499,8 +1499,8 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 }
             }
             if blocked && repeated && !pending {
-                let noted = true
-                if !thread_id.is_empty() && !thread_id.starts_with("thread:subagent:") {
+                let noted = thread_id.starts_with("thread:subagent:")
+                if !thread_id.is_empty() && !noted {
                     let no_message = LatestMessage { message_id: "", text: "", sender_thread: "", created_by: "", is_scheduled: false, attachments_json: "" }
                     let note = "Background work of this chat finished while this chat was held. Read its result, do every message that you answered only with \"held\", and continue."
                     noted = save_held_message(paths, mut q_stop, thread_id, harness, plan, utc, now_ms, note, no_message, coord_id, "wake").is_some()
