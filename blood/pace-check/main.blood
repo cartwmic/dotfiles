@@ -332,7 +332,17 @@ priv fn cmd_repair(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer)
     1
 }
 
-priv fn queue_fault(paths: Paths, utc: str, harness: str, id: str, coord: str, err: str, timer: std.time.Timer) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+/// Each answer to a wake costs one short model call, so each leaves a `wake-answer` row: a loop of them shows in the log.
+priv fn refuse(paths: Paths, utc: str, id: str, harness: str, reason: str, wake: bool, timer: std.time.Timer) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if wake && harness == "antigravity" {
+        let row = simple_log(utc, "wake-answer", "asked-for-one-word", timer.elapsed_ms())
+        row.thread = .Some(id.clone())
+        append_log(paths, row)
+    }
+    format_refusal(harness, reason, wake)
+}
+
+priv fn queue_fault(paths: Paths, utc: str, harness: str, id: str, coord: str, err: str, wake: bool, timer: std.time.Timer) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let recovery = if err == "queue lock timeout" { "Wait for the queue to unlock." } else { "Run pace-check repair." }
     let body = "Held. Cannot read ${paths.queue_file} ($err). $recovery Check pace-check list --json and the chat. Do not resend saved or pending work. Resend only a new message confirmed missing."
     let row = simple_log(utc, "hook", "held-unreadable", timer.elapsed_ms())
@@ -351,7 +361,7 @@ priv fn queue_fault(paths: Paths, utc: str, harness: str, id: str, coord: str, e
         }
     }
     append_log(paths, row)
-    let _ = try { std.sys.Stdio.write_out(format_hook_output(harness, .Some(body)))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Stdio.write_out(refuse(paths, utc, id, harness, body, false, timer))?; true } catch { std.sys.IoError { .. } => false }
     0
 }
 
@@ -460,7 +470,7 @@ priv fn read_last_nonempty_line(path: str) -> str needs { std.sys.Fs } {
     result.trim().clone()
 }
 
-priv fn previous_gemini_input(path: str, prompt: str, enveloped: bool) -> bool needs { std.sys.Fs } {
+priv fn previous_gemini_input(path: str, prompt: str) -> bool needs { std.sys.Fs } {
     if prompt.trim().is_empty() { return true }
     let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return false }
     let size = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => 0u64 }
@@ -469,8 +479,7 @@ priv fn previous_gemini_input(path: str, prompt: str, enveloped: bool) -> bool n
     while true {
         let .Some(tail) = read_tail(path, window) else { return false }
         if last_input(tail) is .Some(previous) {
-            let text = if enveloped { unwrap_request(previous) } else { previous }
-            return strip_t3_wrapper(text) == strip_t3_wrapper(prompt)
+            return strip_t3_wrapper(previous) == strip_t3_wrapper(prompt)
         }
         if window >= size { break }
         window *= 2u64
@@ -1407,7 +1416,15 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     let prompt = if !payload.prompt.is_empty() { release_after_context(payload.prompt, latest_msg.text) } else { latest_msg.text.clone() }
     let plan = if !meta.driver.is_empty() { normalize_plan(meta.driver, meta.model) } else { harness_to_default_plan(harness) }
 
-    let ag_step_id = ""
+    let (last_step, step_id) = if harness == "antigravity" && !payload.transcript_path.is_empty() { last_transcript_step_info(payload.transcript_path) } else { ("", "") }
+    let ag_step_id = if last_step == "USER_INPUT" { step_id.clone() } else { "" }
+    let matching = !latest_msg.message_id.is_empty() && strip_t3_wrapper(latest_msg.text) == strip_t3_wrapper(prompt)
+    let incoming = matching && latest_msg.active
+    // Gemini repeats the last input it recorded on a background invocation. A new message is recorded before its first
+    // check, so one that T3 still runs is asked about again only after a system message followed it.
+    let past_input = !last_step.is_empty() && last_step != "USER_INPUT"
+    let asked_before = past_input && (payload.invocation_num ?? 0) == 0 && previous_gemini_input(payload.transcript_path, payload.prompt)
+    let wake = asked_before && (!incoming || last_step == "SYSTEM_MESSAGE")
     if !thread_id.is_empty() && (thread_id == main_id || thread_id == coord_id) {
         let first = harness != "antigravity" || (payload.invocation_num ?? -1) == 0
         let seat = if thread_id == main_id { "main" } else { "coordinator" }
@@ -1426,13 +1443,13 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         return 0
     }
     let .Some(lk_stop) = acquire_lock(paths) else {
-        return queue_fault(paths, utc, harness, thread_id, coord_id, "queue lock timeout", timer)
+        return queue_fault(paths, utc, harness, thread_id, coord_id, "queue lock timeout", wake, timer)
     }
     let q_stop = match read_queue_strict(paths) {
         .Ok(q) => q
         .Err(err) => {
             std.sys.Fs.Lock.release(move lk_stop)
-            return queue_fault(paths, utc, harness, thread_id, coord_id, err, timer)
+            return queue_fault(paths, utc, harness, thread_id, coord_id, err, wake, timer)
         }
     }
     if file_exists(paths.queue_file) && !file_exists("${paths.queue_file}.backup") {
@@ -1440,13 +1457,26 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     }
     if harness == "antigravity" && payload.invocation_num is .Some(inv) && inv != 0 {
         std.sys.Fs.Lock.release(move lk_stop)
-        let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+        let disobeys = start_blocked(q_stop, plan, thread_id) && worked_after_wake_refusal(read_tail(payload.transcript_path, WORKFLOWS_TAIL_BYTES) ?? "")
+        if disobeys {
+            let row = simple_log(utc, "hook", "blocked-step-after-wake-answer", timer.elapsed_ms())
+            row.thread = .Some(thread_id.clone())
+            append_log(paths, row)
+        }
+        let output = if disobeys { format_refusal(harness, "This chat is held.", false) } else { pass_text }
+        let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
     if !inherit_stop(paths, mut q_stop, thread_id) {
         std.sys.Fs.Lock.release(move lk_stop)
-        return queue_fault(paths, utc, harness, thread_id, coord_id, "cannot verify helper ancestry", timer)
+        return queue_fault(paths, utc, harness, thread_id, coord_id, "cannot verify helper ancestry", wake, timer)
     }
+    // A helper has no input of its own here, so its prompt is the release its lead received.
+    let received = false
+    for r in q_stop.received {
+        if r.thread == thread_id && r.message_id == latest_msg.message_id { received = matching }
+    }
+    wake = wake || (asked_before && received)
     let blocked = start_blocked(q_stop, plan, thread_id)
     if unknown {
         // It may be Main, which is never held, so it starts, but not through a full stop. The watchdog tells the Coordinator.
@@ -1460,14 +1490,8 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     let release = strip_t3_wrapper(prompt).starts_with("[pace-check-release:")
     if harness == "antigravity" {
         if !payload.transcript_path.is_empty() {
-            let (last_step, step_id) = last_transcript_step_info(payload.transcript_path)
-            if last_step == "USER_INPUT" { ag_step_id = step_id }
-            let matching = !latest_msg.message_id.is_empty() && strip_t3_wrapper(latest_msg.text) == strip_t3_wrapper(prompt)
-            let incoming = matching && latest_msg.active
-            // Gemini repeats the last input on a background invocation. A pending
-            // release still requires receipt even when the transcript is behind.
-            let repeated = (blocked || release) && !last_step.is_empty() && last_step != "USER_INPUT"
-                && !incoming && previous_gemini_input(payload.transcript_path, payload.prompt, !blocked)
+            // A pending release still requires receipt even when the transcript is behind.
+            let repeated = (blocked || release) && wake && (!incoming || received)
             let pending = false
             if release && repeated {
                 if find_held(q_stop.held.view_of(), thread_id) is .Some(chat) {
@@ -1475,19 +1499,21 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 }
             }
             if blocked && repeated && !pending {
+                let noted = thread_id.starts_with("thread:subagent:")
+                if !thread_id.is_empty() && !noted {
+                    let no_message = LatestMessage { message_id: "", text: "", sender_thread: "", created_by: "", is_scheduled: false, attachments_json: "" }
+                    let note = "Background work of this chat finished while this chat was held. Read its result, do every message that you answered only with \"held\", and continue."
+                    noted = save_held_message(paths, mut q_stop, thread_id, harness, plan, utc, now_ms, note, no_message, coord_id, "wake").is_some()
+                }
                 std.sys.Fs.Lock.release(move lk_stop)
                 let row = simple_log(utc, "hook", "blocked-reactive-wakeup", timer.elapsed_ms())
                 row.thread = .Some(thread_id.clone())
                 row.detail = .Some("Ignored previous input on internal Gemini wake, step=$last_step id=$step_id")
+                if !noted { row.error = .Some("failed to save the note to resume") }
+                let output = refuse(paths, utc, thread_id, harness, "Held. Ignored internal background wake. No new order saved.", noted, timer)
                 append_log(paths, row)
-                let output = format_hook_output(harness, .Some("Held. Ignored internal background wake. No new order saved."))
                 let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
                 return 0
-            }
-            // A helper has no input of its own here, so its prompt is the release its lead received.
-            let received = false
-            for r in q_stop.received {
-                if r.thread == thread_id && r.message_id == latest_msg.message_id { received = matching }
             }
             if last_step != "USER_INPUT" && !blocked && (!release || received || (repeated && !pending)) {
                 let step_label = if last_step.is_empty() { "unreadable" } else { last_step.clone() }
@@ -1516,7 +1542,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         let stop_msg = blocked_message(q_stop, plan, thread_id, save_ok)
         if unknown { stop_msg = "All of Google is stopped, and T3's record does not say which chat this is. This message was not saved: to clear the stop, run ${release_advice(q_stop, plan, "")}. Then send it again." }
         append_log(paths, LogRow {
-            utc, action: "hook", outcome: if save_ok { "hold-stopped" } else { "hold-stopped-write-failed" },
+            utc: utc.clone(), action: "hook", outcome: if save_ok { "hold-stopped" } else { "hold-stopped-write-failed" },
             harness: .Some(harness.clone()),
             thread: if thread_id.is_empty() { .None } else { .Some(thread_id.clone()) },
             plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
@@ -1524,7 +1550,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             duration_ms: timer.elapsed_ms(),
         })
         if save_ok { check_linked_questions(paths, now, timer) }
-        let _ = try { std.sys.Stdio.write_out(format_hook_output(harness, .Some(stop_msg)))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Stdio.write_out(refuse(paths, utc, thread_id, harness, stop_msg, wake, timer))?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
     std.sys.Fs.Lock.release(move lk_stop)
@@ -1571,18 +1597,18 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
     let rate_2h: Option<f64> = match pace { .Some(p) => .Some(p.short_agent_h_per_h), .None => .None }
     let allowed_rate: Option<f64> = match pace { .Some(p) => .Some(p.allowed_agent_h_per_h), .None => .None }
     let .Some(lk) = acquire_lock(paths) else {
-        return queue_fault(paths, utc, harness, thread_id, coord_id, "queue lock timeout", timer)
+        return queue_fault(paths, utc, harness, thread_id, coord_id, "queue lock timeout", wake, timer)
     }
     let queue = match read_queue_strict(paths) {
         .Ok(q) => q
         .Err(err) => {
             std.sys.Fs.Lock.release(move lk)
-            return queue_fault(paths, utc, harness, thread_id, coord_id, err, timer)
+            return queue_fault(paths, utc, harness, thread_id, coord_id, err, wake, timer)
         }
     }
     if !inherit_stop(paths, mut queue, thread_id) {
         std.sys.Fs.Lock.release(move lk)
-        return queue_fault(paths, utc, harness, thread_id, coord_id, "cannot verify helper ancestry", timer)
+        return queue_fault(paths, utc, harness, thread_id, coord_id, "cannot verify helper ancestry", wake, timer)
     }
     if release {
         let accepted = false
@@ -1633,7 +1659,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         row.plan = .Some(plan.clone())
         if !accepted {
             row.error = .Some(reason.clone())
-            output = format_hook_output(harness, .Some(reason))
+            output = refuse(paths, utc, thread_id, harness, reason, wake, timer)
         }
         append_log(paths, row)
         let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
@@ -1645,12 +1671,12 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         std.sys.Fs.Lock.release(move lk)
         let stop_msg = blocked_message(queue, plan, thread_id, save_ok)
         append_log(paths, LogRow {
-            utc, action: "hook", outcome: if save_ok { "hold-stopped" } else { "hold-stopped-write-failed" }, harness: .Some(harness.clone()),
+            utc: utc.clone(), action: "hook", outcome: if save_ok { "hold-stopped" } else { "hold-stopped-write-failed" }, harness: .Some(harness.clone()),
             thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
             detail: .Some(if queue.held_threads.contains(thread_id) { "manual hold (raced)" } else { "plan stopped (raced)" }), error: if save_ok { .None } else { .Some("failed to save held message") }, duration_ms: timer.elapsed_ms(),
         })
         if save_ok { check_linked_questions(paths, now, timer) }
-        let _ = try { std.sys.Stdio.write_out(format_hook_output(harness, .Some(stop_msg)))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Stdio.write_out(refuse(paths, utc, thread_id, harness, stop_msg, wake, timer))?; true } catch { std.sys.IoError { .. } => false }
         return 0
     }
     // Re-check off_file under lock so a concurrent `pace-check off` never loses a race.
