@@ -88,6 +88,58 @@ class Readable(unittest.TestCase):
         out = card_story.reader_text(payload)
         self.assertIn("Fix it next week.", out.split("\n\n")[0])
 
+    def test_only_word_for_word_repeats_are_dropped_not_related_sentences(self):
+        # Card #282: keeps distinct explanation sentence, drops only exact repeat of story.what.
+        card_282 = dict(
+            decision="May a stopped chat answer one word when its own background work wakes it?",
+            story=dict(what="A full stop saves the rest of its allowance: no chat may start work until you release it."),
+            digest=dict(
+                context=(
+                    "A full stop saves the rest of its allowance: no chat may start work until you release it. "
+                    "A stopped chat can still have a test running, and the runner wakes the chat when that ends. "
+                    "The runner wakes the chat again at once while the notice of the finished work is unread, and only a model call reads it. "
+                    "Every refusal without a call repeated."
+                )
+            ),
+            recommendation="Yes. One short answer per woken chat.",
+            choices=[dict(value="yes", description="Reply held once."), dict(value="no", description="Keep refusing.")],
+        )
+        out_282 = card_story.reader_text(card_282)
+        self.assertEqual(out_282.count("A full stop saves the rest of its allowance"), 1)
+        self.assertIn("The runner wakes the chat again at once while the notice of the finished work is unread, and only a model call reads it.", out_282)
+        self.assertIn("Every refusal without a call repeated.", out_282)
+
+        # Card #288: keeps short distinct constraint sentence even when words overlap earlier sentences.
+        card_288 = dict(
+            decision="Should the check for forgotten requests read everything once a day?",
+            story=dict(what="This check makes sure nothing you asked for is forgotten."),
+            digest=dict(
+                context=(
+                    "One full reading a day costs 9 of 100 points. "
+                    "A cheap check every hour plus one full reading a day costs 60 of 100. "
+                    "Reading everything every hour is not possible."
+                )
+            ),
+            recommendation="Yes. It costs a sixth as much.",
+            choices=[dict(value="yes", description="Run once a day."), dict(value="no", description="Keep hourly.")],
+        )
+        out_288 = card_story.reader_text(card_288)
+        self.assertIn("Reading everything every hour is not possible.", out_288)
+
+    def test_require_reason_omits_redundant_prompt_when_note_already_named(self):
+        payload = dict(
+            decision="Share your score?",
+            digest=dict(context="Version 17 is ready."),
+            recommendation="Do it once.",
+            choices=[
+                dict(value="done", description="I did it. My score out of 30 is in the note.", requireReason=True),
+                dict(value="later", description="Wait another day. Note that this delays release.", requireReason=True),
+            ],
+        )
+        out = card_story.reader_text(payload)
+        self.assertIn("- **Done:** I did it. My score out of 30 is in the note.\n", out)
+        self.assertIn("- **Later:** Wait another day. Note that this delays release. Give a reason.\n", out)
+
     def test_shared_release_title_is_not_a_request_for_every_release(self):
         other = BODY.replace(CONTEXT, "Another release is paused.").replace(RECORD, RECORD + "2")
         self.assertEqual(guard.find_missing_cards(BODY, {209: BODY, 211: other})[:2], ([209], []))

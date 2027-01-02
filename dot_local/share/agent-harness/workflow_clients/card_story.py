@@ -339,17 +339,7 @@ def assign_card_numbers(state_dir: str | Path, ordered_run_ids: list[str], *, pr
 CHOICE_LABELS = {"approve": "Yes", "yes": "Yes", "reject": "No", "no": "No"}
 CORRECTION_NOTE = "Correction (previous wording is in the Full record)."
 
-_CARD_STOPWORDS = frozenset({
-    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "that", "this", "is", "are",
-    "was", "were", "be", "been", "being", "it", "its", "by", "at", "as", "from", "but", "not", "no",
-    "yes", "so", "if", "we", "you", "your", "they", "them", "their", "our", "one", "only", "also",
-    "can", "will", "would", "may", "still", "when", "then", "than", "into", "about", "after", "before",
-    "each", "both", "all", "more", "most", "some", "any", "other", "same", "just", "now", "here", "there",
-    "has", "have", "had", "do", "does", "did", "what", "which", "who", "how", "why", "where", "own",
-    "these", "those", "very", "such", "well", "too",
-})
 _BOILERPLATE_PREFIX_RE = re.compile(r"^(?:Reviewer finding|What you lose|Why|About the build):\s*", re.I)
-_CARD_NUM_RE = re.compile(r"\b\d+(?:[.,:]\d+)?%?\b")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<!\b[A-Z]\.)(?<=[.!?])\s+(?=[A-Z0-9\"'`(])")
 _BOLD_LINE_RE = re.compile(r"^\*\*[^*\n].*\*\*$")
 
@@ -387,21 +377,8 @@ def _split_sentences(text: str) -> list[str]:
     return out
 
 
-def _content_tokens(text: str) -> set[str]:
-    out: set[str] = set()
-    for w in re.findall(r"[a-z]{3,}", text.lower()):
-        if w in _CARD_STOPWORDS:
-            continue
-        if len(w) > 5 and w.endswith("ing"):
-            w = w[:-3]
-        elif len(w) > 4 and w.endswith("ed"):
-            w = w[:-2]
-        elif len(w) > 4 and w.endswith("es") and not w.endswith(("ses", "oes")):
-            w = w[:-2]
-        elif len(w) > 4 and w.endswith("s") and not w.endswith("ss"):
-            w = w[:-1]
-        out.add(w)
-    return out
+def _sentence_key(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
 
 def _second_person(text: str) -> str:
@@ -409,33 +386,6 @@ def _second_person(text: str) -> str:
     s = re.sub(r"\bthe owner (sees|gets|wants|needs|asks|pays|loses|runs|uses|reads|opens|has|is|does)\b",
                lambda m: "you " + {"has": "have", "is": "are", "does": "do"}.get(m.group(1), m.group(1)[:-1]), s)
     return re.sub(r"\bthe owner\b", "you", s)
-
-
-def _is_duplicate_sentence(sent: str, seen: list[str], threshold: float = 0.58, union_threshold: float = 0.78) -> bool:
-    s_norm = " ".join(sent.lower().split())
-    toks = _content_tokens(sent)
-    nums = set(_CARD_NUM_RE.findall(sent))
-    all_seen_nums: set[str] = set()
-    all_seen_toks: set[str] = set()
-    for prev in seen:
-        p_norm = " ".join(prev.lower().split())
-        if s_norm == p_norm or s_norm in p_norm:
-            return True
-        pnums = set(_CARD_NUM_RE.findall(prev))
-        ptoks = _content_tokens(prev)
-        all_seen_nums |= pnums
-        all_seen_toks |= ptoks
-        if nums - pnums:
-            continue
-        if len(toks) < 3 or not ptoks:
-            continue
-        shared = len(toks & ptoks)
-        if shared >= 3 and (shared / len(toks)) >= threshold:
-            return True
-    if not (nums - all_seen_nums) and len(toks) >= 5:
-        if (len(toks & all_seen_toks) / len(toks)) >= union_threshold:
-            return True
-    return False
 
 
 def _format_paragraphs(groups: list[list[str]]) -> str:
@@ -519,7 +469,7 @@ def reader_text(payload: dict) -> str:
             raise ValueError(f"Give a plain consequence for {label} for the reader")
         meaning = sentence(choice.get("description"), f"consequence for {label}")
         meaning = re.sub(r"\s*I advise this\.$", "", meaning).strip() or meaning
-        if choice.get("requireReason") and not meaning.endswith("Give a reason."):
+        if choice.get("requireReason") and not re.search(r"\b(?:reason|in the note|a note|your note)\b", meaning, re.I):
             meaning += " Give a reason."
         options.append([label, meaning, value])
     if not options or len({label.casefold() for label, _, _ in options}) != len(options):
@@ -539,11 +489,13 @@ def reader_text(payload: dict) -> str:
     advice = sentence(payload.get("recommendation"), "recommendation and reason")
 
     bg_sents: list[str] = []
+    seen_keys: set[str] = set()
     story = extract_story(payload)
     if story.get("what") and not is_filler(story["what"]):
-        what_one = _ensure_sentence(_first_sentence(story["what"]))
+        what_one = _second_person(_ensure_sentence(_first_sentence(story["what"])))
         if what_one:
             bg_sents.append(what_one)
+            seen_keys.add(_sentence_key(what_one))
 
     groups: list[list[str]] = [list(bg_sents)]
     blocks = (q_prose, context) if q_prose else (context,)
@@ -551,10 +503,10 @@ def reader_text(payload: dict) -> str:
         target = groups[0] if idx == 0 else []
         for s in _split_sentences(raw_block):
             s_clean = _second_person(_BOILERPLATE_PREFIX_RE.sub("", s).strip())
-            if not s_clean:
+            key = _sentence_key(s_clean)
+            if not key or key in seen_keys:
                 continue
-            if _is_duplicate_sentence(s_clean, bg_sents, threshold=0.58, union_threshold=0.78):
-                continue
+            seen_keys.add(key)
             bg_sents.append(s_clean)
             target.append(s_clean)
         if idx > 0 and target:
