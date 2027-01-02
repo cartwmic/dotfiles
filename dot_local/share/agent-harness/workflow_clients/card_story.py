@@ -471,7 +471,7 @@ def reader_text(payload: dict) -> str:
             raise ValueError(f"Give a plain consequence for {label} for the reader")
         meaning = sentence(choice.get("description"), f"consequence for {label}")
         meaning = re.sub(r"\s*I advise this\.$", "", meaning).strip() or meaning
-        if choice.get("requireReason") and not re.search(r"(?:give a reason|in the note)\.?$", meaning, re.I):
+        if choice.get("requireReason") and not re.search(r"give a reason\.?$", meaning, re.I):
             meaning += " Give a reason."
         options.append([label, meaning, value])
     if not options or len({label.casefold() for label, _, _ in options}) != len(options):

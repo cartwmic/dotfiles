@@ -204,7 +204,7 @@ class Readable(unittest.TestCase):
         self.assertIn("Keep .env. Keep env. Keep Work. Keep work.", out_cost)
         self.assertEqual(out_cost.count("It costs $5."), 2)
 
-    def test_require_reason_omits_redundant_prompt_when_note_already_named(self):
+    def test_require_reason_is_always_visible_and_never_doubled(self):
         payload = dict(
             decision="Share your score?",
             digest=dict(context="Version 17 is ready."),
@@ -212,10 +212,14 @@ class Readable(unittest.TestCase):
             choices=[
                 dict(value="done", description="I did it. My score out of 30 is in the note.", requireReason=True),
                 dict(value="later", description="Send a note to the team.", requireReason=True),
+                dict(value="keep", description="Keep the old wording in the note.", requireReason=True),
+                dict(value="stop", description="Stop it. Give a reason.", requireReason=True),
             ],
         )
         out = card_story.reader_text(payload)
-        self.assertIn("- **Done:** I did it. My score out of 30 is in the note.\n", out)
+        self.assertIn("- **Done:** I did it. My score out of 30 is in the note. Give a reason.\n", out)
+        self.assertIn("- **Keep:** Keep the old wording in the note. Give a reason.\n", out)
+        self.assertIn("- **Stop:** Stop it. Give a reason.\n", out)
         self.assertIn("- **Later:** Send a note to the team. Give a reason.\n", out)
 
     def test_correction_note_respects_original_and_record_presence(self):
