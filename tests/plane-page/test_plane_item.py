@@ -98,14 +98,14 @@ class FakePlane(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(parsed.query)
             everyone, size = state["items"], state["page_size"]
             if query.get("order_by") == ["-updated_at"]:
-                everyone, size = sorted(everyone, key=lambda i: i["updated_at"], reverse=True), int(query["per_page"][0])
+                everyone, size = sorted(everyone, key=lambda i: i.get("updated_at", ""), reverse=True), int(query["per_page"][0])
             start = int((query.get("cursor") or ["0"])[0])
             more = start + size < len(everyone)
             page = everyone[start:start + size]
             if query.get("fields"):
                 fields = set(query["fields"][0].split(","))
                 page = [{key: value for key, value in item.items() if key in fields} for item in page]
-            return self.reply(200, {"results": page, "next_cursor": str(start + size), "next_page_results": more})
+            return self.reply(200, {"results": page, "total_count": len(everyone), "next_cursor": str(start + size), "next_page_results": more})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "POST":
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
             if state.get("reject_add"):
@@ -1089,6 +1089,86 @@ class PlaneItemTests(unittest.TestCase):
         result = inproc.run(SCRIPT, "list", "WORK", "--newest", env=self.env())
         self.assertEqual((result.returncode, result.stdout), (0, "2026-12-09T10:00:00Z\n"), result.stderr)
         self.assertEqual(sum(path.endswith("/issues/") for _, path in self.state["requests"]), 1)
+
+    def test_board_cache_fresh_pure_rules(self):
+        loader = importlib.machinery.SourceFileLoader("plane_item_cache_pure", str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        base = {"project_id": "p-1", "updated_at": "2027-01-02T09:00:00Z", "total_count": 10, "saved_at": 1000.0, "entries": [], "states": [], "labels": []}
+        self.assertTrue(mod.board_cache_fresh(base, "p-1", "2027-01-02T09:00:00Z", 10, 1599.0))
+        self.assertFalse(mod.board_cache_fresh(base, "p-1", "2027-01-02T09:00:00Z", 10, 1600.0))
+        self.assertFalse(mod.board_cache_fresh(base, "p-1", "2027-01-02T09:00:00Z", 10, 999.0))
+        self.assertFalse(mod.board_cache_fresh(base, "p-2", "2027-01-02T09:00:00Z", 10, 1100.0))
+        self.assertFalse(mod.board_cache_fresh(base, "p-1", "2027-01-02T09:01:00Z", 10, 1100.0))
+        self.assertFalse(mod.board_cache_fresh(base, "p-1", "2027-01-02T09:00:00Z", 9, 1100.0))
+        self.assertFalse(mod.board_cache_fresh(base, "p-1", "2027-01-02T09:00:00Z", None, 1100.0))
+        self.assertFalse(mod.board_cache_fresh(base, "p-1", "2027-01-02T09:00:00Z", True, 1100.0))
+        self.assertFalse(mod.board_cache_fresh({**base, "entries": "bad"}, "p-1", "2027-01-02T09:00:00Z", 10, 1100.0))
+
+    def test_saved_board_list_reuses_unchanged_board_and_invalidates_on_change_delete_ttl_and_full_read(self):
+        for n, item in enumerate(self.state["items"]):
+            item["updated_at"] = "2027-01-01T10:0%d:00Z" % n
+        card_id = "a" * 32
+        self.state["comments"]["item-4"] = [{"id": "c-wait", "created_at": "2027-01-01T10:03:00Z", "comment_html": f"<p>Waits for: owner, until card {card_id}</p>"}]
+        home = Path(self.tmp.name) / ".t3"
+        self.ended_review(home)
+        t3_store.add(home, "orchestration_v2_projection_threads", thread_id="th-1", created_at="01", title="th-1",
+                     archived_at=None, deleted_at=None, payload_json="{}")
+        t3_store.add(home, "orchestration_v2_projection_messages", message_id="m1", thread_id="th-1", role="user",
+                     created_at="2027-01-01T10:00:00Z", payload_json=json.dumps({"createdBy": "agent", "text": "Job: WORK-1"}))
+        t3_store.add(home, "orchestration_v2_projection_runs", thread_id="th-1", status="completed", completed_at="01", payload_json="{}")
+        t3_store.add(home, "workflow_steps", run_id=card_id, name="ask", status="completed", result_json="{}")
+        env = self.env(XDG_STATE_HOME=self.tmp.name, AGENT_COORDINATOR_THREAD_ID="co")
+        def run_list(*extra_args):
+            self.state["requests"].clear()
+            r = inproc.run(SCRIPT, "list", "WORK", "--leads", "--assignments", "--json", "--chat", "th-1", *extra_args, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            reqs = [path for _, path in self.state["requests"]]
+            return json.loads(r.stdout), reqs, self.rows()[-1].get("board_cache")
+        first, reqs1, c1 = run_list()
+        self.assertEqual(c1, "miss")
+        self.assertGreater(sum(p.endswith("/issues/") for p in reqs1), 1)
+        by_key = lambda board: {j["key"]: j for j in board["jobs"]}
+        self.assertIn("th-1", by_key(first)["WORK-1"]["workers"])
+        self.assertIn(card_id, by_key(first)["WORK-4"]["handoff"])
+        self.assertFalse(by_key(first)["WORK-4"].get("released"))
+        second, reqs2, c2 = run_list()
+        self.assertEqual((c2, second), ("hit", first))
+        self.assertEqual(sum(p.endswith("/issues/") for p in reqs2), 1)
+        self.assertEqual(sum(p.endswith("/states/") or p.endswith("/labels/") for p in reqs2), 0)
+        t3_store.add(home, "orchestration_v2_projection_messages", message_id="m2", thread_id="th-1", role="user",
+                     created_at="2027-01-01T10:06:00Z", payload_json=json.dumps({"createdBy": "agent", "senderThreadId": "co", "text": "Job: WORK-3"}))
+        t3_store.add(home, "workflow_steps", run_id=card_id, name="reply", status="completed",
+                     result_json=json.dumps({"ok": True, "release": True}))
+        moved, reqs_moved, c_moved = run_list()
+        self.assertEqual(c_moved, "hit")
+        self.assertEqual(sum(p.endswith("/issues/") for p in reqs_moved), 1)
+        self.assertNotIn("th-1", by_key(moved)["WORK-1"]["workers"])
+        self.assertIn("th-1", by_key(moved)["WORK-3"]["workers"])
+        self.assertEqual(by_key(moved)["WORK-4"]["handoff"], "")
+        self.assertFalse(by_key(moved)["WORK-4"]["waits_for_owner"])
+        self.assertTrue(by_key(moved)["WORK-4"].get("released"))
+        self.state["items"][0]["priority"] = "urgent"
+        self.state["items"][0]["updated_at"] = "2027-01-01T10:10:00Z"
+        third, _, c3 = run_list()
+        self.assertEqual(c3, "miss")
+        self.assertEqual(by_key(third)["WORK-1"]["priority"], "urgent")
+        self.state["items"] = [i for i in self.state["items"] if i["sequence_id"] != 2]
+        fourth, _, c4 = run_list()
+        self.assertEqual(c4, "miss")
+        self.assertNotIn("WORK-2", by_key(fourth))
+        fifth, reqs5, c5 = run_list("--priorities-since", "2027-01-01T00:00:00Z")
+        self.assertEqual(c5, "full")
+        self.assertGreater(sum(p.endswith("/issues/") for p in reqs5), 1)
+        cache_file = self.log.parent / "plane-board-cache" / (PROJECT + ".json")
+        cache_file.write_text("{corrupt")
+        _, _, c6 = run_list()
+        self.assertEqual(c6, "miss")
+        saved = json.loads(cache_file.read_text())
+        saved["saved_at"] -= 601
+        cache_file.write_text(json.dumps(saved))
+        _, _, c7 = run_list()
+        self.assertEqual(c7, "miss")
 
     def ended_review(self, store):
         t3_store.add(store, "workflow_runs", run_id="ended", workflow="review", status="completed", ended_at="01", input_json="{}")
