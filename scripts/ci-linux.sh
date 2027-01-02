@@ -113,6 +113,18 @@ ci_linux_configure_pycache_env() {
   fi
 }
 
+# A test that starts a Python program of the checkout with a small environment of its own, or with -I, loses PYTHONPYCACHEPREFIX, and Python then
+# writes the module's bytecode into the checkout: first under a temporary name, then renamed. chezmoi reads the whole source in other tests at the
+# same moment and stops when that temporary file is gone. With the bytecode there before the tests start, nothing writes it later. The skills are
+# left out: they never write bytecode (tests/skill-scripts).
+ci_linux_compile_checkout() {
+  for _ci_python in python3 /usr/bin/python3; do
+    command -v "$_ci_python" >/dev/null 2>&1 || continue
+    git ls-files -- '*.py' ':!tests' ':!dot_local/share/agent-harness/canonical/skills' | "$_ci_python" -I -m compileall -q -i - \
+      || echo "[ci-linux] $_ci_python could not compile every module of the checkout" >&2
+  done
+}
+
 ci_linux_pwsh_version_ok() {
   _ci_ver=${1:-}
   _ci_core=${_ci_ver%%-*}
@@ -301,6 +313,7 @@ for tool in $tools; do
 done
 
 ci_linux_configure_pycache_env "$ci_pool_shard"
+ci_linux_compile_checkout
 
 # systemd-analyze --user needs XDG_RUNTIME_DIR, or it exits 1 ("Failed to initialize manager") before it reads the unit, and the
 # unit tests that only look at its stderr pass without checking anything. A login session sets it (GitHub's runner has one); a kgate

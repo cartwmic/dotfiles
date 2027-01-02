@@ -1570,6 +1570,40 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                     self.assertIn(f"PREFIX={caller_cache}", r.stdout)
                     self.assertEqual((caller_cache / "keep.txt").read_text(encoding="utf-8"), "caller")
 
+    def test_a_program_started_with_a_small_environment_writes_no_bytecode_into_the_checkout(self):
+        checkout = self.root / "checkout"
+        skill = checkout / "dot_local/share/agent-harness/canonical/skills/one/scripts"
+        skill.mkdir(parents=True)
+        (checkout / "shared_mod.py").write_text("X = 7\n", encoding="utf-8")
+        (skill / "skill_mod.py").write_text("X = 8\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
+
+        def bytecode():
+            return {str(p.relative_to(checkout)): (p.stat().st_ino, p.stat().st_mtime_ns) for p in checkout.rglob("*.pyc")}
+
+        def start_programs():
+            code = "import sys; sys.path.insert(0, '.'); import shared_mod; print(shared_mod.X)"
+            for flags in ([], ["-I"]):
+                done = subprocess.run([sys.executable, *flags, "-c", code], cwd=checkout, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.stdout.strip(), "7", done.stderr)
+
+        start_programs()
+        self.assertEqual(len(bytecode()), 1, "without the preparation the program writes into the checkout")
+        shutil.rmtree(checkout / "__pycache__")
+
+        env = {"PATH": "%s:%s" % (Path(sys.executable).parent, os.environ.get("PATH", "/usr/bin:/bin")), "TMPDIR": str(self.root), "PYTHONDONTWRITEBYTECODE": "1",
+               "PYTHONPYCACHEPREFIX": str(self.root / "elsewhere")}
+        done = self._run_header_sh("ci_linux_compile_checkout\n", cwd=checkout, env=env)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        ready = bytecode()
+        self.assertTrue(ready)
+        self.assertFalse([name for name in ready if "skills" in name])
+        start_programs()
+        self.assertEqual(bytecode(), ready)
+        script = (REPO / "scripts/ci-linux.sh").read_text(encoding="utf-8")
+        self.assertLess(script.index("\nci_linux_compile_checkout\n"), script.index('\nci_linux_start_tools "$ci_pool_shard"\n'))
+
     def test_stdlib_pycache_prep_failures_and_cleanup_on_success_failure_and_signals(self):
         checkout = self.root / "prep_fail_checkout"
         (checkout / "sub").mkdir(parents=True)
