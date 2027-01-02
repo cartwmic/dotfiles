@@ -55,7 +55,7 @@ exit 0
 """
 FAKE_GATE = r"""#!/bin/sh
 echo "heavy-gate $1 $2 $3 $4 $5 | $7 $8 $9" >> "$FAKE/calls"
-echo "nice=$(nice)" >> "$FAKE/nice"  # not ps: it prints "-" at the idle scheduling class
+echo "nice=$("$FAKE_PYTHON" -ISB -c 'import os, sys; print(os.getpriority(os.PRIO_PROCESS, int(sys.argv[1])))' $$)" >> "$FAKE/nice"  # not ps: it prints "-" at the idle class
 if [ -n "${FAKE_GATE_SLEEP:-}" ]; then echo $$ > "$FAKE/gate.pid"; exec sleep infinity; fi
 [ -z "${FAKE_GATE_EVICT:-}" ] || rm -f "$FAKE_GATE_EVICT"
 shift 3
@@ -121,7 +121,7 @@ class Env:
         if conf is not None:
             (self.root / "config" / "qmd").mkdir(parents=True)
             (self.root / "config" / "qmd" / "refresh.conf").write_text(conf)
-        self.env = dict(os.environ, HOME=str(self.home), FAKE=str(self.fake), FAKE_DB=str(self.cache / "qmd" / "index.sqlite"), XDG_CACHE_HOME=str(self.cache),
+        self.env = dict(os.environ, HOME=str(self.home), FAKE=str(self.fake), FAKE_PYTHON=_sys.executable, FAKE_DB=str(self.cache / "qmd" / "index.sqlite"), XDG_CACHE_HOME=str(self.cache),
                         XDG_STATE_HOME=str(self.state), XDG_CONFIG_HOME=str(self.root / "config"), AGENT_HARNESS_GUARD_LOG=str(self.root / "guard.jsonl"),
                         PATH="%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin, QMD_REFRESH_GRACE="1")
         self.clock = FakeClock(self.root, self.env, start=int(time.time()))
