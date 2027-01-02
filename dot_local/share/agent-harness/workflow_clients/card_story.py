@@ -346,6 +346,7 @@ CORRECTION_NO_ORIGINAL = "Correction (original not given)."
 
 _SENTENCE_SPLIT_RE = re.compile(
     r"(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)"
+    r"(?<!\ba\.m\.)(?<!\bp\.m\.)(?<!\bA\.M\.)(?<!\bP\.M\.)(?<!\bU\.S\.)(?<!\bU\.K\.)"
     r"(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bNo\.)"
     r"(?<=[.!?])\s+(?=[A-Z0-9\"'`(])"
 )
@@ -398,7 +399,10 @@ def _sentence_key(text: str) -> str:
         " ",
         text,
     ).strip()
-    return " ".join(w.lower() if (w.islower() or (len(w) > 1 and w[0].isupper() and w[1:].islower())) else w for w in cleaned.split())
+    words = cleaned.split()
+    if words and words[0][0].isupper() and (len(words[0]) == 1 or words[0][1:].islower()):
+        words[0] = words[0].lower()
+    return " ".join(words)
 
 
 def _format_paragraphs(groups: list[list[str]]) -> str:
@@ -429,7 +433,7 @@ def _format_paragraphs(groups: list[list[str]]) -> str:
 def _split_heading(raw_question: str) -> tuple[str, str, str]:
     """Split a question into (one_sentence_heading, moved_steps, extra_prose)."""
     flat = " ".join(str(raw_question or "").split()).strip()
-    step_m = re.search(r"(?<=[.!?])\s+(?:Steps:\s*)?(1\.\s+.+)$", flat, re.I)
+    step_m = re.search(r"(?<=[.!?])\s+Steps:\s*(1\.\s+.+)$", flat, re.I)
     if step_m:
         body = step_m.group(1)
         expected = 1
@@ -495,25 +499,27 @@ def reader_text(payload: dict) -> str:
 
     advice = sentence(payload.get("recommendation"), "recommendation and reason")
 
-    seen_keys: set[str] = set()
+    what_keys: set[str] = set()
     first_group: list[str] = []
     story = extract_story(payload)
     if story.get("what") and not is_filler(story["what"]):
         what_one = _ensure_sentence(_first_what_sentence(story["what"]))
         if what_one:
             first_group.append(what_one)
-            seen_keys.add(_sentence_key(what_one))
+            what_keys.add(_sentence_key(what_one))
 
     groups: list[list[str]] = [first_group]
     blocks = (q_prose, context) if q_prose else (context,)
     for idx, raw_block in enumerate(blocks):
         target = groups[0] if idx == 0 else []
+        is_prose = bool(q_prose) and idx == 0
         for s in _split_sentences(raw_block):
             s_clean = s.strip()
             key = _sentence_key(s_clean)
-            if not key or key in seen_keys:
+            if not key or key in what_keys:
                 continue
-            seen_keys.add(key)
+            if is_prose:
+                what_keys.add(key)
             target.append(s_clean)
         if idx > 0 and target:
             groups.append(target)

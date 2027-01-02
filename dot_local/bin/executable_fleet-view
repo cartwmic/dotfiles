@@ -321,7 +321,8 @@ def need_of(row, paragraphs=None):
             if missing:
                 question = question.removesuffix(" Missing: " + missing)
             question = question.removesuffix(" Recommendation: " + str(row.get("recommendation") or "").strip())
-            text = first_sentence(question)
+            heading = card_story.question_heading(question) if card_story else ""
+            text = first_sentence(heading[2:-2] if heading else question)
     else:
         text = first_sentence((question.splitlines() or [""])[0])
         folded = [card for card in row.get("folded_cards") or [] if isinstance(card, dict)]
@@ -335,11 +336,15 @@ def need_of(row, paragraphs=None):
                 cq = cq[: cq.rfind(" Recommendation: ")].strip()
             if cq:
                 cards.append(cq)
-        plain_text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), None)
+        def _card_lead(raw_card):
+            heading = card_story.question_heading(raw_card) if card_story else ""
+            return first_sentence(heading[2:-2] if heading else raw_card)
+
+        plain_text = next((s for s in [text] + [_card_lead(card) for card in cards] if is_plain(s)), None)
         if plain_text is not None:
             text = plain_text
         elif cards:
-            text = first_sentence(cards[0])
+            text = _card_lead(cards[0])
         extra = [c for c in cards if c not in question]
         if extra:
             question = "\n".join(([question] if question else []) + extra)

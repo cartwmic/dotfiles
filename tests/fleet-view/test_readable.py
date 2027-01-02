@@ -56,6 +56,8 @@ class Readable(unittest.TestCase):
             ("This is Plan A. 2027-01-02 was the last inspection.", "This is Plan A.", "2027-01-02 was the last inspection."),
             ("This compares Claude vs. Gemini for reviews. Second sentence.", "This compares Claude vs. Gemini for reviews.", "Second sentence."),
             ("Check No. 5 protects backups. 2027-01-02 failed.", "Check No. 5 protects backups.", "2027-01-02 failed."),
+            ("The nightly check starts at 5 a.m. Pacific and stops your backups while it runs. Second sentence.", "The nightly check starts at 5 a.m. Pacific and stops your backups while it runs.", "Second sentence."),
+            ("The U.S. mirror runs at 6 p.m. Pacific every day. Extra detail.", "The U.S. mirror runs at 6 p.m. Pacific every day.", "Extra detail."),
         ]:
             payload = dict(
                 decision="Keep the schedule?",
@@ -92,6 +94,18 @@ class Readable(unittest.TestCase):
         out = card_story.reader_text(payload)
         self.assertIn("Steps: 1. Open settings. 2. Pick fast.\n\n**Try the new mode?**", out)
         self.assertIn("- **Later:** Wait.\n", out)
+
+    def test_numbered_alternatives_without_steps_label_never_attach_to_yes(self):
+        payload = dict(
+            decision="Which plan should we use? 1. Keep the old plan. 2. Switch plans.",
+            digest=dict(context="Both plans are ready."),
+            recommendation="Pick one.",
+            choices=[dict(value="yes", description="Switch now."), dict(value="no", description="Keep old.")],
+        )
+        out = card_story.reader_text(payload)
+        self.assertIn("1. Keep the old plan. 2. Switch plans.", out.split("\n\n**Which plan should we use?**")[0])
+        self.assertIn("- **Yes:** Switch now.\n", out)
+        self.assertNotIn("Steps:", out)
 
     def test_exact_dedup_keeps_currency_numeric_punctuation_unicode_and_writer_prose(self):
         payload = dict(
@@ -177,6 +191,18 @@ class Readable(unittest.TestCase):
         )
         out_288 = card_story.reader_text(card_288)
         self.assertIn("Reading everything every hour is not possible.", out_288)
+
+        # Repeated sentence inside writer's own context and case-sensitive names stay intact.
+        repeated_cost = dict(
+            decision="Pick option A or B?",
+            story=dict(what="Keep Work."),
+            digest=dict(context="Keep work. Option A runs nightly. It costs $5. Option B runs hourly. It costs $5."),
+            recommendation="Pick Option A.",
+            choices=[dict(value="a", description="Nightly."), dict(value="b", description="Hourly.")],
+        )
+        out_cost = card_story.reader_text(repeated_cost)
+        self.assertIn("Keep Work. Keep work.", out_cost)
+        self.assertEqual(out_cost.count("It costs $5."), 2)
 
     def test_require_reason_omits_redundant_prompt_when_note_already_named(self):
         payload = dict(

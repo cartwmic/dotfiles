@@ -159,6 +159,19 @@ class Text(unittest.TestCase):
                        asked=dict(readerText="**Release?**", correction=True, original="Wait"))
         self.assertIn("Correction. Original: Wait", fleet_view.chat_decision_item(no_link))
 
+    def test_need_of_extracts_bold_question_from_background_first_card(self):
+        body = "This check makes sure nothing you asked for is forgotten.\n\n**Switch the check to once a day?**\n\n- **Yes:** Once a day.\n- **No:** Keep hourly.\n- **Advice:** Yes."
+        row = dict(kind="card", runId="r1", card_key="check-1", question=body, readerText=body, recommendation="Yes.", choices=[])
+        self.assertEqual(fleet_view.need_of(row)["text"], "Switch the check to once a day?")
+
+    def test_order_needs_sorts_two_different_urgent_deadlines_earliest_first(self):
+        needs = [dict(n=n, urgent=n in (2, 4, 5)) for n in range(1, 6)]
+        ordered = fleet_view.ordered_questions(
+            needs,
+            {2: THEN + timedelta(hours=2), 5: THEN + timedelta(hours=1), 3: THEN - timedelta(hours=1)},
+        )
+        self.assertEqual([q["n"] for q in ordered], [5, 2, 4, 3, 1])
+
     def test_saved_question_keeps_urgency_answers_and_chat_text(self):
         body = "**Release?**\n\nWaiting for permission.\n\n- **Yes:** Release"
         row = dict(card_entry("new", body), readerText=body, urgent=True,

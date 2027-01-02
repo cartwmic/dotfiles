@@ -68,7 +68,9 @@ matters and evidence in `digest.context` without repeating `what`.
 For a formatted request, changing the question, context, either consequence
 or the recommendation changes the approval key. Run `change intent <file> --ask`
 again for the revised request. Editing only the four story fields leaves
-the key unchanged. Reusing a key leaves the existing card as it was.
+the key unchanged (including `what`, even though its first sentence opens the
+card; also adjust the question or context if an already-open card needs a new
+opening line). Reusing a key leaves the existing card as it was.
 
 When opening a new question, set the top-level `urgent` field to `true` for
 a time-sensitive decision or leave it `false` for a routine one. Put any
