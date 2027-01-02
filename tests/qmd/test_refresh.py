@@ -55,7 +55,7 @@ exit 0
 """
 FAKE_GATE = r"""#!/bin/sh
 echo "heavy-gate $1 $2 $3 $4 $5 | $7 $8 $9" >> "$FAKE/calls"
-echo "nice=$(ps -o nice= -p $$ | tr -d ' ')" >> "$FAKE/nice"
+echo "nice=$(nice)" >> "$FAKE/nice"  # not ps: it prints "-" at the idle scheduling class
 if [ -n "${FAKE_GATE_SLEEP:-}" ]; then echo $$ > "$FAKE/gate.pid"; exec sleep infinity; fi
 [ -z "${FAKE_GATE_EVICT:-}" ] || rm -f "$FAKE_GATE_EVICT"
 shift 3
