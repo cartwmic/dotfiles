@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, checkAsk, hashIntent, LONGEST, planeLine, question, questionUrgency, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkAsk, hashIntent, LONGEST, matchesSavedHash, planeLine, question, questionKeys, questionUrgency, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 const thread = (process.env.T3CODE_THREAD_ID || "").trim();
@@ -202,10 +202,14 @@ function askCard(ask, digest, origin, { priority, review }) {
  * and on the card stands one short Missing line only when something is still missing after --send-with-missing, nothing when nothing is. */
 function askOwner(record, sendWithMissing, file) {
   const ask = question(record);
-  const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
+  const keys = questionKeys(record);
+  const openCards = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json"));
+  const open = openCards.find(card => keys.includes(card.request?.data?.key));
   if (open) return open.runId;
-  const existing = evidence("decision-key", ask.key);
-  if (existing) return existing.runId;
+  for (const k of keys) {
+    const existing = evidence("decision-key", k);
+    if (existing) return existing.runId;
+  }
   checkAsk(record);
   if (!record.digest) throw Error("Give digest.question and digest.context for a new question, plus approve and reject.");
   const { missing, ...review } = checkWords(record, ask, sendWithMissing, file);
@@ -674,7 +678,8 @@ function main() {
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
     fillIn(record, file);
     if (!ask && record.digest && !record.digest.question && !record.digest.context) delete record.digest;
-    const sha256 = hashIntent(record);
+    const keptLegacy = matchesSavedHash(record);
+    const sha256 = keptLegacy ? record.sha256 : hashIntent(record);
     if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;

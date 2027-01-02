@@ -206,7 +206,7 @@ export function intentBody(input: Intent): string {
   return intentBodyWith(input, true);
 }
 
-export function legacyIntentBody(input: Intent): string {
+function legacyIntentBody(input: Intent): string {
   return intentBodyWith(input, false);
 }
 
@@ -218,10 +218,18 @@ function legacyHashIntent(input: Intent): string {
   return createHash("sha256").update(legacyIntentBody(input)).digest("hex");
 }
 
+export function matchesSavedHash(record: RecordFile): boolean {
+  return Boolean(record.sha256) && (record.sha256 === hashIntent(record) || record.sha256 === legacyHashIntent(record));
+}
+
+export function questionKeys(input: Intent): string[] {
+  const current = "land-intent-" + hashIntent(input);
+  const legacy = "land-intent-" + legacyHashIntent(input);
+  return current === legacy ? [current] : [current, legacy];
+}
+
 export function verifyIntent(record: RecordFile, expected = record.sha256): void {
-  const current = hashIntent(record);
-  const legacy = legacyHashIntent(record);
-  if ((current !== record.sha256 && legacy !== record.sha256) || record.sha256 !== expected) {
+  if (!matchesSavedHash(record) || record.sha256 !== expected) {
     throw Error("Intent SHA-256 mismatch. Run change intent <file> and obtain approval again.");
   }
 }

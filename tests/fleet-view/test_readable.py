@@ -78,7 +78,7 @@ class Readable(unittest.TestCase):
         payload = dict(
             decision="Approve the budget?",
             story=dict(what="Ask the owner of the building before the owner was asked."),
-            digest=dict(context="Cost: $5. Cost: €5. 日本語の文。 Reviewer finding: The owner approves this."),
+            digest=dict(context="Cost: $5. Cost: €5. Change: 5%. Change: -5%. 日本語の文。 Reviewer finding: The owner approves this."),
             recommendation="Yes. Clear pricing.",
             choices=[dict(value="approve", description="Approve it. I advise this."), dict(value="reject", description="Keep waiting.")],
         )
@@ -86,9 +86,29 @@ class Readable(unittest.TestCase):
         self.assertIn("Ask the owner of the building before the owner was asked.", out)
         self.assertIn("Cost: $5.", out)
         self.assertIn("Cost: €5.", out)
+        self.assertIn("Change: 5%.", out)
+        self.assertIn("Change: -5%.", out)
         self.assertIn("日本語の文。", out)
         self.assertIn("Reviewer finding: The owner approves this.", out)
         self.assertNotIn("I advise this.", out)
+
+    def test_heading_keeps_abbreviations_and_picks_question_sentence(self):
+        abbr = dict(
+            decision="Should reviews use Claude vs. Gemini?",
+            digest=dict(context="Both models are available."),
+            recommendation="Use both.",
+            choices=[dict(value="yes", description="Use both."), dict(value="no", description="Use one.")],
+        )
+        self.assertIn("\n\n**Should reviews use Claude vs. Gemini?**\n\n", card_story.reader_text(abbr))
+        lead_stmt = dict(
+            decision="The disk is full. Should we buy another?",
+            digest=dict(context="Logs stopped writing."),
+            recommendation="Yes.",
+            choices=[dict(value="yes", description="Buy a disk."), dict(value="no", description="Wait.")],
+        )
+        out = card_story.reader_text(lead_stmt)
+        self.assertIn("\n\n**Should we buy another?**\n\n", out)
+        self.assertIn("The disk is full.", out.split("\n\n**Should we buy another?**")[0])
 
     def test_context_reason_is_kept_when_choice_uses_similar_words(self):
         payload = dict(

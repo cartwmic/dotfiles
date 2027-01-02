@@ -1,7 +1,7 @@
 // The pure checks in change/intent.ts: the examples an intent carries, the closeout form, and what a closeout refuses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, planeLine, question, questionUrgency, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, matchesSavedHash, planeLine, question, questionKeys, questionUrgency, reservedQuestion, verifyIntent } from "../../dot_local/share/agent-harness/change/intent.ts";
 import { overrideTarget } from "../../dot_local/share/agent-harness/change/override.ts";
 import { addReview, fitsQuestion, markQuestion, newRound, ownerQuestionProblem } from "../../dot_local/share/agent-harness/change/review.ts";
 import type { Card, Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
@@ -192,6 +192,13 @@ test("a request to the owner needs a recommendation and a first sentence of at m
   assert.notEqual(hashIntent(formatted), hashIntent({...formatted, recommendation: "No, keep the paper trail."}));
   assert.notEqual(hashIntent(formatted), hashIntent({...formatted, what: "SMS refunds let you request a refund by text."}));
   assert.equal(hashIntent(formatted), hashIntent({...formatted, happened: "2026-01-02 Another date."}));
+  // Pre-update formatted intent (saved without digest.what) still verifies, matchesSavedHash, and exposes both keys for card reuse.
+  const keys = questionKeys(formatted);
+  assert.equal(keys.length, 2);
+  const legacySha = keys[1].slice("land-intent-".length);
+  const legacyRec = { ...formatted, sha256: legacySha, card: "old-card" };
+  assert.equal(matchesSavedHash(legacyRec), true);
+  verifyIntent(legacyRec, legacySha);
   assert.throws(() => checkAsk({...formatted, digest: {...formatted.digest, question: sentence(121)}}), /Shorten digest.question/);
   ask(" Yes. ", sentence(120))();
   assert.throws(ask("Yes.", sentence(121)), /The first sentence of line 1 is 121 characters and the limit is 120\./);

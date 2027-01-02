@@ -389,7 +389,7 @@ def _split_sentences(text: str) -> list[str]:
 
 
 def _sentence_key(text: str) -> str:
-    return re.sub(r"[\s.,;:!?\"'“”‘’…()\[\]{}—–-]+", " ", text.casefold()).strip()
+    return re.sub(r"(?:[\s.,;:!?\"'“”‘’…()\[\]{}—–]|(?<!\S)-(?!\d)|-(?=\s|$))+", " ", text.casefold()).strip()
 
 
 def _format_paragraphs(groups: list[list[str]]) -> str:
@@ -417,12 +417,27 @@ def _format_paragraphs(groups: list[list[str]]) -> str:
     return "\n\n".join(paras)
 
 
+_HEADING_SPLIT_RE = re.compile(
+    r"(?<!\b[A-Z]\.)(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bNo\.)"
+    r"(?<=[.!?])\s+(?=[A-Z0-9\"'`(])"
+)
+
+
 def _split_heading(raw_question: str) -> tuple[str, str, str]:
-    """Split a question into (first_sentence, moved_steps, extra_prose)."""
+    """Split a question into (one_sentence_heading, moved_steps, extra_prose)."""
     flat = " ".join(str(raw_question or "").split()).strip()
-    head = _first_sentence(flat)
-    idx = flat.find(head)
-    tail = flat[idx + len(head):].strip() if idx >= 0 else ""
+    parts = [p.strip() for p in _HEADING_SPLIT_RE.split(flat) if p.strip()]
+    if not parts:
+        return flat, "", ""
+    # Rejoin standalone numbered markers like "1." with the following text.
+    sents: list[str] = []
+    for part in parts:
+        if sents and re.fullmatch(r"\d+\.", sents[-1]):
+            sents[-1] = sents[-1] + " " + part
+        else:
+            sents.append(part)
+    head = sents[0]
+    tail = " ".join(sents[1:]).strip()
     if not tail:
         return head, "", ""
     m = re.match(r"^(?:Steps:\s*)?(1\.\s+.+)$", tail, re.I)
@@ -434,6 +449,12 @@ def _split_heading(raw_question: str) -> tuple[str, str, str]:
                 expected += 1
         if expected >= 3:
             return head, body, ""
+    if not head.endswith("?"):
+        q_idx = next((i for i, s in enumerate(sents) if s.endswith("?")), -1)
+        if q_idx > 0:
+            head = sents[q_idx]
+            prose = " ".join(sents[:q_idx] + sents[q_idx + 1:]).strip()
+            return head, "", prose
     return head, "", tail
 
 

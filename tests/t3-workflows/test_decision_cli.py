@@ -1038,6 +1038,14 @@ fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify(questions))
                     self.assertEqual("urgent" in shown.splitlines()[0], expected)
                     self.assertIn("Full record", current["readerText"])
                     self.assertIn("differs from the tested version" if name == "repair" else deadline, current["readerText"])
+                    if name in ("purchase", "irreversible", "both"):
+                        self.assertIn("PR #7", current["readerText"])
+                        if urgent:
+                            competing = dict(older, urgent=True, readerText="Decide by 2027-01-01 3:00 pm Pacific.")
+                            self.assertEqual(fleet["order_needs"]([current, competing])[0]["runId"], "older")
+                        now = fleet["fs"].parse_time("2027-01-01T14:00:00Z")
+                        material = "\n".join(fleet["check_in_lines"]([dict(current, n=1)], 1, dict(since=None), [], now))
+                        self.assertIn(shown, material)
 
     def test_build_deadline_goes_ahead_of_routine_questions(self):
         path = self.tmp / "build.json"
