@@ -1843,7 +1843,15 @@ print(json.dumps({'structuredContent': out}))
         # Cross-plan Google helper whose parent's plan is stopped must NOT confirm a steered release.
         parent_id, helper_id = "codex-parent-stop", "google-helper-stop"
         self._add_thread(parent_id, "codex", "gpt-6.3-astra", parent_id)
-        self._add_thread(helper_id, "antigravity", "gemini-4-neon", helper_id, parent_thread_id=parent_id)
+        t3_store.add(
+            self.t3_home, "orchestration_v2_projection_threads", thread_id=helper_id,
+            deleted_at=None, archived_at=None, created_at="2026-12-28T01:00:00Z",
+            payload_json=json.dumps({
+                "title": helper_id, "createdBy": "agent", "providerInstanceId": "antigravity",
+                "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"},
+                "lineage": {"parentThreadId": parent_id, "relationshipToParent": "subagent"},
+            }),
+        )
         self.assertEqual(self.run_cli("hold", helper_id).returncode, 0)
         self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 0, "lastUserInput": "helper-msg"}),
                      extra_env={"T3CODE_THREAD_ID": helper_id})
