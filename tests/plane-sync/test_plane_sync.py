@@ -290,7 +290,7 @@ class GithubSyncTest(Base):
         self.plane.requests.clear()
         self.assertEqual(self.sync()[0], 0)
         self.assertEqual([q for q in self.plane.requests if q[0] != "GET"], [], "a left-out label does not make the item look changed")
-        self.assertEqual(self.e.last()["labels_left_out"], ["gh:fresh"], "named in every run while it is missing")
+        self.assertNotIn("labels_left_out", self.e.last(), "no label request was refused on an unchanged run")
         self.assertEqual(self.check()[0], 0)
         self.plane.set_group("GH", "o/r#2", "completed")
         self.plane.requests.clear()

@@ -326,6 +326,10 @@ class CompleteTest(Base):
             self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[seen:]}, {"a": "kept_open:label-not-on-board", "b": "kept_open:label-not-on-board"})
             self.assertEqual(len(posts(self.tick)), before)
             self.assertNotIn("ticktick-filed", self.plane.label_names("TT", "a", "ticktick"), "so finishing it by hand still closes the ticket")
+            if run == 1:
+                self.assertEqual(self.e.last()["labels_left_out"], sorted(["list:" + P2["name"], "tt:fresh"]))
+            else:
+                self.assertNotIn("labels_left_out", self.e.last())
         for name in ("tt:fresh", "list:" + P2["name"]):
             self.plane.projects["TT"].labels.append({"id": "lb-" + name, "name": name})
         self.run_sync()
@@ -335,6 +339,34 @@ class CompleteTest(Base):
         self.run_sync()
         self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[-2:]}, {"a": "completed", "b": "complete_failed:ticket-lacks-label"})
         self.assertLessEqual({"tt:known", "tt:fresh"}, self.plane.label_names("TT", "a", "ticktick"))
+
+    def test_scheduled_all_run_names_refused_ticktick_tag_and_list_in_the_log(self):
+        env = Env(tick=self.tick, gh=True)
+        self.addCleanup(lambda: env.close())
+        env.plane.no_new_labels = True
+        self.tasks([task("a", "A", "p1", tags=["fresh"])], [task("b", "B", "p2")])
+        code, out, _ = env.run("all", "--scheduled", "--sources", "github,ticktick", **self.ON)
+        self.assertEqual(code, 0, out)
+        row = env.last()
+        self.assertEqual((row["command"], row["scheduled"], row["outcome"]), ("all", True, "ok"))
+        self.assertEqual(row["parts"]["ticktick"]["labels_left_out"], sorted(["list:" + P1["name"], "list:" + P2["name"], "src:ticktick", "tt:fresh"]))
+        self.assertEqual({l["ticktick_id"]: l["result"] for l in env.lines() if l["command"] == "ticktick-complete"},
+                         {"a": "kept_open:label-not-on-board", "b": "kept_open:label-not-on-board"})
+        self.assertEqual(posts(self.tick), [])
+
+    def test_skipped_archived_and_marker_repair_tickets_do_not_log_unrefused_labels(self):
+        self.tasks([task("a", "A", "p1")], [task("b", "B", "p2")])
+        self.assertEqual(self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE="0")[0], 0)
+        self.plane.set_group("TT", "a", "completed", "ticktick")
+        self.item("a")["description_html"] = "<p>closed note</p>"
+        self.item("b")["archived_at"] = "2026-12-30T00:00:00Z"
+        self.plane.hidden_mode = False
+        self.plane.no_new_labels = True
+        self.tasks([task("a", "A", "p1", tags=["private-tag"])], [task("b", "B", "p2", tags=["archived-tag"])])
+        self.plane.requests.clear()
+        self.assertEqual(self.run_sync(PLANE_SYNC_TICKTICK_COMPLETE="0")[0], 0)
+        self.assertEqual([q for q in self.plane.requests if q[0] == "POST" and "/labels/" in q[1]], [])
+        self.assertNotIn("labels_left_out", self.e.last())
 
     def test_replacing_the_description_of_a_closed_incomplete_ticket_keeps_the_incomplete_marker_and_the_task_open(self):
         self.plane.no_new_labels = True
