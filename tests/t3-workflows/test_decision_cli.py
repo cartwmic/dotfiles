@@ -879,9 +879,12 @@ fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify({...request
 """)
         request = json.loads(capture.read_text())
         link = request["links"][0]
-        bg, _, bullets = request["data"]["body"].partition("\n\n")
-        visible = f'{bg}\n\n**{request["title"]}**\n\n{bullets}\n\n[{link["label"]}]({link["url"]})'
-        self.assertEqual(visible, sent["readerText"])
+        self.assertEqual(request["title"], "Pause the copy?")
+        self.assertIn("The last copy stopped early.", request["data"]["body"])
+        self.assertIn("- **Advice:**", request["data"]["body"])
+        self.assertEqual(request["data"]["readerText"], sent["readerText"])
+        self.assertEqual(link["label"], "Full record")
+        self.assertIn(f'[{link["label"]}]({link["url"]})', sent["readerText"])
         entry = runpy.run_path(str(REPO / "dot_local/bin/executable_open-items"))["entry"]
         card = entry(dict(name="decision", kind="decision", runId="copy", askedAt="2027-01-01T12:00:00Z", request=request), None)
         fleet = REPO / "dot_local/bin/executable_fleet-view"

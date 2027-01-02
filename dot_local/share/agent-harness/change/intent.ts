@@ -128,13 +128,13 @@ export type Intent = {
   recommendation?: string;
   /** Writer context, outside the approved terms. Historical records may omit it. */
   background?: string;
-  /** Structured story fields (what, happened, his_words, today), outside the approved hash. */
+  /** Structured story fields; for formatted requests, what is hashed because its first sentence opens the card. */
   story?: Partial<CardStory>;
   what?: string;
   happened?: string;
   his_words?: string;
   today?: string;
-  /** Plain-English descriptions of what approve and reject do for the owner (outside the approved hash). */
+  /** Plain-English descriptions of what approve and reject do (hashed for formatted requests). */
   approve?: string;
   reject?: string;
 };
@@ -194,10 +194,10 @@ function intentBodyWith(input: Intent, includeWhat: boolean): string {
     requireText(small.repaired, "one line in small.repaired: what was repaired, as the owner reads it afterwards");
     if (exceptions.length) throw Error("A request with exceptions is not small. Take out small and run change intent <file> --ask");
   }
-  const whatOne = includeWhat && input.digest ? firstSentence(extractStory(input as unknown as Record<string, unknown>).what) : "";
+  const whatText = includeWhat && input.digest ? extractStory(input as unknown as Record<string, unknown>).what.replace(/\s+/g, " ").trim() : "";
   // JSON.stringify drops an undefined field, so an intent without examples keeps its hash.
   return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples,
-    ...(input.digest ? { digest: { ...(whatOne ? { what: whatOne } : {}), question: input.digest.question, context: input.digest.context,
+    ...(input.digest ? { digest: { ...(whatText ? { what: whatText } : {}), question: input.digest.question, context: input.digest.context,
       approve: input.approve, reject: input.reject, recommendation: input.recommendation } } : {}),
     small: small && { reason: small.reason, repaired: small.repaired } });
 }
@@ -218,18 +218,18 @@ function legacyHashIntent(input: Intent): string {
   return createHash("sha256").update(legacyIntentBody(input)).digest("hex");
 }
 
-export function matchesSavedHash(record: RecordFile): boolean {
-  return Boolean(record.sha256) && (record.sha256 === hashIntent(record) || record.sha256 === legacyHashIntent(record));
-}
-
-export function questionKeys(input: Intent): string[] {
-  const current = "land-intent-" + hashIntent(input);
-  const legacy = "land-intent-" + legacyHashIntent(input);
-  return current === legacy ? [current] : [current, legacy];
+export function sameLegacyIntent(record: RecordFile, stored?: Intent | null): boolean {
+  if (!record.sha256 || record.sha256 !== legacyHashIntent(record)) return false;
+  if (record.sha256 === hashIntent(record)) return true;
+  if (!stored) return false;
+  const curWhat = extractStory(record as unknown as Record<string, unknown>).what.replace(/\s+/g, " ").trim();
+  const oldWhat = extractStory(stored as unknown as Record<string, unknown>).what.replace(/\s+/g, " ").trim();
+  return curWhat === oldWhat;
 }
 
 export function verifyIntent(record: RecordFile, expected = record.sha256): void {
-  if (!matchesSavedHash(record) || record.sha256 !== expected) {
+  const ok = record.sha256 === hashIntent(record) || record.sha256 === legacyHashIntent(record);
+  if (!ok || record.sha256 !== expected) {
     throw Error("Intent SHA-256 mismatch. Run change intent <file> and obtain approval again.");
   }
 }
@@ -242,7 +242,7 @@ export { LONGEST };
  * and tests/fleet-view/test_plain_sentence.py holds the two to one table of examples. */
 export function firstSentence(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim().replace(/^\d+\.(?!\d)\s*/, "");
-  return flat.split(/(?<=[.!?])\s+(?=[A-Z"'`(])/)[0];
+  return flat.split(/(?<!\b[A-Z]\.)(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bInc\.)(?<!\bLtd\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bNo\.)(?<=[.!?])\s+(?=[A-Z"'`(])/)[0];
 }
 
 export function checkAsk(intent: Intent): void {
@@ -320,10 +320,13 @@ export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
   const reserved = intent.exceptions.filter(action => action !== "work-machine" && action !== "protected-paths");
   if (!reserved.length) return;
   const actions = reserved.join(", ");
+  const advice = typeof intent.recommendation === "string" && intent.recommendation.trim()
+    ? "Yes, if the " + actions + " matches this change: " + intent.recommendation.trim()
+    : "Check " + actions + " before approving; independent review still applies.";
   return {
     key: "land-intent-reserved-" + intent.sha256 + "-" + pr + "-" + head,
     decision: "Allow " + actions + " for this change?",
-    recommendation: "Check " + actions + " before approving; independent review still applies.",
+    recommendation: advice,
     choices: [
       { value: "approve", description: "Allow " + actions + " and continue" },
       { value: "reject", description: "Block " + actions + " and hold this change" },

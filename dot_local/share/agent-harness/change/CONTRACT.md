@@ -65,11 +65,11 @@ they start with a long sentence. Write the short question in `digest.question`.
 Its first sentence can have up to 120 characters. Put what happened, why it
 matters and evidence in `digest.context` without repeating `what`.
 
-For a formatted request, changing the first sentence of `what`, the question,
-context, either consequence or the recommendation changes the approval key. Run
+For a formatted request, changing `what`, the question, context, either
+consequence or the recommendation changes the approval key. Run
 `change intent <file> --ask` again for the revised request. Editing only
-`happened`, `his_words`, `today`, or later sentences of `what` leaves the key
-unchanged. Reusing a key leaves the existing card as it was.
+`happened`, `his_words` or `today` leaves the key unchanged. Reusing a key
+leaves the existing card as it was.
 
 When opening a new question, set the top-level `urgent` field to `true` for
 a time-sensitive decision or leave it `false` for a routine one. Put any

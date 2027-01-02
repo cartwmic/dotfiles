@@ -389,7 +389,8 @@ def _split_sentences(text: str) -> list[str]:
 
 
 def _sentence_key(text: str) -> str:
-    return re.sub(r"(?:[\s.,;:!?\"'“”‘’…()\[\]{}—–]|(?<!\S)-(?!\d)|-(?=\s|$))+", " ", text.casefold()).strip()
+    cleaned = re.sub(r"(?:[\s.,;:!?\"'“”‘’…()\[\]{}—–]|(?<!\S)-(?!\d)|-(?=\s|$))+", " ", text).strip()
+    return " ".join(w.lower() if (w.islower() or (len(w) > 1 and w[0].isupper() and w[1:].islower())) else w for w in cleaned.split())
 
 
 def _format_paragraphs(groups: list[list[str]]) -> str:
@@ -417,45 +418,24 @@ def _format_paragraphs(groups: list[list[str]]) -> str:
     return "\n\n".join(paras)
 
 
-_HEADING_SPLIT_RE = re.compile(
-    r"(?<!\b[A-Z]\.)(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bNo\.)"
-    r"(?<=[.!?])\s+(?=[A-Z0-9\"'`(])"
-)
-
-
 def _split_heading(raw_question: str) -> tuple[str, str, str]:
     """Split a question into (one_sentence_heading, moved_steps, extra_prose)."""
     flat = " ".join(str(raw_question or "").split()).strip()
-    parts = [p.strip() for p in _HEADING_SPLIT_RE.split(flat) if p.strip()]
-    if not parts:
-        return flat, "", ""
-    # Rejoin standalone numbered markers like "1." with the following text.
-    sents: list[str] = []
-    for part in parts:
-        if sents and re.fullmatch(r"\d+\.", sents[-1]):
-            sents[-1] = sents[-1] + " " + part
-        else:
-            sents.append(part)
-    head = sents[0]
-    tail = " ".join(sents[1:]).strip()
-    if not tail:
-        return head, "", ""
-    m = re.match(r"^(?:Steps:\s*)?(1\.\s+.+)$", tail, re.I)
-    if m:
-        body = m.group(1)
+    step_m = re.search(r"(?<=[.!?])\s+(?:Steps:\s*)?(1\.\s+.+)$", flat, re.I)
+    if step_m:
+        body = step_m.group(1)
         expected = 1
         for sm in re.finditer(r"(?:^|\s)(\d+)\.\s+", body):
             if int(sm.group(1)) == expected:
                 expected += 1
         if expected >= 3:
-            return head, body, ""
-    if not head.endswith("?"):
-        q_idx = next((i for i, s in enumerate(sents) if s.endswith("?")), -1)
-        if q_idx > 0:
-            head = sents[q_idx]
-            prose = " ".join(sents[:q_idx] + sents[q_idx + 1:]).strip()
-            return head, "", prose
-    return head, "", tail
+            return flat[:step_m.start()].strip(), body, ""
+    q_m = re.search(r"\?\s+", flat)
+    if q_m:
+        head = flat[:q_m.start() + 1].strip()
+        tail = flat[q_m.end():].strip()
+        return head, "", tail
+    return flat, "", ""
 
 
 def reader_text(payload: dict) -> str:

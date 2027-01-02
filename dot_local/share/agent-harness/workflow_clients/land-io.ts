@@ -6,7 +6,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { authorize, checkCloseout, closeoutTemplate, question, questionKeys, verifyIntent } from "../change/intent.ts";
+import { authorize, checkCloseout, closeoutTemplate, question, verifyIntent } from "../change/intent.ts";
 import type { RecordFile } from "../change/intent.ts";
 import { reviewRule, selectedReviewers } from "../seats/load-seat-models.ts";
 import type { Reviewer } from "../seats/load-seat-models.ts";
@@ -357,14 +357,9 @@ export function landIo(p: { repo: string; projectPath: string }) {
     if (intent.small && bar.bar === "personal") throw Error("Work here needs no card. Take out small and run change intent <file>");
     if (bar.bar === "shared" && !intent.card && (!intent.small || bar.escalated)) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
     if (intent.card) {
-      let card = review ? await evidence("answer", question(intent).key)
+      const cardKey = "land-intent-" + intent.sha256;
+      const card = review ? await evidence("answer", cardKey)
         : await evidence("card", intent.card).catch(() => { throw Error("Await owner decision " + intent.card + ", then retry land. If that card was withdrawn, change a line or an example, run change intent <file> --ask and cite the new Intent line"); });
-      if (review && !card) {
-        for (const k of questionKeys(intent).slice(1)) {
-          card = await evidence("answer", k);
-          if (card) break;
-        }
-      }
       if (review && card && card.choice !== "approve") {
         throw Error("The owner did not approve this request, so it is not reviewed. Change the request and run change intent <file> --ask");
       }
