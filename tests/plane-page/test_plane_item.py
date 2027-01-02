@@ -528,6 +528,7 @@ class PlaneItemTests(unittest.TestCase):
         }
         gitea_files = {("cartwmic/dotfiles", "77"): [dict(filename="dot_local/bin/executable_plane-item")]}
         gitea_hits = []
+        gitea_down = [False]
 
         class FakeGitea(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -535,6 +536,10 @@ class PlaneItemTests(unittest.TestCase):
             def do_GET(self):
                 path = urllib.parse.urlparse(self.path).path
                 gitea_hits.append(path)
+                if gitea_down[0]:
+                    self.send_response(502)
+                    self.end_headers()
+                    return
                 m = re.fullmatch(r"/api/v1/repos/([^/]+/[^/]+)/pulls/(\d+)(/files)?", path)
                 if m:
                     key = (m.group(1), m.group(2))
@@ -558,17 +563,18 @@ class PlaneItemTests(unittest.TestCase):
         self.addCleanup(gitea.shutdown)
         self.addCleanup(gitea.server_close)
 
-        gh_answers = {
-            ("cartwmic/migrated", "1"): dict(state="MERGED", mergeCommit=dict(oid="old-gh-merge"), headRefOid="old-gh-sha", files=[]),
-            ("cartwmic/dotfiles", "88"): dict(state="OPEN", mergeCommit=None, headRefOid="newer-gh-sha", files=[]),
-        }
-        (tools / "gh_answers.json").write_text(json.dumps({f"{r}#{n}": v for (r, n), v in gh_answers.items()}))
         gh = tools / "gh"
-        gh.write_text("#!%s\nimport json,sys\nfrom pathlib import Path\nhere=Path(__file__).parent\n"
-                      "repo=sys.argv[sys.argv.index('-R')+1]\nnum=sys.argv[3]\n"
-                      "(here/'gh_hits').open('a').write(f'{repo}#{num}\\n')\n"
-                      "data=json.loads((here/'gh_answers.json').read_text())\n"
-                      "key=f'{repo}#{num}'\nif key not in data: sys.exit(1)\nprint(json.dumps(data[key]))\n" % sys.executable)
+        gh.write_text("#!/bin/sh\n"
+                      "here=$(dirname \"$0\")\n"
+                      "num=$3\n"
+                      "repo=\"\"\n"
+                      "while [ $# -gt 0 ]; do if [ \"$1\" = \"-R\" ]; then repo=$2; break; fi; shift; done\n"
+                      "printf '%s#%s\\n' \"$repo\" \"$num\" >> \"$here/gh_hits\"\n"
+                      "case \"$repo#$num\" in\n"
+                      "  cartwmic/migrated#1) printf '%s\\n' '{\"state\":\"MERGED\",\"mergeCommit\":{\"oid\":\"old-gh-merge\"},\"headRefOid\":\"old-gh-sha\",\"files\":[]}' ;;\n"
+                      "  cartwmic/dotfiles#88) printf '%s\\n' '{\"state\":\"OPEN\",\"mergeCommit\":null,\"headRefOid\":\"newer-gh-sha\",\"files\":[]}' ;;\n"
+                      "  *) exit 1 ;;\n"
+                      "esac\n")
         gh.chmod(0o755)
         (records / "intents/a.json").write_text('{"plane":"Plane: AGENT-1","lines":["1. x"]}')
         (records / "intents/b.json").write_text('{"plane":"Plane: AGENT-2","lines":["1. x"]}')
@@ -586,12 +592,25 @@ class PlaneItemTests(unittest.TestCase):
         (records / "actions.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
         env = self.env(XDG_STATE_HOME=str(root), PATH="%s:%s" % (tools, os.environ["PATH"]),
                        GITEA_API_URL="http://127.0.0.1:%d/api/v1" % gitea.server_address[1])
+        # Legacy pre-upgrade cached GitHub MERGED file (no headRefOid/checked_head, newer mtime) must NOT shadow Gitea PR #1.
+        cache_dir = self.log.parent / "plane-item-reads"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / (urllib.parse.quote("pull cartwmic/migrated 1", safe="") + ".json")).write_text(
+            json.dumps(dict(state="MERGED", mergeCommit=dict(oid="old-gh-merge"), files=[])))
+        # First read with Gitea temporarily returning 502: migrated repo AGENT-2 must fail cleanly and NOT cache the stale GitHub merge.
+        gitea_down[0] = True
+        down_run = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-2=2027-01-01T17:00:00Z", env=env)
+        self.assertEqual(down_run.returncode, 0, down_run.stderr)
+        self.assertEqual(json.loads(down_run.stdout), [], "migrated repo stays unread while Gitea returns 502")
+        self.assertIn("AGENT-2", self.rows()[-1]["failed"][0])
+        gitea_down[0] = False
+
         done = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:00:00Z",
                           "AGENT-2=2027-01-01T17:00:00Z", "AGENT-3=2027-01-01T17:00:00Z", env=env)
         self.assertEqual(done.returncode, 0, done.stderr)
         by_key = {f["key"]: tuple(f[k] for k in ("requested", "open", "merged", "live")) for f in json.loads(done.stdout)}
         self.assertEqual(by_key["AGENT-1"], (True, 1, 1, 0), "merged PR #2 + open PR #3 on Gitea, closed unmerged #4 ignored")
-        self.assertEqual(by_key["AGENT-2"], (True, 1, 0, 0), "migrated repo picks Gitea open PR #1 matching head, not stale GitHub merged PR #1")
+        self.assertEqual(by_key["AGENT-2"], (True, 1, 0, 0), "after Gitea recovers, migrated repo picks Gitea open PR #1 matching head, not stale GitHub merged PR #1")
         self.assertEqual(by_key["AGENT-3"], (True, 1, 1, 1), "explicit Gitea host for dotfiles checks installed files and open GitHub PR pushed after review stays open")
         self.assertIn("/api/v1/repos/cartwmic/dotfiles/pulls/77/files", gitea_hits)
         # Merged Gitea PR #2 and open GitHub PR #88 (pushed after review) both hit cache on a second read.
@@ -601,6 +620,16 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(done2.returncode, 0, done2.stderr)
         self.assertEqual(gitea_hits.count("/api/v1/repos/cartwmic/home-app/pulls/2"), hits_before)
         self.assertEqual((tools / "gh_hits").read_text().count("cartwmic/dotfiles#88"), gh_hits_before)
+        # An explicit GitHub URL never falls back to Gitea when GitHub fails.
+        (records / "actions.jsonl").write_text(json.dumps(dict(
+            ts="2027-01-01T17:01:00Z", action="review", stage="evidence", intent="a",
+            repo="https://github.com/cartwmic/home-app", pr=2, head="head-wp-2",
+        )) + "\n")
+        hits_explicit = gitea_hits.count("/api/v1/repos/cartwmic/home-app/pulls/2")
+        done3 = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:02:00Z", env=env)
+        self.assertEqual(done3.returncode, 0, done3.stderr)
+        self.assertEqual(json.loads(done3.stdout), [], "explicit GitHub URL fails instead of falling back to Gitea")
+        self.assertEqual(gitea_hits.count("/api/v1/repos/cartwmic/home-app/pulls/2"), hits_explicit)
 
     def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
         self.state.update(identifier="AGENT", items=items(2, "s-prog"))
@@ -1122,7 +1151,8 @@ class PlaneItemTests(unittest.TestCase):
                 self.assertIn("Bad 'Given to:' line", r2.stderr)
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Given to: the lead\nWaits for: answer, until card " + "a" * 32).returncode, 1)
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Given to: mcp:abc, for part B").returncode, 0)
-        self.assertEqual(len(self.state["comments"]["item-1"]), 1)
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Given to: mcp:abc: the text").returncode, 0)
+        self.assertEqual(len(self.state["comments"]["item-1"]), 2)
 
     def test_nonexistent_chat_is_not_listed_as_no_job_and_is_reported_unknown(self):
         store = Path(self.tmp.name) / ".t3"
@@ -1134,7 +1164,7 @@ class PlaneItemTests(unittest.TestCase):
                      created_at="01", role="user", payload_json=json.dumps(dict(createdBy="agent", text="Job: WORK-1")))
         t3_store.add(store, "orchestration_v2_projection_runs", thread_id="mcp:real", status="completed",
                      completed_at="01", payload_json="{}")
-        self.state["comments"]["item-1"] = [dict(id="1", created_at="01", comment_html="Given to: mcp:real")]
+        self.state["comments"]["item-1"] = [dict(id="1", created_at="01", comment_html="Given to: mcp:real: the text")]
         self.state["comments"]["item-2"] = [dict(id="2", created_at="01", comment_html="Given to: the lead of WORK-9")]
         result = self.run_script("list", "WORK", "--leads", "--json", "--assignments", "--chat", "the", "--chat", "mcp:real",
                                  XDG_STATE_HOME=self.tmp.name, AGENT_COORDINATOR_THREAD_ID="co")

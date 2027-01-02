@@ -38,7 +38,7 @@ Each minute the reader labels the open tickets. Agents and people do not set the
 - **Waiting**: nothing runs, and the ticket has a `Waits for:` note that has not ended, also when the note names room on a plan. The note says what ends it. A ticket that waits for the owner counts too.
 - **Not started**: it has no lead and no other chat, and the ticket is in the backlog or still to do.
 
-Each started job also shows how far it is. Started means that it has a lead or another chat, or that the ticket is In Progress. The program sets the step from records, so it can be too low, and in doubt it is. It reads pull requests from both GitHub and the home Gitea server. Step 5 is only as good as the lead's closing records. In use means installed, where a change has to be installed. Work without a pull request, such as a keyboard release, is not counted.
+Each started job also shows how far it is. Started means that it has a lead or another chat, or that the ticket is In Progress. The program sets the step from records, so it can be too low, and in doubt it is. It reads pull requests from both GitHub and the home Gitea server. Step 5 is only as good as the lead's closing records. In use means installed, where a change has to be installed. Work without a pull request, such as a keyboard release, is not counted (so a started job with no pull request stays at step 1 or 2).
 
 - **Step 1: just started**: no request for a change is written yet.
 - **Step 2: building**: a request is written, and no change has been reviewed yet.
@@ -46,7 +46,7 @@ Each started job also shows how far it is. Started means that it has a lead or a
 - **Step 4: part live**: at least one change is in use, or even all of them, but something that step 5 needs is missing.
 - **Step 5: only the last check left**: every known change is in use, each request of the ticket has a closing record that names nothing open, and the job waits only for a count. A request that was declined or replaced counts too: without its closing record the job stays at step 4.
 
-If the records of one or some jobs cannot be read while the order and other jobs are current, their steps stay as they were, the error names those jobs, and after 30 minutes the Coordinator gets a routine note instead of an urgent whole-board alarm. If the whole progress read fails for 30 minutes, the Coordinator gets an urgent warning. A step does not change the order yet: among equal priorities the one who waited longer still goes first.
+If the records of one or some jobs cannot be read while the order and other jobs are current, their steps stay as they were, the error names those jobs, and each job that stays unreadable for 30 minutes triggers one routine note to the Coordinator (until it recovers) instead of an urgent whole-board alarm. If the whole progress read fails (or no started job could be read), all existing steps stay as they were and after 30 minutes the Coordinator gets an urgent warning. A step does not change the order yet: among equal priorities the one who waited longer still goes first.
 
 A ticket can be paused and waiting at once, and then it shows both labels. Both must end before it goes on. When the wait ends, the holds still apply.
 

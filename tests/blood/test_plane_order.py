@@ -147,8 +147,8 @@ class PlaneOrder(unittest.TestCase):
         state = self.dir / "state/plane-order/state.json"
         saved = json.loads(state.read_text())
         self.assertEqual(saved["failing_since_ms"], 0, "whole-board failure clock stays clear")
-        self.assertGreater(saved["progress_failing_since_ms"], 0)
-        saved["progress_failing_since_ms"] -= 1_800_000
+        self.assertIn("JOB-2", saved["progress_failing"])
+        saved["progress_failing"]["JOB-2"] -= 1_800_000
         state.write_text(json.dumps(saved))
         for _ in range(2):
             self.assertEqual(self.run_it().returncode, 1)
@@ -157,6 +157,19 @@ class PlaneOrder(unittest.TestCase):
         self.assertNotIn("coordinator now|", warned)
         self.assertNotIn("URGENT:", warned)
         self.assertIn("JOB-2", warned)
+        # While JOB-2 stays unreadable, a second job (JOB-3) that fails gets its own 30-minute routine notice.
+        (self.dir / "warned").unlink()
+        (self.dir / "facts").write_text(json.dumps([dict(key="JOB-1", requested=True)]))
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertFalse((self.dir / "warned").exists(), "JOB-3 starts its own 30-minute clock")
+        saved = json.loads(state.read_text())
+        saved["progress_failing"]["JOB-3"] -= 1_800_000
+        state.write_text(json.dumps(saved))
+        self.assertEqual(self.run_it().returncode, 1)
+        warned2 = (self.dir / "warned").read_text()
+        self.assertEqual(warned2.count("coordinator routine|"), 1)
+        self.assertIn("JOB-3", warned2)
+        self.assertNotIn("JOB-2", warned2)
         # A later whole-board failure still gets its own 30-minute urgent alarm.
         (self.dir / "warned").unlink()
         (self.dir / "facts").write_text("broken")

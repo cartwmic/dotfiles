@@ -51,8 +51,9 @@ pub struct State {
     pub read_at_ms: i64 = 0
     pub failing_since_ms: i64 = 0
     pub told_stale: bool = false
-    pub progress_failing_since_ms: i64 = 0
-    pub told_progress: bool = false
+    /// Per-job start time (ms) for partial progress failures; cleared individually when a job recovers.
+    pub progress_failing: Map<str, i64> = Map.new()
+    pub progress_told: Vec<str> = []
     pub unsent: Vec<Notice> = []
     pub no_job: Vec<str> = []
     pub reported: Vec<str> = []
@@ -79,12 +80,12 @@ pub fn priority_rank(priority: str) -> u64 {
     level * RANK_SPACING
 }
 
-/// A note such as "Given to: mcp:abc, for part B" leaves its comma on the chat's id.
+/// A note such as "Given to: mcp:abc, for part B" or "Given to: mcp:abc: note" leaves trailing punctuation on the chat's id.
 pub fn chat_id(raw: str) -> str {
     let end = raw.len()
     while end > 0 {
         let last = raw.byte(end - 1)
-        if last != 44u8 && last != 46u8 && last != 59u8 && last != 41u8 { break }
+        if last != 44u8 && last != 46u8 && last != 58u8 && last != 59u8 && last != 41u8 { break }
         end -= 1
     }
     raw[0..end].clone()
@@ -143,15 +144,10 @@ priv fn chats(job: Job) -> Vec<str> {
     ids
 }
 
-priv fn has_str(xs: [str], target: str) -> bool {
-    for x in xs { if x == target { return true } }
-    false
-}
-
-pub fn still_unassigned(reported: [str], jobs: [Job], unknown: [str] = []) -> Vec<str> {
+pub fn still_unassigned(reported: [str], jobs: [Job], unknown: Vec<str> = []) -> Vec<str> {
     let pending: Vec<str> = []
     for id in reported {
-        if has_str(unknown, id) { continue }
+        if unknown.contains(id) { continue }
         let linked = false
         for job in jobs {
             if is_open(job) && (job.lead == id || job.workers.contains(id)) {
@@ -164,7 +160,7 @@ pub fn still_unassigned(reported: [str], jobs: [Job], unknown: [str] = []) -> Ve
     pending
 }
 
-pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str, unknown: [str] = []) -> Vec<RankEntry> {
+pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str, unknown: Vec<str> = []) -> Vec<RankEntry> {
     let best: Map<str, RankEntry> = Map.new()
     for job in jobs {
         if !is_open(job) { continue }
@@ -184,7 +180,7 @@ pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str, unknown: 
             best.insert(e.thread.clone(), e.clone())
             continue
         }
-        if best.contains(e.thread) || has_str(unknown, e.thread) { continue }
+        if best.contains(e.thread) || unknown.contains(e.thread) { continue }
         best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: priority_rank("none") })
     }
     let out: Vec<RankEntry> = []
@@ -336,9 +332,27 @@ pub fn should_tell_stale(state: State, now_ms: i64) -> bool {
     !state.told_stale && state.failing_since_ms > 0 && now_ms - state.failing_since_ms >= STALE_MS
 }
 
-/// A partial progress failure (one or some jobs unreadable while the order and other jobs are current) gets a routine note once after 30 minutes, not an urgent whole-board alarm.
-pub fn should_tell_progress_stale(state: State, now_ms: i64) -> bool {
-    !state.told_progress && state.progress_failing_since_ms > 0 && now_ms - state.progress_failing_since_ms >= STALE_MS
+/// Tracks partial progress failures per job: clears recovered jobs and returns every job that has failed for 30 minutes and has not been reported yet.
+pub fn update_progress_failures(mut state: State, unread_jobs: Vec<str>, now_ms: i64) -> Vec<str> {
+    let next_failing: Map<str, i64> = Map.new()
+    for key in unread_jobs {
+        let since = state.progress_failing.lookup(key) ?? now_ms
+        next_failing.insert(key.clone(), since)
+    }
+    state.progress_failing = next_failing
+    let next_told: Vec<str> = []
+    for key in state.progress_told {
+        if unread_jobs.contains(key) { next_told.push(key.clone()) }
+    }
+    state.progress_told = next_told
+    let due: Vec<str> = []
+    for key in unread_jobs {
+        if state.progress_told.contains(key) { continue }
+        if state.progress_failing.lookup(key) is .Some(since) && now_ms - since >= STALE_MS {
+            due.push(key.clone())
+        }
+    }
+    due
 }
 
 pub struct ProgressError {
@@ -346,9 +360,12 @@ pub struct ProgressError {
     pub urgent: bool
 }
 
-/// Names the affected jobs when only part of the board failed progress; whole-board progress failures stay urgent.
+/// Names the affected jobs when only part of the board failed progress; whole-board progress failures (including when no started job succeeded) stay urgent.
 pub fn progress_failure_detail(unread_jobs: [str], whole_failed: bool, started_count: u64) -> ProgressError {
-    if whole_failed || unread_jobs.is_empty() || (started_count > 1 && unread_jobs.len() >= started_count) {
+    if whole_failed || unread_jobs.is_empty() || unread_jobs.len() >= started_count {
+        if !whole_failed && started_count == 1 && unread_jobs.len() == 1 {
+            return ProgressError { detail: "the order is current, but the progress of ${unread_jobs[0]} could not be read", urgent: true }
+        }
         return ProgressError { detail: "the order is current, but the progress of the jobs could not be read", urgent: true }
     }
     let shown: Vec<str> = []

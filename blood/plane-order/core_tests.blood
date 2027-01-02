@@ -75,8 +75,8 @@ test "a chat whose jobs are all paused goes last whatever their priority" {
     assert out[0].thread == "two" && out[1].rank == 50
 }
 
-test "a comma after the chat in a note is not part of its id" {
-    assert chat_id("mcp:abc,") == "mcp:abc" && chat_id("mcp:abc") == "mcp:abc" && chat_id("") == ""
+test "a comma or colon after the chat in a note is not part of its id" {
+    assert chat_id("mcp:abc,") == "mcp:abc" && chat_id("mcp:abc:") == "mcp:abc" && chat_id("mcp:abc") == "mcp:abc" && chat_id("") == ""
 }
 
 priv fn event(at: str, to: str, by: str) -> Event { Event { at: at.clone(), to: to.clone(), by: by.clone() } }
@@ -220,7 +220,7 @@ test "a job keeps its step when its records cannot be read, and only a started j
     assert activity([lead], [], known, [Facts { key: "A-1" }])[0].labels == ["Not started"]
 }
 
-test "a partial progress failure names the affected jobs and is not urgent" {
+test "a partial progress failure names the affected jobs and tracks each job separately" {
     let one = progress_failure_detail(["A-1"], false, 5)
     assert !one.urgent && one.detail == "the order and other jobs are current, but the progress of A-1 could not be read"
     let few = progress_failure_detail(["A-1", "A-2"], false, 5)
@@ -232,11 +232,19 @@ test "a partial progress failure names the affected jobs and is not urgent" {
     let whole = progress_failure_detail([], true, 5)
     assert whole.urgent
     let single_started = progress_failure_detail(["A-1"], false, 1)
-    assert !single_started.urgent && single_started.detail.contains("A-1")
-    let s = State { progress_failing_since_ms: 1_000 }
-    assert !should_tell_progress_stale(s, 1_800_999) && should_tell_progress_stale(s, 1_801_000)
-    s.told_progress = true
-    assert !should_tell_progress_stale(s, 9_000_000)
+    assert single_started.urgent && single_started.detail == "the order is current, but the progress of A-1 could not be read"
+    let s = State {}
+    assert update_progress_failures(mut s, ["A-1"], 1_000).is_empty()
+    assert update_progress_failures(mut s, ["A-1", "A-2"], 1_801_000) == ["A-1"]
+    s.progress_told.push("A-1")
+    assert update_progress_failures(mut s, ["A-1", "A-2"], 1_802_000).is_empty()
+    assert update_progress_failures(mut s, ["A-1", "A-2"], 3_601_000) == ["A-2"]
+    s.progress_told.push("A-2")
+    // When A-1 recovers while A-2 still fails, A-1 is cleared so a later outage of A-1 starts a fresh 30-minute timer.
+    assert update_progress_failures(mut s, ["A-2"], 3_602_000).is_empty()
+    assert !s.progress_told.contains("A-1") && s.progress_told.contains("A-2")
+    assert update_progress_failures(mut s, ["A-1", "A-2"], 3_603_000).is_empty()
+    assert update_progress_failures(mut s, ["A-1", "A-2"], 5_403_000) == ["A-1"]
 }
 
 test "unknown non-existent chats are dropped from the saved order and missing reports" {
