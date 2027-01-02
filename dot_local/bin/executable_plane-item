@@ -2005,32 +2005,49 @@ def check_quote(plane, item_ref, item, text, extra, finishing=False, readonly=Fa
     line = finish_line(item)
     missing, record = unplaced("Only what the owner himself is quoted as saying in this note counts%s: %s" % (", with everything after \"%s\", and his word that this task may be closed is carried out by this note" % SIGNED if finishing else "", text), "", line, [part + " (named on the item as open)" for part in line.splitlines() if part.startswith(OPEN_PART)])
     extra.update(record)
-    if first_hold(item_ref.upper(), text, line, extra) and missing or missing and finishing:
+    hold = True if readonly else (first_hold(item_ref.upper(), text, line, extra) or finishing)
+    if missing and hold:
         raise Failure("the comment was not saved: it quotes the owner, and these parts have no place in %s yet. Put their words and the wider finish line into the item first (plane-item add %s --help), then try again:\n- %s" % (
             item_ref, item_ref, "\n- ".join(missing)), "parts without a place")
-    if missing and not readonly:
+    if missing:
         plane.append_text(item_ref, open_parts(missing))
         tell_open(missing, extra)
 
 
-def wait_kind(line):
-    reason, _, end = line.removeprefix("Waits for: ").rpartition(", until ")
-    if not line.startswith("Waits for: ") or not reason.strip():
-        return None
+WAIT_CATEGORIES = ("count", "delivery", "renewal")
+WAIT_DATE = re.compile(r"\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z)?")
+WAIT_CARD = re.compile(r"card [a-f0-9]{32}")
+
+
+def parse_wait(line):
+    if not line.startswith("Waits for: "):
+        return None, "invalid_wait_format", "Unrecognized 'Waits for:' format (expected 'Waits for: REASON, until TARGET')."
+    reason, sep, end = line.removeprefix("Waits for: ").rpartition(", until ")
+    if not sep or not reason.strip():
+        return None, "invalid_wait_format", "Unrecognized 'Waits for:' format (expected 'Waits for: REASON, until TARGET')."
     item = ITEM.fullmatch(end)
-    if item and end == end.upper() and not item[2].startswith("0"):
-        return "item"
-    if re.fullmatch(r"card [a-f0-9]{32}", end):
-        return "card"
-    category, _, detail = reason.partition(": ")
-    if category in ("count", "delivery", "renewal") and detail.strip():
-        if re.fullmatch(r"\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z)?", end):
-            try:
-                datetime.fromisoformat(end.removesuffix("Z"))
-                return category
-            except ValueError:
-                return None
-    return None
+    if item:
+        if end == end.upper() and not item[2].startswith("0"):
+            return "item", None, None
+        return None, "invalid_wait_format", "Invalid item key in 'Waits for:' (%s): use uppercase with no leading zeros (e.g. WORK-2)." % end
+    if WAIT_CARD.fullmatch(end):
+        return "card", None, None
+    if end.startswith("card ") or end == "card":
+        return None, "invalid_wait_format", "Invalid card id in 'Waits for:' (%s): expected 'card ' followed by 32 lowercase hex characters." % end
+    if WAIT_DATE.fullmatch(end):
+        category, _, detail = reason.partition(": ")
+        if category not in WAIT_CATEGORIES or not detail.strip():
+            return None, "invalid_wait_category", "Date 'Waits for:' must use category 'count:', 'delivery:' or 'renewal:' with a detail."
+        try:
+            datetime.fromisoformat(end.removesuffix("Z"))
+            return category, None, None
+        except ValueError:
+            return None, "invalid_wait_date", "Invalid date in 'Waits for:' (%s)." % end
+    return None, "invalid_wait_format", "Unrecognized 'Waits for:' target (%s)." % end
+
+
+def wait_kind(line):
+    return parse_wait(line)[0]
 
 
 HANDOFF_HELP = ("Name the new try with 'Given to: THREAD' or use 'Waits for: REASON, until WORK-2' "
@@ -2041,37 +2058,26 @@ HANDOFF_HELP = ("Name the new try with 'Given to: THREAD' or use 'Waits for: REA
 LEAD_LINE = re.compile(r"Given to: (?:(?:mcp:|thread:)[A-Za-z0-9](?:[\w.:%-]*[A-Za-z0-9_%-])?|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})[,.;:)]?(?:\s|$)")
 
 
-def wait_refusal_reason(line):
-    body = line.removeprefix("Waits for: ")
-    reason, sep, end = body.rpartition(", until ")
-    if not sep or not reason.strip():
-        return "invalid_wait_format", "Unrecognized 'Waits for:' format (expected 'Waits for: REASON, until TARGET')."
-    if re.fullmatch(r"\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z)?", end):
-        category, _, detail = reason.partition(": ")
-        if category in ("count", "delivery", "renewal") and detail.strip():
-            return "invalid_wait_date", "Invalid date in 'Waits for:' (%s)." % end
-        return "invalid_wait_category", "Date 'Waits for:' must use category 'count:', 'delivery:' or 'renewal:' with a detail."
-    return "invalid_wait_format", "Unrecognized 'Waits for:' format."
-
-
 def check_handoff(plane, item_ref, text, extra, *, finishing=False):
     text = text.strip()
     lines = [line.strip() for line in text.splitlines()]
     missed = any(line.startswith("Missed:") for line in lines)
     handoff = last_handoff([text])
     if finishing and (missed or any(line.startswith("Waits for:") for line in lines)):
-        extra.update(missed=missed, handoff="unfinished")
+        extra.update(missed=missed, handoff="unfinished", handoff_reason="finishing_with_miss_or_wait")
         raise Failure("Keep the goal open. Report a miss or wait with plane-item comment instead of Done. " + HANDOFF_HELP)
     bad_given = next((line for line in lines if line.startswith("Given to:") and not LEAD_LINE.match(line)), None)
     if bad_given is not None:
-        extra.update(missed=missed, handoff="invalid")
+        extra.update(missed=missed, handoff="invalid", handoff_reason="invalid_lead_chat_id")
         raise Failure("Bad 'Given to:' line (%s): use a full chat id (mcp:..., thread:... or a UUID). " % bad_given + HANDOFF_HELP,
                       "invalid lead chat id")
     if not missed and not handoff.startswith("Waits for:"):
         return
-    kind = "lead" if LEAD_LINE.match(handoff) else wait_kind(handoff)
+    if LEAD_LINE.match(handoff):
+        kind, reason_code, detail = "lead", None, None
+    else:
+        kind, reason_code, detail = parse_wait(handoff)
     extra.update(missed=missed, handoff=kind or "invalid")
-    reason_code = detail = None
     if kind == "item":
         other = handoff.rsplit(", until ", 1)[1]
         current = ITEM.fullmatch(item_ref.upper())
@@ -2079,17 +2085,19 @@ def check_handoff(plane, item_ref, text, extra, *, finishing=False):
             kind = None
             reason_code, detail = "self_wait", "%s cannot wait on itself." % other
         else:
-            project, item = plane.lookup(other)
-            state = next((s for s in plane.states(project) if s.get("id") == item.get("state")), None)
-            if (state.get("group") if state else None) != "started":
+            try:
+                project, item = plane.lookup(other)
+            except NotFound:
                 kind = None
-                state_name = (state.get("name") if state else None) or (state.get("group") if state else None) or "unknown"
-                reason_code, detail = "target_not_in_progress", "%s is in %s (not In Progress)." % (other, state_name)
-    elif not kind:
-        if missed and not handoff:
-            reason_code, detail = "missed_without_handoff", "'Missed:' requires a 'Given to:' or 'Waits for:' line."
-        else:
-            reason_code, detail = wait_refusal_reason(handoff)
+                reason_code, detail = "target_not_found", "%s does not exist." % other
+            else:
+                state = next((s for s in plane.states(project) if s.get("id") == item.get("state")), None)
+                if (state.get("group") if state else None) != "started":
+                    kind = None
+                    state_name = (state.get("name") if state else None) or (state.get("group") if state else None) or "unknown"
+                    reason_code, detail = "target_not_in_progress", "%s is in %s (not In Progress)." % (other, state_name)
+    elif not kind and missed and not handoff:
+        reason_code, detail = "missed_without_handoff", "'Missed:' requires a 'Given to:' or 'Waits for:' line."
     if not kind:
         extra["handoff_reason"] = reason_code
         raise Failure("%s %s" % (detail, HANDOFF_HELP),
@@ -2109,11 +2117,12 @@ def comment(plane, item_ref, text, extra):
     except Failure as exc:
         handoff_exc = exc
     if handoff_exc is not None:
-        try:
-            check_quote(plane, item_ref, item, text, extra, readonly=True)
-        except Failure as quote_exc:
-            logged = f"{handoff_exc.logged}; {quote_exc.logged}" if handoff_exc.logged and quote_exc.logged else (handoff_exc.logged or quote_exc.logged)
-            raise Failure(f"{handoff_exc}\n\n{quote_exc}", logged) from handoff_exc
+        if extra.get("handoff_reason"):
+            try:
+                check_quote(plane, item_ref, item, text, extra, readonly=True)
+            except Failure as quote_exc:
+                logged = f"{handoff_exc.logged}; {quote_exc.logged}" if handoff_exc.logged and quote_exc.logged else (handoff_exc.logged or quote_exc.logged)
+                raise Failure(f"{handoff_exc}\n\n{quote_exc}", logged) from handoff_exc
         raise handoff_exc
     check_quote(plane, item_ref, item, text, extra)
     plane.add_comment(project_id, item["id"], comment_to_html(text))

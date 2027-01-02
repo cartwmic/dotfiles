@@ -74,6 +74,8 @@ class FakePlane(BaseHTTPRequestHandler):
                     pass
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
+        if state.get("fail_path") and parsed.path == state["fail_path"]:
+            return self.reply(500, {"error": "server error"})
         if parsed.path.startswith("/api/v1/workspaces/personal/work-items/WORK-") and not state.get("legacy"):
             seq = int(parsed.path.rstrip("/").split("-")[-1])
             for item in state["items"]:
@@ -207,6 +209,36 @@ class WaitTests(unittest.TestCase):
         self.assertIsNone(classify("Waits for: count: , until 2027-01-02"))
         self.assertEqual(classify("Waits for: count: errors over a week, until 2027-01-02"), "count")
         self.assertEqual(script["last_handoff"](["Given to: first", "A later update"]), "Given to: first")
+
+    def test_parse_wait_classifies_valid_and_invalid_waits(self):
+        parse = runpy.run_path(str(SCRIPT))["parse_wait"]
+        for line, expected_kind in (
+            ("Waits for: blocked, until WORK-2", "item"),
+            ("Waits for: answer, until card " + "a" * 32, "card"),
+            ("Waits for: count: alerts, until 2027-01-02", "count"),
+            ("Waits for: delivery: drive, until 2027-01-02T12:00Z", "delivery"),
+            ("Waits for: renewal: quota, until 2027-01-02T12:00:00Z", "renewal"),
+        ):
+            with self.subTest(valid=line):
+                self.assertEqual(parse(line), (expected_kind, None, None))
+        for line, expected_reason, expected_fragment in (
+            ("Not a wait", "invalid_wait_format", "expected 'Waits for: REASON, until TARGET'"),
+            ("Waits for: 2027-01-02", "invalid_wait_format", "expected 'Waits for: REASON, until TARGET'"),
+            ("Waits for: , until WORK-2", "invalid_wait_format", "expected 'Waits for: REASON, until TARGET'"),
+            ("Waits for: blocked, until work-2", "invalid_wait_format", "Invalid item key in 'Waits for:' (work-2)"),
+            ("Waits for: blocked, until WORK-02", "invalid_wait_format", "Invalid item key in 'Waits for:' (WORK-02)"),
+            ("Waits for: answer, until card abc123", "invalid_wait_format", "Invalid card id in 'Waits for:' (card abc123)"),
+            ("Waits for: answer, until card", "invalid_wait_format", "Invalid card id in 'Waits for:' (card)"),
+            ("Waits for: blocked, until 2027-01-02", "invalid_wait_category", "category 'count:', 'delivery:' or 'renewal:'"),
+            ("Waits for: count: , until 2027-01-02", "invalid_wait_category", "category 'count:', 'delivery:' or 'renewal:'"),
+            ("Waits for: count: failures, until 2027-02-31", "invalid_wait_date", "Invalid date in 'Waits for:' (2027-02-31)."),
+            ("Waits for: reply, until tomorrow", "invalid_wait_format", "Unrecognized 'Waits for:' target (tomorrow)."),
+        ):
+            with self.subTest(invalid=line):
+                kind, reason, detail = parse(line)
+                self.assertIsNone(kind)
+                self.assertEqual(reason, expected_reason)
+                self.assertIn(expected_fragment, detail)
 
 
 class PlaneItemTests(unittest.TestCase):
@@ -1315,9 +1347,13 @@ class PlaneItemTests(unittest.TestCase):
         cases = (
             ("Waits for: blocked, until WORK-3", "WORK-3 is in Backlog (not In Progress).", "target_not_in_progress"),
             ("Waits for: blocked, until WORK-4", "WORK-4 is in Done (not In Progress).", "target_not_in_progress"),
+            ("Waits for: blocked, until WORK-99", "WORK-99 does not exist.", "target_not_found"),
             ("Waits for: next try, until WORK-1", "WORK-1 cannot wait on itself.", "self_wait"),
             ("Missed: secret-miss-detail without a next try.", "'Missed:' requires a 'Given to:' or 'Waits for:' line.", "missed_without_handoff"),
             ("Waits for: 2027-01-02", "Unrecognized 'Waits for:' format", "invalid_wait_format"),
+            ("Waits for: reply, until tomorrow", "Unrecognized 'Waits for:' target (tomorrow).", "invalid_wait_format"),
+            ("Waits for: answer, until card abc123", "Invalid card id in 'Waits for:' (card abc123)", "invalid_wait_format"),
+            ("Waits for: blocked, until work-2", "Invalid item key in 'Waits for:' (work-2)", "invalid_wait_format"),
             ("Waits for: secret-category-text, until 2027-01-02", "Date 'Waits for:' must use category 'count:', 'delivery:' or 'renewal:'", "invalid_wait_category"),
             ("Waits for: count: failures, until 2027-02-31", "Invalid date in 'Waits for:' (2027-02-31).", "invalid_wait_date"),
         )
@@ -1331,6 +1367,23 @@ class PlaneItemTests(unittest.TestCase):
                 self.assertEqual(row["outcome"], "failed")
                 self.assertEqual(row["error"], "missing next try or outside wait")
                 self.assertEqual(row["handoff_reason"], expected_reason)
+
+        bad_given_comment = self.run_script("comment", "WORK-1", "--text", "Given to: bad-lead")
+        self.assertEqual(bad_given_comment.returncode, 1, bad_given_comment.stdout + bad_given_comment.stderr)
+        self.assertEqual(self.rows()[-1]["handoff_reason"], "invalid_lead_chat_id")
+        self.assertEqual(self.rows()[-1]["error"], "invalid lead chat id")
+
+        bad_given_add = self.new("--said", "off-t3: meeting", "--words", "Check", finish="Done\nGiven to: bad-lead")
+        self.assertEqual(bad_given_add.returncode, 1, bad_given_add.stdout + bad_given_add.stderr)
+        self.assertEqual(self.rows()[-1]["handoff_reason"], "invalid_lead_chat_id")
+        self.assertEqual(self.rows()[-1]["error"], "invalid lead chat id")
+
+        for closing_report in ("Missed: two of five", "Waits for: delivery: drive, until 2027-01-02"):
+            with self.subTest(closing_report=closing_report):
+                res = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", closing_report)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertEqual(self.rows()[-1]["handoff_reason"], "finishing_with_miss_or_wait")
+
         self.assertFalse(self.state["comments"])
         self.assertFalse(self.state["patches"])
         log_text = self.log.read_text()
@@ -1342,21 +1395,23 @@ class PlaneItemTests(unittest.TestCase):
         note = 'Michael said: "my wife should be able to use it too"\nWaits for: blocked, until WORK-3'
         r = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("WORK-3 is in Todo (not In Progress).", r.stderr)
+        self.assertEqual(r.stderr.count("WORK-3 is in Todo (not In Progress)."), 1, r.stderr)
+        self.assertEqual(r.stderr.count("these parts have no place in WORK-1 yet"), 1, r.stderr)
+        self.assertEqual(r.stderr.count("plane-item:"), 1, r.stderr)
         self.assertIn("Name the new try with 'Given to: THREAD'", r.stderr)
-        self.assertIn("these parts have no place in WORK-1 yet", r.stderr)
         self.assertIn("his wife can start it", r.stderr)
         self.assertFalse(self.state["comments"])
         self.assertFalse(self.state["patches"])
+        self.assertEqual(len(self.rows()), 1)
         row = self.rows()[-1]
         self.assertEqual(row["outcome"], "failed")
         self.assertEqual(row["handoff_reason"], "target_not_in_progress")
         self.assertEqual(row["comparison"], "missing")
         self.assertIn("missing next try or outside wait", row["error"])
         self.assertIn("parts without a place", row["error"])
+        self.assertNotIn("words_sha256", row)
         self.assertNotIn("his wife", self.log.read_text())
 
-        # Fixing only the handoff without widening the finish line still holds on parts without a place.
         self.state["items"][1]["state"] = "s-prog"
         fixed_handoff = 'Michael said: "my wife should be able to use it too"\nWaits for: blocked, until WORK-2'
         r2 = self.run_script("comment", "WORK-1", "--text", fixed_handoff, **self.reader("his wife can start it"))
@@ -1365,12 +1420,31 @@ class PlaneItemTests(unittest.TestCase):
         self.assertFalse(self.state["comments"])
         self.assertFalse(self.state["patches"])
 
-        # Even after the finish line changes (where check_quote alone would append open parts),
-        # a failing handoff must remain strictly read-only (no append_text or add_comment).
         self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone and shares access</p>"
         r3 = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
         self.assertEqual(r3.returncode, 1, r3.stdout + r3.stderr)
-        self.assertIn("WORK-3 is in Todo (not In Progress).", r3.stderr)
+        self.assertEqual(r3.stderr.count("WORK-3 is in Todo (not In Progress)."), 1, r3.stderr)
+        self.assertEqual(r3.stderr.count("these parts have no place in WORK-1 yet"), 1, r3.stderr)
+        self.assertIn("his wife can start it", r3.stderr)
+        self.assertIn("parts without a place", self.rows()[-1]["error"])
+        self.assertFalse(self.state["comments"])
+        self.assertFalse(self.state["patches"])
+
+        self.state["items"][2]["state"] = "s-prog"
+        r4 = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
+        self.assertEqual(r4.returncode, 1, r4.stdout + r4.stderr)
+        self.assertIn("these parts have no place in WORK-1 yet", r4.stderr)
+        self.assertFalse(self.state["comments"])
+        self.assertFalse(self.state["patches"])
+
+    def test_comment_transport_failure_on_wait_target_does_not_call_reader(self):
+        self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone</p>"
+        self.state["fail_path"] = "/api/v1/workspaces/personal/work-items/WORK-2/"
+        note = 'Michael said: "my wife should be able to use it too"\nWaits for: blocked, until WORK-2'
+        r = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIsNone(self.asked())
+        self.assertNotIn("handoff_reason", self.rows()[-1])
         self.assertFalse(self.state["comments"])
         self.assertFalse(self.state["patches"])
 
