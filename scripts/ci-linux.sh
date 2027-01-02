@@ -116,9 +116,10 @@ ci_linux_configure_pycache_env() {
 # A test that starts a Python program of the checkout with a small environment of its own, or with -I, loses PYTHONPYCACHEPREFIX, and Python then
 # writes the module's bytecode into the checkout: first under a temporary name, then renamed. chezmoi reads the whole source in other tests at the
 # same moment and stops when that temporary file is gone. With the bytecode there before the tests start, nothing writes it later. Left out are
-# the skills, which never write bytecode (tests/skill-scripts), and the test files, which only the test runner loads. A failure stops the check.
+# the skills, which never write bytecode (tests/skill-scripts), the test files, which only the test runner loads, and tests/ci-par, where no
+# test writes any and one of them fails when a file appears. A failure stops the check.
 ci_linux_compile_checkout() {
-  _ci_modules=$(git ls-files -- '*.py' ':!tests/**/test_*.py' ':!dot_local/share/agent-harness/canonical/skills') && [ -n "$_ci_modules" ] || {
+  _ci_modules=$(git ls-files -- '*.py' ':!tests/**/test_*.py' ':!tests/ci-par' ':!dot_local/share/agent-harness/canonical/skills') && [ -n "$_ci_modules" ] || {
     echo "[ci-linux] ERROR: could not list the Python modules of the checkout" >&2
     exit 1
   }
