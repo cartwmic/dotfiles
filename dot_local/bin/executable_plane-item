@@ -1843,8 +1843,8 @@ def _clause_targets_priority(clause, item_ref, priority, allow_question=False):
         return True
     if not allow_question:
         shorthand = re.compile(
-            r"(?<![\w-])%s[- ]?0*%s\s*(?:[:=\-–>]+|,)\s*%s\b|\b%s\s*[:=\-–>]+\s*%s[- ]?0*%s(?![\w-])"
-            % (prefix, number, priority, priority, prefix, number),
+            r"(?<![\w-])%s[- ]?0*%s\s*(?:[:=\-–>]+|,)\s*%s\b|\b%s\s*[:=\-–>]+\s*%s[- ]?0*%s(?![\w-])|\A\s*%s[- ]?0*%s\s+%s\s*\Z"
+            % (prefix, number, priority, priority, prefix, number, prefix, number, priority),
             re.I,
         )
         return bool(shorthand.search(clause))

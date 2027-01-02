@@ -811,6 +811,7 @@ class PlaneItemTests(unittest.TestCase):
             ("WORK-1 from Medium to High", "high"),
             ("WORK-1, make it high", "high"),
             ("WORK-1: urgent", "urgent"),
+            ("WORK-1 urgent", "urgent"),
             ("Can you raise WORK-1 to high?", "high"),
             ("WORK-2 to low, work 1 to high", "high"),
         ):
