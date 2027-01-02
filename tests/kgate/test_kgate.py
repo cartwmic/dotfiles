@@ -7863,7 +7863,7 @@ esac
             sample_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="restore", controller=True)
             sample_cj = {"metadata": {"namespace": "rustic", "name": "rustic-sample-restore", "uid": "restore"},
                          "status": {"active": [{"name": "rustic-sample-restore-29980080"}]}}
-            sample_job = {"metadata": {"name": "rustic-sample-restore-29980080", "ownerReferences": [sample_owner]}, "status": {"active": 1}}
+            sample_job = self.manual_sample_job("rustic-sample-restore-29980080", owners=[sample_owner])
             manual_sample = self.manual_sample_job(manual)
             slow_db = "database 5m p99 65.0 ms over 50 ms on node"
             for schedule, jobs, stop in ((ordinary, [finished], waiting), (ordinary, [], waiting),
@@ -8160,7 +8160,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertEqual(records["Node still waiting"], "running load the profile")
 
     @staticmethod
-    def manual_sample_job(name="rustic-omarchy-sample-manual-20270101", command=None, secret="rustic-sampler", stoppable="true", owners=None, init_containers=None, volumes=None, mounts=None, host_network=False):
+    def manual_sample_job(name="rustic-omarchy-sample-manual-20270101", command=None, secret="rustic-sampler", stoppable="true", owners=None, init_containers=None, volumes=None, mounts=None, host_network=False, pvc_vol_ro=True, pvc_mount_ro=True, container_extra=None, extra_containers=None):
         meta = {"name": name, "labels": {"backup.cartwmic.com/stoppable": stoppable}}
         if owners is not None:
             meta["ownerReferences"] = owners
@@ -8169,33 +8169,35 @@ for case in ('test_failure', 'test_a', 'test_b'):
             {"name": "cache", "emptyDir": {}},
             {"name": "restore", "emptyDir": {"sizeLimit": "2Gi"}},
             {"name": "config", "configMap": {"name": "rustic-config-sample"}},
-            {"name": "data-omarchy-backup", "persistentVolumeClaim": {"claimName": "rustic-nfs", "readOnly": True}},
+            {"name": "data-omarchy-backup", "persistentVolumeClaim": {"claimName": "rustic-nfs", "readOnly": pvc_vol_ro}},
         ]
         default_mounts = [
             {"name": "tools", "mountPath": "/tools"},
             {"name": "config", "mountPath": "/config"},
             {"name": "cache", "mountPath": "/cache"},
-            {"name": "data-omarchy-backup", "mountPath": "/data-omarchy-backup", "readOnly": True},
+            {"name": "data-omarchy-backup", "mountPath": "/data-omarchy-backup", "readOnly": pvc_mount_ro},
             {"name": "restore", "mountPath": "/restore"},
         ]
         default_inits = [{"name": "fetch-rustic", "volumeMounts": [{"name": "tools", "mountPath": "/tools"}]}]
+        main_container = {
+            "name": "rustic",
+            "command": ["sh", "/config/sample-restore.sh"] if command is None else command,
+            "envFrom": [{"secretRef": {"name": secret}}] if secret else [],
+            "volumeMounts": default_mounts if mounts is None else mounts,
+            **(container_extra or {}),
+        }
         pod_spec = {
             "volumes": default_vols if volumes is None else volumes,
             "initContainers": default_inits if init_containers is None else init_containers,
-            "containers": [{
-                "name": "rustic",
-                "command": ["sh", "/config/sample-restore.sh"] if command is None else command,
-                "envFrom": [{"secretRef": {"name": secret}}] if secret else [],
-                "volumeMounts": default_mounts if mounts is None else mounts,
-            }],
+            "containers": [main_container, *(extra_containers or [])],
         }
         if host_network:
             pod_spec["hostNetwork"] = True
         return {"metadata": meta, "spec": {"template": {"spec": pod_spec}}, "status": {"active": 1}}
 
     @staticmethod
-    def healthy_metrics(node="here", leader=None, up=None, has=None, wal1_target="15", wal5_target="14", wal2m_target="12", wal2m_n_target="8",
-                        wal1_peer="7", wal5_peer="8", wal2m_peer="6", wal2m_n_peer="8", ready="1", mem="64", temp="55", disk="0.04"):
+    def healthy_metrics(node="here", leader=None, up=None, has=None, wal1_target="15", wal5_target="14", wal2m_target="12", wal2m_n_target="9",
+                        wal1_peer="7", wal5_peer="8", wal2m_peer="6", wal2m_n_peer="9", ready="1", mem="64", temp="55", disk="0.04"):
         target = "etcd-" + node
         peers = [target, "etcd-peer-a", "etcd-peer-b"]
         leader = leader or "etcd-peer-a"
@@ -8214,7 +8216,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
                 items.append({"metric": {"kind": kind}, "value": [0, val]})
         return {"data": {"result": items}}
 
-    def room(self, fan="20", backup="inactive", pods=(), schedules=None, quotas=(), health=None):
+    def room(self, fan="20", backup="inactive", pods=(), schedules=None, quotas=()):
         cluster = mock.Mock()
         def read(args, timeout):
             if args[1] == "nodes":
@@ -8229,7 +8231,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
             if args[1] == "pods":
                 payload = {"items": list(pods)}
             elif "etcd_disk_wal_fsync_duration_seconds_bucket" in args[2]:
-                payload = self.healthy_metrics("here") if health is None else health
+                payload = self.healthy_metrics("here")
             else:
                 payload = {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}}
             return subprocess.CompletedProcess(args, 0, json.dumps(payload))
@@ -8297,10 +8299,12 @@ for case in ('test_failure', 'test_a', 'test_b'):
                      "status": {"active": [{"name": "rustic-sample-restore-29980080"}]}}
         weekly = {"metadata": {"namespace": "rustic", "name": "rustic-omarchy-sample", "uid": "w-uid"},
                   "status": {"active": [{"name": "rustic-omarchy-sample-29990000"}]}}
+        q_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="q-uid", controller=True)
+        w_owner = dict(kind="CronJob", name="rustic-omarchy-sample", uid="w-uid", controller=True)
         jobs = [
             {"metadata": {"name": "probe", "ownerReferences": [dict(kind="CronJob", name="rustic-stop-guard", uid="mon-uid", controller=True)]}, "status": {"active": 1}},
-            {"metadata": {"name": "rustic-sample-restore-29980080", "ownerReferences": [dict(kind="CronJob", name="rustic-sample-restore", uid="q-uid", controller=True)]}, "status": {"active": 1}},
-            {"metadata": {"name": "rustic-omarchy-sample-29990000", "ownerReferences": [dict(kind="CronJob", name="rustic-omarchy-sample", uid="w-uid", controller=True)]}, "status": {"active": 1}},
+            self.manual_sample_job("rustic-sample-restore-29980080", owners=[q_owner]),
+            self.manual_sample_job("rustic-omarchy-sample-29990000", owners=[w_owner]),
             self.manual_sample_job("rustic-omarchy-sample-manual-20270101"),
             self.manual_sample_job("rustic-sample-restore-manual-20270101"),
         ]
@@ -8314,7 +8318,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertIn(f"backup stop latched: rustic/{cj['metadata']['name']} on cluster", K.idle_maintenance(read))
             cj.pop("spec")
             cj["metadata"].pop("annotations")
-        # Forged or unknown manual jobs must still block, including copy steps in init containers or writable mounts
+        # Forged, modified (even with matching controller UID), or unknown jobs must block
         for bad in (
             self.manual_sample_job("rustic-backup-manual-1"),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", command=["sh", "/config/run-backup.sh"]),
@@ -8324,11 +8328,22 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", init_containers=[{"name": "copy-data", "volumeMounts": [{"name": "data-omarchy-backup", "mountPath": "/data-omarchy-backup", "readOnly": True}]}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", init_containers=[{"name": "fetch-rustic", "volumeMounts": [{"name": "tools", "mountPath": "/tools"}, {"name": "data-omarchy-backup", "mountPath": "/data", "readOnly": True}]}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", init_containers=[{"name": "fetch-rustic", "volumeMounts": [{"name": "tools", "mountPath": "/tools"}]}, {"name": "extra", "volumeMounts": []}]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", mounts=[{"name": "data-omarchy-backup", "mountPath": "/data-omarchy-backup", "readOnly": False}]),
+            # Isolated read-only volume and mount checks (all other fields including /config stay valid)
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", pvc_vol_ro=False),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", pvc_mount_ro=False),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", pvc_vol_ro=False, pvc_mount_ro=False),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", mounts=[{"name": "tools", "mountPath": "/tools"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config", "subPath": "run-backup.sh"}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", volumes=[{"name": "tools", "hostPath": {"path": "/tmp"}}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", volumes=[{"name": "tools", "emptyDir": {}}, {"name": "config", "configMap": {"name": "custom-copy-script"}}], mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config"}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", host_network=True),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "cp /data-omarchy-backup/x /restore/x"]}}}}),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", container_extra={"livenessProbe": {"exec": {"command": ["sh", "-c", "cp /data-omarchy-backup/x /restore/x"]}}}),
+            # Owned jobs with matching live CronJob UID still fail if workload was modified or lacks a valid pod spec
+            self.manual_sample_job("rustic-sample-restore-owned-bad-cmd", owners=[q_owner], command=["sh", "/config/run-backup.sh"]),
+            self.manual_sample_job("rustic-sample-restore-owned-copy", owners=[q_owner], extra_containers=[{"name": "copy", "command": ["sh", "-c", "cp /data /tmp"]}]),
+            self.manual_sample_job("rustic-omarchy-sample-owned-hook", owners=[w_owner], container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "true"]}}}}),
+            {"metadata": {"name": "rustic-sample-restore-owned-bare", "ownerReferences": [q_owner]}, "status": {"active": 1}},
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", owners=[dict(kind="CronJob", name="rustic-omarchy-sample", uid="wrong-uid", controller=True)]),
             {"metadata": {"name": "rustic-sample-restore-stale", "ownerReferences": [dict(kind="CronJob", name="rustic-sample-restore", uid="stale", controller=True)]}, "status": {"active": 1}},
             {"metadata": {"name": "unknown-job"}, "status": {"active": 1}},
@@ -8345,9 +8360,11 @@ for case in ('test_failure', 'test_a', 'test_b'):
         self.assertIn("and on(instance, job, device) (time() - timestamp(node_disk_io_time_seconds_total) < 60)", q)
         self.assertIn('max by (pod) (time() - timestamp(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"})) < 60', q)
         self.assertIn("count_over_time((histogram_quantile(", q)
-        self.assertIn(">= 0)[2m:15s])", q)
+        self.assertIn(">= 0)[2m15s:15s])", q)
         # Boundary passes: 5m p99 == 50, mem == 16, temp == 84.9, disk busy high (no cutoff), brief 1m spike with dip (wal2m == 20)
-        self.assertIsNone(check(self.healthy_metrics("here", wal1_target="150", wal5_target="50", wal2m_target="20", wal2m_n_target="8", mem="16", temp="84.9", disk="0.92")))
+        self.assertIsNone(check(self.healthy_metrics("here", wal1_target="150", wal5_target="50", wal2m_target="20", wal2m_n_target="9", mem="16", temp="84.9", disk="0.92")))
+        # Recovered current reading (wal1 <= 100) does not stop even if earlier aligned samples were > 100 ms
+        self.assertIsNone(check(self.healthy_metrics("here", wal1_target="15", wal2m_target="100.1", wal2m_n_target="9")))
         # Missing any scalar reading fails closed
         for key in ("ready", "mem", "temp", "disk"):
             self.assertIn(f"safety reading missing: {key}", check(self.healthy_metrics("here", **{key: None})))
@@ -8361,11 +8378,11 @@ for case in ('test_failure', 'test_a', 'test_b'):
         for bad in ("NaN", "Inf", "-1"):
             self.assertIn("invalid", check(self.healthy_metrics("here", disk=bad)))
             self.assertIn("invalid", check(self.healthy_metrics("here", wal5_target=bad)))
-        # Safety limits and incomplete 2m history
+        # Safety limits and incomplete 2m history (8 aligned 15s samples span only 105s, not 2m)
         self.assertIn("over 50 ms", check(self.healthy_metrics("here", wal5_target="50.1")))
-        self.assertIn("history incomplete", check(self.healthy_metrics("here", wal2m_n_target="7")))
-        self.assertIn("history incomplete", check(self.healthy_metrics("here", wal2m_target="150", wal2m_n_target="3")))
-        self.assertIn("over 100 ms for 2m", check(self.healthy_metrics("here", wal2m_target="100.1", wal2m_n_target="8")))
+        self.assertIn("history incomplete", check(self.healthy_metrics("here", wal2m_n_target="8")))
+        self.assertIn("history incomplete", check(self.healthy_metrics("here", wal1_target="150", wal2m_target="150", wal2m_n_target="3")))
+        self.assertIn("over 100 ms for 2m", check(self.healthy_metrics("here", wal1_target="100.1", wal2m_target="100.1", wal2m_n_target="9")))
         self.assertIn("at or over 1000 ms", check(self.healthy_metrics("here", wal1_peer="1000")))
         self.assertIn("at or over 1000 ms", check(self.healthy_metrics("here", wal5_peer="1000")))
         self.assertIn("member down", check(self.healthy_metrics("here", up={"etcd-peer-b": "0"})))
@@ -8418,7 +8435,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
             sample_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="restore", controller=True)
             sample_cj = {"metadata": {"namespace": "rustic", "name": "rustic-sample-restore", "uid": "restore"},
                          "status": {"active": [{"name": "rustic-sample-restore-29980080"}]}}
-            sample_job = {"metadata": {"name": "rustic-sample-restore-29980080", "ownerReferences": [sample_owner]}, "status": {"active": 1}}
+            sample_job = self.manual_sample_job("rustic-sample-restore-29980080", owners=[sample_owner])
             manual_sample = self.manual_sample_job("rustic-omarchy-sample-manual-20270101")
             (root / "schedules").write_text(json.dumps({"items": [self.failover, sample_cj]}))
             (root / "active").write_text(json.dumps({"items": [sample_job, manual_sample]}))

@@ -5711,19 +5711,13 @@ def idle_room(cluster, sensor, node, starting=True, health_state=None):
     return idle_maintenance(read) or idle_fan(read, sensor) or idle_health(read, node, sensor, state=health_state)
 
 
-ALLOWED_RUSTIC_CRONJOBS = ("rustic-stop-guard", "rustic-sample-restore", "rustic-omarchy-sample")
+SAMPLE_RESTORE_CRONJOBS = ("rustic-sample-restore", "rustic-omarchy-sample")
+ALLOWED_RUSTIC_CRONJOBS = ("rustic-stop-guard",) + SAMPLE_RESTORE_CRONJOBS
 MANUAL_SAMPLE_PREFIXES = ("rustic-sample-restore-", "rustic-omarchy-sample-")
 PROMETHEUS_QUERY_URL = "/api/v1/namespaces/kube-prometheus-stack/services/kube-prometheus-stack-prometheus:9090/proxy/api/v1/query?query="
 
 
-def is_manual_sample_restore(job):
-    meta = job.get("metadata") or {}
-    if meta.get("ownerReferences"):
-        return False
-    if not meta.get("name", "").startswith(MANUAL_SAMPLE_PREFIXES):
-        return False
-    if (meta.get("labels") or {}).get("backup.cartwmic.com/stoppable") != "true":
-        return False
+def is_sample_restore_workload(job):
     pod_spec = (job.get("spec") or {}).get("template", {}).get("spec") or {}
     if pod_spec.get("hostNetwork") or pod_spec.get("hostPID") or pod_spec.get("hostIPC"):
         return False
@@ -5747,11 +5741,14 @@ def is_manual_sample_restore(job):
         init = inits[0]
         mounts = init.get("volumeMounts") or []
         if (init.get("name") != "fetch-rustic" or init.get("env") or init.get("envFrom")
+                or any(init.get(k) for k in ("lifecycle", "livenessProbe", "readinessProbe", "startupProbe"))
                 or len(mounts) != 1 or mounts[0].get("mountPath") != "/tools"
                 or volumes.get(mounts[0].get("name")) != "emptyDir"):
             return False
     containers = pod_spec.get("containers") or []
     if len(containers) != 1 or containers[0].get("command") != ["sh", "/config/sample-restore.sh"] or containers[0].get("args"):
+        return False
+    if any(containers[0].get(k) for k in ("lifecycle", "livenessProbe", "readinessProbe", "startupProbe")):
         return False
     if any((e.get("valueFrom") or {}).get("secretKeyRef") for e in (containers[0].get("env") or [])):
         return False
@@ -5759,6 +5756,8 @@ def is_manual_sample_restore(job):
     for mount in containers[0].get("volumeMounts") or []:
         kind = volumes.get(mount.get("name"))
         if kind is None or (kind == "persistentVolumeClaim" and not mount.get("readOnly")):
+            return False
+        if kind == "configMap" and (mount.get("subPath") or mount.get("subPathExpr")):
             return False
         if mount.get("mountPath") == "/config" and kind == "configMap":
             has_config = True
@@ -5768,6 +5767,17 @@ def is_manual_sample_restore(job):
     return (len(env_from) == 1
             and (env_from[0].get("secretRef") or {}).get("name") == "rustic-sampler"
             and not env_from[0].get("configMapRef"))
+
+
+def is_manual_sample_restore(job):
+    meta = job.get("metadata") or {}
+    if meta.get("ownerReferences"):
+        return False
+    if not meta.get("name", "").startswith(MANUAL_SAMPLE_PREFIXES):
+        return False
+    if (meta.get("labels") or {}).get("backup.cartwmic.com/stoppable") != "true":
+        return False
+    return is_sample_restore_workload(job)
 
 
 def idle_maintenance(read):
@@ -5802,12 +5812,18 @@ def idle_maintenance(read):
         if not job.get("status", {}).get("active"):
             continue
         meta = job["metadata"]
-        owned_allowed = any(
+        refs = meta.get("ownerReferences", [])
+        owned_monitor = any(
             ref.get("controller") and ref.get("kind") == "CronJob"
-            and ref.get("name") in allowed_uids and ref.get("uid") == allowed_uids[ref["name"]]
-            for ref in meta.get("ownerReferences", [])
+            and ref.get("name") == "rustic-stop-guard" and ref.get("uid") == allowed_uids.get("rustic-stop-guard")
+            for ref in refs
         )
-        if not owned_allowed and not is_manual_sample_restore(job):
+        owned_sample = any(
+            ref.get("controller") and ref.get("kind") == "CronJob"
+            and ref.get("name") in SAMPLE_RESTORE_CRONJOBS and ref.get("uid") == allowed_uids.get(ref["name"])
+            for ref in refs
+        ) and is_sample_restore_workload(job)
+        if not (owned_monitor or owned_sample or is_manual_sample_restore(job)):
             return blocked("rustic", meta["name"])
     return None
 
@@ -5827,8 +5843,8 @@ def idle_health_query(node, sensor):
     return " or ".join([
         'label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) %s, "kind", "wal1", "", "")' % wal_fresh,
         'label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m]))) %s, "kind", "wal5", "", "")' % wal_fresh,
-        'label_replace(1000 * min_over_time(histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m])))[2m:15s]) %s, "kind", "wal2m", "", "")' % wal_fresh,
-        'label_replace(count_over_time((histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) >= 0)[2m:15s]) %s, "kind", "wal2m_n", "", "")' % wal_fresh,
+        'label_replace(1000 * min_over_time(histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m])))[2m15s:15s]) %s, "kind", "wal2m", "", "")' % wal_fresh,
+        'label_replace(count_over_time((histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) >= 0)[2m15s:15s]) %s, "kind", "wal2m_n", "", "")' % wal_fresh,
         'label_replace(up{job="kube-etcd"} and (time() - timestamp(up{job="kube-etcd"}) < 60), "kind", "up", "", "")',
         'label_replace(etcd_server_has_leader{job="kube-etcd"} and (time() - timestamp(etcd_server_has_leader{job="kube-etcd"}) < 60), "kind", "has", "", "")',
         'label_replace(etcd_server_is_leader{job="kube-etcd"} and (time() - timestamp(etcd_server_is_leader{job="kube-etcd"}) < 60), "kind", "leader", "", "")',
@@ -5891,10 +5907,10 @@ def idle_health(read, node, sensor, state=None):
                 return f"database {label} p99 {per_pod[kind][pod]:.1f} ms at or over 1000 ms on {pod}"
     if per_pod["wal5"][target] > 50:
         return f"database 5m p99 {per_pod['wal5'][target]:.1f} ms over 50 ms on {node}"
-    if per_pod["wal2m_n"][target] < 8:
+    if per_pod["wal2m_n"][target] < 9:
         return f"database 2m history incomplete: {int(per_pod['wal2m_n'][target])} samples on {node}"
-    if per_pod["wal2m"][target] > 100:
-        return f"database 1m p99 {per_pod['wal2m'][target]:.1f} ms over 100 ms for 2m on {node}"
+    if per_pod["wal1"][target] > 100 and per_pod["wal2m"][target] > 100:
+        return f"database 1m p99 {per_pod['wal1'][target]:.1f} ms over 100 ms for 2m on {node}"
     if scalars["ready"] != 1:
         return f"node not ready: {node}"
     if scalars["mem"] < 16:
