@@ -357,7 +357,6 @@ pub fn compute_plan_pace(
         i += 1
     }
     let short_start = std.num.max(now_ms - SHORT_WINDOW_MS, latest_reset_ms)
-    let short_span_hours = std.num.max(1.0 / 60.0, (now_ms - short_start).to_f64() / 3_600_000.0)
     let short_ms: i64 = 0
     let day_start = now_ms - DAY_MS
     let day_ms: i64 = 0
@@ -367,7 +366,7 @@ pub fn compute_plan_pace(
             day_ms += overlap_ms(t.start_ms, t.end_ms, day_start, now_ms)
         }
     }
-    let short_agent_h_per_h = (short_ms.to_f64() / 3_600_000.0) / short_span_hours
+    let short_agent_h_per_h = (short_ms.to_f64() / 3_600_000.0) / SHORT_WINDOW_HOURS
     let rolling_24h_hours = day_ms.to_f64() / 3_600_000.0
     // After a long quiet stretch or refill to 0%, no positive delta exists in the 3-day window;
     // keep the plan visible with 0 burn so held chats can release once allowance returns.
@@ -808,20 +807,18 @@ pub fn last_input(tail: str) -> Option<str> {
 }
 
 /// Google records each input inside an envelope, with its own notes after it, but hands the hook the bare text.
-priv fn unwrap_request(content: str) -> str {
+pub fn unwrap_request(content: str) -> str {
     let text = content.trim()
     let inner = try { std.text.strip_prefix(text, "<USER_REQUEST>")? } catch { std.NotFound { .. } => return text.clone() }
-    let end = try { inner.find("\n</USER_REQUEST>")? } catch { std.NotFound { .. } => return inner.trim().clone() }
+    let parts = inner.split("\n</USER_REQUEST>")
+    let end = if parts.len() > 1u64 { inner.len() - parts[parts.len() - 1u64].len() - "\n</USER_REQUEST>".len() } else { inner.len() }
     inner[0u64..end].trim().clone()
 }
 
-/// What a held Google chat is told when its own background work wakes it. Google asks again at once while the notice of
-/// that work is unread, and only a model call reads it, so a plain refusal never ends the turn.
 pub fn wake_refusal_note() -> str {
     "pace-check: this chat is held. Use no tools. Reply with the one word: held."
 }
 
-/// True when that note came after the last input, so the model used a tool although it was told not to.
 pub fn worked_after_wake_refusal(tail: str) -> bool {
     let told = false
     for line in tail.lines() {
@@ -837,7 +834,6 @@ pub fn format_refusal(harness: str, reason: str, wake: bool) -> str {
     let shown = std.json.encode(reason)
     "{\"terminationBehavior\":\"\",\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":$note,\"metadata\":{\"user_markdown\":$shown}}}]}"
 }
-
 pub fn format_hook_output(harness: str, hold_reason: Option<str>) -> str {
     match hold_reason {
         .None => if harness == "antigravity" { "{}" } else { "" }

@@ -13,8 +13,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import uuid
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+import card_story
 
 # Patterns that look like numbers in prose/markdown/links but are NOT open decision card numbers.
 _URL_OR_CODE_RE = re.compile(
@@ -125,10 +131,14 @@ def _subject_words(text: str) -> list[str]:
     return [w for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in _STOPWORDS]
 
 
+def _question_line(body: str) -> str:
+    return card_story.question_heading(body) or (body or "").partition("\n")[0]
+
+
 def _names_card(subject: str, rendered: str) -> bool:
     if _EXPLICIT_CARD_LABEL_RE.match(subject):
         return True
-    title = owner_facing_card_text(rendered).partition("\n")[0]
+    title = _question_line(owner_facing_card_text(rendered))
     title_words = _subject_words(title)
     if set(pairwise(title_words)).intersection(pairwise(_subject_words(subject))):
         return True
@@ -313,7 +323,7 @@ def find_missing_cards(
     named = {}
     for number, rendered in rendered_cards.items():
         body = owner_facing_card_text(rendered)
-        title = body.partition("\n")[0]
+        title = _question_line(body)
         if title.startswith("**") and "- **Advice:**" in body and title in reply_text:
             named[number] = title
     wrong = _misnumbered_cards(reply_text, rendered_cards)

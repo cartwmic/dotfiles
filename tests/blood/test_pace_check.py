@@ -1375,6 +1375,10 @@ print(json.dumps({'structuredContent': out}))
         steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting for its result."))
         self.assertEqual(hook(release), ({}, "pass-reactive-wakeup"))
 
+        turn("next", "next order", 40)
+        steps(("USER_INPUT", recorded(wrapper + "next order")))
+        self.assertEqual(hook(wrapper + "next order"), ({}, "pass"))
+
         free = queue.read_text()
         for number, (name, held, resume) in enumerate((
                 ("plan stop", {"stopped_plans": stop["stopped_plans"]}, ("release-next", "gemini")),
@@ -1404,7 +1408,7 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(self.run_cli(*resume).returncode, 0)
                 body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
                 self.assertEqual([body.count(part) for part in ("other order", "do every message that you answered only with \"held\"", release)], [1, 1, 0])
-                turn(f"resume-{number}", body, 40 + number)
+                turn(f"resume-{number}", body, 41 + number)
                 steps(("USER_INPUT", recorded(wrapper + body)))
                 self.assertEqual(hook(wrapper + body), ({}, "pass-release"))
                 t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", f"run-resume-{number}",
@@ -2731,6 +2735,36 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(len(self.sends_log.read_text().splitlines()), 2 if signal == "partial" else 1)
                 state = json.loads(mcp_state.read_text())
                 self.assertEqual(state["local_threads"], [])
+
+    def test_post_reset_hook_passes_light_use_and_holds_concurrent_burst(self) -> None:
+        self._add_thread("t-bg", "codex", "gpt-6.3-astra", "Background job")
+        self._write_history([
+            {"at": "2026-12-31T13:19:00Z", "account": "acc-codex", "usedPercent": 85, "resetsAt": "2027-01-06T01:48:16Z"},
+            {"at": "2027-01-01T01:09:00Z", "account": "acc-codex", "usedPercent": 97, "resetsAt": "2027-01-06T01:48:16Z"},
+            {"at": "2027-01-01T01:19:00Z", "account": "acc-codex", "usedPercent": 0, "resetsAt": "2027-01-08T01:19:01Z"},
+        ])
+        self._add_run("r-pre", "t-bg", "codex", "gpt-6.3-astra", "2026-12-31T13:19:00Z", "2026-12-31T23:19:00Z")
+        self._add_run("r-light", "t-bg", "codex", "gpt-6.3-astra", "2027-01-01T01:20:00Z", "2027-01-01T01:33:36Z")
+        self.assertEqual(self.run_cli("mark", "t-bg", "--rank", "3").returncode, 0)
+
+        h_light = self.run_cli("hook", "codex", now="2027-01-01T01:37:00Z",
+                               stdin=json.dumps({"prompt": "light post-reset turn"}),
+                               extra_env={"T3CODE_THREAD_ID": "t-bg"})
+        self.assertEqual(h_light.returncode, 0, h_light.stderr)
+        self.assertEqual(h_light.stdout, "")
+        self.assertFalse((self.state_dir / "queue.json").exists() and json.loads((self.state_dir / "queue.json").read_text()).get("held"))
+
+        for i in range(4):
+            peer = f"t-peer-{i}"
+            self._add_thread(peer, "codex", "gpt-6.3-astra", f"Peer job {i}")
+            self._add_run(f"r-burst-{i}", peer, "codex", "gpt-6.3-astra", "2027-01-01T01:38:00Z", "2027-01-01T01:53:00Z")
+        h_burst = self.run_cli("hook", "codex", now="2027-01-01T02:00:00Z",
+                               stdin=json.dumps({"prompt": "burst post-reset turn"}),
+                               extra_env={"T3CODE_THREAD_ID": "t-bg"})
+        self.assertEqual(h_burst.returncode, 0, h_burst.stderr)
+        self.assertEqual(json.loads(h_burst.stdout)["decision"], "block")
+        held = json.loads((self.state_dir / "queue.json").read_text())["held"]
+        self.assertEqual([m["prompt"] for h in held for m in h["messages"]], ["burst post-reset turn"])
 
 
 if __name__ == "__main__":

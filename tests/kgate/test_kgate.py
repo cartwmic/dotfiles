@@ -7747,7 +7747,7 @@ case "$last" in
       *) echo '{"items":[{"spec":{"nodeName":"other"}}]}' ;;
     esac ;;
   *'get pods'*)
-    if test -e "$HOME/started" && { test ! -e "$HOME/after-start" || test -e "$HOME/latch-read"; }; then
+    if test -e "$HOME/started" && { test ! -e "$HOME/after-start" || test -e "$HOME/latch-read"; } && { test ! -e "$HOME/after-health" || test -e "$HOME/health-read"; }; then
       echo '{"items":[{"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable","message":"Insufficient cpu"}]},"metadata":{"name":"ordinary"}}]}'
     else echo '{"items":[{"status":{"phase":"Running"},"spec":{"nodeName":"node"},"metadata":{"name":"here"}},{"status":{"phase":"Running"},"spec":{"nodeName":"other"},"metadata":{"name":"there"}}]}'; fi ;;
   *'get cronjobs -A -o json')
@@ -7756,7 +7756,12 @@ case "$last" in
       cat "$HOME/after-start"
     else echo "$SCHEDULE"; fi ;;
   *'get jobs -n rustic -o json') cat "$HOME/active" ;;
-  *'get --raw'*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
+  *'get --raw'*ipmi_fancontrol_target_pwm*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
+  *'get --raw'*etcd_disk_wal_fsync_duration_seconds_bucket*)
+    if test -e "$HOME/started" && test -e "$HOME/after-health"; then
+      touch "$HOME/health-read"
+      cat "$HOME/after-health"
+    else cat "$HOME/health"; fi ;;
   *'get namespace '*) touch "$HOME/started"; exec cat "$HOME/block" ;;
   *'touch /out/nightly-stop'*) touch "$HOME/request"; exit 1 ;;
   *) exit 2 ;;
@@ -7774,6 +7779,8 @@ esac
                 return result
 
             active = root / "active"
+            health = root / "health"
+            health.write_text(json.dumps(self.healthy_metrics("node")))
             finished = {"metadata": {"name": "finished"}, "status": {"active": 0}}
             active.write_text(json.dumps({"items": [finished]}))
             job = "kgate-123-45"
@@ -7820,21 +7827,30 @@ esac
             env["SCHEDULE"] = held
             self.assertIn(reason, attempt().stderr)
             self.assertFalse((root / "started").exists())
-            sample = "rustic-sample-restore-29980080"
-            restore = {"metadata": {"namespace": "rustic", "name": "rustic-sample-restore", "uid": "restore"},
-                       "status": {"active": [{"name": sample}]}}
-            env["SCHEDULE"] = json.dumps({"items": [failover, restore]})
-            env["LOOKUP"] = "rustic -l job-name=" + sample
-            self.assertIn(f"maintenance or backup: rustic/{sample} on here", attempt().stderr)
+            backup_job = "rustic-backup-29980080"
+            backup_cj = {"metadata": {"namespace": "rustic", "name": "rustic-backup", "uid": "backup-uid"},
+                         "status": {"active": [{"name": backup_job}]}}
+            env["SCHEDULE"] = json.dumps({"items": [failover, backup_cj]})
+            env["LOOKUP"] = "rustic -l job-name=" + backup_job
+            self.assertIn(f"maintenance or backup: rustic/{backup_job} on here", attempt().stderr)
             self.assertFalse((root / "started").exists())
             env["SCHEDULE"] = json.dumps({"items": [failover, ordinary]})
             active.write_text(json.dumps({"items": [finished]}))
+            for bad_health, expected in (
+                (self.healthy_metrics("node", wal5_target="65"), "database 5m p99 65.0 ms over 50 ms on node"),
+                (self.healthy_metrics("node", disk=None), "safety reading missing: disk on host"),
+            ):
+                health.write_text(json.dumps(bad_health))
+                self.assertIn(expected, attempt().stderr)
+                self.assertFalse((root / "started").exists())
+            health.write_text(json.dumps(self.healthy_metrics("node")))
             from procscan import stop_at_launch
             for sig in (signal.SIGTERM, signal.SIGINT):
                 with self.subTest(sig=sig):
                     case = root / sig.name
                     case.mkdir()
                     (case / "active").write_text(json.dumps({"items": [finished]}))
+                    (case / "health").write_text(json.dumps(self.healthy_metrics("node")))
                     os.mkfifo(case / "block")
                     hook = stop_at_launch(case, sys.executable, first_arg=os.path.abspath(SCRIPT), sig=sig)
                     pid = case / "launch-hook/pid"
@@ -7852,11 +7868,22 @@ esac
                                 os.kill(int(pid.read_text()), signal.SIGKILL)
                         raise
             waiting = "pod waiting for room"
+            sample_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="restore", controller=True)
+            sample_job = self.manual_sample_job("rustic-sample-restore-29980080", owners=[sample_owner])
+            sample_cj = self.sample_cronjob("rustic-sample-restore", "restore", active=["rustic-sample-restore-29980080"])
+            manual_sample = self.manual_sample_job(manual)
+            slow_db = "database 5m p99 65.0 ms over 50 ms on node"
             for schedule, jobs, stop in ((ordinary, [finished], waiting), (ordinary, [], waiting),
-                                         (monitor, [probe], waiting), (monitor, [probe], reason)):
+                                         (monitor, [probe], waiting), (monitor, [probe], reason),
+                                         (sample_cj, [sample_job, manual_sample], waiting),
+                                         (sample_cj, [sample_job, manual_sample], slow_db)):
                 with self.subTest(schedule=schedule["metadata"]["name"], stop=stop):
+                    for extra in ("after-start", "latch-read", "after-health", "health-read"):
+                        (root / extra).unlink(missing_ok=True)
                     if stop == reason:
                         (root / "after-start").write_text(held)
+                    if stop == slow_db:
+                        (root / "after-health").write_text(json.dumps(self.healthy_metrics("node", wal5_target="65")))
                     env["SCHEDULE"] = json.dumps({"items": [failover, schedule]})
                     active.write_text(json.dumps({"items": jobs}))
                     result = attempt()
@@ -8139,6 +8166,85 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertEqual(set(records), {"Node first failure", "Node still waiting"})
             self.assertEqual(records["Node still waiting"], "running load the profile")
 
+    @staticmethod
+    def manual_sample_job(name="rustic-omarchy-sample-manual-20270101", command=None, secret="rustic-sampler", stoppable="true", owners=None, init_containers=None, volumes=None, mounts=None, host_network=False, pvc_vol_ro=True, pvc_mount_ro=True, container_extra=None, extra_containers=None, config_items=None, init_args=None, image="docker.io/amazon/aws-cli:2.37.9@sha256:0000", env=None, config_name="rustic-config-sample", claim_name="rustic-nfs", uid=None):
+        meta = {"name": name, "labels": {"backup.cartwmic.com/stoppable": stoppable}}
+        if uid is not None:
+            meta["uid"] = uid
+        if owners is not None:
+            meta["ownerReferences"] = owners
+        cm = {"name": config_name}
+        if config_items is not None:
+            cm["items"] = config_items
+        default_vols = [
+            {"name": "tools", "emptyDir": {}},
+            {"name": "cache", "emptyDir": {}},
+            {"name": "restore", "emptyDir": {"sizeLimit": "2Gi"}},
+            {"name": "config", "configMap": cm},
+            {"name": "data-omarchy-backup", "persistentVolumeClaim": {"claimName": claim_name, "readOnly": pvc_vol_ro}},
+        ]
+        default_mounts = [
+            {"name": "tools", "mountPath": "/tools"},
+            {"name": "config", "mountPath": "/config"},
+            {"name": "cache", "mountPath": "/cache"},
+            {"name": "data-omarchy-backup", "mountPath": "/data-omarchy-backup", "readOnly": pvc_mount_ro},
+            {"name": "restore", "mountPath": "/restore"},
+        ]
+        default_inits = [{
+            "name": "fetch-rustic",
+            "image": "docker.io/library/alpine:3.22@sha256:1111",
+            "command": ["sh", "-c"],
+            "args": ["install -m 0755 /tmp/rustic /tools/rustic"] if init_args is None else init_args,
+            "volumeMounts": [{"name": "tools", "mountPath": "/tools"}],
+        }]
+        main_container = {
+            "name": "rustic",
+            "image": image,
+            "command": ["sh", "/config/sample-restore.sh"] if command is None else command,
+            "env": [{"name": "PATH", "value": "/tools:/config:/usr/local/bin:/usr/bin:/bin"}] if env is None else env,
+            "envFrom": [{"secretRef": {"name": secret}}] if secret else [],
+            "volumeMounts": default_mounts if mounts is None else mounts,
+            **(container_extra or {}),
+        }
+        pod_spec = {
+            "volumes": default_vols if volumes is None else volumes,
+            "initContainers": default_inits if init_containers is None else init_containers,
+            "containers": [main_container, *(extra_containers or [])],
+        }
+        if host_network:
+            pod_spec["hostNetwork"] = True
+        return {"metadata": meta, "spec": {"template": {"spec": pod_spec}}, "status": {"active": 1}}
+
+    @classmethod
+    def sample_cronjob(cls, name, uid, active=(), config_name="rustic-config-sample", claim_name="rustic-nfs"):
+        template = cls.manual_sample_job(name + "-tmpl", config_name=config_name, claim_name=claim_name)["spec"]
+        return {
+            "metadata": {"namespace": "rustic", "name": name, "uid": uid},
+            "spec": {"jobTemplate": {"spec": template}},
+            "status": {"active": [{"name": job} for job in active]},
+        }
+
+    @staticmethod
+    def healthy_metrics(node="here", leader=None, up=None, has=None, wal1_target="15", wal5_target="14", wal2m_target="12", wal2m_n_target="9",
+                        wal1_peer="7", wal5_peer="8", wal2m_peer="6", wal2m_n_peer="9", ready="1", mem="64", temp="55", disk="0.04"):
+        target = "etcd-" + node
+        peers = [target, "etcd-peer-a", "etcd-peer-b"]
+        leader = leader or "etcd-peer-a"
+        items = []
+        for pod in peers:
+            is_target = pod == target
+            items.append({"metric": {"kind": "up", "pod": pod}, "value": [0, (up or {}).get(pod, "1")]})
+            items.append({"metric": {"kind": "has", "pod": pod}, "value": [0, (has or {}).get(pod, "1")]})
+            items.append({"metric": {"kind": "leader", "pod": pod}, "value": [0, "1" if pod == leader else "0"]})
+            items.append({"metric": {"kind": "wal1", "pod": pod}, "value": [0, wal1_target if is_target else wal1_peer]})
+            items.append({"metric": {"kind": "wal5", "pod": pod}, "value": [0, wal5_target if is_target else wal5_peer]})
+            items.append({"metric": {"kind": "wal2m", "pod": pod}, "value": [0, wal2m_target if is_target else wal2m_peer]})
+            items.append({"metric": {"kind": "wal2m_n", "pod": pod}, "value": [0, wal2m_n_target if is_target else wal2m_n_peer]})
+        for kind, val in (("ready", ready), ("mem", mem), ("temp", temp), ("disk", disk)):
+            if val is not None:
+                items.append({"metric": {"kind": kind}, "value": [0, val]})
+        return {"data": {"result": items}}
+
     def room(self, fan="20", backup="inactive", pods=(), schedules=None, quotas=()):
         cluster = mock.Mock()
         def read(args, timeout):
@@ -8151,8 +8257,12 @@ for case in ('test_failure', 'test_a', 'test_b'):
                 return subprocess.CompletedProcess(args, 0, json.dumps({"items": schedules if schedules is not None else [self.failover]}))
             if args[1] == "jobs":
                 return subprocess.CompletedProcess(args, 0, b'{"items":[]}')
-            payload = ({"items": list(pods)} if args[1] == "pods" else
-                       {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}})
+            if args[1] == "pods":
+                payload = {"items": list(pods)}
+            elif "etcd_disk_wal_fsync_duration_seconds_bucket" in args[2]:
+                payload = self.healthy_metrics("here")
+            else:
+                payload = {"data": {"result": [] if fan is None else [{"value": [0, fan]}]}}
             return subprocess.CompletedProcess(args, 0, json.dumps(payload))
         cluster.run.side_effect = read
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, XDG_STATE_HOME=tmp), mock.patch.object(
@@ -8201,13 +8311,346 @@ for case in ('test_failure', 'test_a', 'test_b'):
             return {"items": tasks[args[0]]}
         self.assertIn("rustic-omarchy-sample-manual-20270101 on node unknown", K.idle_maintenance(missing_node))
         tasks["jobs"] = []
-        restore = {"metadata": dict(meta, name="rustic-sample-restore"), "status": {"active": [{"name": "sample"}]}}
-        tasks["cronjobs"].append(restore)
+        backup_cj = {"metadata": dict(meta, name="rustic-backup", uid="backup-uid"), "status": {"active": [{"name": "sample"}]}}
+        tasks["cronjobs"].append(backup_cj)
         self.assertIn("sample on west", reason())
-        restore["status"] = {}
+        tasks["cronjobs"].pop()
+        restore = {"metadata": dict(meta, name="rustic-sample-restore", uid="restore-uid"), "status": {}}
         restore["spec"] = {"suspend": True}
         restore["metadata"]["annotations"] = {"backup.cartwmic.com/stop-latched": "true"}
+        tasks["cronjobs"].append(restore)
         self.assertIn("stop latched", reason())
+
+    def test_known_sample_restores_are_exempt_while_forged_and_unknown_jobs_block(self):
+        monitor = {"metadata": {"namespace": "rustic", "name": "rustic-stop-guard", "uid": "mon-uid"},
+                   "status": {"active": [{"name": "probe"}]}}
+        quarterly = self.sample_cronjob("rustic-sample-restore", "q-uid", active=["rustic-sample-restore-29980080"],
+                                        config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly")
+        weekly = self.sample_cronjob("rustic-omarchy-sample", "w-uid", active=["rustic-omarchy-sample-29990000"],
+                                     config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly")
+        q_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="q-uid", controller=True)
+        w_owner = dict(kind="CronJob", name="rustic-omarchy-sample", uid="w-uid", controller=True)
+        jobs = [
+            {"metadata": {"name": "probe", "ownerReferences": [dict(kind="CronJob", name="rustic-stop-guard", uid="mon-uid", controller=True)]}, "status": {"active": 1}},
+            self.manual_sample_job("rustic-sample-restore-29980080", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly"),
+            self.manual_sample_job("rustic-omarchy-sample-29990000", owners=[w_owner], config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-livecm", config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly"),
+            self.manual_sample_job("rustic-sample-restore-manual-livecm", config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly"),
+        ]
+        tasks = {"cronjobs": [self.failover, monitor, quarterly, weekly], "jobs": list(jobs), "pods": [{"spec": {"nodeName": "west"}}]}
+        read = lambda args: {"items": tasks[args[0]]}
+        self.assertIsNone(K.idle_maintenance(read))
+        # Latched stop on any rustic CronJob still blocks even while sample restores run
+        for cj in (quarterly, weekly):
+            cj["spec"]["suspend"] = True
+            cj["metadata"]["annotations"] = {"backup.cartwmic.com/stop-latched": "true"}
+            self.assertIn(f"backup stop latched: rustic/{cj['metadata']['name']} on cluster", K.idle_maintenance(read))
+            cj["spec"].pop("suspend")
+            cj["metadata"].pop("annotations")
+        # Forged, modified (even with matching controller UID), or unknown jobs must block
+        for bad in (
+            self.manual_sample_job("rustic-backup-manual-1", config_name="rustic-config-weekly"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", command=["sh", "/config/run-backup.sh"]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", secret="rustic-writer"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", stoppable="false"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", init_containers=[{"name": "fetch-rustic", "envFrom": [{"secretRef": {"name": "rustic-writer"}}], "volumeMounts": [{"name": "tools", "mountPath": "/tools"}]}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", init_containers=[{"name": "copy-data", "volumeMounts": [{"name": "data-omarchy-backup", "mountPath": "/data-omarchy-backup", "readOnly": True}]}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", init_containers=[{"name": "fetch-rustic", "volumeMounts": [{"name": "tools", "mountPath": "/tools"}, {"name": "data-omarchy-backup", "mountPath": "/data", "readOnly": True}]}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", init_containers=[{"name": "fetch-rustic", "volumeMounts": [{"name": "tools", "mountPath": "/tools"}]}, {"name": "extra", "volumeMounts": []}]),
+            # Isolated read-only volume and mount checks (all other fields including live /config stay valid)
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", pvc_vol_ro=False),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", pvc_mount_ro=False),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", pvc_vol_ro=False, pvc_mount_ro=False),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", mounts=[{"name": "tools", "mountPath": "/tools"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config", "subPath": "run-backup.sh"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config"}, {"name": "tools", "mountPath": "/config/sample-restore.sh"}]),
+            # Non-live ConfigMap even under rustic-config-* prefix blocks; items remapping, modified init args, swapped image, unexpected env block
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-copy"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", config_items=[{"key": "run-backup.sh", "path": "sample-restore.sh"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", init_args=["cp /tmp/a /tools/rustic"]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", image="docker.io/library/busybox:latest"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", env=[{"name": "LD_PRELOAD", "value": "/tools/evil.so"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", volumes=[{"name": "tools", "hostPath": {"path": "/tmp"}}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", volumes=[{"name": "tools", "emptyDir": {}}, {"name": "config", "configMap": {"name": "custom-copy-script"}}], mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", host_network=True),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "cp /data-omarchy-backup/x /restore/x"]}}}}),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", container_extra={"livenessProbe": {"exec": {"command": ["sh", "-c", "cp /data-omarchy-backup/x /restore/x"]}}}),
+            # Owned jobs must match their own live CronJob template (isolated claim-name and ConfigMap-name swaps fail only template equality)
+            self.manual_sample_job("rustic-sample-restore-owned-wrong-claim", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-weekly"),
+            self.manual_sample_job("rustic-sample-restore-owned-wrong-cm", owners=[q_owner], config_name="rustic-config-weekly", claim_name="rustic-nfs-quarterly"),
+            self.manual_sample_job("rustic-sample-restore-owned-bad-cmd", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", command=["sh", "/config/run-backup.sh"]),
+            self.manual_sample_job("rustic-sample-restore-owned-copy", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", extra_containers=[{"name": "copy", "command": ["sh", "-c", "cp /data /tmp"]}]),
+            self.manual_sample_job("rustic-sample-restore-owned-items", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", config_items=[{"key": "run-backup.sh", "path": "sample-restore.sh"}]),
+            self.manual_sample_job("rustic-sample-restore-owned-init", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", init_args=["echo copy > /tools/rustic"]),
+            self.manual_sample_job("rustic-omarchy-sample-owned-hook", owners=[w_owner], config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly", container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "true"]}}}}),
+            {"metadata": {"name": "rustic-sample-restore-owned-bare", "ownerReferences": [q_owner]}, "status": {"active": 1}},
+            self.manual_sample_job("rustic-omarchy-sample-wrong-uid", config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly", owners=[dict(kind="CronJob", name="rustic-omarchy-sample", uid="wrong-uid", controller=True)]),
+            self.manual_sample_job("rustic-sample-restore-stale-uid", config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", owners=[dict(kind="CronJob", name="rustic-sample-restore", uid="stale", controller=True)]),
+            {"metadata": {"name": "unknown-job"}, "status": {"active": 1}},
+        ):
+            tasks["jobs"] = [*jobs, bad]
+            self.assertIn(f"maintenance or backup: rustic/{bad['metadata']['name']} on west", K.idle_maintenance(read))
+        # Named temporary exception: exact job name, UID, ConfigMap name, and live ConfigMap SHA-256 pass; any mismatch blocks
+        exc = K.TEMPORARY_MANUAL_SAMPLE_EXCEPTION
+        cm_good = {"data": {"sample-restore.sh": "echo ok\n"}}
+        cm_bad = {"data": {"sample-restore.sh": "echo copy\n"}}
+        cm_sha = K.configmap_content_sha256(cm_good)
+        cm_state = {"cm": cm_good}
+        def read_with_cm(args):
+            if args[0] == "configmap":
+                self.assertEqual(args, ["configmap", "-n", "rustic", exc["configmap"], "-o", "json"])
+                return cm_state["cm"]
+            return {"items": tasks[args[0]]}
+        exc_job = self.manual_sample_job(exc["job"], uid=exc["uid"], config_name=exc["configmap"], claim_name="rustic-nfs-weekly")
+        with mock.patch.dict(K.TEMPORARY_MANUAL_SAMPLE_EXCEPTION, sha256=cm_sha):
+            tasks["jobs"] = [*jobs, exc_job]
+            self.assertIsNone(K.idle_maintenance(read_with_cm))
+            # Same job name + UID + ConfigMap name, but changed ConfigMap content -> refused
+            cm_state["cm"] = cm_bad
+            self.assertIn(f"maintenance or backup: rustic/{exc['job']} on west", K.idle_maintenance(read_with_cm))
+            # Changed content back to good, but other job name or other UID using the same ConfigMap -> refused
+            cm_state["cm"] = cm_good
+            for other in (
+                self.manual_sample_job("rustic-omarchy-sample-manual-other", uid=exc["uid"], config_name=exc["configmap"], claim_name="rustic-nfs-weekly"),
+                self.manual_sample_job(exc["job"], uid="00000000-0000-0000-0000-000000000000", config_name=exc["configmap"], claim_name="rustic-nfs-weekly"),
+            ):
+                tasks["jobs"] = [*jobs, other]
+                self.assertIn(f"maintenance or backup: rustic/{other['metadata']['name']} on west", K.idle_maintenance(read_with_cm))
+
+    def test_idle_health_enforces_database_and_physical_disk_limits(self):
+        def check(payload, state=None):
+            return K.idle_health(lambda args: payload, "here", "host", state=state)
+
+        # Query enforces fresh raw timestamps (< 60s), host/node/SSD filters, ms scaling, 0.99 quantile, distinct 1m/5m WAL windows, and valid 2m sample count
+        q = K.idle_health_query("here", "host")
+        self.assertIn('kube_node_status_condition{node="here",condition="Ready",status="true"} and (time() - timestamp(kube_node_status_condition{node="here",condition="Ready",status="true"}) < 60) and on(instance, job) (up == 1)', q)
+        self.assertIn('node_memory_MemAvailable_bytes and (time() - timestamp(node_memory_MemAvailable_bytes) < 60) and on(instance, job) (up == 1) and on(instance) node_uname_info{nodename="here"}', q)
+        self.assertIn('node_hwmon_temp_celsius and (time() - timestamp(node_hwmon_temp_celsius) < 60) and on(instance, job) (up == 1) and on(instance) node_uname_info{nodename="host"}', q)
+        self.assertIn('rate(node_disk_io_time_seconds_total[5m]) and on(instance, job, device) (time() - timestamp(node_disk_io_time_seconds_total) < 60) and on(instance, job) (up == 1) and on(instance,device) (node_disk_info{model=~".*(?i:ssd|nvme).*"} and on(instance) node_uname_info{nodename="host"})', q)
+        self.assertIn('max by (pod) (time() - timestamp(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"})) < 60', q)
+        self.assertIn('label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m]))) and on(pod)', q)
+        self.assertIn('label_replace(1000 * histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[5m]))) and on(pod)', q)
+        self.assertIn('label_replace(1000 * min_over_time(histogram_quantile(0.99, sum by (le, pod) (rate(etcd_disk_wal_fsync_duration_seconds_bucket{job="kube-etcd"}[1m])))[2m15s:15s]) and on(pod)', q)
+        self.assertIn('"kind", "wal5"', q)
+        self.assertIn("count_over_time((histogram_quantile(", q)
+        self.assertIn(">= 0)[2m15s:15s])", q)
+        # Boundary passes: 5m p99 == 50, mem == 16, temp == 84.9, disk busy high (no cutoff), brief 1m spike with dip (wal2m == 20)
+        self.assertIsNone(check(self.healthy_metrics("here", wal1_target="150", wal5_target="50", wal2m_target="20", wal2m_n_target="9", mem="16", temp="84.9", disk="0.92")))
+        # Recovered current reading (wal1 <= 100) does not stop even if earlier aligned samples were > 100 ms
+        self.assertIsNone(check(self.healthy_metrics("here", wal1_target="15", wal2m_target="100.1", wal2m_n_target="9")))
+        # Missing any scalar reading fails closed
+        for key in ("ready", "mem", "temp", "disk"):
+            self.assertIn(f"safety reading missing: {key}", check(self.healthy_metrics("here", **{key: None})))
+        # Missing any etcd member or metric fails closed
+        base = self.healthy_metrics("here")
+        for kind in ("up", "has", "leader", "wal1", "wal5", "wal2m", "wal2m_n"):
+            trimmed = {"data": {"result": [r for r in base["data"]["result"]
+                                           if not (r["metric"].get("kind") == kind and r["metric"].get("pod") == "etcd-peer-b")]}}
+            self.assertTrue(check(trimmed), kind)
+        # Invalid values (NaN, Inf, negative) fail closed
+        for bad in ("NaN", "Inf", "-1"):
+            self.assertIn("invalid", check(self.healthy_metrics("here", disk=bad)))
+            self.assertIn("invalid", check(self.healthy_metrics("here", wal5_target=bad)))
+        # Safety limits and incomplete 2m history (8 aligned 15s samples span only 105s, not 2m)
+        self.assertIn("over 50 ms", check(self.healthy_metrics("here", wal5_target="50.1")))
+        self.assertIn("history incomplete", check(self.healthy_metrics("here", wal2m_n_target="8")))
+        self.assertIn("history incomplete", check(self.healthy_metrics("here", wal1_target="150", wal2m_target="150", wal2m_n_target="3")))
+        self.assertIn("over 100 ms for 2m", check(self.healthy_metrics("here", wal1_target="100.1", wal2m_target="100.1", wal2m_n_target="9")))
+        self.assertIn("at or over 1000 ms", check(self.healthy_metrics("here", wal1_peer="1000")))
+        self.assertIn("at or over 1000 ms", check(self.healthy_metrics("here", wal5_peer="1000")))
+        self.assertIn("member down", check(self.healthy_metrics("here", up={"etcd-peer-b": "0"})))
+        self.assertIn("has no leader", check(self.healthy_metrics("here", has={"etcd-peer-b": "0"})))
+        self.assertIn("leader missing or split", check(self.healthy_metrics("here", leader="etcd-nobody")))
+        self.assertIn("node not ready", check(self.healthy_metrics("here", ready="0")))
+        self.assertIn("under 16 GiB", check(self.healthy_metrics("here", mem="15.9")))
+        self.assertIn("at or over 85 C", check(self.healthy_metrics("here", temp="85")))
+        # Leader change mid-run stops, while repeated brief 1m spikes with recovery in the 2m window do not
+        lstate = {}
+        self.assertIsNone(check(self.healthy_metrics("here", leader="etcd-peer-a", wal1_target="130", wal2m_target="20"), state=lstate))
+        self.assertIsNone(check(self.healthy_metrics("here", leader="etcd-peer-a", wal1_target="130", wal2m_target="20"), state=lstate))
+        self.assertIn("leader changed", check(self.healthy_metrics("here", leader="etcd-peer-b"), state=lstate))
+        # Malformed node or sensor name is refused at CLI before any query
+        bad = subprocess.run([sys.executable, SCRIPT, "idle", 'bad"node', "host", str(int(time.time()) + 60), "/dev/null"],
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(bad.returncode, K.USAGE)
+
+    @unittest.skipUnless(sys.platform == "linux", "personal Linux timer")
+    def test_resumed_writer_over_database_limit_stops_a_running_test_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            scripts = repo / "scripts"
+            scripts.mkdir(parents=True)
+            (repo / "kgate.toml").write_text(
+                'image = "docker.io/library/alpine@sha256:' + '0' * 64 + '"\n'
+                'cpu = 1\nmemory = "1Gi"\nfiles_in_memory = "1Gi"\n'
+            )
+            (scripts / "ci-linux.sh").write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "python3 -c 'import pathlib, signal, sys, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_waiting(self):\n"
+                "        pathlib.Path(sys.argv[1]).write_text(\"running\")\n"
+                "        signal.pause()\n"
+                "suite = unittest.defaultTestLoader.loadTestsFromTestCase(T)\n"
+                "unittest.TextTestRunner(verbosity=2).run(suite)\n"
+                "' \"$LIVE_READY\"\n"
+            )
+            (scripts / "ci-linux.sh").chmod(0o755)
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "add", ".")
+            git(repo, "-c", "user.email=t@t", "-c", "user.name=test", "commit", "-qm", "base")
+            git(repo, "remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
+            (root / "systemctl").write_text("#!/bin/sh\necho inactive\n")
+            (root / "health-base").write_text(json.dumps(self.healthy_metrics("node")))
+            sample_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="restore", controller=True)
+            sample_cj = self.sample_cronjob("rustic-sample-restore", "restore", active=["rustic-sample-restore-29980080"])
+            sample_job = self.manual_sample_job("rustic-sample-restore-29980080", owners=[sample_owner])
+            manual_sample = self.manual_sample_job("rustic-omarchy-sample-manual-20270101")
+            (root / "schedules").write_text(json.dumps({"items": [self.failover, sample_cj]}))
+            (root / "active").write_text(json.dumps({"items": [sample_job, manual_sample]}))
+            (root / "pod_out").mkdir()
+            (root / "ssh").write_text(r"""#!/bin/sh
+for last do :; done
+case "$last" in
+  *'get namespace '*) echo "namespace/kgate" ;;
+  *'get nodes -o json'*) echo '{"items":[{"metadata":{"name":"node","labels":{"homelab.cartwmic.com/kgate":"yes","homelab.cartwmic.com/kgate-large":"true","homelab.cartwmic.com/kgate-avx2":"true"}},"status":{"allocatable":{"cpu":"4"},"conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
+  *'get resourcequotas'*) echo '{"items":[]}' ;;
+  *'get pods -o json'*) echo '{"items":[]}' ;;
+  *'get cronjobs -A -o json'*) cat "$HOME/schedules" ;;
+  *'get jobs -n rustic -o json'*) cat "$HOME/active" ;;
+  *'get --raw'*ipmi_fancontrol_target_pwm*) echo '{"data":{"result":[{"value":[0,"20"]}]}}' ;;
+  *'get --raw'*etcd_disk_wal_fsync_duration_seconds_bucket*)
+    python3 -c '
+import json, os, re, sys, urllib.parse
+payload = json.loads(open(sys.argv[1]).read())
+ready = os.path.exists(sys.argv[2])
+mode = os.environ.get("FAULT_MODE", "wal5")
+m = re.search(r"query=([^ \x27\"]+)", sys.argv[3])
+q = urllib.parse.unquote(m.group(1)) if m else ""
+arms = q.split(" or ")
+# Evaluate the sent disk arm against synthetic host/device series (another host SSD + target HDD stay healthy)
+disk_arm = next((a for a in arms if "\"kind\", \"disk\"" in a), "")
+dm_host = re.search(r"node_uname_info\{nodename=\"([^\"]+)\"\}", disk_arm)
+dm_model = re.search(r"node_disk_info\{model=~\"([^\"]+)\"\}", disk_arm)
+dm_fresh = re.search(r"time\(\) - timestamp\(node_disk_io_time_seconds_total\) < (\d+)", disk_arm)
+target_ssd_lost = (mode == "disk-pre") or (mode == "disk-mid" and ready)
+disks = [
+    {"host": "other-host", "model": "NVMe SSD", "age": 5, "val": 0.05},
+    {"host": "host", "model": "PERC HDD", "age": 5, "val": 0.05},
+    {"host": "host", "model": "Samsung SSD 870 EVO", "age": 120 if target_ssd_lost else 5, "val": 0.04},
+]
+matched_disks = [
+    d["val"] for d in disks
+    if (not dm_host or d["host"] == dm_host.group(1))
+    and (not dm_model or re.fullmatch(dm_model.group(1), d["model"]))
+    and (not dm_fresh or d["age"] < int(dm_fresh.group(1)))
+]
+payload["data"]["result"] = [r for r in payload["data"]["result"] if r["metric"].get("kind") != "disk"]
+if matched_disks:
+    payload["data"]["result"].append({"metric": {"kind": "disk"}, "value": [0, f"{max(matched_disks):.4f}"]})
+if mode == "wal5" and ready:
+    # Synthetic cumulative WAL buckets for etcd-node: slow tail in minutes 2..5 ago (5m p99=121.0ms, 5m p50=15.3ms), recovered in last 1m (1m p99=15.9ms)
+    snaps = {
+        300: [(0.008, 0), (0.016, 0), (0.032, 0), (0.064, 0), (0.128, 0)],
+        60:  [(0.008, 0), (0.016, 20), (0.032, 20), (0.064, 100), (0.128, 120)],
+        0:   [(0.008, 0), (0.016, 120), (0.032, 120), (0.064, 200), (0.128, 220)],
+    }
+    def eval_hq(scale, quant, window_s):
+        start, end = snaps[window_s], snaps[0]
+        deltas = [(le, e - s) for (le, s), (_, e) in zip(start, end)]
+        rank = quant * deltas[-1][1]
+        prev_le, prev_c = 0.0, 0
+        for le, c in deltas:
+            if c >= rank:
+                return scale * (prev_le + (rank - prev_c) / (c - prev_c) * (le - prev_le))
+            prev_le, prev_c = le, c
+        return scale * deltas[-1][0]
+    parsed = {}
+    for arm in arms:
+        km = re.search(r"\"kind\",\s*\"(wal[15])\"", arm)
+        qm = re.search(r"histogram_quantile\(\s*([0-9.]+)\s*,", arm)
+        wm = re.search(r"etcd_disk_wal_fsync_duration_seconds_bucket\{[^}]*\}\[(\d+)m\]", arm)
+        sm = re.search(r"label_replace\(\s*([0-9.]+)\s*\*\s*histogram_quantile", arm)
+        if km and qm and wm:
+            parsed[km.group(1)] = (float(sm.group(1)) if sm else 1.0, float(qm.group(1)), int(wm.group(1)) * 60)
+    for item in payload["data"]["result"]:
+        kind = item["metric"].get("kind")
+        if kind in ("wal1", "wal5") and item["metric"].get("pod") == "etcd-node":
+            item["value"][1] = f"{eval_hq(*parsed[kind]):.4f}"
+print(json.dumps(payload))
+' "$HOME/health-base" "$LIVE_READY" "$last" ;;
+  *'apply -f -'*) cat >/dev/null; echo "pod created" ;;
+  *'get pod '*' -o json'*) echo '{"metadata":{"name":"job"},"spec":{"nodeName":"node"},"status":{"phase":"Running","containerStatuses":[{"name":"job","ready":true,"state":{"running":{}}}]}}' ;;
+  *'get pod '*) echo "Running" ;;
+  *'exec -i '*kgate.py*)
+    # Unpack the real transmitted tar archive and execute the transmitted kgate.py --pod job.json entry point
+    pod=$(printf '%s\n' "$last" | sed -n 's/.*exec -i \([^ ]*\) .*/\1/p')
+    printf '%s' "$pod" > "$HOME/running-pod"
+    python3 -c '
+import json, os, subprocess, sys
+home, pod = sys.argv[1], sys.argv[2]
+data = sys.stdin.buffer.read()
+jobroot = os.path.join(home, "jobroot")
+os.makedirs(jobroot, exist_ok=True)
+subprocess.run(["tar", "-xf", "-", "--no-same-owner", "--warning=no-timestamp", "-C", jobroot, "tmp/" + pod], input=data, check=True)
+jobfile = os.path.join(jobroot, "tmp", pod, "job.json")
+spec = json.load(open(jobfile))
+root_path = spec["root"]
+subprocess.run(["tar", "-xf", "-", "--no-same-owner", "--warning=no-timestamp", "-C", jobroot, root_path.lstrip("/")], input=data, check=True)
+spec["root"] = jobroot + root_path
+spec["cwd"] = jobroot + spec["cwd"]
+if spec.get("cache"):
+    spec["cache"]["root"] = os.path.join(home, "no-node-cache")
+json.dump(spec, open(jobfile, "w"))
+env = dict(os.environ, KGATE_OUT=os.path.join(home, "pod_out"), KGATE_NODE="node")
+sys.exit(subprocess.call([sys.executable, os.path.join(jobroot, "tmp", pod, "kgate.py"), "--pod", jobfile], env=env))
+' "$HOME" "$pod" ;;
+  *'exec '*touch*/out/nightly-stop*)
+    target=$(printf '%s\n' "$last" | sed -n 's/.*exec \([^ ]*\) -- touch.*/\1/p')
+    test "$target" = "$(cat "$HOME/running-pod")" || exit 1
+    touch "$HOME/pod_out/nightly-stop"
+    touch "$HOME/stop-delivered" ;;
+  *'exec '*tar*)
+    tar -cf - -C "$HOME/pod_out" . ;;
+  *'delete '*) echo "deleted" ;;
+  *) exit 0 ;;
+esac
+""")
+            for f in ("ssh", "systemctl"):
+                (root / f).chmod(0o755)
+            for mode, expect_started, expected_reason in (
+                ("disk-pre", False, "safety reading missing: disk on host"),
+                ("disk-mid", True, "safety reading missing: disk on host"),
+                ("wal5", True, "database 5m p99 121.0 ms over 50 ms on node"),
+            ):
+                with self.subTest(mode=mode):
+                    for marker in ("worker-running", "stop-delivered", "running-pod"):
+                        (root / marker).unlink(missing_ok=True)
+                    for child in (root / "pod_out").iterdir():
+                        child.unlink()
+                    deadline = int(time.time()) + 120
+                    log = root / f"job-{mode}.log"
+                    env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake",
+                               LIVE_READY=str(root / "worker-running"), FAULT_MODE=mode,
+                               PATH=tmp + ":" + os.environ["PATH"])
+                    result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(deadline), log],
+                                            env=env, cwd=repo, capture_output=True, text=True, timeout=60)
+                    job_log = log.read_text() if log.exists() else ""
+                    self.assertEqual(result.returncode, 75, result.stderr + "\nLOG:\n" + job_log)
+                    self.assertIn(expected_reason, result.stderr)
+                    if not expect_started:
+                        self.assertFalse((root / "worker-running").exists(), result.stderr + "\nLOG:\n" + job_log)
+                        self.assertFalse((root / "stop-delivered").exists(), result.stderr)
+                    else:
+                        self.assertTrue((root / "worker-running").exists(), result.stderr + "\nLOG:\n" + job_log)
+                        self.assertTrue((root / "stop-delivered").exists(), result.stderr)
+                        running_pod = (root / "running-pod").read_text()
+                        self.assertRegex(job_log, rf"kgate\[{re.escape(running_pod)}\]: end \d+ exit 75")
+                        self.assertNotIn("nightly deadline reached", job_log)
+                        self.assertNotIn("nightly case:", job_log)
+                        self.assertNotIn("SIGTERM", job_log)
 
     @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
     def test_waiting_command_takes_the_slot_released_by_the_night_worker(self):
