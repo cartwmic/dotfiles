@@ -1597,6 +1597,7 @@ const explicitFalseRefused = await reject('', /./, [7], '', { notifyThreadId: 'l
 assert.equal(explicitFalseRefused.sends.length, 1);
 assert.equal(explicitFalseRefused.sends[0].thread, 'lead-thread');
 assert.match(explicitFalseRefused.sends[0].body, /ended: refused\./);
+assert(explicitFalseRefused.sends[0].body.includes(explicitFalseRefused.summary));
 assert(explicitFalseRefused.trace.some(r => r.action === 'end-notice' && r.outcome === 'sent'));
 
 const defaultMerged = await launchLand(defaultEnv, ['7']);
@@ -1605,6 +1606,8 @@ assert.equal(defaultMerged.outcome, 'merged');
 assert.equal(defaultMerged.sends.length, 1);
 assert.equal(defaultMerged.sends[0].thread, 'coord-thread');
 assert.match(defaultMerged.sends[0].body, /Merged /);
+assert(defaultMerged.sends[0].body.includes(data[7].title));
+assert(defaultMerged.sends[0].body.includes(`https://github.com/${repo}/pull/7`));
 
 const silentRefused = await launchLand(silentEnv, ['7'], { change: withFinding({ serious: true }) });
 assert.equal(silentRefused.payload.silentNotice, true);
