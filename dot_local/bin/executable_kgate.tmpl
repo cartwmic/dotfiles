@@ -70,6 +70,7 @@ pod side is a POSIX sh script that prints the same markers. See "A second cluste
 
 Env: KGATE_SSH (default: ~/.config/kgate/host, rendered from the chezmoi data keys sshHosts.kgate and the optional sshHosts.kgateFallback), KGATE_SSH_KEY (default ~/.ssh/homelab).
 Either one is a single user@address or an ordered list (commas or lines). At job start kgate uses the first host that answers ssh and says which.
+KGATE_PACKAGE_DIR optionally names the folder for the unlinked shipping archive (default: the worktree root, falling back to state on OSError with a note).
 The same file runs in the pod as `kgate.py --pod JOB.json`: it verifies the tree hash, checks the tool versions,
 runs CMD and reports peak memory. Needs python3 3.11+ in the image.
 """
@@ -2447,15 +2448,15 @@ def state_dir():
     return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "kgate")
 
 
-def open_package_file(work_dir, state_dir, env=None):
+def open_package_file(work_dir, state_dir, env=None, note=None):
     """Unlinked temporary file for the shipping archive: KGATE_PACKAGE_DIR when set and writable, else work_dir, falling back to state_dir on OSError."""
     env = os.environ if env is None else env
     preferred = env.get("KGATE_PACKAGE_DIR") or work_dir
-    if preferred:
-        try:
-            return tempfile.TemporaryFile(dir=preferred)
-        except OSError:
-            pass
+    try:
+        return tempfile.TemporaryFile(dir=preferred)
+    except OSError as e:
+        if note is not None:
+            note("could not open shipping package in %s (%s); using %s" % (preferred, e.strerror or e, state_dir))
     return tempfile.TemporaryFile(dir=state_dir)
 
 
@@ -3885,7 +3886,7 @@ class Job:
     def run(self):
         skipped = []
         wt, common, files = worktree(os.getcwd(), skipped)
-        with open_package_file(wt, self.state) as snapshot:
+        with open_package_file(wt, self.state, note=self.note) as snapshot:
             return self.run_snapshot(snapshot, wt, common, files, skipped)
 
     def run_snapshot(self, snapshot, wt, common, files, skipped):
