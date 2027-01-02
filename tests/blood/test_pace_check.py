@@ -1419,7 +1419,7 @@ print(json.dumps({'structuredContent': out}))
                 turn(f"resume-{number}", body, 42 + number)
                 steps(("USER_INPUT", recorded(wrapper + body)))
                 self.assertEqual(hook(wrapper + body), ({}, "pass-release"))
-                self.assertTrue(any(r["thread"] == tid and r["message_id"] == f"msg-resume-{number}"
+                self.assertTrue(any(r["thread"] == tid and r["message_id"] == f"message-resume-{number}"
                                     for r in json.loads(queue.read_text()).get("received", [])))
                 steps(("USER_INPUT", recorded(wrapper + body)), ("PLANNER_RESPONSE", "Done."))
                 self.assertEqual(hook(wrapper + body), ({}, "pass-reactive-wakeup"))
