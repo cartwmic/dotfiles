@@ -651,18 +651,20 @@ class DotfilesUpdate(unittest.TestCase):
 
     def test_keep_local_and_take_source_work_on_held_empty_source_deletions(self):
         self.empty_source_deletion_state()
-        r = self.update("--keep-local", ".a", "--take-source", ".bin")
+        r = self.update("--keep-local", ".a", "--keep-local", ".bin")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.read(".a"), "local text\n")
+        self.assertEqual((self.home / ".bin").read_bytes(), b"\xff\xfe\x02\x03")
         self.assertIn("kept your local version of ~/.a", r.stdout)
-        self.assertFalse((self.home / ".bin").exists())
-        saved_bin = list((self.home / ".local/state/dotfiles-update").glob("*/.bin"))
-        self.assertEqual([p.read_bytes() for p in saved_bin], [b"\xff\xfe\x02\x03"])
-        r = self.update("--take-source", ".a")
+        self.assertIn("kept your local version of ~/.bin", r.stdout)
+        r = self.update("--take-source", ".a", "--take-source", ".bin")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse((self.home / ".a").exists())
+        self.assertFalse((self.home / ".bin").exists())
         saved_txt = list((self.home / ".local/state/dotfiles-update").glob("*/.a"))
         self.assertEqual([p.read_text() for p in saved_txt], ["local text\n"])
+        saved_bin = list((self.home / ".local/state/dotfiles-update").glob("*/.bin"))
+        self.assertEqual([p.read_bytes() for p in saved_bin], [b"\xff\xfe\x02\x03"])
 
     def test_git_repo_externals_are_refreshed_though_status_does_not_list_them(self):
         # f3: `chezmoi status` never lists a git-repo external that is due a pull, and no full apply ran.
