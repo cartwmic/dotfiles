@@ -8531,7 +8531,7 @@ class PackageDir(unittest.TestCase):
 
     def test_work_profile_opens_package_in_state_only(self):
         work_script = self.tmp / "kgate-work"
-        work_script.write_text(render_script("work"))
+        work_script.write_text(render_script("axon-work-computer"))
         loader = importlib.machinery.SourceFileLoader("kgate_work_pkg", str(work_script))
         spec = importlib.util.spec_from_loader("kgate_work_pkg", loader)
         module = importlib.util.module_from_spec(spec)
