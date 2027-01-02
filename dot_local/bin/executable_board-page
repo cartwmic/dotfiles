@@ -576,15 +576,17 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
             "expected_state": expected_state, "expected_priority": expected_prio,
             "expected_content_sha": expected_sha,
             "patch": patch, "new_group": new_group, "new_priority": new_prio,
-            "comment": _choice_comment(choice, date_label, new_prio if choice != "drop" else None),
+            "comment": _choice_comment(choice, date_label, new_prio if choice != "drop" else None, sent_at),
             "mirrored": base.get("project") in ("GH", "TT"), "comment_only": False,
         })
     return {"sent_at": sent_at, "actions": actions, "readonly": readonly, "skipped": skipped, "ignored": ignored}
 
 
-def _choice_comment(choice, date_label, priority=None):
+def _choice_comment(choice, date_label, priority=None, sent_at=None):
     """With `priority`, the note also says that this priority is the owner's: plane-item reads that sentence (its OWNER_PRIORITY)."""
     word = " Priority for the owner: %s." % priority if priority else ""
+    if word and sent_at and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", str(sent_at)):
+        word += " Sent at %s." % sent_at
     if choice == "drop":
         return "Dropped by the owner, %s, on the board page." % date_label + word
     if choice == "later":

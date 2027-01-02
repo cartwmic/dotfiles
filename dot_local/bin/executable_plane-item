@@ -1796,7 +1796,41 @@ def newest_change(plane, project):
 PRIORITIES = ("urgent", "high", "medium", "low", "none")
 AGENTS_ACCOUNT = "plane-agents@cartwmic.internal"
 AGENTS_SINCE = os.environ.get("PLANE_AGENTS_SINCE", "2026-12-30T17:48:00Z")  # before this the agents wrote as the owner, so an earlier change proves nothing
-OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. (?:t3:\S+/\S+(?:, t3:\S+/\S+)*|off-t3: [^\n.;]{1,80})\Z|\A(?:Now|Later): owner's choice, .* Priority for the owner: (urgent|high|medium|low)\.\Z")  # the whole notes of `priority --set` and of the board page; a comment that quotes them counts for nobody
+VERIFY_RELAYS_SINCE = os.environ.get("PLANE_VERIFY_RELAYS_SINCE", "2027-01-02T09:00:00Z")
+ISO_TS = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z"
+OWNER_PRIORITY = re.compile(
+    r"\APriority for the owner: (urgent|high|medium|low|none)\. "
+    r"(?:t3:\S+/\S+(?: at " + ISO_TS + r")?(?:, t3:\S+/\S+)*|off-t3: [^\n.;]{1,80})\Z"
+    r"|\A(?:Now|Later): owner's choice, .* Priority for the owner: (urgent|high|medium|low)\.(?: Sent at (" + ISO_TS + r")\.)?\Z"
+)
+OWNER_NOTE_META = re.compile(r"\. (t3:\S+/\S+)(?: at (" + ISO_TS + r"))?\Z")
+NEW_OWNER_PRIORITY = re.compile(r"\APriority for the owner: (urgent|high|medium|low|none)\. t3:\S+/\S+ at " + ISO_TS + r"\Z")
+
+
+def _parse_iso(ts):
+    if not ts:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _format_iso(dt):
+    dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ") if dt.microsecond else dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_single_t3_pointer(said):
+    """Return one exact `t3:<thread_id>/<message_id>` pointer (no extra prose, suffixes, or off-t3), or None."""
+    parts = [v.strip() for v in (said if isinstance(said, (list, tuple)) else [said]) if isinstance(v, str) and v.strip()]
+    if len(parts) != 1:
+        return None
+    pairs = parse_message_pointers(parts[0])
+    if len(pairs) != 1 or parts[0] != "t3:%s/%s" % pairs[0]:
+        return None
+    return parts[0]
 
 
 def agents_ids(plane, project_id):
@@ -1809,17 +1843,49 @@ def agents_ids(plane, project_id):
 
 def priority_events(plane, project_id, item, agents):
     """The item's priority and who set each earlier one, oldest first. `by` is "agents" only for the agents' own account; what that account sets on the owner's word counts as the owner's."""
-    changes = sorted((e for e in kept_read(item, "history", lambda: [e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"])), key=lambda e: str(e.get("created_at")))
+    changes = sorted((e for e in kept_read(item, "history", lambda: [e for e in plane.pages(project_id, "issues/%s/activities" % quote(item["id"])) if e.get("field") == "priority"])), key=lambda e: _parse_iso(e.get("created_at")))
     now = item.get("priority") or "none"
     first = (changes[0].get("old_value") or "none") if changes else now
     # A ticket that starts without a priority holds no choice. One that is cleared later does.
     events = [] if first == "none" else [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
     events += [{"at": str(e.get("created_at")), "to": e.get("new_value") or "none", "by": "agents" if e.get("actor") in agents else "owner"} for e in changes]
+    verify_since = _parse_iso(VERIFY_RELAYS_SINCE)
+    agents_since = _parse_iso(AGENTS_SINCE)
     for note in kept_read(item, "comments", lambda: plane.comments(project_id, item["id"])):
-        word = OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", note.get("comment_html") or "")))
-        if word:
-            events.append({"at": str(note.get("created_at") or ""), "to": word[1] or word[2], "by": "owner"})
-    return {"priority": now, "events": sorted((e for e in events if e["at"] >= AGENTS_SINCE), key=lambda e: e["at"])}
+        body = plain_text(BOARD_QUOTE.sub("\n", note.get("comment_html") or ""))
+        word = OWNER_PRIORITY.match(body)
+        if not word:
+            continue
+        prio = word[1] or word[2]
+        created_at = str(note.get("created_at") or "")
+        if word[2]:
+            events.append({"at": word[3] or created_at, "to": prio, "by": "owner"})
+            continue
+        meta = OWNER_NOTE_META.search(body)
+        ptr = meta[1] if meta else ""
+        stamped_at = meta[2] if meta else ""
+        needs_verify = bool(stamped_at) or _parse_iso(created_at) >= verify_since
+        if needs_verify:
+            if not ptr or validate_single_t3_pointer(ptr) != ptr:
+                continue
+            check = words_check()
+            try:
+                (msg,), _ = check.read_t3_messages(parse_message_pointers(ptr))
+            except check.CheckError as exc:
+                if exc.code in ("t3-store-missing", "t3-read-failed"):
+                    raise Failure("T3 store could not be read while checking priority history (%s)" % exc.code) from exc
+                continue
+            except OSError as exc:
+                raise Failure("T3 store could not be read while checking priority history") from exc
+            except ValueError:
+                continue
+            if msg.get("who") != check.authors.OWNER:
+                continue
+            note_at = _format_iso(msg["at"])
+        else:
+            note_at = created_at
+        events.append({"at": note_at, "to": prio, "by": "owner"})
+    return {"priority": now, "events": sorted((e for e in events if _parse_iso(e["at"]) >= agents_since), key=lambda e: _parse_iso(e["at"]))}
 
 
 def priority_history(plane, item_ref):
@@ -1888,12 +1954,36 @@ def change_priority(plane, item_ref, project_id, item_id, priority, note):
         raise
 
 
-def set_for_owner(plane, item_ref, priority, said):
-    """The note goes first, because `plane-order` reads it before it judges the change."""
-    text = "Priority for the owner: %s. %s" % (priority, said)
-    if not OWNER_PRIORITY.match(text):
-        raise Usage("--said takes only the pointer here, t3:<thread_id>/<message_id>, or 'off-t3: <where>' in at most 80 characters without a full stop")
+def set_for_owner(plane, item_ref, priority, said, extra=None):
+    """Facts-only check: the cited T3 message exists, is from the owner, and is not older than the owner's latest priority choice. The note goes first, dated by message send time."""
+    if extra is not None:
+        extra["priority"] = priority
+    pointer = validate_single_t3_pointer(said)
+    if not pointer:
+        raise Usage("--said takes one pointer here and nothing else: t3:<thread_id>/<message_id>")
+    check = words_check()
+    if extra is not None:
+        extra["said"] = check.mask_sign_in(pointer)
+    unproven = "%s keeps its priority: %s. Main confirms it with the owner (a lead asks through the Coordinator), or the owner sets it on the board"
+    try:
+        (message,), _ = check.read_t3_messages(parse_message_pointers(pointer))
+    except check.CheckError as exc:
+        why = "the cited message was not found" if exc.code == "message-not-found" else "the cited message could not be verified as the owner's (%s)" % exc.code
+        raise Failure(unproven % (item_ref, why), exc.code or "the owner's message was not confirmed") from exc
+    except (OSError, ValueError) as exc:
+        raise Failure(unproven % (item_ref, "the message store could not be read"), "the owner's message was not confirmed") from exc
+    at_iso = _format_iso(message["at"])
+    if extra is not None:
+        extra["message_at"] = at_iso
+    if message.get("who") != check.authors.OWNER:
+        raise Failure(unproven % (item_ref, "that message is not confirmed as the owner's"), "not an owner message")
+    text = "Priority for the owner: %s. %s at %s" % (priority, pointer, at_iso)
+    if not NEW_OWNER_PRIORITY.match(text):
+        raise Usage("--said takes one pointer here and nothing else: t3:<thread_id>/<message_id>")
     project_id, item = plane.lookup(item_ref)
+    newest = max((_parse_iso(e["at"]) for e in priority_events(plane, project_id, item, agents_ids(plane, project_id))["events"] if e["by"] == "owner"), default=None)
+    if newest and newest > message["at"]:
+        raise Failure(unproven % (item_ref, "the owner chose again after that message"), "a newer choice of the owner")
     note = plane.add_comment(project_id, item["id"], comment_to_html(text))
     change_priority(plane, item_ref, project_id, item["id"], priority, note)
 
@@ -2109,6 +2199,8 @@ def comment(plane, item_ref, text, extra):
         return "marked"
     if not switched_off() and any(parse_message_pointers(line) for line in SAID_LINE.findall(text)):
         raise Usage("the owner's words go into the item, not into a comment: plane-item add %s --said REF [--words WORDS] [--finished-when WHAT THE ITEM NOW ALSO DELIVERS]" % item_ref)
+    if OWNER_PRIORITY.match(plain_text(BOARD_QUOTE.sub("\n", comment_to_html(text)))):
+        raise Usage("use 'plane-item priority %s --set PRIORITY --said t3:THREAD/MESSAGE' instead of posting a priority note as a comment" % item_ref)
     project_id, item = plane.lookup(item_ref)
     check_handoff(plane, item_ref, text, extra)
     check_quote(plane, item_ref, item, text, extra)
@@ -2352,8 +2444,9 @@ def main(argv=None):
         elif args.command == "priority":
             if (args.set and args.put_back) or bool(args.set) != bool(args.said) or bool(args.put_back) != bool(args.wrong):
                 raise Usage("--set goes with --said, and --put-back with --from")
+            extra = {}
             if args.set:
-                set_for_owner(plane, args.item, args.set, normalize_said(args.said))
+                set_for_owner(plane, args.item, args.set, args.said, extra)
                 outcome = "set"
                 print("%s set: %s" % (args.item, args.set))
             elif args.put_back:
