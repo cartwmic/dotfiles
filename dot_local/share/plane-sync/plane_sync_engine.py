@@ -279,7 +279,8 @@ def execute(plane, project, acts, counts, hidden_keys, dry_run, today, made_item
         elif act.kind == "rewrite_marker":
             counts["unchanged"] += 1
             if not dry_run:
-                plane.patch_issue(project.id, item["id"], {"description_html": with_marker(item.get("description_html"), hash16(rec))})
+                digest = hash16(rec) if desired_labels(rec) <= label_names(project, item) else incomplete16(rec)
+                plane.patch_issue(project.id, item["id"], {"description_html": with_marker(item.get("description_html"), digest)})
 
 
 # -- check classification (never writes) ----------------------------------------------------------------------------------------------------------------------

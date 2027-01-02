@@ -11,7 +11,7 @@ Outcomes and streaks: see plane_sync_runlog. One deadline covers a whole `all` r
 `all` outcome precedence: failed > partial-fetch > budget-stop > ok; it exits 1 for failed and partial-fetch, 0 otherwise.
 A budget stop with work left and zero writes is `failed` (no-progress, or rate-limited when Plane throttled).
 Run log line fields: ts, run_id, command, scheduled, dry_run, probe, outcome, duration_ms, deadline_s, counts{}, drift{}, consecutive_failures, error_class,
-and for `all` parts{name: {outcome, error_class, consecutive_failures, counts, ...}}; a `--scheduled` run the approvals file does not allow logs `skipped-disabled` with skip_reason (disabled, host-mismatch or approval-incomplete: enabled here but no approved_by or approved_at). Counts, ids and error classes only: no title, body, token or email.
+and for `all` parts{name: {outcome, error_class, consecutive_failures, counts, ...}}; a `--scheduled` run the approvals file does not allow logs `skipped-disabled` with skip_reason (disabled, host-mismatch or approval-incomplete: enabled here but no approved_by or approved_at). Counts, ids, error classes and refused label names (`labels_left_out`) only: no title, body, token or email.
 Environment (the tests use these): PLANE_SYNC_LOG, PLANE_SYNC_LOCK, PLANE_SYNC_APPROVALS, STEWARD_HOSTNAME, PLANE_SYNC_BUDGET_S, PLANE_SYNC_RUN_DEADLINE_S,
 plus the ones in plane_sync_plane, plane_sync_github, plane_sync_ticktick and plane_sync_ticktick_complete (PLANE_SYNC_TICKTICK_COMPLETE=0 is the way back).
 A TickTick sync also writes one `ticktick-complete` line per task (ticktick_id, plane_key, result completed | kept_open:<reason> | complete_failed:<error>); the run counts

@@ -336,6 +336,34 @@ class CompleteTest(Base):
         self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[-2:]}, {"a": "completed", "b": "complete_failed:ticket-lacks-label"})
         self.assertLessEqual({"tt:known", "tt:fresh"}, self.plane.label_names("TT", "a", "ticktick"))
 
+    def test_replacing_the_description_of_a_closed_incomplete_ticket_keeps_the_incomplete_marker_and_the_task_open(self):
+        self.plane.no_new_labels = True
+        self.tasks([task("a", "A", "p1", tags=["fresh"])], [task("b", "B", "p2")])
+        self.assertEqual(self.run_sync()[0], 0)
+        self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[-2:]}, {"a": "kept_open:label-not-on-board", "b": "kept_open:label-not-on-board"})
+        self.plane.set_group("TT", "a", "completed", "ticktick")
+        self.plane.set_group("TT", "b", "completed", "ticktick")
+        self.item("a")["description_html"] = "<p>closed note a</p>"
+        self.assertEqual(self.run_sync()[0], 0)
+        self.assertEqual((posts(self.tick), self.undone("p1"), self.undone("p2")), ([], ["a"], ["b"]))
+        self.item("b")["description_html"] = "<p>closed note b</p>"
+        for name in ("src:ticktick", "list:" + P1["name"], "tt:fresh", "list:" + P2["name"]):
+            if name not in {l["name"] for l in self.plane.projects["TT"].labels}:
+                self.plane.projects["TT"].labels.append({"id": "lb-" + name, "name": name})
+        self.assertEqual(self.run_sync()[0], 0)
+        self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[-2:]}, {"a": "complete_failed:ticket-lacks-label", "b": "complete_failed:ticket-lacks-label"})
+        self.assertEqual((posts(self.tick), self.undone("p1"), self.undone("p2")), ([], ["a"], ["b"]))
+        self.assertEqual((self.group("a"), self.group("b")), ("completed", "completed"))
+        self.assertIn("closed note a", self.item("a")["description_html"])
+        self.assertIn("closed note b", self.item("b")["description_html"])
+        writes = len(self.plane.writes())
+        self.assertEqual(self.run_sync()[0], 0)
+        self.assertEqual(len(self.plane.writes()), writes)
+        self.assertEqual({l["ticktick_id"]: l["result"] for l in self.lines()[-2:]}, {"a": "complete_failed:ticket-lacks-label", "b": "complete_failed:ticket-lacks-label"})
+        self.assertEqual(posts(self.tick), [])
+        code, out, _ = self.e.run("check", "--json", "--sources", "ticktick")
+        self.assertEqual((code, json.loads(out)["drift"]["plane_done_upstream_open"]), (0, 2))
+
     def test_a_bad_path_id_is_a_logged_failure_not_a_failed_sync(self):
         self.tasks([task("..", "Odd", "p1")])
         code, _, _ = self.run_sync()
