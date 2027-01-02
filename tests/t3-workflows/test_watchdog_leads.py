@@ -536,6 +536,61 @@ const rows = JSON.parse(execFileSync('sqlite3', ['-readonly', '-json', t3MadeDb(
 same(rows.map((r) => [r.title, r.wakes]), [['background', 1], ['background-done', 0], ['done', 0], ['running', 1], ['second-session', 1]], 'which of its threads T3 will wake');
 """)
 
+    def test_leads_query_uses_last_executed_index_and_excludes_idle_compaction(self):
+        """Example 1: EXPLAIN QUERY PLAN uses orchestration_v2_projection_runs_last_executed_idx without TEMP B-TREE FOR ORDER BY and returns the exact same ended timestamp (excluding idleCompaction runs)."""
+        scenario("lead-ended-index", r"""
+const {LEADS_SQL} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const sql = LEADS_SQL(at(0), at(-45), new Set());
+const plan = execFileSync('sqlite3', ['-readonly', t3MadeDb(), 'EXPLAIN QUERY PLAN ' + sql], {encoding: 'utf8'});
+same(/USING (?:COVERING )?INDEX orchestration_v2_projection_runs_last_executed_idx\b/.test(plan), true, 'uses last_executed_idx:\n' + plan);
+same(plan.includes('TEMP B-TREE FOR ORDER BY'), false, 'no temp B-tree for ORDER BY:\n' + plan);
+
+makeT3Db(t3DbFile, {
+  threads: [
+    {id: 'lead-a', title: 'Lead A'},
+    {id: 'lead-started-cancel', title: 'Lead Cancelled After Start'},
+    {id: 'lead-empty', title: 'Lead Empty'},
+  ],
+  runs: [
+    {id: 'r1', thread: 'lead-a', ordinal: 1, status: 'completed', completedAt: at(-30)},
+    {id: 'r2', thread: 'lead-a', ordinal: 2, status: 'completed', completedAt: at(-10)},
+    {id: 'r3', thread: 'lead-a', ordinal: 3, status: 'queued', completedAt: null},
+    {id: 'r4', thread: 'lead-a', ordinal: 4, status: 'cancelled', completedAt: null, payload: {}},
+    {id: 'r5', thread: 'lead-a', ordinal: 5, status: 'completed', completedAt: at(-2)},
+    {id: 'rc1', thread: 'lead-started-cancel', ordinal: 1, status: 'cancelled', completedAt: at(-14), payload: {startedAt: at(-15)}},
+    {id: 're1', thread: 'lead-empty', ordinal: 1, status: 'queued', completedAt: null},
+  ],
+  messages: [
+    {id: 'm1', thread: 'lead-a', run: 'r1', role: 'user', at: T0 - 35 * MIN, text: LEAD},
+    {id: 'm5', thread: 'lead-a', run: 'r5', role: 'user', at: T0 - 2 * MIN, text: '/compact', extra: {idleCompaction: 'beforeCacheExpires'}},
+    {id: 'mc1', thread: 'lead-started-cancel', run: 'rc1', role: 'user', at: T0 - 20 * MIN, text: LEAD},
+    {id: 'me1', thread: 'lead-empty', run: 're1', role: 'user', at: T0 - 20 * MIN, text: LEAD},
+  ],
+});
+const rows = JSON.parse(execFileSync('sqlite3', ['-readonly', '-json', t3DbFile, sql], {encoding: 'utf8'}));
+const byId = Object.fromEntries(rows.map((r) => [r.thread_id, r.ended]));
+same(byId, {'lead-a': at(-10), 'lead-started-cancel': at(-14), 'lead-empty': null}, 'ended matches latest non-idleCompaction completed run');
+""")
+
+    def test_finished_repeat_puts_pull_requests_outer_before_orchestration_events(self):
+        """Example 2: finishedRepeatSql puts json_each pullRequests outer (CROSS JOIN) before orchestration_events so threads without finished-watch PRs scan zero orchestration_events rows."""
+        scenario("lead-repeat-cross-join", r"""
+const {LEADS_SQL} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const sql = LEADS_SQL(at(0), at(-45), new Set());
+const lines = execFileSync('sqlite3', ['-readonly', t3MadeDb(), 'EXPLAIN QUERY PLAN ' + sql], {encoding: 'utf8'}).split('\n');
+const isTop = (l) => l.startsWith('|--') || l.startsWith('`--');
+const prIdx = lines.findIndex((l) => l.includes('SCAN pr VIRTUAL TABLE INDEX'));
+if (prIdx < 0) fail('missing SCAN pr line in plan:\n' + lines.join('\n'));
+let start = prIdx;
+while (start > 0 && !isTop(lines[start])) start -= 1;
+let end = prIdx + 1;
+while (end < lines.length && !isTop(lines[end])) end += 1;
+const block = lines.slice(start, end);
+const blockPr = block.findIndex((l) => l.includes('SCAN pr VIRTUAL TABLE INDEX'));
+const blockEv = block.findIndex((l) => l.includes('SEARCH e '));
+same(blockPr >= 0 && blockEv > blockPr, true, 'pr outer before e:\n' + block.join('\n'));
+""")
+
 
 class Rule(unittest.TestCase):
     def test_who_is_reminded_and_who_is_told_at_each_minute(self):
