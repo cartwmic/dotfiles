@@ -1108,48 +1108,59 @@ class PlaneItemTests(unittest.TestCase):
     def test_saved_board_list_reuses_unchanged_board_and_invalidates_on_change_delete_ttl_and_full_read(self):
         for n, item in enumerate(self.state["items"]):
             item["updated_at"] = "2027-01-01T10:0%d:00Z" % n
+        card_id = "a" * 32
+        self.state["comments"]["item-4"] = [{"id": "c-wait", "created_at": "2027-01-01T10:03:00Z", "comment_html": f"<p>Waits for: owner, until card {card_id}</p>"}]
         home = Path(self.tmp.name) / ".t3"
         self.ended_review(home)
         t3_store.add(home, "orchestration_v2_projection_threads", thread_id="th-1", created_at="01", title="th-1",
                      archived_at=None, deleted_at=None, payload_json="{}")
         t3_store.add(home, "orchestration_v2_projection_messages", message_id="m1", thread_id="th-1", role="user",
-                     created_at="2027-01-01T10:00:00Z", payload_json=json.dumps({"createdBy": "user", "text": "Job: WORK-1"}))
+                     created_at="2027-01-01T10:00:00Z", payload_json=json.dumps({"createdBy": "agent", "text": "Job: WORK-1"}))
         t3_store.add(home, "orchestration_v2_projection_runs", thread_id="th-1", status="completed", completed_at="01", payload_json="{}")
+        t3_store.add(home, "workflow_steps", run_id=card_id, name="ask", status="completed", result_json="{}")
         env = self.env(XDG_STATE_HOME=self.tmp.name, AGENT_COORDINATOR_THREAD_ID="co")
         def run_list(*extra_args):
             self.state["requests"].clear()
-            r = inproc.run(SCRIPT, "list", "WORK", "--leads", "--assignments", "--json", *extra_args, env=env)
+            r = inproc.run(SCRIPT, "list", "WORK", "--leads", "--assignments", "--json", "--chat", "th-1", *extra_args, env=env)
             self.assertEqual(r.returncode, 0, r.stderr)
             reqs = [path for _, path in self.state["requests"]]
             return json.loads(r.stdout), reqs, self.rows()[-1].get("board_cache")
         first, reqs1, c1 = run_list()
         self.assertEqual(c1, "miss")
         self.assertGreater(sum(p.endswith("/issues/") for p in reqs1), 1)
+        by_key = lambda board: {j["key"]: j for j in board["jobs"]}
+        self.assertIn("th-1", by_key(first)["WORK-1"]["workers"])
+        self.assertFalse(by_key(first)["WORK-4"].get("released"))
         second, reqs2, c2 = run_list()
         self.assertEqual((c2, second), ("hit", first))
         self.assertEqual(sum(p.endswith("/issues/") for p in reqs2), 1)
         self.assertEqual(sum(p.endswith("/states/") or p.endswith("/labels/") for p in reqs2), 0)
-        # Changing an item's updated_at invalidates the cache.
+        t3_store.add(home, "orchestration_v2_projection_messages", message_id="m2", thread_id="th-1", role="user",
+                     created_at="2027-01-01T10:06:00Z", payload_json=json.dumps({"createdBy": "agent", "senderThreadId": "co", "text": "Job: WORK-3"}))
+        t3_store.add(home, "workflow_steps", run_id=card_id, name="reply", status="completed",
+                     result_json=json.dumps({"ok": True, "release": True}))
+        moved, reqs_moved, c_moved = run_list()
+        self.assertEqual(c_moved, "hit")
+        self.assertEqual(sum(p.endswith("/issues/") for p in reqs_moved), 1)
+        self.assertNotIn("th-1", by_key(moved)["WORK-1"]["workers"])
+        self.assertIn("th-1", by_key(moved)["WORK-3"]["workers"])
+        self.assertTrue(by_key(moved)["WORK-4"].get("released"))
         self.state["items"][0]["priority"] = "urgent"
         self.state["items"][0]["updated_at"] = "2027-01-01T10:10:00Z"
         third, _, c3 = run_list()
         self.assertEqual(c3, "miss")
-        self.assertEqual({j["key"]: j["priority"] for j in third["jobs"]}["WORK-1"], "urgent")
-        # Deleting an OLDER item (newest updated_at unchanged, total_count drops) invalidates the cache.
+        self.assertEqual(by_key(third)["WORK-1"]["priority"], "urgent")
         self.state["items"] = [i for i in self.state["items"] if i["sequence_id"] != 2]
         fourth, _, c4 = run_list()
         self.assertEqual(c4, "miss")
-        self.assertNotIn("WORK-2", {j["key"] for j in fourth["jobs"]})
-        # A --priorities-since full read always bypasses the cache even when mark is unchanged.
+        self.assertNotIn("WORK-2", by_key(fourth))
         fifth, reqs5, c5 = run_list("--priorities-since", "2027-01-01T00:00:00Z")
         self.assertEqual(c5, "full")
         self.assertGreater(sum(p.endswith("/issues/") for p in reqs5), 1)
-        # Corrupt cache file falls back cleanly to a fresh read.
         cache_file = self.log.parent / "plane-board-cache" / (PROJECT + ".json")
         cache_file.write_text("{corrupt")
         _, _, c6 = run_list()
         self.assertEqual(c6, "miss")
-        # Expired cache (> 600s old) refreshes cleanly.
         saved = json.loads(cache_file.read_text())
         saved["saved_at"] -= 601
         cache_file.write_text(json.dumps(saved))
