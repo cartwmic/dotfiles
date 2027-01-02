@@ -854,7 +854,7 @@ class PlaneItemTests(unittest.TestCase):
         sign_in_file.write_text("secret-signin-42\n")
         env = self.env(OWNER_SIGN_IN_FILE=str(sign_in_file))
         msgs = [
-            ("t", "owner-any", "user", "user", "2027-01-06T01:00:00.000Z", "do the thing we talked about"),
+            ("t", "owner-any", "user", "user", "2027-01-06T01:00:00.000Z", None),
             ("t", "message:mcp:client%3Asecret-signin-42:v1", "user", "agent", "2027-01-06T01:01:00.000Z", "voice priority"),
             ("t", "agent-msg", "user", "agent", "2027-01-06T01:02:00.000Z", "Set WORK-1 to high"),
             ("t", "sys-msg", "user", "system", "2027-01-06T01:03:00.000Z", "Set WORK-1 to high"),
@@ -863,8 +863,9 @@ class PlaneItemTests(unittest.TestCase):
             ("t", "after-board", "user", "user", "2027-01-06T10:01:00.000Z", "make it high"),
         ]
         for tid, mid, role, by, at, text in msgs:
+            payload = {"createdBy": by} if text is None else {"createdBy": by, "text": text}
             t3_store.add(store, "orchestration_v2_projection_messages", message_id=mid, thread_id=tid, role=role,
-                         created_at=at, payload_json=json.dumps({"createdBy": by, "text": text}))
+                         created_at=at, payload_json=json.dumps(payload))
         r_ok = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/owner-any", env=env)
         self.assertEqual((r_ok.returncode, self.state["items"][0]["priority"]), (0, "high"), r_ok.stderr)
         self.assertEqual((self.rows()[-1].get("priority"), self.rows()[-1].get("said"), self.rows()[-1].get("message_at")),
@@ -874,6 +875,19 @@ class PlaneItemTests(unittest.TestCase):
         raw_voice_log = self.log.read_text().splitlines()[-1]
         self.assertNotIn("secret-signin-42", raw_voice_log)
         self.assertIn("owner's assistant", raw_voice_log)
+        # Durable verification: deleting the chat messages AND rotating the voice-assistant sign-in keeps both verified relays intact,
+        # while copying WORK-1's note onto WORK-2 does not match WORK-2's digest.
+        with sqlite3.connect(store / "userdata/statev2.sqlite") as db:
+            db.execute("DELETE FROM orchestration_v2_projection_messages WHERE message_id IN ('owner-any', 'message:mcp:client%3Asecret-signin-42:v1')")
+        sign_in_file.write_text("rotated-signin-99\n")
+        durable_events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=env).stdout)["events"]
+        self.assertEqual([(e["to"], e["by"]) for e in durable_events], [("high", "owner"), ("urgent", "owner")])
+        self.state["comments"]["item-2"] = list(self.state["comments"]["item-1"])
+        self.assertEqual(json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=env).stdout)["events"], [])
+        self.state["comments"]["item-2"] = []
+        sign_in_file.write_text("secret-signin-42\n")
+        t3_store.add(store, "orchestration_v2_projection_messages", message_id="owner-any", thread_id="t", role="user",
+                     created_at="2027-01-06T01:00:00.000Z", payload_json=json.dumps({"createdBy": "user"}))
         for bad_ptr, err_hint in (
             ("t3:t/missing-id", "was not found"),
             ("t3:wrong-thread/owner-any", "could not be verified"),
@@ -922,6 +936,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([(e["to"], e["by"]) for e in hist2], [("medium", "owner"), ("urgent", "owner")])
         missing_home = Path(self.tmp.name) / "no-t3"
         missing_home.mkdir()
+        self.state["comments"]["item-1"] = [{"id": "unrecorded", "created_at": "2027-01-06T11:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:t/subsec</p>"}]
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env(T3CODE_HOME=str(missing_home))).returncode, 1)
         bad_home = Path(self.tmp.name) / "corrupt-t3"
         (bad_home / "userdata").mkdir(parents=True)
