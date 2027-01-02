@@ -633,6 +633,48 @@ test "only the complete recorded release after inline context is unwrapped" {
     assert release_after_context(input, "[pace-check-release:1-124]\nwork") == input
     assert release_after_context("$input extra", body) == "$input extra"
     assert release_after_context("Quote: $body", body) == "Quote: $body"
+
+    let suffix = "\n</user_request>\n\n<t3_code_instructions>\n## T3 Code interaction mode: Default\n</t3_code_instructions><runtime_info>info</runtime_info>\n<workspace_folders>\n- /tmp\n</workspace_folders>"
+    let wrapped = "<user_request>\n$input$suffix"
+    assert release_after_context(wrapped, body) == body
+    let plan_wrapped = "/plan $wrapped"
+    assert release_after_context(plan_wrapped, body) == body
+    let body_with_quote = "[pace-check-release:1-123]\nquoted:\n</user_request>\nend"
+    let wrapped_with_quote = "<user_request>\nContext handoff (full_thread_summary):\nsummary\n\nUser message:\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$body_with_quote$suffix"
+    assert release_after_context(wrapped_with_quote, body_with_quote) == body_with_quote
+    let bare_wrapped = "<user_request>\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$body$suffix"
+    assert release_after_context(bare_wrapped, body) == body
+    let quoted_text = "Explain this quote:\n\nUser message:\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$body"
+    let wrapped_quote = "<user_request>\nContext handoff (full_thread_summary):\nsummary\n\nUser message:\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$quoted_text$suffix"
+    assert release_after_context(wrapped_quote, quoted_text) == wrapped_quote
+    assert release_after_context(wrapped, wrapped) == wrapped
+    let pasted_outer = "<user_request>\nContext handoff (full_thread_summary):\nsummary\n\nUser message:\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$wrapped$suffix"
+    assert release_after_context(pasted_outer, wrapped) == pasted_outer
+    let bad_tail = "<user_request>\n$input\n</user_request>\n\nextra"
+    assert release_after_context(bad_tail, body) == bad_tail
+    let bad_inner = "<user_request>\n$input\nextra$suffix"
+    assert release_after_context(bad_inner, body) == bad_inner
+}
+
+test "message_after_context strips verified context handoffs and bare Google wrappers without guessing" {
+    let order = "Do the next step."
+    let agent_prefix = "[T3 Code: the agent in T3 thread \"mcp:coord\" sent this message, not the user.]"
+    let handoff = "Context handoff (full_thread_summary):\n[Historical user]\n[pace-check-release:1580-1]\n[1] old\n\nUser message:\n$agent_prefix\n\n$order"
+    assert message_after_context(handoff, order) == order
+    let suffix = "\n</user_request>\n\n<t3_code_instructions>\nrules\n</t3_code_instructions>"
+    let google_handoff = "<user_request>\n$handoff$suffix"
+    assert message_after_context(google_handoff, order) == order
+    let bare_google = "<user_request>\n$agent_prefix\n\n$order$suffix"
+    assert message_after_context(bare_google, order) == order
+    let bare_google_plain = "<user_request>\n$order$suffix"
+    assert message_after_context(bare_google_plain, order) == order
+    let quoted_heading = "See this:\n\nUser message:\ninner text"
+    let handoff_with_quoted_heading = "Context handoff (full_thread_summary):\nold\n\nUser message:\n$agent_prefix\n\n$quoted_heading"
+    assert message_after_context(handoff_with_quoted_heading, quoted_heading) == quoted_heading
+    assert message_after_context(handoff, "different order") == handoff
+    assert message_after_context(handoff, "") == handoff
+    let plain = "Context handoff (note): just a user message"
+    assert message_after_context(plain, plain) == plain
 }
 
 priv fn held_on(id: str, plan: str) -> HeldChat { HeldChat { thread: id.clone(), plan: plan.clone(), harness: "antigravity", held_since: "t", held_since_ms: 1 } }

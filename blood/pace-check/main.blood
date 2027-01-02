@@ -1303,7 +1303,7 @@ test "only the pending release at the start of an unwrapped message resumes the 
 }
 
 priv fn save_held_message(paths: Paths, mut queue: HoldQueue, thread_id: str, harness: str, plan: str, utc: str, now_ms: i64, prompt: str, latest_msg: LatestMessage, coord_id: str, ag_step_id: str) -> Option<str> needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
-    let base_clean = strip_t3_wrapper(prompt)
+    let base_clean = strip_t3_wrapper(message_after_context(prompt, latest_msg.text))
     let base_key = base_clean.trim()
     let msg_matches_sql = !latest_msg.message_id.is_empty()
         && (latest_msg.text.is_empty() || strip_t3_wrapper(latest_msg.text).trim() == base_key)
