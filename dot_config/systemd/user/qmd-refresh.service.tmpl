@@ -25,6 +25,8 @@ Environment=QMD_REFRESH_LOG_DIR=%h/.local/state/qmd-refresh
 # So: at most 2 cores, and only CPU time nothing else wants. It makes the embed slower; it does not stop it.
 CPUQuota=200%
 CPUSchedulingPolicy=idle
+# The files it reads would otherwise stay in memory (peaks of 6 to 11 GB). This slows and reclaims; it ends nothing.
+MemoryHigh=1G
 # The approval row (qmd-refresh in ~/.config/agent-harness/schedule-approvals.yaml) is the off switch: exit 1 here skips the run quietly.
 ExecCondition=/usr/bin/env python3 -I %h/.local/user_scripts/qmd_refresh_check.py enabled
 # Status 75 (another refresh holds the lock, or heavy-gate gave up waiting) is a skip, not a failure; the next tick tries again.
