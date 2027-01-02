@@ -611,18 +611,22 @@ same(sorted(byId), sorted(Object.fromEntries(legacyRows.map((r) => [r.thread_id,
         scenario("lead-repeat-cross-join", r"""
 const {LEADS_SQL} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const sql = LEADS_SQL(at(0), at(-45), new Set());
-const lines = execFileSync('sqlite3', ['-readonly', t3MadeDb(), 'EXPLAIN QUERY PLAN ' + sql], {encoding: 'utf8'}).split('\n');
-const isTop = (l) => l.startsWith('|--') || l.startsWith('`--');
-const prIdx = lines.findIndex((l) => l.includes('SCAN pr VIRTUAL TABLE INDEX'));
-if (prIdx < 0) fail('missing SCAN pr line in plan:\n' + lines.join('\n'));
-let start = prIdx;
-while (start > 0 && !isTop(lines[start])) start -= 1;
-let end = prIdx + 1;
-while (end < lines.length && !isTop(lines[end])) end += 1;
-const block = lines.slice(start, end);
-const blockPr = block.findIndex((l) => l.includes('SCAN pr VIRTUAL TABLE INDEX'));
-const blockEv = block.findIndex((l) => l.includes('SEARCH e '));
-same(blockPr >= 0 && blockEv > blockPr, true, 'pr outer before e:\n' + block.join('\n'));
+const assertIndexedRepeatPlan = (dbPath, label) => {
+  const lines = execFileSync('sqlite3', ['-readonly', dbPath, 'EXPLAIN QUERY PLAN ' + sql], {encoding: 'utf8'}).split('\n');
+  const isTop = (l) => l.startsWith('|--') || l.startsWith('`--');
+  const prIdx = lines.findIndex((l) => l.includes('SCAN pr VIRTUAL TABLE INDEX'));
+  if (prIdx < 0) fail(`missing SCAN pr line in ${label} plan:\n` + lines.join('\n'));
+  let start = prIdx;
+  while (start > 0 && !isTop(lines[start])) start -= 1;
+  let end = prIdx + 1;
+  while (end < lines.length && !isTop(lines[end])) end += 1;
+  const block = lines.slice(start, end);
+  const blockPr = block.findIndex((l) => l.includes('SCAN pr VIRTUAL TABLE INDEX'));
+  const blockEv = block.findIndex((l) => /SEARCH e USING INDEX (?:idx_orchestration_events_agent_stream_sequence|idx_orch_events_stream_sequence)\b/.test(l));
+  const blockRun = block.findIndex((l) => l.includes('SEARCH orchestration_events USING INDEX orchestration_events_v2_run_updated_idx'));
+  same(blockPr >= 0 && blockEv > blockPr && blockRun > blockPr, true, `${label}: pr outer before indexed e and run.updated:\n` + block.join('\n'));
+};
+assertIndexedRepeatPlan(t3MadeDb(), 't3MadeDb');
 
 const pr = (state, checksState, checksPending) => ({
   pullRequests: [{number: 1, repository: 'cartwmic/dotfiles', host: 'github.com', snapshot: {state, checksState}, watch: {checksPending, startedAt: at(-20), headSha: 'abc'}}],
@@ -639,6 +643,7 @@ makeT3Db(t3DbFile, {
   runs: inertThreads.map((t, i) => ({id: 'r-' + i, thread: t.id, ordinal: 1, status: 'completed', completedAt: at(-10)})),
   messages: inertThreads.map((t, i) => ({id: 'm-' + i, thread: t.id, run: 'r-' + i, role: 'user', at: T0 - 20 * MIN, text: LEAD})),
 });
+assertIndexedRepeatPlan(t3DbFile, 't3DbFile');
 const runWithVmSteps = (query) => {
   const out = execFileSync('sqlite3', ['-readonly', '-cmd', '.stats vmstep', '-json', t3DbFile, query], {encoding: 'utf8'});
   const match = out.match(/(?:^|\n)VM-steps:\s*(\d+)\s*$/);
@@ -668,7 +673,7 @@ const insertEvents = (threadIds, countPerType) => {
 insertEvents(inertThreads.map((t) => t.id), 40);
 const inertLoaded = runWithVmSteps(sql);
 same(Object.fromEntries(inertLoaded.rows.map((r) => [r.thread_id, r.repeat])), expectedInert, 'inert threads return null repeat with 600 events');
-same(inertLoaded.vmSteps, inertBaseline.vmSteps, 'adding 600 orchestration_events rows adds zero VM steps for inert threads');
+same(inertLoaded.vmSteps, inertBaseline.vmSteps, 'adding 600 orchestration_events rows adds zero VM steps for inert threads on the indexed plan');
 
 makeT3Db(t3DbFile, {
   threads: [{id: 'finished-pr', title: 'Finished PR', payload: pr('open', 'passing', 0)}],
@@ -679,25 +684,34 @@ execFileSync('sqlite3', ['-bail', t3DbFile], {
   input: `INSERT INTO orchestration_events VALUES (NULL, 'unrelated-thread', 2, 'thread', 'thread.other', '${at(-18)}', '{}');`,
 });
 const finishedBaseline = runWithVmSteps(sql);
-const runUpdatedOnly = ['BEGIN;'];
-for (let i = 0; i < 200; i += 1) {
-  runUpdatedOnly.push(`INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'run.updated', '${at(-15)}', '{"status":"completed"}');`);
-}
-runUpdatedOnly.push('COMMIT;');
-execFileSync('sqlite3', ['-bail', t3DbFile], {input: runUpdatedOnly.join('\n')});
-const finishedAfterRunUpdated = runWithVmSteps(sql);
-same(finishedAfterRunUpdated.vmSteps > finishedBaseline.vmSteps + 200, true,
-  `positive control (run.updated) must increase VM steps: baseline=${finishedBaseline.vmSteps}, loaded=${finishedAfterRunUpdated.vmSteps}`);
-
 const otherEvents = ['BEGIN;'];
 for (let i = 0; i < 200; i += 1) {
-  otherEvents.push(`INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'thread.other', '${at(-12)}', '{}');`);
+  otherEvents.push(`INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'thread.other', '${at(-16)}', '{}');`);
 }
 otherEvents.push('COMMIT;');
 execFileSync('sqlite3', ['-bail', t3DbFile], {input: otherEvents.join('\n')});
 const finishedAfterOther = runWithVmSteps(sql);
-same(finishedAfterOther.vmSteps > finishedAfterRunUpdated.vmSteps + 200, true,
-  `positive control (event-type filtered e scan) must increase VM steps: before=${finishedAfterRunUpdated.vmSteps}, after=${finishedAfterOther.vmSteps}`);
+const deltaOther = finishedAfterOther.vmSteps - finishedBaseline.vmSteps;
+same(deltaOther > 200, true,
+  `positive control (idx_orchestration_events_agent_stream_sequence e scan only) must increase VM steps: baseline=${finishedBaseline.vmSteps}, loaded=${finishedAfterOther.vmSteps}`);
+
+execFileSync('sqlite3', ['-bail', t3DbFile], {
+  input: `INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'run.updated', '${at(-15)}', '{"status":"running"}');`,
+});
+const finishedAfterRunning = runWithVmSteps(sql);
+same(finishedAfterOther.vmSteps - finishedAfterRunning.vmSteps > 200, true,
+  `positive control (run.updated high-water cutoff skips earlier thread.other rows in e): before=${finishedAfterOther.vmSteps}, after=${finishedAfterRunning.vmSteps}`);
+
+const runUpdatedOnly = ['BEGIN;'];
+for (let i = 0; i < 200; i += 1) {
+  runUpdatedOnly.push(`INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'run.updated', '${at(-14)}', '{"status":"completed"}');`);
+}
+runUpdatedOnly.push('COMMIT;');
+execFileSync('sqlite3', ['-bail', t3DbFile], {input: runUpdatedOnly.join('\n')});
+const finishedAfterRunUpdated = runWithVmSteps(sql);
+const deltaRunUpdated = finishedAfterRunUpdated.vmSteps - finishedAfterRunning.vmSteps;
+same(deltaRunUpdated > deltaOther + 200, true,
+  `positive control (orchestration_events_v2_run_updated_idx scan adds work beyond outer e scan): deltaRunUpdated=${deltaRunUpdated}, deltaOther=${deltaOther}`);
 """)
 
 

@@ -208,8 +208,8 @@ function emptyT3Bytes() {
     const made = path.join(tmpRoot, 'empty-t3-schema.sqlite');
     fs.rmSync(made, { force: true });
     const providerThreads = execFileSync('sqlite3', [t3MadeDb(), '.schema orchestration_v2_projection_provider_threads'], { encoding: 'utf8' }); // T3's own words for the table
-    const runsIndexes = execFileSync('sqlite3', [t3MadeDb(), "SELECT sql || ';' FROM sqlite_master WHERE type = 'index' AND name IN ('orchestration_v2_projection_runs_thread_status_idx', 'orchestration_v2_projection_runs_last_executed_idx') ORDER BY name;"], { encoding: 'utf8' });
-    execFileSync('sqlite3', ['-bail', made], { input: T3_SCHEMA + providerThreads + "ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT NOT NULL DEFAULT '{}';\n" + runsIndexes });
+    const t3Indexes = execFileSync('sqlite3', [t3MadeDb(), "SELECT sql || ';' FROM sqlite_master WHERE type = 'index' AND name IN ('idx_orch_events_stream_sequence', 'idx_orchestration_events_agent_stream_sequence', 'orchestration_v2_projection_runs_thread_status_idx', 'orchestration_v2_projection_runs_last_executed_idx') ORDER BY name;"], { encoding: 'utf8' });
+    execFileSync('sqlite3', ['-bail', made], { input: T3_SCHEMA + providerThreads + "ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT NOT NULL DEFAULT '{}';\n" + t3Indexes });
     cache[key] = fs.readFileSync(made);
   }
   return cache[key];
@@ -236,7 +236,6 @@ function makeT3Db(file, rows = {}) {
   const sqlv = (v) => (typeof v === 'number' ? String(v) : sqlq(v));
   const insertRow = (table, cols) => `INSERT INTO ${table} (${Object.keys(cols).join(', ')}) VALUES (${Object.values(cols).map(sqlv).join(', ')});`;
   for (const [i, r] of (rows.runs || []).entries()) sql.push(insertRow('orchestration_v2_projection_runs', { run_id: r.id, thread_id: r.thread, status: r.status || 'running', completed_at: r.completedAt !== undefined ? r.completedAt : (r.done ? minsAgo(1) : null), ordinal: r.ordinal ?? i, requested_at: null, payload_json: JSON.stringify(r.payload || {}) }));
-  // messages {id, thread, run, role, at (ms since epoch), createdBy, text, streaming, extra (payload fields)}; tasks {thread, enabled}
   for (const m of rows.messages || []) sql.push(insertRow('orchestration_v2_projection_messages', { message_id: m.id, thread_id: m.thread, run_id: m.run ?? null, node_id: null, role: m.role || 'assistant', streaming: m.streaming ? 1 : 0, created_at: new Date(m.at).toISOString(), updated_at: new Date(m.at).toISOString(), payload_json: JSON.stringify({ createdBy: m.createdBy ?? 'agent', text: m.text ?? 'a message', ...(m.extra || {}) }) }));
   for (const [i, k] of (rows.tasks || []).entries()) sql.push(`INSERT INTO scheduled_tasks VALUES ('task${i}', ${sqlq(k.thread)}, ${k.enabled === false ? 0 : 1});`);
   for (const e of rows.watchEvents ?? []) sql.push(`INSERT INTO orchestration_events VALUES (NULL, ${sqlq(e.thread)}, 2, 'thread', ${sqlq(e.type ?? 'thread.pull-request-link-updated')}, ${sqlq(e.time)}, ${sqlq(JSON.stringify(e.link))});`);
