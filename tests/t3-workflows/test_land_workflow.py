@@ -1527,6 +1527,8 @@ assert.equal('silentNotice' in defaultReviewLaunch, false);
 assert.equal(defaultReview.outcome, 'reviewed');
 assert.equal(defaultReview.sends.length, 1);
 assert.equal(defaultReview.sends[0].thread, 'lead-thread');
+assert.match(defaultReview.sends[0].body, /ended: reviewed\./);
+assert(defaultReview.sends[0].body.includes(defaultReview.summary));
 assert(defaultReview.trace.some(r => r.action === 'review' && r.stage === 'result' && r.outcome === 'reviewed'));
 
 const silentReview = await review(7, silentEnv);
@@ -1587,11 +1589,14 @@ assert.equal('silentNotice' in defaultRefused.payload, false);
 assert.equal(defaultRefused.outcome, 'refused');
 assert.equal(defaultRefused.sends.length, 1);
 assert.equal(defaultRefused.sends[0].thread, 'lead-thread');
+assert.match(defaultRefused.sends[0].body, /ended: refused\./);
+assert(defaultRefused.sends[0].body.includes(defaultRefused.summary));
 assert(defaultRefused.trace.some(r => r.action === 'end-notice' && r.outcome === 'sent'));
 
 const explicitFalseRefused = await reject('', /./, [7], '', { notifyThreadId: 'lead-thread', silentNotice: false, change: withFinding({ serious: true }) });
 assert.equal(explicitFalseRefused.sends.length, 1);
 assert.equal(explicitFalseRefused.sends[0].thread, 'lead-thread');
+assert.match(explicitFalseRefused.sends[0].body, /ended: refused\./);
 assert(explicitFalseRefused.trace.some(r => r.action === 'end-notice' && r.outcome === 'sent'));
 
 const defaultMerged = await launchLand(defaultEnv, ['7']);
@@ -1599,6 +1604,7 @@ assert.equal('silentNotice' in defaultMerged.payload, false);
 assert.equal(defaultMerged.outcome, 'merged');
 assert.equal(defaultMerged.sends.length, 1);
 assert.equal(defaultMerged.sends[0].thread, 'coord-thread');
+assert.match(defaultMerged.sends[0].body, /Merged /);
 
 const silentRefused = await launchLand(silentEnv, ['7'], { change: withFinding({ serious: true }) });
 assert.equal(silentRefused.payload.silentNotice, true);
