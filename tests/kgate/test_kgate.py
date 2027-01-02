@@ -8581,7 +8581,7 @@ esac
 """)
             for f in ("ssh", "systemctl"):
                 (root / f).chmod(0o755)
-            deadline = int(time.time()) + 20
+            deadline = int(time.time()) + 120
             log = root / "job.log"
             env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=tmp, KGATE_SSH="fake",
                        LIVE_READY=str(root / "worker-running"), KGATE_SCRIPT=os.path.abspath(SCRIPT),
@@ -8589,12 +8589,16 @@ esac
                        PATH=tmp + ":" + os.environ["PATH"])
             result = subprocess.run([sys.executable, SCRIPT, "idle", "node", "host", str(deadline), log],
                                     env=env, cwd=repo, capture_output=True, text=True, timeout=60)
-            self.assertEqual(result.returncode, 75, result.stderr + "\nLOG:\n" + log.read_text())
-            self.assertTrue((root / "worker-running").exists(), result.stderr + "\nLOG:\n" + log.read_text())
+            job_log = log.read_text()
+            self.assertEqual(result.returncode, 75, result.stderr + "\nLOG:\n" + job_log)
+            self.assertTrue((root / "worker-running").exists(), result.stderr + "\nLOG:\n" + job_log)
             self.assertTrue((root / "stop-delivered").exists(), result.stderr)
             self.assertIn("database 5m p99 121.0 ms over 50 ms on node", result.stderr)
-            self.assertNotIn("nightly case:", log.read_text())
-            self.assertNotIn("SIGTERM", log.read_text())
+            running_pod = (root / "running-pod").read_text()
+            self.assertIn(f"kgate[{running_pod}]: end 1 exit 75", job_log)
+            self.assertNotIn("nightly deadline reached", job_log)
+            self.assertNotIn("nightly case:", job_log)
+            self.assertNotIn("SIGTERM", job_log)
 
     @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")
     def test_waiting_command_takes_the_slot_released_by_the_night_worker(self):
