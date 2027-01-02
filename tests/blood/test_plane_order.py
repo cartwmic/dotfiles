@@ -329,6 +329,9 @@ class PlaneOrder(unittest.TestCase):
         self.history("low", ("2026-12-30T10:05:10Z", "urgent", "owner"), ("2026-12-30T10:05:40Z", "low", "agents"))
 
     def test_a_refused_put_back_keeps_the_owners_order_and_runs_the_warning_clock(self):
+        notice = self.dir / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
+        notice.parent.mkdir(parents=True)
+        notice.write_text("import sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '|' + sys.stdin.read() + '\\n')\n" % str(self.dir / "warned"))
         self.jobs[2]["priority"], self.jobs[0]["priority"] = "medium", "urgent"
         self.run_it()
         self.jobs[0]["priority"], self.newest = "low", "2026-12-30T10:06:00Z"
@@ -348,8 +351,7 @@ class PlaneOrder(unittest.TestCase):
             self.assertIn("JOB-1", last["error"])
             self.assertGreater(json.loads(st_path.read_text())["put_back_since_ms"], 0)
         # Backdate both put_back_since_ms and a second job's partial progress failure past 30 minutes: BOTH notices must fire.
-        self.jobs[1]["group"] = "started"
-        self.progress = [{"key": "JOB-1", "requested": True, "open": 0, "merged": 0, "live": 0, "accounted": False}]
+        (self.dir / "facts").write_text(json.dumps([dict(key="JOB-1", requested=True), dict(key="JOB-3", requested=True)]))
         st = json.loads(st_path.read_text())
         past = int(time.time() * 1000) - 31 * 60 * 1000
         st["put_back_since_ms"], st["told_put_back"] = past, False
@@ -357,14 +359,12 @@ class PlaneOrder(unittest.TestCase):
         st["progress_told"] = []
         st_path.write_text(json.dumps(st))
         self.assertEqual(self.run_it().returncode, 1)
-        notices = (self.dir / "notices").read_text()
-        self.assertIn("URGENT: Plane still shows a priority that the owner did not choose for 30 minutes (JOB-1)", notices)
-        self.assertIn("coordinator now:", notices)
-        self.assertIn("progress of JOB-2 could not be read", notices)
-        self.assertIn("coordinator routine:", notices)
+        warned = (self.dir / "warned").read_text()
+        self.assertIn("coordinator now|URGENT: Plane still shows a priority that the owner did not choose for 30 minutes (JOB-1)", warned)
+        self.assertIn("coordinator routine|Plane progress could not be read for 30 minutes", warned)
+        self.assertIn("JOB-2", warned)
         (self.dir / "refused").unlink()
-        self.progress = [{"key": "JOB-1", "requested": True, "open": 0, "merged": 0, "live": 0, "accounted": False},
-                         {"key": "JOB-2", "requested": True, "open": 0, "merged": 0, "live": 0, "accounted": False}]
+        (self.dir / "facts").unlink()
         self.assertEqual((self.run_it().returncode, json.loads(st_path.read_text())["put_back_since_ms"]), (0, 0))
 
     def assert_put_back(self):
