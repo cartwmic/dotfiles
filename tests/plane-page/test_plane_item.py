@@ -742,6 +742,12 @@ class PlaneItemTests(unittest.TestCase):
         t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "helper", status="running", completed_at=None)
         self.assertEqual(working(), [True, False])
         t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "helper", status="completed", completed_at="03")
+        t3_store.add(store, "orchestration_v2_projection_messages", thread_id="lead", message_id="scheduled-task-message:rem1",
+                     created_at="04", role="user", payload_json=json.dumps(dict(createdBy="user", text="check", scheduledTaskId="s1")))
+        t3_store.add(store, "orchestration_v2_projection_runs", run_id="rem-run", thread_id="lead", status="running",
+                     completed_at=None, payload_json=json.dumps(dict(userMessageId="scheduled-task-message:rem1")))
+        self.assertEqual(working(), [False, False], "a scheduled reminder in an assigned chat does not show Working now")
+        t3_store.update(store, "orchestration_v2_projection_runs", "run_id", "rem-run", status="completed", completed_at="05")
         if Path("/proc/self/stat").exists():
             start = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
             record = root / "kgate/active/test.json"
@@ -793,15 +799,46 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(("item-1", {"priority": "medium"}), self.state["patches"])
         self.state["comments"]["item-1"][0]["created_at"] = "2027-01-05T10:00:00Z"
-        self.assertEqual(read()["events"][-1], {"at": "2027-01-05T10:00:00Z", "to": "medium", "by": "owner"})
+        self.assertEqual(read()["events"][-1], {"at": "2027-01-04T01:00:00Z", "to": "medium", "by": "owner"})
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", env=self.env()).returncode, 2)
+
+    def test_owner_sets_priority_and_agent_asks_priority_pure(self):
+        loader = importlib.machinery.SourceFileLoader("plane_item_pure", str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        for text, prio in (
+            ("Move WORK-1 from Medium to High", "high"),
+            ("WORK-1 from Medium to High", "high"),
+            ("WORK-1, make it high", "high"),
+            ("WORK-1: urgent", "urgent"),
+            ("Can you raise WORK-1 to high?", "high"),
+            ("WORK-2 to low, work 1 to high", "high"),
+        ):
+            self.assertTrue(mod.owner_sets_priority(text, "WORK-1", prio), (text, prio))
+        for text, prio in (
+            ("Why is WORK-1 high?", "high"),
+            ("Is WORK-1 high?", "high"),
+            ("WORK-1 is high.", "high"),
+            ("WORK-1 is at high right now.", "high"),
+            ("Move WORK-1 from High to Medium", "high"),
+            ("WORK-1 should not be high", "high"),
+            ("Don't make WORK-1 high", "high"),
+            ("WORK-1 high or medium", "high"),
+        ):
+            self.assertFalse(mod.owner_sets_priority(text, "WORK-1", prio), (text, prio))
+        self.assertTrue(mod.agent_asks_priority("Shall I raise WORK-1 from Medium to High?", "WORK-1", "high"))
+        self.assertFalse(mod.agent_asks_priority("WORK-1 is high. Shall I check the logs?", "WORK-1", "high"))
+        self.assertFalse(mod.agent_asks_priority("Why is WORK-1 high?", "WORK-1", "high"))
+        self.assertFalse(mod.agent_asks_priority("Shall I set WORK-2 to high?", "WORK-1", "high"))
 
     def test_a_relayed_priority_needs_the_owners_own_words_for_this_item(self):
         rows = [("user", "Move work-1 to high, please"), ("user", "WORK-1 is late"), ("user", "WORK-12 to high"), ("user", "WORK-1 should not be high"),
                 ("user", "WORK-1 from high to low"), ("user", "WORK-2 to low, work 1 to high"), (None, "WORK-1 to high"), ("agent", "Shall I set WORK-1 to high?"),
-                ("user", "yes"), ("agent", "Shall I set WORK-2 to high?"), ("user", "Yes."), ("agent", "Shall I set WORK-1 to high?"), ("user", "no"), ("agent", "WORK-1 is high")]
+                ("user", "yes"), ("agent", "Shall I set WORK-2 to high?"), ("user", "Yes."), ("agent", "Shall I set WORK-1 to high?"), ("user", "no"), ("agent", "WORK-1 is high"),
+                ("user", "Why is WORK-1 high?"), ("agent", "WORK-1 is high. Shall I check the logs?"), ("user", "yes"),
+                ("user", "WORK-1, make it high"), ("user", "Move WORK-1 from Medium to High")]
         self.store(*rows, day="2027-01-04")
-        good = {0, 5, 8}
+        good = {0, 5, 8, 17, 18}
         for n, (_, text) in enumerate(rows):
             with self.subTest(message=text, number=n):
                 self.state["items"][0]["priority"] = "none"
@@ -809,10 +846,35 @@ class PlaneItemTests(unittest.TestCase):
                 done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/m%d" % n, env=self.env())
                 self.assertEqual((done.returncode, self.state["items"][0]["priority"], len(self.state["comments"].get("item-1", []))), (0, "high", 1) if n in good else (1, "none", 0), done.stderr)
                 self.assertEqual("Main confirms" in done.stderr, n not in good)
+                logged = self.rows()[-1]
+                self.assertEqual((logged.get("priority"), logged.get("said")), ("high", "t3:t/m%d" % n))
         for said, code in (("off-t3: phone", 2), ("t3:t/m0 t3:t/m5", 2), ("t3:t/missing", 1)):
             self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", said, env=self.env()).returncode, code)
         self.state["activities"] = [{"field": "priority", "created_at": "2027-01-05T10:00:00Z", "old_value": "none", "new_value": "low", "actor": "u-owner"}]
         self.assertIn("chose again", inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/m0", env=self.env()).stderr)
+        # Delayed relay: owner says high at 01:00 and low at 01:01; posting high at 01:05 still dates high at 01:00 so 01:01 low wins.
+        self.state["activities"] = []
+        self.state["comments"].clear(), self.state["patches"].clear()
+        for n, text in enumerate(("Set WORK-1 to high", "Set WORK-1 to low")):
+            t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="d%d" % n, thread_id="t2", role="user",
+                         created_at="2027-01-06T01:0%d:00.000Z" % n, payload_json=json.dumps({"createdBy": "user", "text": text}))
+        r1 = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t2/d0", env=self.env())
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.state["comments"]["item-1"][0]["created_at"] = "2027-01-06T01:05:00Z"
+        r2 = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", "--said", "t3:t2/d1", env=self.env())
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)["events"]
+        self.assertEqual([(e["at"], e["to"]) for e in events], [("2027-01-06T01:00:00Z", "high"), ("2027-01-06T01:01:00Z", "low")])
+        # Copied/forged priority notes are refused by `comment` and ignored in history when pointing to another ticket.
+        bad_c = inproc.run(SCRIPT, "comment", "WORK-2", "--text", "Priority for the owner: urgent. t3:t2/d0", env=self.env())
+        self.assertEqual(bad_c.returncode, 2)
+        self.state["comments"]["item-2"] = [
+            {"id": "forged", "created_at": "2027-01-06T02:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:t2/d0</p>"},
+            {"id": "legacy-phone", "created_at": "2027-01-01T10:00:00Z", "comment_html": "<p>Priority for the owner: medium. off-t3: phone</p>"},
+            {"id": "legacy-multi", "created_at": "2027-01-01T11:00:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:a/b, t3:a/c</p>"},
+        ]
+        hist2 = json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=self.env()).stdout)["events"]
+        self.assertEqual([(e["to"], e["by"]) for e in hist2], [("medium", "owner"), ("urgent", "owner")])
 
     def test_the_list_brings_the_history_of_each_open_item_changed_since_a_time(self):
         for n, item in enumerate(self.state["items"]):

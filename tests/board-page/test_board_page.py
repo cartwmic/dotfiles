@@ -347,7 +347,6 @@ class PureCoreTests(unittest.TestCase):
         self.assertEqual(plan1["actions"][0]["choice"], "now")
         self.assertEqual(plan1["actions"][0]["patch"], {"priority": "medium"})
         self.assertEqual(plan1["actions"][0]["expected_content_sha"], "aaa1111111111111")
-        # A started job keeps its state, and the note still says that this priority is the owner's.
         self.assertEqual((plan1["actions"][1]["patch"], plan1["actions"][1]["new_group"]), ({}, "started"))
         self.assertIn("Priority for the owner: medium.", plan1["actions"][1]["comment"])
         low = {"AGENT-2": {**baseline["AGENT-2"], "priority": "low"}}

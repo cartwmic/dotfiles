@@ -51,7 +51,8 @@ pub struct State {
     pub read_at_ms: i64 = 0
     pub failing_since_ms: i64 = 0
     pub told_stale: bool = false
-    /// Per-job start time (ms) for partial progress failures; cleared individually when a job recovers.
+    pub put_back_since_ms: i64 = 0
+    pub told_put_back: bool = false
     pub progress_failing: Map<str, i64> = Map.new()
     pub progress_told: Vec<str> = []
     pub unsent: Vec<Notice> = []
@@ -330,6 +331,21 @@ pub fn needs_full_read(state: State, newest: str, now_ms: i64) -> bool {
 /// The Coordinator is told once when Plane could not be read for 30 minutes.
 pub fn should_tell_stale(state: State, now_ms: i64) -> bool {
     !state.told_stale && state.failing_since_ms > 0 && now_ms - state.failing_since_ms >= STALE_MS
+}
+
+pub fn should_tell_put_back(state: State, now_ms: i64) -> bool {
+    !state.told_put_back && state.put_back_since_ms > 0 && now_ms - state.put_back_since_ms >= STALE_MS
+}
+
+pub fn put_back_failed_keys(failed: [str]) -> Vec<str> {
+    let keys: Vec<str> = []
+    for item in failed {
+        if item.starts_with("put back ") {
+            let key = item[9u64..item.len()].trim().clone()
+            if !key.is_empty() && !keys.contains(key) { keys.push(key) }
+        }
+    }
+    keys
 }
 
 /// Tracks partial progress failures per job: clears recovered jobs and returns every job that has failed for 30 minutes and has not been reported yet.

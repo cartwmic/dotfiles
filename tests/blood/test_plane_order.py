@@ -333,13 +333,38 @@ class PlaneOrder(unittest.TestCase):
         self.jobs[0]["priority"], self.newest = "low", "2026-12-30T10:06:00Z"
         self.history("low", ("2026-12-30T10:00:00Z", "urgent", "owner"), ("2026-12-30T10:05:00Z", "low", "agents"))
         (self.dir / "refused").touch()
-        state = lambda: json.loads((self.dir / "state/plane-order/state.json").read_text())["failing_since_ms"]
+        st_path = self.dir / "state/plane-order/state.json"
+        # Even if a prior board outage already set told_stale, refused put-back uses its own 30-minute timer and names JOB-1.
+        st = json.loads(st_path.read_text())
+        st["failing_since_ms"], st["told_stale"] = 1_000, True
+        st_path.write_text(json.dumps(st))
         for _ in range(2):
-            self.assertEqual((self.run_it().returncode, self.order()[0]), (1, "mcp:a"))
-            self.assertEqual(json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])["failed"], ["put back JOB-1"])
-            self.assertGreater(state(), 0)
+            run = self.run_it()
+            self.assertEqual((run.returncode, self.order()[0]), (1, "mcp:a"))
+            self.assertIn("JOB-1", run.stderr)
+            last = json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(last["failed"], ["put back JOB-1"])
+            self.assertIn("JOB-1", last["error"])
+            self.assertGreater(json.loads(st_path.read_text())["put_back_since_ms"], 0)
+        # Backdate both put_back_since_ms and a second job's partial progress failure past 30 minutes: BOTH notices must fire.
+        self.jobs[1]["group"] = "started"
+        self.progress = [{"key": "JOB-1", "requested": True, "open": 0, "merged": 0, "live": 0, "accounted": False}]
+        st = json.loads(st_path.read_text())
+        past = int(time.time() * 1000) - 31 * 60 * 1000
+        st["put_back_since_ms"], st["told_put_back"] = past, False
+        st["progress_failing"] = {"JOB-2": past}
+        st["progress_told"] = []
+        st_path.write_text(json.dumps(st))
+        self.assertEqual(self.run_it().returncode, 1)
+        notices = (self.dir / "notices").read_text()
+        self.assertIn("URGENT: Plane still shows a priority that the owner did not choose for 30 minutes (JOB-1)", notices)
+        self.assertIn("coordinator now:", notices)
+        self.assertIn("progress of JOB-2 could not be read", notices)
+        self.assertIn("coordinator routine:", notices)
         (self.dir / "refused").unlink()
-        self.assertEqual((self.run_it().returncode, state()), (0, 0))
+        self.progress = [{"key": "JOB-1", "requested": True, "open": 0, "merged": 0, "live": 0, "accounted": False},
+                         {"key": "JOB-2", "requested": True, "open": 0, "merged": 0, "live": 0, "accounted": False}]
+        self.assertEqual((self.run_it().returncode, json.loads(st_path.read_text())["put_back_since_ms"]), (0, 0))
 
     def assert_put_back(self):
         self.assertEqual(self.run_it().returncode, 0)

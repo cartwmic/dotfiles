@@ -254,3 +254,12 @@ test "unknown non-existent chats are dropped from the saved order and missing re
     let kept = still_unassigned(["the", "mcp:quiet"], [job("A-1", "high", "mcp:real")], ["the"])
     assert kept.len() == 1 && kept[0] == "mcp:quiet"
 }
+
+test "refused priority restoration extracts affected keys and warns on its own 30-minute timer" {
+    assert put_back_failed_keys(["progress A-9", "put back A-1", "put back A-2", "put back A-1"]) == ["A-1", "A-2"]
+    let s = State { failing_since_ms: 1_000, told_stale: true, put_back_since_ms: 10_000, told_put_back: false }
+    assert !should_tell_put_back(s, 1_809_999)
+    assert should_tell_put_back(s, 1_810_000)
+    s.told_put_back = true
+    assert !should_tell_put_back(s, 1_810_000)
+}
