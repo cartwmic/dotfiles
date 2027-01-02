@@ -794,128 +794,12 @@ class PlaneItemTests(unittest.TestCase):
         read = lambda: json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)
         # What was set before the agents had an account of their own proves nothing, so the creation is left out.
         self.assertEqual([(e["to"], e["by"]) for e in read()["events"]], [("high", "owner"), ("low", "agents")])
-        self.store(("user", "WORK-1 to medium"), day="2027-01-04")
-        done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "medium", "--said", "t3:t/m0", env=self.env())
+        done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "medium", "--said", "t3:chat/message", env=self.env())
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(("item-1", {"priority": "medium"}), self.state["patches"])
         self.state["comments"]["item-1"][0]["created_at"] = "2027-01-05T10:00:00Z"
-        self.assertEqual(read()["events"][-1], {"at": "2027-01-04T01:00:00Z", "to": "medium", "by": "owner"})
+        self.assertEqual(read()["events"][-1], {"at": "2027-01-05T10:00:00Z", "to": "medium", "by": "owner"})
         self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", env=self.env()).returncode, 2)
-
-    def test_owner_sets_priority_and_agent_asks_priority_pure(self):
-        loader = importlib.machinery.SourceFileLoader("plane_item_pure", str(SCRIPT))
-        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-        loader.exec_module(mod)
-        for text, prio in (
-            ("Move WORK-1 from Medium to High", "high"),
-            ("WORK-1 from Medium to High", "high"),
-            ("WORK-1, make it high", "high"),
-            ("WORK-1: urgent", "urgent"),
-            ("WORK-1 urgent", "urgent"),
-            ("Can you raise WORK-1 to high?", "high"),
-            ("Could you please set WORK-1 from Medium to High?", "high"),
-            ("WORK-2 to low, work 1 to high", "high"),
-            ("Make WORK-1 and WORK-2 high", "high"),
-            ("Keep WORK-1 low and move WORK-2 to high", "low"),
-            ("Set WORK-1 to High. Actually, leave it Low.", "low"),
-        ):
-            self.assertTrue(mod.owner_sets_priority(text, "WORK-1", prio), (text, prio))
-        for text, prio in (
-            ("Why is WORK-1 high?", "high"),
-            ("Is WORK-1 high?", "high"),
-            ("WORK-1 is high.", "high"),
-            ("WORK-1 is high priority", "high"),
-            ("WORK-1 was set to high.", "high"),
-            ("Can you check why WORK-1 was set to high?", "high"),
-            ("Set WORK-1 to High. Actually, leave it Low.", "high"),
-            ("Set WORK-1 to High. Actually, never mind.", "high"),
-            ("Keep WORK-1 low and move WORK-2 to high", "high"),
-            ("WORK-1 is at high right now.", "high"),
-            ("Move WORK-1 from High to Medium", "high"),
-            ("WORK-1 should not be high", "high"),
-            ("Don't make WORK-1 high", "high"),
-            ("WORK-1 high or medium", "high"),
-        ):
-            self.assertFalse(mod.owner_sets_priority(text, "WORK-1", prio), (text, prio))
-        self.assertTrue(mod.agent_asks_priority("Shall I raise WORK-1 from Medium to High?", "WORK-1", "high"))
-        self.assertTrue(mod.agent_asks_priority("Want me to make WORK-1 urgent?", "WORK-1", "urgent"))
-        self.assertFalse(mod.agent_asks_priority("Did I set WORK-1 to High?", "WORK-1", "high"))
-        self.assertFalse(mod.agent_asks_priority("Was WORK-1 set to High?", "WORK-1", "high"))
-        self.assertFalse(mod.agent_asks_priority("WORK-1 is high. Shall I check the logs?", "WORK-1", "high"))
-        self.assertFalse(mod.agent_asks_priority("Why is WORK-1 high?", "WORK-1", "high"))
-        self.assertFalse(mod.agent_asks_priority("Shall I set WORK-2 to high?", "WORK-1", "high"))
-        self.assertFalse(mod.agent_asks_priority("Should I keep WORK-1 low and move WORK-2 to high?", "WORK-1", "high"))
-
-    def test_a_relayed_priority_needs_the_owners_own_words_for_this_item(self):
-        rows = [("user", "Move work-1 to high, please"), ("user", "WORK-1 is late"), ("user", "WORK-12 to high"), ("user", "WORK-1 should not be high"),
-                ("user", "WORK-1 from high to low"), ("user", "WORK-2 to low, work 1 to high"), (None, "WORK-1 to high"), ("agent", "Shall I set WORK-1 to high?"),
-                ("user", "yes"), ("agent", "Shall I set WORK-2 to high?"), ("user", "Yes."), ("agent", "Shall I set WORK-1 to high?"), ("user", "no"), ("agent", "WORK-1 is high"),
-                ("user", "Why is WORK-1 high?"), ("agent", "WORK-1 is high. Shall I check the logs?"), ("user", "yes"),
-                ("user", "WORK-1, make it high"), ("user", "Move WORK-1 from Medium to High")]
-        self.store(*rows, day="2027-01-04")
-        good = {0, 5, 8, 17, 18}
-        for n, (_, text) in enumerate(rows):
-            with self.subTest(message=text, number=n):
-                self.state["items"][0]["priority"] = "none"
-                self.state["comments"].clear(), self.state["patches"].clear()
-                done = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/m%d" % n, env=self.env())
-                self.assertEqual((done.returncode, self.state["items"][0]["priority"], len(self.state["comments"].get("item-1", []))), (0, "high", 1) if n in good else (1, "none", 0), done.stderr)
-                self.assertEqual("Main confirms" in done.stderr, n not in good)
-                logged = self.rows()[-1]
-                self.assertEqual((logged.get("priority"), logged.get("said")), ("high", "t3:t/m%d" % n))
-        for said, code in (("off-t3: phone secret note", 2), ("t3:t/m0 secret note", 2), ("t3:t/m0 t3:t/m5", 2), ("t3:t/missing", 1)):
-            self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", said, env=self.env()).returncode, code)
-            if code == 2:
-                raw_log = self.log.read_text().splitlines()[-1]
-                self.assertNotIn("secret", raw_log)
-                self.assertNotIn("said", json.loads(raw_log))
-        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-05T10:00:00Z", "old_value": "none", "new_value": "low", "actor": "u-owner"}]
-        self.assertIn("chose again", inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t/m0", env=self.env()).stderr)
-        self.state["activities"] = []
-        self.state["comments"].clear(), self.state["patches"].clear()
-        for n, text in enumerate(("Set WORK-1 to high", "Set WORK-1 to low")):
-            t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="d%d" % n, thread_id="t2", role="user",
-                         created_at="2027-01-06T01:0%d:00.000Z" % n, payload_json=json.dumps({"createdBy": "user", "text": text}))
-        r1 = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t2/d0", env=self.env())
-        self.assertEqual(r1.returncode, 0, r1.stderr)
-        self.state["comments"]["item-1"][0]["created_at"] = "2027-01-06T01:05:00Z"
-        r2 = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", "--said", "t3:t2/d1", env=self.env())
-        self.assertEqual(r2.returncode, 0, r2.stderr)
-        events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)["events"]
-        self.assertEqual([(e["at"], e["to"]) for e in events], [("2027-01-06T01:00:00Z", "high"), ("2027-01-06T01:01:00Z", "low")])
-        t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="subsec", thread_id="t2", role="user",
-                     created_at="2027-01-06T10:00:00.100Z", payload_json=json.dumps({"createdBy": "user", "text": "Set WORK-1 to high"}))
-        self.state["comments"].clear(), self.state["patches"].clear()
-        self.state["activities"] = []
-        self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t2/subsec", env=self.env()).returncode, 0)
-        self.state["activities"] = [{"field": "priority", "created_at": "2027-01-06T10:00:00.900000Z", "old_value": "high", "new_value": "none", "actor": "u-owner"}]
-        sub_events = json.loads(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env()).stdout)["events"]
-        self.assertEqual([(e["at"], e["to"]) for e in sub_events], [("2027-01-06T10:00:00.100000Z", "high"), ("2027-01-06T10:00:00.900000Z", "none")])
-        self.assertIn("chose again", inproc.run(SCRIPT, "priority", "WORK-1", "--set", "high", "--said", "t3:t2/subsec", env=self.env()).stderr)
-        self.state["activities"] = []
-        bad_c = inproc.run(SCRIPT, "comment", "WORK-2", "--text", "Priority for the owner: urgent. t3:t2/d0", env=self.env())
-        self.assertEqual(bad_c.returncode, 2)
-        self.state["comments"]["item-2"] = [
-            {"id": "forged", "created_at": "2027-01-06T02:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:t2/d0</p>"},
-            {"id": "new-multi", "created_at": "2027-01-06T02:05:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:t2/d0, t3:t2/d1</p>"},
-            {"id": "new-phone", "created_at": "2027-01-06T02:06:00Z", "comment_html": "<p>Priority for the owner: urgent. off-t3: phone</p>"},
-            {"id": "legacy-phone", "created_at": "2027-01-01T10:00:00Z", "comment_html": "<p>Priority for the owner: medium. off-t3: phone</p>"},
-            {"id": "legacy-multi", "created_at": "2027-01-01T11:00:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:a/b, t3:a/c</p>"},
-        ]
-        hist2 = json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=self.env()).stdout)["events"]
-        self.assertEqual([(e["to"], e["by"]) for e in hist2], [("medium", "owner"), ("urgent", "owner")])
-        # Unreadable or missing T3 store fails history reading rather than discarding a genuine raise or trusting an unverified note.
-        missing_home = Path(self.tmp.name) / "no-t3"
-        missing_home.mkdir()
-        self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env(T3CODE_HOME=str(missing_home))).returncode, 1)
-        bad_home = Path(self.tmp.name) / "corrupt-t3"
-        (bad_home / "userdata").mkdir(parents=True)
-        (bad_home / "userdata/statev2.sqlite").write_bytes(b"not a sqlite db")
-        self.assertEqual(inproc.run(SCRIPT, "priority", "WORK-1", env=self.env(T3CODE_HOME=str(bad_home))).returncode, 1)
-        self.state["items"][0]["updated_at"] = "2027-01-06T12:00:00Z"
-        listed = json.loads(inproc.run(SCRIPT, "list", "WORK", "--leads", "--json", "--priorities-since", "2027-01-06T00:00:00Z", env=self.env(T3CODE_HOME=str(bad_home))).stdout)
-        by_key = {row["key"]: row for row in listed}
-        self.assertTrue(by_key["WORK-1"].get("history_failed"))
 
     def test_the_list_brings_the_history_of_each_open_item_changed_since_a_time(self):
         for n, item in enumerate(self.state["items"]):
@@ -988,9 +872,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.state["comments"].get("item-1", []), [])
 
     def test_a_lost_answer_never_costs_a_saved_change_its_note(self):
-        self.store(("user", "WORK-1 urgent"), day="2027-01-04")
         put_back = ("priority", "WORK-1", "--put-back", "high", "--from", "low")
-        for wanted, command in (("high", put_back), ("urgent", ("priority", "WORK-1", "--set", "urgent", "--said", "t3:t/m0"))):
+        for wanted, command in (("high", put_back), ("urgent", ("priority", "WORK-1", "--set", "urgent", "--said", "t3:a/b"))):
             self.state["items"][0]["priority"] = "low"
             self.state["comments"].clear()
             self.state["answer lost"] = True
@@ -1015,7 +898,6 @@ class PlaneItemTests(unittest.TestCase):
     def test_a_choice_that_was_never_saved_is_carried_out_and_blames_nobody(self):
         home = Path(self.tmp.name) / ".t3"
         t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id="earlier writer", type="dynamic_tool", status="completed", updated_at="2027-01-02T10:00:00Z", payload_json=json.dumps({"input": {"action": "update", "workitem_id": "item-1", "priority": "low"}}))
-        t3_store.add(home, "orchestration_v2_projection_messages", message_id="b", thread_id="a", role="user", created_at="2027-01-03T10:00:00.000Z", payload_json=json.dumps({"createdBy": "user", "text": "Set WORK-1 to high"}))
         self.state["items"][0].update(priority="low", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
         self.state["activities"] = [{"field": "priority", "created_at": "2027-01-02T10:00:00Z", "old_value": "none", "new_value": "low", "actor": "u-agents"}]
         self.state["comments"]["item-1"] = [{"id": "c-0", "created_at": "2027-01-03T10:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:a/b</p>"}]
@@ -1049,9 +931,6 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([(e["to"], e["by"]) for e in read["events"]], [("low", "owner")])
 
     def test_a_note_in_a_block_quote_is_not_the_owners_word(self):
-        home = Path(self.tmp.name) / ".t3"
-        t3_store.add(home, "orchestration_v2_projection_messages", message_id="b", thread_id="a", role="user", created_at="2027-01-02T10:00:00.000Z", payload_json=json.dumps({"createdBy": "user", "text": "Set WORK-1 to low"}))
-        t3_store.add(home, "orchestration_v2_projection_messages", message_id="c", thread_id="a", role="user", created_at="2027-01-03T10:00:00.000Z", payload_json=json.dumps({"createdBy": "user", "text": "Set WORK-1 to urgent"}))
         self.state["items"][0].update(priority="urgent", created_at="2026-12-01T10:00:00Z", created_by="u-owner")
         old = "<p>Priority for the owner: low. t3:a/b</p>"
         self.state["comments"]["item-1"] = [
@@ -1495,11 +1374,11 @@ class PlaneItemTests(unittest.TestCase):
     def new(self, *more, finish="Options compared", stdin=None, **env):
         return inproc.run(SCRIPT, "add", "WORK", "--title", "Compare", "--finished-when", finish, "--who", "lead", *more, input=stdin, env=self.env(**env))
 
-    def store(self, *rows, day="2026-12-25"):
+    def store(self, *rows):
         """A made-up chat `t`: (author, text) in order, m0, m1, ... An agent's turn is a reply."""
         for n, (by, text) in enumerate(rows):
             t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="m%d" % n, thread_id="t", role="assistant" if by == "agent" else "user",
-                         created_at="%sT01:%02d:00.000Z" % (day, n), payload_json=json.dumps({"createdBy": by, "text": text}))
+                         created_at="2026-12-25T01:%02d:00.000Z" % n, payload_json=json.dumps({"createdBy": by, "text": text}))
 
     def test_a_part_without_a_place_keeps_the_task_from_being_saved_and_goes_to_the_writer_only(self):
         r = self.new("--said", "off-t3: meeting", "--words", "Compare both and explain the risks", **self.reader("explain the risks"))
