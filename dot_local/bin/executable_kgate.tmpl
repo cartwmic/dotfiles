@@ -5716,6 +5716,14 @@ ALLOWED_RUSTIC_CRONJOBS = ("rustic-stop-guard",) + SAMPLE_RESTORE_CRONJOBS
 MANUAL_SAMPLE_PREFIXES = tuple(name + "-" for name in SAMPLE_RESTORE_CRONJOBS)
 SAMPLE_ENV_NAMES = frozenset(("PATH", "HOME", "RUSTIC_CACHE_DIR", "AWS_REGION", "AWS_DEFAULT_REGION", "WARMUP_DAYS", "WARMUP_TIER"))
 SAMPLE_PATH = "/tools:/config:/usr/local/bin:/usr/bin:/bin"
+# Temporary one-off exception for the live manual sample started before its CronJob landed; remove after 2027-01-03T14:30Z (AGENT-337).
+TEMPORARY_MANUAL_SAMPLE_EXCEPTION = {
+    "job": "rustic-omarchy-sample-manual-20270101",
+    "uid": "b1a9515b-fb55-45b7-855b-54d125c01ced",
+    "configmap": "rustic-config-sample-1cf76b28",
+    "sha256": "fc2430529335a1281a97b6ec8d3797bd7a5a434b3996f7a61004c882a619c6f7",
+    "remove_after": "2027-01-03T14:30Z",
+}
 PROMETHEUS_QUERY_URL = "/api/v1/namespaces/kube-prometheus-stack/services/kube-prometheus-stack-prometheus:9090/proxy/api/v1/query?query="
 
 
@@ -5768,8 +5776,15 @@ def _norm_pod_workload(pod_spec):
     }
 
 
-def is_sample_restore_workload(job, live_specs):
-    if not live_specs:
+def configmap_content_sha256(configmap):
+    if configmap.get("binaryData"):
+        return None
+    canon = json.dumps(configmap.get("data") or {}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canon).hexdigest()
+
+
+def is_sample_restore_workload(job, live_specs, allowed_configmaps):
+    if not live_specs or not allowed_configmaps:
         return False
     pod_spec = (job.get("spec") or {}).get("template", {}).get("spec") or {}
     if any(pod_spec.get(k) for k in ("hostNetwork", "hostPID", "hostIPC", "hostUsers", "shareProcessNamespace", "ephemeralContainers")):
@@ -5784,7 +5799,7 @@ def is_sample_restore_workload(job, live_specs):
             return False
         if kinds[0] == "configMap":
             cm = vol["configMap"] or {}
-            if not (cm.get("name") or "").startswith("rustic-config-") or cm.get("items"):
+            if (cm.get("name") or "") not in allowed_configmaps or cm.get("items"):
                 return False
         if kinds[0] == "persistentVolumeClaim" and not (vol["persistentVolumeClaim"] or {}).get("readOnly"):
             return False
@@ -5840,7 +5855,7 @@ def is_sample_restore_workload(job, live_specs):
             and not env_from[0].get("configMapRef"))
 
 
-def is_manual_sample_restore(job, live_specs):
+def is_manual_sample_restore(job, live_specs, live_configmaps, read=None):
     meta = job.get("metadata") or {}
     if meta.get("ownerReferences"):
         return False
@@ -5848,7 +5863,19 @@ def is_manual_sample_restore(job, live_specs):
         return False
     if (meta.get("labels") or {}).get("backup.cartwmic.com/stoppable") != "true":
         return False
-    return is_sample_restore_workload(job, live_specs)
+    allowed_cms = set(live_configmaps)
+    exc = TEMPORARY_MANUAL_SAMPLE_EXCEPTION
+    if meta.get("name") == exc["job"] and meta.get("uid") == exc["uid"] and read is not None:
+        pod_vols = ((job.get("spec") or {}).get("template", {}).get("spec") or {}).get("volumes") or []
+        uses_exc_cm = any((v.get("configMap") or {}).get("name") == exc["configmap"] for v in pod_vols)
+        if uses_exc_cm:
+            try:
+                live_cm = read(["configmap", "-n", "rustic", exc["configmap"], "-o", "json"])
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, Unavailable):
+                return False
+            if configmap_content_sha256(live_cm) == exc["sha256"]:
+                allowed_cms.add(exc["configmap"])
+    return is_sample_restore_workload(job, live_specs, allowed_cms)
 
 
 def idle_maintenance(read):
@@ -5885,6 +5912,11 @@ def idle_maintenance(read):
     if not any(item["metadata"]["name"] == "failover-check" for item in schedules):
         return "maintenance status missing"
     live_specs = list(sample_specs.values())
+    live_configmaps = {
+        (v.get("configMap") or {}).get("name")
+        for spec in live_specs for v in (spec.get("volumes") or [])
+        if "configMap" in v and (v.get("configMap") or {}).get("name") and not (v.get("configMap") or {}).get("items")
+    }
     for job in read(["jobs", "-n", "rustic", "-o", "json"])["items"]:
         if not job.get("status", {}).get("active"):
             continue
@@ -5895,19 +5927,20 @@ def idle_maintenance(read):
             and ref.get("name") == "rustic-stop-guard" and ref.get("uid") == allowed_uids.get("rustic-stop-guard")
             for ref in refs
         )
-        job_spec = (job.get("spec") or {}).get("template", {}).get("spec") or {}
-        job_norm = _norm_pod_workload(job_spec)
-        owned_sample = (
-            job_norm is not None
-            and any(
-                ref.get("controller") and ref.get("kind") == "CronJob"
-                and ref.get("name") in sample_specs and ref.get("uid") == allowed_uids.get(ref["name"])
-                and job_norm == _norm_pod_workload(sample_specs[ref["name"]])
-                for ref in refs
+        sample_ref = next((
+            ref for ref in refs
+            if ref.get("controller") and ref.get("kind") == "CronJob"
+            and ref.get("name") in sample_specs and ref.get("uid") == allowed_uids.get(ref["name"])
+        ), None)
+        owned_sample = False
+        if sample_ref is not None:
+            job_norm = _norm_pod_workload((job.get("spec") or {}).get("template", {}).get("spec") or {})
+            owned_sample = (
+                job_norm is not None
+                and job_norm == _norm_pod_workload(sample_specs[sample_ref["name"]])
+                and is_sample_restore_workload(job, live_specs, live_configmaps)
             )
-            and is_sample_restore_workload(job, live_specs)
-        )
-        if not (owned_monitor or owned_sample or is_manual_sample_restore(job, live_specs)):
+        if not (owned_monitor or owned_sample or is_manual_sample_restore(job, live_specs, live_configmaps, read)):
             return blocked("rustic", meta["name"])
     return None
 

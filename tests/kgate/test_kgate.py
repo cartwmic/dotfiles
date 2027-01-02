@@ -8159,11 +8159,13 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertEqual(records["Node still waiting"], "running load the profile")
 
     @staticmethod
-    def manual_sample_job(name="rustic-omarchy-sample-manual-20270101", command=None, secret="rustic-sampler", stoppable="true", owners=None, init_containers=None, volumes=None, mounts=None, host_network=False, pvc_vol_ro=True, pvc_mount_ro=True, container_extra=None, extra_containers=None, config_items=None, init_args=None, image="docker.io/amazon/aws-cli:2.37.9@sha256:0000", env=None):
+    def manual_sample_job(name="rustic-omarchy-sample-manual-20270101", command=None, secret="rustic-sampler", stoppable="true", owners=None, init_containers=None, volumes=None, mounts=None, host_network=False, pvc_vol_ro=True, pvc_mount_ro=True, container_extra=None, extra_containers=None, config_items=None, init_args=None, image="docker.io/amazon/aws-cli:2.37.9@sha256:0000", env=None, config_name="rustic-config-sample", claim_name="rustic-nfs", uid=None):
         meta = {"name": name, "labels": {"backup.cartwmic.com/stoppable": stoppable}}
+        if uid is not None:
+            meta["uid"] = uid
         if owners is not None:
             meta["ownerReferences"] = owners
-        cm = {"name": "rustic-config-sample"}
+        cm = {"name": config_name}
         if config_items is not None:
             cm["items"] = config_items
         default_vols = [
@@ -8171,7 +8173,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
             {"name": "cache", "emptyDir": {}},
             {"name": "restore", "emptyDir": {"sizeLimit": "2Gi"}},
             {"name": "config", "configMap": cm},
-            {"name": "data-omarchy-backup", "persistentVolumeClaim": {"claimName": "rustic-nfs", "readOnly": pvc_vol_ro}},
+            {"name": "data-omarchy-backup", "persistentVolumeClaim": {"claimName": claim_name, "readOnly": pvc_vol_ro}},
         ]
         default_mounts = [
             {"name": "tools", "mountPath": "/tools"},
@@ -8206,8 +8208,8 @@ for case in ('test_failure', 'test_a', 'test_b'):
         return {"metadata": meta, "spec": {"template": {"spec": pod_spec}}, "status": {"active": 1}}
 
     @classmethod
-    def sample_cronjob(cls, name, uid, active=()):
-        template = cls.manual_sample_job(name + "-tmpl")["spec"]
+    def sample_cronjob(cls, name, uid, active=(), config_name="rustic-config-sample", claim_name="rustic-nfs"):
+        template = cls.manual_sample_job(name + "-tmpl", config_name=config_name, claim_name=claim_name)["spec"]
         return {
             "metadata": {"namespace": "rustic", "name": name, "uid": uid},
             "spec": {"jobTemplate": {"spec": template}},
@@ -8314,16 +8316,18 @@ for case in ('test_failure', 'test_a', 'test_b'):
     def test_known_sample_restores_are_exempt_while_forged_and_unknown_jobs_block(self):
         monitor = {"metadata": {"namespace": "rustic", "name": "rustic-stop-guard", "uid": "mon-uid"},
                    "status": {"active": [{"name": "probe"}]}}
-        quarterly = self.sample_cronjob("rustic-sample-restore", "q-uid", active=["rustic-sample-restore-29980080"])
-        weekly = self.sample_cronjob("rustic-omarchy-sample", "w-uid", active=["rustic-omarchy-sample-29990000"])
+        quarterly = self.sample_cronjob("rustic-sample-restore", "q-uid", active=["rustic-sample-restore-29980080"],
+                                        config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly")
+        weekly = self.sample_cronjob("rustic-omarchy-sample", "w-uid", active=["rustic-omarchy-sample-29990000"],
+                                     config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly")
         q_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="q-uid", controller=True)
         w_owner = dict(kind="CronJob", name="rustic-omarchy-sample", uid="w-uid", controller=True)
         jobs = [
             {"metadata": {"name": "probe", "ownerReferences": [dict(kind="CronJob", name="rustic-stop-guard", uid="mon-uid", controller=True)]}, "status": {"active": 1}},
-            self.manual_sample_job("rustic-sample-restore-29980080", owners=[q_owner]),
-            self.manual_sample_job("rustic-omarchy-sample-29990000", owners=[w_owner]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-20270101"),
-            self.manual_sample_job("rustic-sample-restore-manual-20270101"),
+            self.manual_sample_job("rustic-sample-restore-29980080", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly"),
+            self.manual_sample_job("rustic-omarchy-sample-29990000", owners=[w_owner], config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-livecm", config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly"),
+            self.manual_sample_job("rustic-sample-restore-manual-livecm", config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly"),
         ]
         tasks = {"cronjobs": [self.failover, monitor, quarterly, weekly], "jobs": list(jobs), "pods": [{"spec": {"nodeName": "west"}}]}
         read = lambda args: {"items": tasks[args[0]]}
@@ -8337,44 +8341,73 @@ for case in ('test_failure', 'test_a', 'test_b'):
             cj["metadata"].pop("annotations")
         # Forged, modified (even with matching controller UID), or unknown jobs must block
         for bad in (
-            self.manual_sample_job("rustic-backup-manual-1"),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", command=["sh", "/config/run-backup.sh"]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", secret="rustic-writer"),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", stoppable="false"),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", init_containers=[{"name": "fetch-rustic", "envFrom": [{"secretRef": {"name": "rustic-writer"}}], "volumeMounts": [{"name": "tools", "mountPath": "/tools"}]}]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", init_containers=[{"name": "copy-data", "volumeMounts": [{"name": "data-omarchy-backup", "mountPath": "/data-omarchy-backup", "readOnly": True}]}]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", init_containers=[{"name": "fetch-rustic", "volumeMounts": [{"name": "tools", "mountPath": "/tools"}, {"name": "data-omarchy-backup", "mountPath": "/data", "readOnly": True}]}]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", init_containers=[{"name": "fetch-rustic", "volumeMounts": [{"name": "tools", "mountPath": "/tools"}]}, {"name": "extra", "volumeMounts": []}]),
-            # Isolated read-only volume and mount checks (all other fields including /config stay valid)
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", pvc_vol_ro=False),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", pvc_mount_ro=False),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", pvc_vol_ro=False, pvc_mount_ro=False),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", mounts=[{"name": "tools", "mountPath": "/tools"}]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config", "subPath": "run-backup.sh"}]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config"}, {"name": "tools", "mountPath": "/config/sample-restore.sh"}]),
-            # ConfigMap items remapping, modified fetch-rustic init args, swapped image, and unexpected env vars all block
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_items=[{"key": "run-backup.sh", "path": "sample-restore.sh"}]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", init_args=["cp /tmp/a /tools/rustic"]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", image="docker.io/library/busybox:latest"),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", env=[{"name": "LD_PRELOAD", "value": "/tools/evil.so"}]),
+            self.manual_sample_job("rustic-backup-manual-1", config_name="rustic-config-weekly"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", command=["sh", "/config/run-backup.sh"]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", secret="rustic-writer"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", stoppable="false"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", init_containers=[{"name": "fetch-rustic", "envFrom": [{"secretRef": {"name": "rustic-writer"}}], "volumeMounts": [{"name": "tools", "mountPath": "/tools"}]}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", init_containers=[{"name": "copy-data", "volumeMounts": [{"name": "data-omarchy-backup", "mountPath": "/data-omarchy-backup", "readOnly": True}]}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", init_containers=[{"name": "fetch-rustic", "volumeMounts": [{"name": "tools", "mountPath": "/tools"}, {"name": "data-omarchy-backup", "mountPath": "/data", "readOnly": True}]}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", init_containers=[{"name": "fetch-rustic", "volumeMounts": [{"name": "tools", "mountPath": "/tools"}]}, {"name": "extra", "volumeMounts": []}]),
+            # Isolated read-only volume and mount checks (all other fields including live /config stay valid)
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", pvc_vol_ro=False),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", pvc_mount_ro=False),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", pvc_vol_ro=False, pvc_mount_ro=False),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", mounts=[{"name": "tools", "mountPath": "/tools"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config", "subPath": "run-backup.sh"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config"}, {"name": "tools", "mountPath": "/config/sample-restore.sh"}]),
+            # Non-live ConfigMap even under rustic-config-* prefix blocks; items remapping, modified init args, swapped image, unexpected env block
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-copy"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", config_items=[{"key": "run-backup.sh", "path": "sample-restore.sh"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", init_args=["cp /tmp/a /tools/rustic"]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", image="docker.io/library/busybox:latest"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", env=[{"name": "LD_PRELOAD", "value": "/tools/evil.so"}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", volumes=[{"name": "tools", "hostPath": {"path": "/tmp"}}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", volumes=[{"name": "tools", "emptyDir": {}}, {"name": "config", "configMap": {"name": "custom-copy-script"}}], mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config"}]),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", host_network=True),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "cp /data-omarchy-backup/x /restore/x"]}}}}),
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", container_extra={"livenessProbe": {"exec": {"command": ["sh", "-c", "cp /data-omarchy-backup/x /restore/x"]}}}),
-            # Owned jobs with matching live CronJob UID still fail if workload differs from live CronJob template
-            self.manual_sample_job("rustic-sample-restore-owned-bad-cmd", owners=[q_owner], command=["sh", "/config/run-backup.sh"]),
-            self.manual_sample_job("rustic-sample-restore-owned-copy", owners=[q_owner], extra_containers=[{"name": "copy", "command": ["sh", "-c", "cp /data /tmp"]}]),
-            self.manual_sample_job("rustic-sample-restore-owned-items", owners=[q_owner], config_items=[{"key": "run-backup.sh", "path": "sample-restore.sh"}]),
-            self.manual_sample_job("rustic-sample-restore-owned-init", owners=[q_owner], init_args=["echo copy > /tools/rustic"]),
-            self.manual_sample_job("rustic-omarchy-sample-owned-hook", owners=[w_owner], container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "true"]}}}}),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", host_network=True),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "cp /data-omarchy-backup/x /restore/x"]}}}}),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", container_extra={"livenessProbe": {"exec": {"command": ["sh", "-c", "cp /data-omarchy-backup/x /restore/x"]}}}),
+            # Owned jobs must match their own live CronJob template (isolated claim-name and ConfigMap-name swaps fail only template equality)
+            self.manual_sample_job("rustic-sample-restore-owned-wrong-claim", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-weekly"),
+            self.manual_sample_job("rustic-sample-restore-owned-wrong-cm", owners=[q_owner], config_name="rustic-config-weekly", claim_name="rustic-nfs-quarterly"),
+            self.manual_sample_job("rustic-sample-restore-owned-bad-cmd", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", command=["sh", "/config/run-backup.sh"]),
+            self.manual_sample_job("rustic-sample-restore-owned-copy", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", extra_containers=[{"name": "copy", "command": ["sh", "-c", "cp /data /tmp"]}]),
+            self.manual_sample_job("rustic-sample-restore-owned-items", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", config_items=[{"key": "run-backup.sh", "path": "sample-restore.sh"}]),
+            self.manual_sample_job("rustic-sample-restore-owned-init", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", init_args=["echo copy > /tools/rustic"]),
+            self.manual_sample_job("rustic-omarchy-sample-owned-hook", owners=[w_owner], config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly", container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "true"]}}}}),
             {"metadata": {"name": "rustic-sample-restore-owned-bare", "ownerReferences": [q_owner]}, "status": {"active": 1}},
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", owners=[dict(kind="CronJob", name="rustic-omarchy-sample", uid="wrong-uid", controller=True)]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", owners=[dict(kind="CronJob", name="rustic-omarchy-sample", uid="wrong-uid", controller=True)]),
             {"metadata": {"name": "rustic-sample-restore-stale", "ownerReferences": [dict(kind="CronJob", name="rustic-sample-restore", uid="stale", controller=True)]}, "status": {"active": 1}},
             {"metadata": {"name": "unknown-job"}, "status": {"active": 1}},
         ):
             tasks["jobs"] = [*jobs, bad]
             self.assertIn(f"maintenance or backup: rustic/{bad['metadata']['name']} on west", K.idle_maintenance(read))
+        # Named temporary exception: exact job name, UID, ConfigMap name, and live ConfigMap SHA-256 pass; any mismatch blocks
+        exc = K.TEMPORARY_MANUAL_SAMPLE_EXCEPTION
+        cm_good = {"data": {"sample-restore.sh": "echo ok\n"}}
+        cm_bad = {"data": {"sample-restore.sh": "echo copy\n"}}
+        cm_sha = K.configmap_content_sha256(cm_good)
+        cm_state = {"cm": cm_good}
+        def read_with_cm(args):
+            if args[0] == "configmap":
+                self.assertEqual(args, ["configmap", "-n", "rustic", exc["configmap"], "-o", "json"])
+                return cm_state["cm"]
+            return {"items": tasks[args[0]]}
+        exc_job = self.manual_sample_job(exc["job"], uid=exc["uid"], config_name=exc["configmap"], claim_name="rustic-nfs-weekly")
+        with mock.patch.dict(K.TEMPORARY_MANUAL_SAMPLE_EXCEPTION, sha256=cm_sha):
+            tasks["jobs"] = [*jobs, exc_job]
+            self.assertIsNone(K.idle_maintenance(read_with_cm))
+            # Same job name + UID + ConfigMap name, but changed ConfigMap content -> refused
+            cm_state["cm"] = cm_bad
+            self.assertIn(f"maintenance or backup: rustic/{exc['job']} on west", K.idle_maintenance(read_with_cm))
+            # Changed content back to good, but other job name or other UID using the same ConfigMap -> refused
+            cm_state["cm"] = cm_good
+            for other in (
+                self.manual_sample_job("rustic-omarchy-sample-manual-other", uid=exc["uid"], config_name=exc["configmap"], claim_name="rustic-nfs-weekly"),
+                self.manual_sample_job(exc["job"], uid="00000000-0000-0000-0000-000000000000", config_name=exc["configmap"], claim_name="rustic-nfs-weekly"),
+            ):
+                tasks["jobs"] = [*jobs, other]
+                self.assertIn(f"maintenance or backup: rustic/{other['metadata']['name']} on west", K.idle_maintenance(read_with_cm))
 
     def test_idle_health_enforces_database_and_physical_disk_limits(self):
         def check(payload, state=None):
