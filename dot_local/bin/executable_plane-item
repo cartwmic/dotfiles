@@ -1784,13 +1784,43 @@ def write_activity(plane, project, changes, extra):
         list(pool.map(write, changes))
 
 
+BOARD_CACHE_TTL_S = 600
+
+
+def newest_mark(plane, project_id):
+    """Latest item `updated_at` and `total_count` for `project_id` in one 1-item Plane read."""
+    page = plane.call("GET", "/api/v1/workspaces/%s/projects/%s/issues/?per_page=1&order_by=-updated_at&fields=id,updated_at" % (quote(plane.workspace), quote(project_id)))
+    found = plane.results(page)
+    updated = str(found[0].get("updated_at") or "") if found else ""
+    raw_total = page.get("total_count") if isinstance(page, dict) else None
+    total = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else None
+    return updated, total
+
+
+def board_cache_fresh(saved, project_id, updated_at, total_count, now, ttl=BOARD_CACHE_TTL_S):
+    """True when a saved board snapshot still matches `project_id`, `(updated_at, total_count)`, and TTL."""
+    if not (isinstance(saved, dict) and updated_at and isinstance(total_count, int) and not isinstance(total_count, bool)):
+        return False
+    saved_at = saved.get("saved_at")
+    if not isinstance(saved_at, (int, float)) or isinstance(saved_at, bool):
+        return False
+    return (
+        saved.get("project_id") == project_id
+        and saved.get("updated_at") == updated_at
+        and saved.get("total_count") == total_count
+        and 0 <= now - saved_at < ttl
+        and isinstance(saved.get("entries"), list)
+        and isinstance(saved.get("states"), list)
+        and isinstance(saved.get("labels"), list)
+    )
+
+
 def newest_change(plane, project):
     """When anything in `project` last changed: one small read, for a program that asks every minute."""
-    page = plane.call("GET", "/api/v1/workspaces/%s/projects/%s/issues/?per_page=1&order_by=-updated_at&fields=id,updated_at" % (quote(plane.workspace), quote(plane.project(project))))
-    found = plane.results(page)
-    if not found or not found[0].get("updated_at"):
+    updated, _ = newest_mark(plane, plane.project(project))
+    if not updated:
         raise Failure("Plane named no newest change in %s" % project)
-    return str(found[0]["updated_at"])
+    return updated
 
 
 PRIORITIES = ("urgent", "high", "medium", "low", "none")
@@ -2025,15 +2055,35 @@ def put_back(plane, item_ref, priority, wrong):
     return who_set_priority(item_ref, item["id"], wrong, at) if at else []
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, label_names=None):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, include_backlog=False, snapshot=False, comments_since=None, priorities_since=None, label_names=None, use_board_cache=False, cache_info=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
-    with ThreadPoolExecutor(3) as pool:
-        states_f = pool.submit(plane.states, project_id)
-        fields = {"fields": "sequence_id,state,updated_at,created_at"} if (prior is not None and not snapshot) else {}
-        labels_f = pool.submit(plane.labels, project_id) if prior is None else None
-        entries = list(plane.pages(project_id, "issues", **fields))
-        states, labels = states_f.result(), labels_f.result() if labels_f else []
+    entries = states = labels = None
+    mark = ("", None)
+    cache_path = log_path().parent / "plane-board-cache" / ("%s.json" % quote(project_id)) if use_board_cache else None
+    if use_board_cache:
+        mark = newest_mark(plane, project_id)
+        if not priorities_since and mark[0] and mark[1] is not None:
+            try:
+                saved = json.loads(cache_path.read_text())
+            except (OSError, ValueError):
+                saved = None
+            if board_cache_fresh(saved, project_id, mark[0], mark[1], time.time()):
+                entries, states, labels = saved["entries"], saved["states"], saved["labels"]
+                if cache_info is not None:
+                    cache_info["board_cache"] = "hit"
+    if entries is None:
+        with ThreadPoolExecutor(3) as pool:
+            states_f = pool.submit(plane.states, project_id)
+            fields = {"fields": "sequence_id,state,updated_at,created_at"} if (prior is not None and not snapshot) else {}
+            labels_f = pool.submit(plane.labels, project_id) if prior is None else None
+            entries = list(plane.pages(project_id, "issues", **fields))
+            states, labels = states_f.result(), labels_f.result() if labels_f else []
+        if use_board_cache:
+            if mark[0] and mark[1] is not None:
+                keep(cache_path, {"project_id": project_id, "updated_at": mark[0], "total_count": mark[1], "saved_at": time.time(), "entries": entries, "states": states, "labels": labels})
+            if cache_info is not None:
+                cache_info["board_cache"] = "full" if priorities_since else "miss"
     wanted_state = plane.state(states, state_name)["id"] if state_name else None
     state_by_id = {s.get("id"): s for s in states if isinstance(s, dict)}
     label_by_id = {lb.get("id"): str(lb.get("name") or "") for lb in labels if isinstance(lb, dict) and lb.get("id")}
@@ -2445,9 +2495,11 @@ def main(argv=None):
             if args.snapshot or args.comments_since:
                 args.json = True
             label_names = []
-            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, label_names=label_names)
+            cache_info = {}
+            use_cache = bool(args.leads and args.assignments and not args.state and not args.snapshot and not args.comments_since and prior is None)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, include_backlog=args.include_backlog, snapshot=args.snapshot, comments_since=args.comments_since, priorities_since=args.priorities_since, label_names=label_names, use_board_cache=use_cache, cache_info=cache_info)
             args.item, outcome = args.item.upper(), "listed"
-            extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
+            extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")], **cache_info}
             extra["released"] = [row["key"] for row in rows if row.get("released")]
             if args.json:
                 if args.assignments:
