@@ -538,6 +538,48 @@ const emptyClaimFlagged = emptyClaim.rows.slice(afterCrash.rows.length).filter(x
 same(emptyClaimFlagged.map(x => x.proposals_unchecked), ['already attempted today'], 'empty claim file logs already attempted today');
 if (!sends().at(-1).stdin.includes('retire backups') || !sends().at(-1).stdin.includes(UNCHECKED)) fail('empty claim file delivers unmatched report with notice');
 
+const mixedDraft = 'Three faults.\nFix: keep logs and retire backups.';
+script.reply = () => ({ status: 'finding', text: mixedDraft });
+fs.writeFileSync(record, baseDecisions);
+script.suspendAt = name => name === 'match-proposals';
+const midEditPass1 = await runUntilSuspended(REPORT, { scheduledAt: '2027-01-08T15:30:00Z' });
+script.suspendAt = null;
+same(midEditPass1.suspended, true, 'mid-call edit run suspends at match-proposals');
+const midEditJournal = { ...script.journal };
+const midEditAgents = { ...script.agentOutcomes };
+if (JSON.stringify(midEditJournal).includes('Keep backups.')) fail('match-decision-refs must not store private decision text');
+same(midEditJournal['match-decision-refs'].status, 'ok', 'pass 1 journals decision ref snapshot');
+fs.writeFileSync(record, '  Daily decision 2026-01-01 Different rule.\n' + baseDecisions);
+const mixedClause = Number(/\[(\d+)\] keep logs and retire backups/.exec(lookBack.numberedReport(mixedDraft).brief)[1]);
+script.replayJournal = midEditJournal;
+script.agentReplay = { ...midEditAgents, 'match-proposals': { outcome: 'done', value: { matches: [{ clause: mixedClause, answer: 1, mixed: 1 }] } } };
+const midEditPass2 = await report(true, midEditPass1.runId, { scheduledAt: '2027-01-08T15:30:00Z' });
+script.replayJournal = null;
+script.agentReplay = null;
+same(midEditPass2.calls.filter(c => c.name === 'match-proposals' && !c.replayed).length, 0, 'mid-call edit replay makes no live match-proposals call');
+if (!midEditPass2.summary.includes('keep logs and retire backups [declined on 2026-01-02]') || midEditPass2.summary.includes('2026-01-01') || midEditPass2.summary.includes(UNCHECKED)) fail('mid-call edit replay must keep pass 1 declined date');
+if (!sends().at(-1).stdin.includes('keep logs and retire backups [declined on 2026-01-02]') || sends().at(-1).stdin.includes('2026-01-01') || sends().at(-1).stdin.includes(UNCHECKED)) fail('mid-call edit delivery must keep pass 1 declined date');
+same(script.journal['log-flagged'].matched[0].decision, midEditJournal['match-decision-refs'].refs[0], 'mid-call edit replay logs pass 1 decision ref');
+
+script.reply = () => ({ status: 'finding', text });
+fs.writeFileSync(record, baseDecisions);
+script.suspendAt = name => name === 'match-proposals';
+const midDeletePass1 = await runUntilSuspended(REPORT, { scheduledAt: '2027-01-09T15:30:00Z' });
+script.suspendAt = null;
+const midDeleteJournal = { ...script.journal };
+const midDeleteAgents = { ...script.agentOutcomes };
+fs.unlinkSync(record);
+script.replayJournal = midDeleteJournal;
+script.agentReplay = { ...midDeleteAgents, 'match-proposals': { outcome: 'done', value: { matches: textMatches } } };
+const midDeletePass2 = await report(true, midDeletePass1.runId, { scheduledAt: '2027-01-09T15:30:00Z' });
+script.replayJournal = null;
+script.agentReplay = null;
+same(midDeletePass2.calls.filter(c => c.name === 'match-proposals' && !c.replayed).length, 0, 'mid-call delete replay makes no live match-proposals call');
+const midDeleteFlagged = midDeletePass2.rows.slice(midEditPass2.rows.length).filter(x => x.outcome === 'flagged' && x.run === midDeletePass1.runId);
+same(midDeleteFlagged.map(x => [x.proposals_unchecked, x.detail]), [[undefined, expectedTextBody]], 'mid-call delete replay still applies saved selection');
+if (sends().at(-1).stdin.includes('retire backups') || sends().at(-1).stdin.includes(UNCHECKED) || midDeletePass2.summary !== expectedTextBody) fail('mid-call delete replay delivers filtered report without notice');
+fs.writeFileSync(record, baseDecisions);
+
 script.fails = name => name === 'match-proposals' ? 'offline' : null;
 const offline = await report(true, "offline-run", { scheduledAt: "2027-01-04T15:30:00Z" });
 if (!offline.summary.includes(text) || !sends().at(-1).stdin.includes(UNCHECKED) || !offline.rows.some(x => x.outcome === 'flagged' && x.proposals_unchecked === 'matcher failed')) fail('matching failure must be visible in log and delivered text and preserve the original');

@@ -1557,10 +1557,23 @@ for (const spec of STEWARDS) {
           const claim = tryClaimMatchDay(scheduledDay, run.id);
           unchecked = claim === "exists" ? "already attempted today" : "day claim failed";
           if (claim === "claimed") {
-            const answers = dailyDecisions();
-            const refs = answers?.map(line => line.slice(0, 10) + " " + createHash("sha256").update(line).digest("hex")) ?? [];
-            unchecked = answers === null ? "decision record unreadable" : "no dated decisions";
-            if (answers?.length) {
+            let liveAnswers: string[] | null | undefined;
+            const snap = yield* step(
+              "match-decision-refs",
+              { returns: Schema.Struct({ status: Schema.Literals(["ok", "empty", "unreadable"]), refs: Schema.Array(Schema.String) }) },
+              Effect.gen(function* () {
+                liveAnswers = dailyDecisions();
+                if (liveAnswers === null) return { status: "unreadable" as const, refs: [] };
+                if (!liveAnswers.length) return { status: "empty" as const, refs: [] };
+                return {
+                  status: "ok" as const,
+                  refs: liveAnswers.map(line => line.slice(0, 10) + " " + createHash("sha256").update(line).digest("hex")),
+                };
+              }),
+            );
+            unchecked = snap.status === "unreadable" ? "decision record unreadable" : "no dated decisions";
+            if (snap.status === "ok") {
+              const answers = liveAnswers ?? dailyDecisions() ?? [];
               const numbered = numberedReport(reply);
               const selection = yield* agent.try("match-proposals", {
                 project: spec.project, model: reportModel, title: "Daily report proposals", timeout: spec.timeout ?? DEFAULT_TIMEOUT,
@@ -1572,7 +1585,7 @@ for (const spec of STEWARDS) {
               });
               unchecked = selection.outcome === "done" ? "invalid selections" : "matcher failed";
               if (selection.outcome === "done") {
-                const edited = numbered.apply(selection.value.matches, refs);
+                const edited = numbered.apply(selection.value.matches, snap.refs);
                 if (edited) {
                   matched = edited.matched;
                   reply = edited.text;
