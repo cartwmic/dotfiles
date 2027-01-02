@@ -630,7 +630,7 @@ const pr = (state, checksState, checksPending) => ({
 const inertThreads = [
   {id: 'no-pr', title: 'No PR', payload: {}},
   {id: 'empty-pr', title: 'Empty PR', payload: {pullRequests: []}},
-  {id: 'pending-state', title: 'Pending State', payload: pr('open', 'pending', 1)},
+  {id: 'pending-state', title: 'Pending State', payload: pr('open', 'pending', 0)},
   {id: 'pending-flag', title: 'Pending Flag', payload: pr('open', 'passing', 1)},
   {id: 'merged-pr', title: 'Merged PR', payload: pr('merged', 'passing', 0)},
 ];
