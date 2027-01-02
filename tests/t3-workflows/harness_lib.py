@@ -1142,13 +1142,16 @@ const T3 = {
       checkAgent(name, opts);
       return mkYieldable(() => {
         noRunContext(`agent(${name})`);
-        if (suspendsAt(name)) throw new Suspended(name);
+        if (suspendsAt(name)) {
+          agentCalls.push({ name, opts, suspended: true });
+          throw new Suspended(name);
+        }
         const r = runAgent(name, opts);
         if (r.outcome === 'failed') throw new Error(`run paused: agent ${name} failed: ${r.reason}`);
         return { value: r.value, thread: r.thread };
       });
     },
-    { try: (name, opts) => { checkAgent(name, opts); return mkYieldable(() => { noRunContext(`agent.try(${name})`); if (suspendsAt(name)) throw new Suspended(name); return runAgent(name, opts); }); } },
+    { try: (name, opts) => { checkAgent(name, opts); return mkYieldable(() => { noRunContext(`agent.try(${name})`); if (suspendsAt(name)) { agentCalls.push({ name, opts, suspended: true }); throw new Suspended(name); } return runAgent(name, opts); }); } },
   ),
   ask: (_name, _opts) => mkYieldable(() => {
     noRunContext(`ask(${_name})`);
@@ -1613,12 +1616,15 @@ const runHome = async (name) => {
 // A run of a workflow that suspends where `script.suspendAt` says: the run stops there (no result, no finalizer-free cleanup), the way T3 leaves a run waiting on an agent or an ask.
 async function runUntilSuspended(name, payload) {
   script.landStep?.('waiting for '+name+' to suspend');
-  const out = { suspended: false, runId: `t3run-${++runIdSeq}` };
+  const from = agentCalls.length;
+  const out = { suspended: false, runId: `t3run-${++runIdSeq}`, calls: [] };
   try {
     out.result = (await runAsync(name, payload, out.runId)).result;
   } catch (e) {
     if (!e || e.suspended !== true) throw e;
     out.suspended = true;
+  } finally {
+    out.calls = agentCalls.slice(from);
   }
   return out;
 }
