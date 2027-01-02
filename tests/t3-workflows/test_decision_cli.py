@@ -860,7 +860,7 @@ class WordsCheckOnTheCard(Base):
         self.assertIn("Which test?", r.stderr)
         self.assertEqual(len(self.checks()), 1)
         raw = self.sent()
-        self.assertIn("**Will this help?**\n\nOne test failed.\n\n- **Yes:** Retry", raw["readerText"])
+        self.assertIn("One test failed.\n\n**Will this help?**\n\n- **Yes:** Retry", raw["readerText"])
         self.assertNotIn(raw["story"]["happened"], raw["readerText"])
         self.assertIn(raw["story"]["happened"], (Path(self.env["XDG_STATE_HOME"]) / "published-record").read_text())
 
@@ -879,8 +879,10 @@ fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify({...request
 """)
         request = json.loads(capture.read_text())
         link = request["links"][0]
-        visible = f'**{request["title"]}**\n\n{request["data"]["body"]}\n\n[{link["label"]}]({link["url"]})'
+        background, bullets = request["data"]["body"].split("\n\n", 1)
+        visible = f'{background}\n\n**{request["title"]}**\n\n{bullets}\n\n[{link["label"]}]({link["url"]})'
         self.assertEqual(visible, sent["readerText"])
+        self.assertEqual([c["value"] for c in request["choiceDetails"]], ["yes", "no", "dismissed", "other"])
         entry = runpy.run_path(str(REPO / "dot_local/bin/executable_open-items"))["entry"]
         card = entry(dict(name="decision", kind="decision", runId="copy", askedAt="2027-01-01T12:00:00Z", request=request), None)
         fleet = REPO / "dot_local/bin/executable_fleet-view"

@@ -306,6 +306,9 @@ workflow(
     const urgent = payload.urgent === true || payload.correction === true;
     const original = payload.original?.trim();
     const quote = original ? `Correction. Original: ${original}` : "Correction (original not given).";
+    const readerText = payload.readerText?.trim();
+    const hasRecord = Boolean(readerText && /\[Full record\]\(https?:\/\/[^\s]+\)/.test(readerText));
+    const cardCorrection = !original ? "Correction (original not given)." : hasRecord ? "Correction (previous wording is in the Full record)." : quote;
     const decision = payload.correction ? `${payload.decision}\n${quote}` : payload.decision;
     // The open item this card is about (S1, stalled-items.ts): the watchdog reads it back from `request.data.item` and then sends nothing more about that item while the card is open.
     const itemKey = String(payload.item ?? "").trim();
@@ -334,8 +337,7 @@ workflow(
     const wantReply = String(payload.replyThreadId ?? "").trim();
     const replyBad = wantReply !== "" && !THREAD_ID_SHAPE.test(wantReply);
     const replyThreadId = replyBad ? "" : wantReply || thread.threadId;
-    const readerText = payload.readerText?.trim();
-    const fullText = (readerText ? readerText + (payload.correction ? "\n\n" + quote : "")
+    const fullText = (readerText ? readerText + (payload.correction ? "\n\n" + cardCorrection : "")
       : decision + " Recommendation: " + payload.recommendation) + (missing ? " Missing: " + missing : "");
     const noticeBackground = readerText ? "" : payload.background || (payload.story && typeof payload.story === "object"
       ? (["what", "happened", "his_words", "today"] as const)
@@ -386,13 +388,15 @@ workflow(
       }),
     );
 
-    const [heading, ...paragraphs] = readerText?.split("\n\n") ?? [fullText];
+    const paragraphs = readerText ? readerText.split("\n\n") : [fullText];
     const record = paragraphs.at(-1)?.match(/^\[Full record\]\((https?:\/\/[^\s]+)\)$/)?.[1];
     if (record && linkOk(record)) {
       paragraphs.pop();
       links.unshift({ label: "Full record", url: record });
     }
-    if (readerText && payload.correction) paragraphs.push(quote);
+    const qIdx = readerText ? paragraphs.findIndex((p) => /^\*\*[^*\n].*\*\*$/.test(p.trim())) : -1;
+    const heading = qIdx >= 0 ? paragraphs.splice(qIdx, 1)[0] : paragraphs.shift() ?? fullText;
+    if (readerText && payload.correction) paragraphs.push(cardCorrection);
     if (readerText && missing) paragraphs.push("Missing: " + missing);
     const askOpts: { title: string; kind: string; data: unknown; links?: Array<{ label: string; url: string }>; choices: DecisionChoice[]; timeout?: string; notify: boolean } = {
       title: readerText ? heading.replace(/^\*\*(.+)\*\*$/, "$1") : fullText,

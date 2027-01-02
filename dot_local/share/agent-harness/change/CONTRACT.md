@@ -54,14 +54,16 @@ intent without it. `change brief` prints the examples first, and
 (`what`, `happened`, `his_words`, `today`). `recommendation` gives your advice and why on one line,
 preferably in one sentence, for example "Yes: the
 page gets shorter and one revert undoes it." `what` says what the thing is and
-does for the owner; `happened` says what happened and when (with real
-`YYYY-MM-DD` dates); `his_words` quotes the owner with a `t3-citation://` or
-`t3-thread://` message link, or says `"he has not said anything on this, looked in …"` (or
+does for the owner (its first sentence is shown first on the card, so keep
+internal dates, codes and commands out of that sentence); `happened` says what
+happened and when (with real `YYYY-MM-DD` dates); `his_words` quotes the owner
+with a `t3-citation://` or `t3-thread://` message link, or says
+`"he has not said anything on this, looked in …"` (or
 `"Origin not found in the records, looked in …"`) after checking; `today` says
 what is true today. Keep the owner's words in `lines` verbatim, even when
 they start with a long sentence. Write the short question in `digest.question`.
-Its first sentence can have up to 120 characters. Put the background in
-`digest.context`.
+Its first sentence can have up to 120 characters. Put what happened, why it
+matters and evidence in `digest.context` without repeating `what`.
 
 For a formatted request, changing the question, context, either consequence
 or the recommendation changes the approval key. Run `change intent <file> --ask`
@@ -462,14 +464,18 @@ report keeps its own requirements.
 
 For owner questions include `digest: {question, context}` in the request,
 with `approve`, `reject` and `recommendation` describing consequences and advice.
-Write a question the owner can answer by name, then preferably one or two sentences
-about what already exists, why it matters and the measured effect or unknowns.
-Never drop the effect, cost or way back to make it shorter. For example,
-“An update broke the checks that prevent edits in read-only chats. They also
-keep paused chats stopped. The checks work again. You can undo this change.”
-The same text goes to the decision, catch-up and Main. Keep the four story
-fields for the internal linked record. Never include secrets. The existing
-reader suggests clearer wording separately from checking missing owner requests.
+The card opens with the first sentence of `what`, followed by `digest.context`
+(what already exists, why it matters and the measured effect or unknowns), then
+ONE short bold question sentence (`digest.question`), one-line choices (`approve`,
+`reject`, with any steps in the choice line rather than the question), and
+advice (`recommendation`). Never drop the effect, cost or way back to make it
+shorter. For example, “An update broke the checks that prevent edits in
+read-only chats. They also keep paused chats stopped. The checks work again.
+You can undo this change.” The same text goes to the decision, catch-up and
+Main. Keep internal dates, codes and commands in `happened`, `his_words`,
+`today` and any later sentences of `what` for the linked record. Never include
+secrets. The existing reader suggests clearer wording separately from checking
+missing owner requests.
 To update an already open question, keep its run and number. Import the lead's
 finished Markdown including the full record link with `decision-open --import-stories`.
 This changes the catch-up only. The original workflow title is fixed.

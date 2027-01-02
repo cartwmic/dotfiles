@@ -409,8 +409,8 @@ def chat_question(asked):
     if not body:
         return None
     if asked.get("correction"):
-        original = (asked.get("original") or "").strip()
-        body += "\n\n" + ("Correction. Original: " + original if original else "Correction (original not given).")
+        has_record = bool(re.search(r"\[Full record\]\(https?://\S+\)", body))
+        body += "\n\n" + card_story.correction_note(asked.get("original"), has_record=has_record)
     if asked.get("missing"):
         body += " Missing: " + flat(asked["missing"])
     return body
