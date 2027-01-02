@@ -8376,8 +8376,8 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.manual_sample_job("rustic-sample-restore-owned-init", owners=[q_owner], config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", init_args=["echo copy > /tools/rustic"]),
             self.manual_sample_job("rustic-omarchy-sample-owned-hook", owners=[w_owner], config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly", container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "true"]}}}}),
             {"metadata": {"name": "rustic-sample-restore-owned-bare", "ownerReferences": [q_owner]}, "status": {"active": 1}},
-            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_name="rustic-config-weekly", owners=[dict(kind="CronJob", name="rustic-omarchy-sample", uid="wrong-uid", controller=True)]),
-            {"metadata": {"name": "rustic-sample-restore-stale", "ownerReferences": [dict(kind="CronJob", name="rustic-sample-restore", uid="stale", controller=True)]}, "status": {"active": 1}},
+            self.manual_sample_job("rustic-omarchy-sample-wrong-uid", config_name="rustic-config-weekly", claim_name="rustic-nfs-weekly", owners=[dict(kind="CronJob", name="rustic-omarchy-sample", uid="wrong-uid", controller=True)]),
+            self.manual_sample_job("rustic-sample-restore-stale-uid", config_name="rustic-config-quarterly", claim_name="rustic-nfs-quarterly", owners=[dict(kind="CronJob", name="rustic-sample-restore", uid="stale", controller=True)]),
             {"metadata": {"name": "unknown-job"}, "status": {"active": 1}},
         ):
             tasks["jobs"] = [*jobs, bad]
