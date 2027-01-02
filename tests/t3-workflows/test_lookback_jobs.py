@@ -458,8 +458,7 @@ let textMatches = [];
 let expectedTextBody = '';
 for (const [schedDay, draft, removals] of cases) {
   fs.writeFileSync(record, baseDecisions);
-  const write = selected => name => name === 'match-proposals' ? {matches: selected} : {status: 'finding', text: draft};
-  script.reply = write([]);
+  script.reply = () => ({ status: 'finding', text: draft });
   const original = await report(true, "same-run");
   if (!original.summary.endsWith(UNCHECKED_TAIL) || !sends().at(-1).stdin.endsWith(UNCHECKED_TAIL)) fail('unmatched baseline must carry unchecked notice');
   const rawSummary = original.summary.slice(0, -UNCHECKED_TAIL.length);
@@ -467,7 +466,6 @@ for (const [schedDay, draft, removals] of cases) {
   const numbered = lookBack.numberedReport(rawSummary);
   const matches = [...numbered.brief.matchAll(/\[(\d+)\] retire backups/g)].map(m => ({clause: Number(m[1]), answer: 1, mixed: 0}));
   same(matches.length, removals.length, 'number each proposal');
-  script.reply = write(matches);
   script.suspendAt = name => name === 'match-proposals';
   const suspended = await runUntilSuspended(REPORT, { scheduledAt: `${schedDay}T15:30:00Z` });
   script.suspendAt = null;
@@ -596,7 +594,70 @@ same(midDeletePass2.calls.filter(c => c.name === 'match-proposals' && c.replayed
 const midDeleteFlagged = midDeletePass2.rows.slice(midEditPass2.rows.length).filter(x => x.outcome === 'flagged' && x.run === midDeletePass1.runId);
 same(midDeleteFlagged.map(x => [x.proposals_unchecked, x.detail]), [[undefined, expectedTextBody]], 'mid-call delete replay still applies saved selection');
 if (sends().at(-1).stdin.includes('retire backups') || sends().at(-1).stdin.includes(UNCHECKED) || midDeletePass2.summary !== expectedTextBody) fail('mid-call delete replay delivers filtered report without notice');
+
+const multiDecisions = baseDecisions +
+  '  Daily decision 2026-01-03 Keep nightly retries.\n' +
+  '  Daily decision 2026-01-04 Keep manual deploys.\n';
+const multiDraft = 'Two faults.\nFix: log failures, and stop nightly retries.\n\n1. Keep logs. Fix: keep logs and automate deploys.';
+fs.writeFileSync(record, multiDecisions);
+script.reply = () => ({ status: 'finding', text: multiDraft });
+const multiBase = await report(true, "multi-base");
+if (!multiBase.summary.endsWith(UNCHECKED_TAIL) || !sends().at(-1).stdin.endsWith(UNCHECKED_TAIL)) fail('multi-answer baseline must carry unchecked notice');
+const multiRaw = multiBase.summary.slice(0, -UNCHECKED_TAIL.length);
+const multiDelivered = sends().at(-1).stdin.slice(0, -UNCHECKED_TAIL.length);
+const multiNumbered = lookBack.numberedReport(multiRaw);
+const stopRetriesClause = Number(/\[(\d+)\] stop nightly retries/.exec(multiNumbered.brief)[1]);
+const automateDeploysClause = Number(/\[(\d+)\] keep logs and automate deploys/.exec(multiNumbered.brief)[1]);
+const multiMatches = [
+  { clause: stopRetriesClause, answer: 2, mixed: 0 },
+  { clause: automateDeploysClause, answer: 3, mixed: 1 },
+];
+script.suspendAt = name => name === 'match-proposals';
+const multiPass1 = await runUntilSuspended(REPORT, { scheduledAt: '2027-01-10T15:30:00Z' });
+script.suspendAt = null;
+same(multiPass1.suspended, true, 'multi-answer scheduled run suspends at match-proposals');
+const multiMatchers = multiPass1.calls.filter(c => c.name === 'match-proposals' && !c.replayed);
+same(multiMatchers.length, 1, 'multi-answer pass 1 dispatches one live match-proposals call');
+const multiMatcher = multiMatchers[0];
+const expectedMultiAnswers =
+  'Answers:\n' +
+  '1 2026-01-02 Keep backups.\n' +
+  '2 2026-01-03 Keep nightly retries.\n' +
+  '3 2026-01-04 Keep manual deploys.\n' +
+  'Report:\n';
+if (multiMatcher.opts.environment || !multiMatcher.opts.brief.includes(expectedMultiAnswers) || !multiMatcher.opts.brief.endsWith(multiNumbered.brief) || multiMatcher.opts.brief.includes('unrelated private entry')) fail('multi-answer pass 1 must send full ordered dated decisions and numbered report locally');
+const multiJournal = { ...script.journal };
+const multiAgents = { ...script.agentOutcomes };
+const multiRefs = multiJournal['match-decision-refs'].refs;
+same([multiJournal['match-decision-refs'].status, multiRefs.map(r => r.slice(0, 10))], ['ok', ['2026-01-02', '2026-01-03', '2026-01-04']], 'multi-answer pass 1 journals all dated decision refs in order');
+if (['Keep backups.', 'Keep nightly retries.', 'Keep manual deploys.'].some(s => JSON.stringify(multiJournal).includes(s))) fail('multi-answer journal must not store private decision text');
+script.replayJournal = multiJournal;
+script.agentReplay = { ...multiAgents, 'match-proposals': { outcome: 'done', value: decodeReply(multiMatcher.opts.returns, { matches: multiMatches }, 'reply') } };
+const multiPass2 = await report(true, multiPass1.runId, { scheduledAt: '2027-01-10T15:30:00Z' });
+script.replayJournal = null;
+script.agentReplay = null;
+const multiAllCalls = [...multiPass1.calls, ...multiPass2.calls];
+same(multiAllCalls.filter(c => c.name === 'match-proposals' && !c.replayed).length, 1, 'multi-answer scheduled run dispatches match-proposals once across both passes');
+same(multiPass2.calls.filter(c => c.name === 'match-proposals' && !c.replayed).length, 0, 'multi-answer pass 2 makes no live match-proposals call');
+same(multiPass2.calls.filter(c => c.name === 'match-proposals' && c.replayed).length, 1, 'multi-answer pass 2 replays saved match-proposals selection');
+if (['Keep backups.', 'Keep nightly retries.', 'Keep manual deploys.'].some(s => JSON.stringify(script.journal).includes(s))) fail('multi-answer final journal must not store private decision text');
+if (multiAllCalls.some(c => c.opts.brief.includes('unrelated private entry') || (c.name !== 'match-proposals' && ['Keep backups.', 'Keep nightly retries.', 'Keep manual deploys.'].some(s => c.opts.brief.includes(s))))) fail('multi-answer private record leaked');
+same(script.journal['log-flagged'].matched, [
+  { clause: stopRetriesClause, proposal: 'stop nightly retries', decision: multiRefs[1] },
+  { clause: automateDeploysClause, proposal: 'keep logs and automate deploys', decision: multiRefs[2] },
+], 'multi-answer replay logs dated refs for selected later answers');
+const applyMultiExpected = body => body
+  .replace(', and stop nightly retries', '')
+  .replace('keep logs and automate deploys', 'keep logs and automate deploys [declined on 2026-01-04]');
+const expectedMultiBody = applyMultiExpected(multiRaw);
+const expectedMultiDelivered = applyMultiExpected(multiDelivered).replace(`[${REPORT} · multi-base]`, `[${REPORT} · ${multiPass1.runId}]`);
+same(multiPass2.summary, expectedMultiBody, 'multi-answer summary applies later answers cleanly');
+if (multiPass2.summary.includes(UNCHECKED) || sends().at(-1).stdin.includes(UNCHECKED)) fail('multi-answer matched report must not carry unchecked notice');
+const multiFlagged = multiPass2.rows.slice(multiBase.rows.length).filter(row => row.outcome === 'flagged');
+same(multiFlagged.map(row => [row.proposals_unchecked, row.detail]), [[undefined, expectedMultiBody]], 'multi-answer log appends complete filtered report without unchecked reason');
+same(sends().at(-1).stdin, expectedMultiDelivered, 'multi-answer delivery applies later answers verbatim');
 fs.writeFileSync(record, baseDecisions);
+script.reply = () => ({ status: 'finding', text });
 
 script.fails = name => name === 'match-proposals' ? 'offline' : null;
 const offline = await report(true, "offline-run", { scheduledAt: "2027-01-04T15:30:00Z" });
