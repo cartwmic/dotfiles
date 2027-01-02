@@ -44,7 +44,7 @@ class PlaneOrder(unittest.TestCase):
             dict(key="JOB-3", title="Three", group="started", priority="high", labels=[], lead="mcp:b"),
             {"key": "JOB-4", "group": "completed"},
         ]
-        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *--put-back*) [ ! -e "$D/refused" ] || exit 1; echo \'["mcp:changer"]\';; progress*) cat "$D/facts" || { shift 4; for j; do echo "{\\"key\\":\\"${j%%=*}\\"}"; done | paste -sd, | sed "s/^/[/;s/$/]/"; };; *) cat "$D/board";; esac')
+        self.script("plane-item", 'echo "$*" >> "$D/calls"; case "$*" in *--newest*) cat "$D/newest";; *--put-back*) [ ! -e "$D/refused" ] || exit 1; echo \'["mcp:changer"]\';; activity*) [ ! -e "$D/activity_fail" ] || exit 1; cat > /dev/null;; progress*) [ ! -e "$D/progress_fail" ] || exit 1; cat "$D/facts" || { shift 4; for j; do echo "{\\"key\\":\\"${j%%=*}\\"}"; done | paste -sd, | sed "s/^/[/;s/$/]/"; };; *) cat "$D/board";; esac')
         self.script("pace-check", 'echo \'{"unranked":[{"thread":"mcp:loose"}]}\'')
         self.script("t3", 'echo "$3" >> "$D/sent"; cat >> "$D/sent"')
 
@@ -332,13 +332,13 @@ class PlaneOrder(unittest.TestCase):
         notice = self.dir / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
         notice.parent.mkdir(parents=True)
         notice.write_text("import sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '|' + sys.stdin.read() + '\\n')\n" % str(self.dir / "warned"))
+        self.labels = ["Step 2: building"]
         self.jobs[2]["priority"], self.jobs[0]["priority"] = "medium", "urgent"
         self.run_it()
         self.jobs[0]["priority"], self.newest = "low", "2026-12-30T10:06:00Z"
         self.history("low", ("2026-12-30T10:00:00Z", "urgent", "owner"), ("2026-12-30T10:05:00Z", "low", "agents"))
         (self.dir / "refused").touch()
         st_path = self.dir / "state/plane-order/state.json"
-        # Even if a prior board outage already set told_stale, refused put-back uses its own 30-minute timer and names JOB-1.
         st = json.loads(st_path.read_text())
         st["failing_since_ms"], st["told_stale"] = 1_000, True
         st_path.write_text(json.dumps(st))
@@ -349,23 +349,41 @@ class PlaneOrder(unittest.TestCase):
             last = json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
             self.assertEqual(last["failed"], ["put back JOB-1"])
             self.assertIn("JOB-1", last["error"])
-            self.assertGreater(json.loads(st_path.read_text())["put_back_since_ms"], 0)
-        # Backdate both put_back_since_ms and a second job's partial progress failure past 30 minutes: BOTH notices must fire.
+            self.assertIn("JOB-1", json.loads(st_path.read_text())["put_back_failing"])
         (self.dir / "facts").write_text(json.dumps([dict(key="JOB-1", requested=True), dict(key="JOB-3", requested=True)]))
+        (self.dir / "activity_fail").touch()
+        self.jobs[1].update(priority="low", updated_at=self.newest, history_failed=False,
+                            priority_history=dict(priority="low", events=[dict(at="2026-12-30T10:00:00Z", to="high", by="owner"), dict(at="2026-12-30T10:05:00Z", to="low", by="agents")]))
+        now_ms = int(time.time() * 1000)
+        past = now_ms - 31 * 60 * 1000
         st = json.loads(st_path.read_text())
-        past = int(time.time() * 1000) - 31 * 60 * 1000
-        st["put_back_since_ms"], st["told_put_back"] = past, False
+        st["put_back_failing"] = {"JOB-1": past, "JOB-2": now_ms - 5 * 60 * 1000}
+        st["put_back_told"] = []
         st["progress_failing"] = {"JOB-2": past}
         st["progress_told"] = []
         st_path.write_text(json.dumps(st))
-        self.assertEqual(self.run_it().returncode, 1)
+        run = self.run_it()
+        self.assertEqual(run.returncode, 1)
         warned = (self.dir / "warned").read_text()
         self.assertIn("coordinator now|URGENT: Plane still shows a priority that the owner did not choose for 30 minutes (JOB-1)", warned)
+        self.assertNotIn("30 minutes (JOB-1, JOB-2)", warned)
         self.assertIn("coordinator routine|Plane progress could not be read for 30 minutes", warned)
         self.assertIn("JOB-2", warned)
+        (self.dir / "activity_fail").unlink()
+        (self.dir / "progress_fail").touch()
+        st = json.loads(st_path.read_text())
+        st["put_back_failing"]["JOB-2"] = past
+        st["failing_since_ms"], st["told_stale"] = past, False
+        st_path.write_text(json.dumps(st))
+        self.assertEqual(self.run_it().returncode, 1)
+        warned = (self.dir / "warned").read_text()
+        self.assertIn("coordinator now|URGENT: Plane still shows a priority that the owner did not choose for 30 minutes (JOB-2)", warned)
+        self.assertIn("the progress of the jobs could not be read", warned)
+        (self.dir / "progress_fail").unlink()
         (self.dir / "refused").unlink()
         (self.dir / "facts").unlink()
-        self.assertEqual((self.run_it().returncode, json.loads(st_path.read_text())["put_back_since_ms"]), (0, 0))
+        self.jobs[1].pop("priority_history", None)
+        self.assertEqual((self.run_it().returncode, json.loads(st_path.read_text())["put_back_failing"]), (0, {}))
 
     def assert_put_back(self):
         self.assertEqual(self.run_it().returncode, 0)

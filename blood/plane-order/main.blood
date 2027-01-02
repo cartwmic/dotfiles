@@ -63,7 +63,6 @@ priv struct Paths {
 priv struct Bad {
     pub detail: str
     pub urgent: bool = true
-    pub handled: bool = false
 }
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -355,10 +354,14 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         } else { row.labels_left += 1 }
     }
     row.labels = changes.clone()
+    let activity_failed = false
     if !changes.is_empty() && !send(p.plane_item, ["activity", BOARD, "--reader-run", row.action_id.clone()], std.json.encode(changes), FULL_NS) {
         row.failed.push("activity labels")
-        fail Bad { detail: "the order is current, but activity labels could not be written" }
+        activity_failed = true
     }
+    let put_back_jobs = put_back_failed_keys(row.failed)
+    let put_back_due = update_put_back_failures(mut state, put_back_jobs.clone(), now_ms)
+    save(p, state)?
     if !progress_due.is_empty() {
         let names = std.text.join(progress_due.clone(), ", ")
         let text = "Plane progress could not be read for 30 minutes (the order is current, but the progress of $names could not be read).\nJob: checks"
@@ -368,40 +371,41 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
             save(p, state)?
         }
     }
-    let put_back_jobs = put_back_failed_keys(row.failed)
-    let progress_urgent = whole_progress_failed || (!unread_jobs.is_empty() && unread_jobs.len() >= started_count)
-    if !put_back_jobs.is_empty() {
-        if !progress_urgent {
-            state.failing_since_ms = 0
-            state.told_stale = false
-        }
-        if state.put_back_since_ms == 0 { state.put_back_since_ms = now_ms }
-        save(p, state)?
-        let names = std.text.join(put_back_jobs, ", ")
-        if should_tell_put_back(state, now_ms) {
-            let text = "URGENT: Plane still shows a priority that the owner did not choose for 30 minutes ($names). Check the affected jobs.\nJob: checks"
-            if send("python3", ["-IB", p.notice.clone(), "coordinator", "now"], text) {
-                state.told_put_back = true
-                row.told += 1
-                save(p, state)?
-            }
-        }
-        fail Bad { detail: "the order is current, but Plane still shows a priority that the owner did not choose ($names)", urgent: progress_urgent, handled: !progress_urgent }
-    }
-    state.put_back_since_ms = 0
-    state.told_put_back = false
-    if whole_progress_failed || !unread_jobs.is_empty() {
-        let pe = progress_failure_detail(unread_jobs, whole_progress_failed, started_count)
-        if !pe.urgent {
-            state.failing_since_ms = 0
-            state.told_stale = false
+    if !put_back_due.is_empty() {
+        let names = std.text.join(put_back_due.clone(), ", ")
+        let text = "URGENT: Plane still shows a priority that the owner did not choose for 30 minutes ($names). Check the affected jobs.\nJob: checks"
+        if send("python3", ["-IB", p.notice.clone(), "coordinator", "now"], text) {
+            for key in put_back_due { state.put_back_told.push(key.clone()) }
+            row.told += 1
             save(p, state)?
         }
-        fail Bad { detail: pe.detail, urgent: pe.urgent, handled: !pe.urgent }
+    }
+    let progress_urgent = whole_progress_failed || (!unread_jobs.is_empty() && unread_jobs.len() >= started_count)
+    let board_reasons: Vec<str> = []
+    if activity_failed { board_reasons.push("activity labels could not be written") }
+    if progress_urgent {
+        let pe = progress_failure_detail(unread_jobs, whole_progress_failed, started_count)
+        let clause = if pe.detail.starts_with("the order is current, but ") { pe.detail[26u64..pe.detail.len()].clone() } else { pe.detail }
+        board_reasons.push(clause)
+    }
+    if !board_reasons.is_empty() {
+        if !put_back_jobs.is_empty() {
+            let names = std.text.join(put_back_jobs, ", ")
+            board_reasons.push("Plane still shows a priority that the owner did not choose ($names)")
+        }
+        fail Bad { detail: "the order is current, but ${std.text.join(board_reasons, "; ")}", urgent: true }
     }
     state.failing_since_ms = 0
     state.told_stale = false
     save(p, state)?
+    if !put_back_jobs.is_empty() {
+        let names = std.text.join(put_back_jobs, ", ")
+        fail Bad { detail: "the order is current, but Plane still shows a priority that the owner did not choose ($names)", urgent: false }
+    }
+    if !unread_jobs.is_empty() {
+        let pe = progress_failure_detail(unread_jobs, false, started_count)
+        fail Bad { detail: pe.detail, urgent: false }
+    }
 }
 
 priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -411,11 +415,11 @@ priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, 
     let now_ms = now.ns / 1_000_000
     let state = try { std.json.decode<State>(read_or(p.state, "{}"))? } catch { std.json.Bad { .. } => State {} }
     let row = LogRow { utc: std.time.format_rfc3339(now), action_id: started.action_id.clone(), action: "run", outcome: "unchanged" }
-    let failed: Option<Bad> = try { read_board(p, mut state, mut row, now_ms)?; .None } catch { Bad { detail, urgent, handled } => .Some(Bad { detail: detail.clone(), urgent, handled }) }
+    let failed: Option<Bad> = try { read_board(p, mut state, mut row, now_ms)?; .None } catch { Bad { detail, urgent } => .Some(Bad { detail: detail.clone(), urgent }) }
     if failed is .Some(err) {
         if row.outcome != "written" { row.outcome = "kept" }
         row.error = .Some(err.detail.clone())
-        if err.urgent && !err.handled {
+        if err.urgent {
             if state.failing_since_ms == 0 {
                 state.failing_since_ms = now_ms
                 let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
