@@ -1357,33 +1357,59 @@ class PlaneItemTests(unittest.TestCase):
             ("Waits for: secret-category-text, until 2027-01-02", "Date 'Waits for:' must use category 'count:', 'delivery:' or 'renewal:'", "invalid_wait_category"),
             ("Waits for: count: failures, until 2027-02-31", "Invalid date in 'Waits for:' (2027-02-31).", "invalid_wait_date"),
         )
+        handoff_help = (
+            "Name the new try with 'Given to: THREAD' or use 'Waits for: REASON, until WORK-2' "
+            "(another item in progress), 'Waits for: answer, until card FULL_RUN_ID' or "
+            "'Waits for: count: WHAT, until YYYY-MM-DD' (also delivery: or renewal:)."
+        )
+        initial_items = len(self.state["items"])
         for text, expected_msg, expected_reason in cases:
             with self.subTest(reason=expected_reason, text=text):
-                result = self.run_script("comment", "WORK-1", "--text", text)
+                before_rows = len(self.rows())
+                result = self.run_script("comment", "WORK-1", "--text", text, **self.reader("unused"))
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stderr.count("plane-item:"), 1, result.stderr)
                 self.assertIn(expected_msg, result.stderr)
-                self.assertIn("Name the new try with 'Given to: THREAD'", result.stderr)
+                self.assertIn(handoff_help, result.stderr)
+                self.assertIsNone(self.asked())
+                self.assertEqual(len(self.rows()), before_rows + 1)
                 row = self.rows()[-1]
                 self.assertEqual(row["outcome"], "failed")
                 self.assertEqual(row["error"], "missing next try or outside wait")
                 self.assertEqual(row["handoff_reason"], expected_reason)
 
-        bad_given_comment = self.run_script("comment", "WORK-1", "--text", "Given to: bad-lead")
+        before_rows = len(self.rows())
+        bad_given_comment = self.run_script("comment", "WORK-1", "--text", "Given to: bad-lead", **self.reader("unused"))
         self.assertEqual(bad_given_comment.returncode, 1, bad_given_comment.stdout + bad_given_comment.stderr)
+        self.assertIn("Bad 'Given to:' line (Given to: bad-lead): use a full chat id", bad_given_comment.stderr)
+        self.assertIn(handoff_help, bad_given_comment.stderr)
+        self.assertIsNone(self.asked())
+        self.assertEqual(len(self.rows()), before_rows + 1)
         self.assertEqual(self.rows()[-1]["handoff_reason"], "invalid_lead_chat_id")
         self.assertEqual(self.rows()[-1]["error"], "invalid lead chat id")
 
-        bad_given_add = self.new("--said", "off-t3: meeting", "--words", "Check", finish="Done\nGiven to: bad-lead")
+        before_rows = len(self.rows())
+        bad_given_add = self.new("--said", "off-t3: meeting", "--words", "Check", finish="Done\nGiven to: bad-lead", **self.reader("unused"))
         self.assertEqual(bad_given_add.returncode, 1, bad_given_add.stdout + bad_given_add.stderr)
+        self.assertIn("Bad 'Given to:' line (Given to: bad-lead): use a full chat id", bad_given_add.stderr)
+        self.assertIn(handoff_help, bad_given_add.stderr)
+        self.assertIsNone(self.asked())
+        self.assertEqual(len(self.state["items"]), initial_items)
+        self.assertEqual(len(self.rows()), before_rows + 1)
         self.assertEqual(self.rows()[-1]["handoff_reason"], "invalid_lead_chat_id")
         self.assertEqual(self.rows()[-1]["error"], "invalid lead chat id")
 
         for closing_report in ("Missed: two of five", "Waits for: delivery: drive, until 2027-01-02"):
             with self.subTest(closing_report=closing_report):
-                res = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", closing_report)
+                before_rows = len(self.rows())
+                res = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", closing_report, **self.reader("unused"))
                 self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("Keep the goal open. Report a miss or wait with plane-item comment instead of Done. " + handoff_help, res.stderr)
+                self.assertIsNone(self.asked())
+                self.assertEqual(len(self.rows()), before_rows + 1)
                 self.assertEqual(self.rows()[-1]["handoff_reason"], "finishing_with_miss_or_wait")
 
+        self.assertEqual(len(self.state["items"]), initial_items)
         self.assertFalse(self.state["comments"])
         self.assertFalse(self.state["patches"])
         log_text = self.log.read_text()
@@ -1391,20 +1417,40 @@ class PlaneItemTests(unittest.TestCase):
         self.assertNotIn("secret-category-text", log_text)
 
     def test_comment_handoff_refusal_does_not_call_reader(self):
+        handoff_help = (
+            "Name the new try with 'Given to: THREAD' or use 'Waits for: REASON, until WORK-2' "
+            "(another item in progress), 'Waits for: answer, until card FULL_RUN_ID' or "
+            "'Waits for: count: WHAT, until YYYY-MM-DD' (also delivery: or renewal:)."
+        )
         self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone</p>"
         note = 'Michael said: "my wife should be able to use it too"\nWaits for: blocked, until WORK-3'
         r = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("WORK-3 is in Todo (not In Progress).", r.stderr)
-        self.assertIn("Name the new try with 'Given to: THREAD'", r.stderr)
+        self.assertEqual(r.stderr.count("plane-item:"), 1, r.stderr)
+        self.assertEqual(r.stderr.count("WORK-3 is in Todo (not In Progress)."), 1, r.stderr)
+        self.assertIn(handoff_help, r.stderr)
         self.assertIsNone(self.asked())
         self.assertFalse(self.state["comments"])
         self.assertFalse(self.state["patches"])
+        self.assertEqual(len(self.rows()), 1)
         row = self.rows()[-1]
         self.assertEqual(row["outcome"], "failed")
         self.assertEqual(row["handoff_reason"], "target_not_in_progress")
         self.assertEqual(row["error"], "missing next try or outside wait")
-        self.assertNotIn("his wife", self.log.read_text())
+        log_text = self.log.read_text()
+        self.assertNotIn("my wife should be able to use it too", log_text)
+        self.assertNotIn("his wife", log_text)
+
+        # Starting the dependency restores the normal first quote hold on the same text.
+        self.state["items"][2]["state"] = "s-prog"
+        r2 = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
+        self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+        self.assertIn("these parts have no place in WORK-1 yet", r2.stderr)
+        self.assertIsNotNone(self.asked())
+        self.assertEqual(len(self.rows()), 2)
+        self.assertEqual(self.rows()[-1]["error"], "parts without a place")
+        self.assertFalse(self.state["comments"])
+        self.assertFalse(self.state["patches"])
 
     def test_comment_transport_failure_on_wait_target_does_not_call_reader(self):
         self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone</p>"
