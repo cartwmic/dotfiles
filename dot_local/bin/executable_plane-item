@@ -1341,7 +1341,8 @@ def assign_chats(rows, chats, extra):
             if row["lead"]:
                 board_leads.setdefault(row["lead"], []).append(row["key"])
         busy = {stored_name(t) for t in busy}
-        selected = {stored_name(t) for t in chats} | busy | board_leads.keys() | launches.keys()
+        passed_chats = {stored_name(t) for t in chats if t and not t.startswith("item:")}
+        selected = passed_chats | busy | board_leads.keys() | launches.keys()
         records = {}
         def lookup(thread, seen=()):
             if not thread or thread in seen:
@@ -1371,7 +1372,7 @@ def assign_chats(rows, chats, extra):
             return job_assignment(start.get("item"), messages, parent, coordinators,
                                   start.get("caller") or (meta and meta[1]), candidates)
 
-        unassigned, links = [], []
+        unassigned, unknown_chats, links = [], [], []
         for thread in sorted(selected):
             if not thread or thread.startswith("item:"):
                 continue
@@ -1380,7 +1381,9 @@ def assign_chats(rows, chats, extra):
             if thread in coordinators or (meta and (meta[2] == "Main" or (thread not in busy and any(meta[3:5])))):
                 continue
             if key not in tickets:
-                if meta and meta[5] and thread not in busy:
+                if (meta is None or meta[5]) and thread not in busy:
+                    if meta is None and thread in passed_chats:
+                        unknown_chats.append(thread)
                     continue
                 title = (meta[2] or "") if meta else ""
                 if ((thread in running and thread not in ordinary)
@@ -1399,7 +1402,9 @@ def assign_chats(rows, chats, extra):
         if assigned.get(row["lead"]) != row["key"]:
             row["lead"] = ""
     extra.update(no_job=unassigned, assignments=links, working=[k for k, r in tickets.items() if r["working"]])
-    return {"jobs": rows, "no_job": unassigned}
+    if unknown_chats:
+        extra["unknown_chats"] = unknown_chats
+    return {"jobs": rows, "no_job": unassigned, "unknown_chats": unknown_chats}
 
 
 def is_alive(pid, start):
@@ -1459,6 +1464,42 @@ IN_USE = {
 }
 
 
+def load_gitea():
+    candidates = []
+    if os.environ.get("GITEA_FORGE_HELPER"):
+        candidates.append(Path(os.environ["GITEA_FORGE_HELPER"]))
+    candidates.extend([
+        Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients/gitea_forge.py",
+        Path.home() / ".local/share/agent-harness/workflow_clients/gitea_forge.py",
+    ])
+    for helper in candidates:
+        if helper.is_file():
+            folder = str(helper.resolve().parent)
+            if folder not in sys.path:
+                sys.path.insert(0, folder)
+            import gitea_forge
+            return gitea_forge
+    return None
+
+
+def repo_spec(repo, gf=None):
+    """Parse repo without inspecting cwd git remotes. Returns (explicit_gitea, slug, host)."""
+    raw = (repo or "").strip()
+    if gf is not None:
+        parsed = gf.parse_remote_url(raw)
+        if parsed:
+            host, slug = parsed
+            if gf._matches_gitea_host(host):
+                return True, slug, gf.gitea_host()
+            return False, slug, None
+        slug = raw[:-4] if raw.endswith(".git") else raw
+        if slug.lower() in gf.KNOWN_GITEA_REPOS:
+            return True, slug, gf.gitea_host()
+        return False, slug, None
+    slug = raw[:-4] if raw.endswith(".git") else raw
+    return False, slug, None
+
+
 def gh_json(*args):
     try:
         done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=20)
@@ -1467,18 +1508,70 @@ def gh_json(*args):
         return None
 
 
-def kept_github(name, lasts, *args):
-    """One answer of GitHub, kept for as many seconds as `lasts` says."""
+def gitea_pull(gf, slug, number, host=None):
+    """Read one pull request from Gitea in the same shape as `gh pr view`."""
+    if gf is None:
+        return None
+    try:
+        pull = gf.request("GET", "/repos/%s/pulls/%s" % (slug, number), host=host, timeout=10)
+        if not isinstance(pull, dict):
+            return None
+        if pull.get("merged"):
+            state = "MERGED"
+        elif str(pull.get("state") or "").lower() == "open":
+            state = "OPEN"
+        else:
+            state = "CLOSED"
+        sha = pull.get("merge_commit_sha") or pull.get("merged_commit_sha") or ""
+        files = []
+        if state == "MERGED" and IN_USE.get(slug) == "installed":
+            raw_files = gf.paged("/repos/%s/pulls/%s/files" % (slug, number), host=host)
+            files = [{"path": f["filename"]} for f in raw_files if isinstance(f, dict) and f.get("filename")]
+        return {
+            "state": state,
+            "mergeCommit": {"oid": sha} if sha else None,
+            "headRefOid": str((pull.get("head") or {}).get("sha") or ""),
+            "files": files,
+            "_mirror": bool(((pull.get("base") or {}).get("repo") or {}).get("mirror")),
+        }
+    except (gf.GiteaError, OSError, ValueError):
+        return None
+
+
+def kept_pull(repo, number, expected_head="", event_ts=0.0, gf=None):
+    """Read one pull request from GitHub or Gitea, keeping merged answers permanently and open ones for ten minutes."""
+    name = "pull %s %s" % (repo, number)
     path = log_path().parent / "plane-item-reads" / (quote(name) + ".json")
     with suppress(OSError, ValueError):
         saved = json.loads(path.read_text())
-        if time.time() - path.stat().st_mtime < lasts(saved):
+        mtime = path.stat().st_mtime
+        lasts = float("inf") if saved.get("state") == "MERGED" else 600
+        same_head = (not expected_head
+                     or (saved.get("headRefOid") == expected_head if saved.get("headRefOid") else mtime >= event_ts))
+        if time.time() - mtime < lasts and same_head:
             return saved
-    found = gh_json(*args)
-    if found is None:
-        raise Failure("cannot read %s from GitHub" % name)
-    keep(path, found)
-    return found
+    explicit_gitea, slug, host = repo_spec(repo, gf)
+    if explicit_gitea:
+        found = gitea_pull(gf, slug, number, host)
+        if found is None:
+            raise Failure("cannot read %s from Gitea" % name)
+    else:
+        gh_pull = gh_json("pr", "view", str(number), "-R", slug, "--json", "state,mergeCommit,files,headRefOid")
+        if gh_pull is None:
+            found = gitea_pull(gf, slug, number)
+            if found is None:
+                raise Failure("cannot read %s from GitHub or Gitea" % name)
+        elif expected_head and gh_pull.get("headRefOid") != expected_head and gf is not None:
+            gt_pull = gitea_pull(gf, slug, number)
+            if gt_pull is not None and (gt_pull.get("headRefOid") == expected_head or not gt_pull.get("_mirror")):
+                found = gt_pull
+            else:
+                found = gh_pull
+        else:
+            found = gh_pull
+    stored = {k: v for k, v in found.items() if k != "_mirror"}
+    keep(path, stored)
+    return stored
 
 
 def last_installation(root):
@@ -1507,19 +1600,30 @@ def target_name(source):
     return "/".join(parts)
 
 
-def change_in_use(repo, pull, installation):
-    how, files = IN_USE.get(repo), [f["path"] for f in pull.get("files") or []]
+def change_in_use(repo, pull, installation, gf=None):
+    _, slug, _ = repo_spec(repo, gf)
+    how, files = IN_USE.get(slug), [f["path"] for f in pull.get("files") or []]
     if how == "merged":
         return True
     commits, left = installation
     return how == "installed" and (pull.get("mergeCommit") or {}).get("oid") in commits and not any(target_name(f) in left for f in files)
 
 
+def event_epoch(event):
+    raw = event.get("ts") or ""
+    if not raw:
+        return 0.0
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
 def progress(plane, project, jobs, extra):
     """What the records say about each started job. `plane-order` turns it into a step."""
     root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     records = root / "coordinator"
-    requests, asked, tickets, landed, rests = {}, {}, {}, {}, {}
+    requests, asked, tickets, heads, landed, rests = {}, {}, {}, {}, {}, {}
     for path in (records / "intents").glob("*.json"):
         try:
             request = json.loads(path.read_text())
@@ -1533,20 +1637,27 @@ def progress(plane, project, jobs, extra):
                 continue
             event = json.loads(line)
             if event.get("action") == "land" and event.get("stage") == "merge":
+                ts = event_epoch(event)
                 for pin in event.get("pins") or []:
                     if pin.get("plane"):
                         change = event["repo"], pin["pr"]
                         tickets[change] = pin["plane"]
+                        if pin.get("head"):
+                            heads[change] = (pin["head"], ts)
                         landed.pop(change, None)
                         landed[change] = pin.get("left") or ""
             elif event.get("action") == "review" and event.get("intent") in requests:
-                tickets[event["repo"], event["pr"]] = requests[event["intent"]]
+                change = event["repo"], event["pr"]
+                tickets[change] = requests[event["intent"]]
+                if event.get("head"):
+                    heads[change] = (event["head"], event_epoch(event))
     changes = {}
     for change, key in tickets.items():  # a change that moved counts for its last ticket only
         changes.setdefault(key, []).append(change)
     for change, left in landed.items():
         rests[tickets[change]] = left
     installation = last_installation(root)
+    gf = load_gitea()
     project_id = plane.project(project)
 
     def marks(key, updated_at):
@@ -1581,12 +1692,13 @@ def progress(plane, project, jobs, extra):
         fact = dict(key=key, requested=key in asked, open=0, merged=0, live=0, accounted=False)
         try:
             for repo, number in sorted(changes.get(key, ())):
-                pull = kept_github("pull %s %s" % (repo, number), lambda p: float("inf") if p["state"] == "MERGED" else 600, "pr", "view", str(number), "-R", repo, "--json", "state,mergeCommit,files")
+                expected_head, event_ts = heads.get((repo, number), ("", 0.0))
+                pull = kept_pull(repo, number, expected_head, event_ts, gf)
                 if pull["state"] == "OPEN":
                     fact["open"] += 1
                 elif pull["state"] == "MERGED":
                     fact["merged"] += 1
-                    fact["live"] += change_in_use(repo, pull, installation)
+                    fact["live"] += change_in_use(repo, pull, installation, gf)
             at = closed(key)
             if at and rests.get(key, "").lower().strip(". ") in ("", "nothing"):
                 since = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
@@ -1883,17 +1995,25 @@ HANDOFF_HELP = ("Name the new try with 'Given to: THREAD' or use 'Waits for: REA
                 "'Waits for: count: WHAT, until YYYY-MM-DD' (also delivery: or renewal:).")
 
 
+LEAD_LINE = re.compile(r"Given to: (?:(?:mcp:|thread:)[A-Za-z0-9][\w.:%-]*|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})[,.;)]?(?:\s|$)")
+
+
 def check_handoff(plane, item_ref, text, extra, *, finishing=False):
     text = text.strip()
-    missed = any(line.strip().startswith("Missed:") for line in text.splitlines())
+    lines = [line.strip() for line in text.splitlines()]
+    missed = any(line.startswith("Missed:") for line in lines)
     handoff = last_handoff([text])
-    if finishing and (missed or any(line.lstrip().startswith("Waits for:") for line in text.splitlines())):
+    if finishing and (missed or any(line.startswith("Waits for:") for line in lines)):
         extra.update(missed=missed, handoff="unfinished")
         raise Failure("Keep the goal open. Report a miss or wait with plane-item comment instead of Done. " + HANDOFF_HELP)
+    bad_given = next((line for line in lines if line.startswith("Given to:") and not LEAD_LINE.match(line)), None)
+    if bad_given is not None:
+        extra.update(missed=missed, handoff="invalid")
+        raise Failure("Bad 'Given to:' line (%s): use a full chat id (mcp:..., thread:... or a UUID). " % bad_given + HANDOFF_HELP,
+                      "invalid lead chat id")
     if not missed and not handoff.startswith("Waits for:"):
         return
-    lead = re.match(r"Given to: (?:(?:mcp:|thread:)[\w.:%-]+|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})\.?(?:\s|$)", handoff)
-    kind = "lead" if lead else wait_kind(handoff)
+    kind = "lead" if LEAD_LINE.match(handoff) else wait_kind(handoff)
     extra.update(missed=missed, handoff=kind or "invalid")
     if kind == "item":
         other = handoff.rsplit(", until ", 1)[1]

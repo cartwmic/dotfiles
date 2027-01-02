@@ -60,7 +60,10 @@ priv struct Paths {
     pub notice: str
 }
 
-priv struct Bad { pub detail: str }
+priv struct Bad {
+    pub detail: str
+    pub urgent: bool = true
+}
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     match std.sys.Env.var(name) {
@@ -124,6 +127,8 @@ priv struct Board {
     pub no_job: Vec<str>
     /// The labels Plane has now.
     pub label_names: Vec<str> = []
+    /// Chats passed in from the saved order that do not exist in T3 and are not running.
+    pub unknown_chats: Vec<str> = []
 }
 
 priv fn read_jobs(p: Paths, checked: str, full: bool, run: str, pace: PaceList) -> Board needs { std.sys.Process } fails { Bad } {
@@ -146,7 +151,7 @@ priv fn read_jobs(p: Paths, checked: str, full: bool, run: str, pace: PaceList) 
 }
 
 /// Under the lock of `pace-check`, so that a place it saves for a starting job is not lost.
-priv fn write_order(p: Paths, jobs: [Job], mut row: LogRow, pace: PaceList, snapshot: str) needs { std.sys.Clock, std.sys.Fs } fails { Bad } {
+priv fn write_order(p: Paths, jobs: [Job], mut row: LogRow, pace: PaceList, snapshot: str, unknown: [str]) needs { std.sys.Clock, std.sys.Fs } fails { Bad } {
     let leads = row.no_job.clone()
     for lead in pace.unranked { leads.push(lead.thread.clone()) }
     let _ = try { std.sys.Fs.make_dir_all(std.path.parent(p.lock)?)?; true } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
@@ -163,7 +168,7 @@ priv fn write_order(p: Paths, jobs: [Job], mut row: LogRow, pace: PaceList, snap
         fail Bad { detail: "order changed during read" }
     }
     let now = try { std.json.decode<RankStore>(previous)? } catch { std.json.Bad { .. } => RankStore {} }
-    let next = order(jobs, leads, now.entries, row.utc)
+    let next = order(jobs, leads, now.entries, row.utc, unknown)
     row.chats = next.len()
     let contents = "${std.json.encode(RankStore { entries: next.clone() })}\n"
     if contents == previous {
@@ -272,13 +277,13 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         for i in 0..jobs.len() {
             jobs[i].priority = state.priorities.lookup(jobs[i].key) ?? "none"
         }
-        write_order(p, jobs, mut row, pace, snapshot)?
+        write_order(p, jobs, mut row, pace, snapshot, board.unknown_chats)?
     } else {
         // The read takes seconds, so a change is as old as it is now, not as it was at the start.
         let again = keep_owner_priorities(p, mut jobs, state.priorities, std.sys.Clock.wall().ns / 1_000_000, mut state.unsent, mut row)
         // The notes about a put-back are saved first: when the order cannot be written, the next read no longer sees what was put back.
         save(p, state)?
-        write_order(p, jobs, mut row, pace, snapshot)?
+        write_order(p, jobs, mut row, pace, snapshot, board.unknown_chats)?
         let after = priorities(jobs)
         for key in after.keys_view() {
             if state.priorities.lookup(key) is .Some(was) && after.lookup(key) is .Some(is_now) && was != is_now { row.moved.push("$key $was>$is_now") }
@@ -290,7 +295,7 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         save(p, state)?
     }
     state.no_job = row.no_job.clone()
-    state.reported = still_unassigned(state.reported, jobs)
+    state.reported = still_unassigned(state.reported, jobs, board.unknown_chats)
     let missing: Vec<str> = []
     let lines = "No job. Assign each chat with a first line Job: KEY."
     for id in row.no_job {
@@ -322,10 +327,20 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
     row.paused = pace.paused.clone()
     // The order is saved by now, so a slow answer here costs only the steps, which then stay as they are.
     let facts = try { read_progress(p, jobs, row.action_id)? } catch { Bad { .. } => { row.failed.push("progress"); [] } }
+    let started_count: u64 = 0
+    let unread_jobs: Vec<str> = []
     if !row.failed.contains("progress") {
-        for job in jobs { if is_started(job) && !(facts.any { f => f.key == job.key }) { row.failed.push("progress ${job.key}") } }
+        for job in jobs {
+            if is_started(job) {
+                started_count += 1
+                if !(facts.any { f => f.key == job.key }) {
+                    row.failed.push("progress ${job.key}")
+                    unread_jobs.push(job.key.clone())
+                }
+            }
+        }
     }
-    let unread = row.failed.any { f => f.starts_with("progress") }
+    let whole_progress_failed = row.failed.contains("progress")
     let changes: Vec<Activity> = []
     for change in activity(jobs, pace.paused, board.label_names, facts) {
         if changes.len() < LABELS_AT_ONCE {
@@ -338,9 +353,19 @@ priv fn read_board(p: Paths, mut state: State, mut row: LogRow, now_ms: i64) nee
         row.failed.push("activity labels")
         fail Bad { detail: "the order is current, but activity labels could not be written" }
     }
-    if unread { fail Bad { detail: "the order is current, but the progress of the jobs could not be read" } }
+    if whole_progress_failed || !unread_jobs.is_empty() {
+        let pe = progress_failure_detail(unread_jobs, whole_progress_failed, started_count)
+        if !pe.urgent {
+            state.failing_since_ms = 0
+            state.told_stale = false
+            save(p, state)?
+        }
+        fail Bad { detail: pe.detail, urgent: pe.urgent }
+    }
     state.failing_since_ms = 0
     state.told_stale = false
+    state.progress_failing_since_ms = 0
+    state.told_progress = false
     save(p, state)?
 }
 
@@ -351,23 +376,38 @@ priv fn run(p: Paths) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, 
     let now_ms = now.ns / 1_000_000
     let state = try { std.json.decode<State>(read_or(p.state, "{}"))? } catch { std.json.Bad { .. } => State {} }
     let row = LogRow { utc: std.time.format_rfc3339(now), action_id: started.action_id.clone(), action: "run", outcome: "unchanged" }
-    let failed: Option<str> = try { read_board(p, mut state, mut row, now_ms)?; .None } catch { Bad { detail } => .Some(detail.clone()) }
-    if failed is .Some(why) {
+    let failed: Option<Bad> = try { read_board(p, mut state, mut row, now_ms)?; .None } catch { Bad { detail, urgent } => .Some(Bad { detail: detail.clone(), urgent }) }
+    if failed is .Some(err) {
         if row.outcome != "written" { row.outcome = "kept" }
-        row.error = .Some(why.clone())
-        if state.failing_since_ms == 0 {
-            state.failing_since_ms = now_ms
-            let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
-        }
-        if should_tell_stale(state, now_ms) {
-            let text = "URGENT: Plane updates have been incomplete for 30 minutes ($why). Check the affected jobs.\nJob: checks"
-            if send("python3", ["-IB", p.notice.clone(), "coordinator", "now"], text) {
-                state.told_stale = true
-                row.told = 1
+        row.error = .Some(err.detail.clone())
+        if err.urgent {
+            if state.failing_since_ms == 0 {
+                state.failing_since_ms = now_ms
                 let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
             }
+            if should_tell_stale(state, now_ms) {
+                let text = "URGENT: Plane updates have been incomplete for 30 minutes (${err.detail}). Check the affected jobs.\nJob: checks"
+                if send("python3", ["-IB", p.notice.clone(), "coordinator", "now"], text) {
+                    state.told_stale = true
+                    row.told = 1
+                    let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
+                }
+            }
+        } else {
+            if state.progress_failing_since_ms == 0 {
+                state.progress_failing_since_ms = now_ms
+                let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
+            }
+            if should_tell_progress_stale(state, now_ms) {
+                let text = "Plane progress could not be read for 30 minutes (${err.detail}).\nJob: checks"
+                if send("python3", ["-IB", p.notice.clone(), "coordinator", "routine"], text) {
+                    state.told_progress = true
+                    row.told = 1
+                    let _ = try { save(p, state)?; true } catch { Bad { .. } => false }
+                }
+            }
         }
-        std.sys.Stdio.eprintln("plane-order: update incomplete: $why")
+        std.sys.Stdio.eprintln("plane-order: update incomplete: ${err.detail}")
     }
     row.duration_ms = started.timer.elapsed_ms()
     append(p.log, row)

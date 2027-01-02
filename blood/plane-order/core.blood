@@ -51,6 +51,8 @@ pub struct State {
     pub read_at_ms: i64 = 0
     pub failing_since_ms: i64 = 0
     pub told_stale: bool = false
+    pub progress_failing_since_ms: i64 = 0
+    pub told_progress: bool = false
     pub unsent: Vec<Notice> = []
     pub no_job: Vec<str> = []
     pub reported: Vec<str> = []
@@ -141,9 +143,15 @@ priv fn chats(job: Job) -> Vec<str> {
     ids
 }
 
-pub fn still_unassigned(reported: [str], jobs: [Job]) -> Vec<str> {
+priv fn has_str(xs: [str], target: str) -> bool {
+    for x in xs { if x == target { return true } }
+    false
+}
+
+pub fn still_unassigned(reported: [str], jobs: [Job], unknown: [str] = []) -> Vec<str> {
     let pending: Vec<str> = []
     for id in reported {
+        if has_str(unknown, id) { continue }
         let linked = false
         for job in jobs {
             if is_open(job) && (job.lead == id || job.workers.contains(id)) {
@@ -156,7 +164,7 @@ pub fn still_unassigned(reported: [str], jobs: [Job]) -> Vec<str> {
     pending
 }
 
-pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str) -> Vec<RankEntry> {
+pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str, unknown: [str] = []) -> Vec<RankEntry> {
     let best: Map<str, RankEntry> = Map.new()
     for job in jobs {
         if !is_open(job) { continue }
@@ -176,7 +184,7 @@ pub fn order(jobs: [Job], unranked: [str], old: [RankEntry], utc: str) -> Vec<Ra
             best.insert(e.thread.clone(), e.clone())
             continue
         }
-        if best.contains(e.thread) { continue }
+        if best.contains(e.thread) || has_str(unknown, e.thread) { continue }
         best.insert(e.thread.clone(), RankEntry { thread: e.thread.clone(), rank: priority_rank("none") })
     }
     let out: Vec<RankEntry> = []
@@ -326,6 +334,29 @@ pub fn needs_full_read(state: State, newest: str, now_ms: i64) -> bool {
 /// The Coordinator is told once when Plane could not be read for 30 minutes.
 pub fn should_tell_stale(state: State, now_ms: i64) -> bool {
     !state.told_stale && state.failing_since_ms > 0 && now_ms - state.failing_since_ms >= STALE_MS
+}
+
+/// A partial progress failure (one or some jobs unreadable while the order and other jobs are current) gets a routine note once after 30 minutes, not an urgent whole-board alarm.
+pub fn should_tell_progress_stale(state: State, now_ms: i64) -> bool {
+    !state.told_progress && state.progress_failing_since_ms > 0 && now_ms - state.progress_failing_since_ms >= STALE_MS
+}
+
+pub struct ProgressError {
+    pub detail: str
+    pub urgent: bool
+}
+
+/// Names the affected jobs when only part of the board failed progress; whole-board progress failures stay urgent.
+pub fn progress_failure_detail(unread_jobs: [str], whole_failed: bool, started_count: u64) -> ProgressError {
+    if whole_failed || unread_jobs.is_empty() || (started_count > 1 && unread_jobs.len() >= started_count) {
+        return ProgressError { detail: "the order is current, but the progress of the jobs could not be read", urgent: true }
+    }
+    let shown: Vec<str> = []
+    let limit: u64 = if unread_jobs.len() > 5 { 5 } else { unread_jobs.len() }
+    for i in 0..limit { shown.push(unread_jobs[i].clone()) }
+    let names = std.text.join(shown, ", ")
+    if unread_jobs.len() > 5 { names.push(" and ${unread_jobs.len() - 5} more") }
+    ProgressError { detail: "the order and other jobs are current, but the progress of $names could not be read", urgent: false }
 }
 
 @derive(std.Json)

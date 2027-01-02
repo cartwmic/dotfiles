@@ -54,7 +54,7 @@ class PlaneOrder(unittest.TestCase):
 
     def run_it(self, *args, board=None):
         (self.dir / "newest").write_text(self.newest + "\n")
-        (self.dir / "board").write_text(json.dumps(dict(jobs=self.jobs, no_job=getattr(self,"missing", []), label_names=self.labels)))
+        (self.dir / "board").write_text(json.dumps(dict(jobs=self.jobs, no_job=getattr(self, "missing", []), label_names=self.labels, unknown_chats=getattr(self, "unknown_chats", []))))
         env = dict(PATH=os.environ["PATH"], HOME=str(self.dir), XDG_STATE_HOME=str(self.dir / "state"), XDG_CONFIG_HOME=str(self.dir / "config"),
                    PLANE_ORDER_PLANE_ITEM=board or str(self.dir / "plane-item"), PACE_CHECK_BIN=str(self.dir / "pace-check"), T3_BIN=str(self.dir / "t3"))
         return subprocess.run([str(self.binary), *(args or ("run",))], env=env, capture_output=True, text=True, timeout=30)
@@ -119,8 +119,11 @@ class PlaneOrder(unittest.TestCase):
             return json.loads((self.dir / "state/plane-order/log.jsonl").read_text().splitlines()[-1])
         self.assertEqual([f["key"] for f in last()["progress"]], ["JOB-1", "JOB-2"], "the log says why")
         (self.dir / "facts").write_text(json.dumps([dict(key="JOB-1", requested=True), dict(key="JOB-3")]))
-        self.assertEqual(self.run_it().returncode, 1)
+        partial = self.run_it()
+        self.assertEqual(partial.returncode, 1)
         self.assertEqual(last()["failed"], ["progress JOB-2"], "a job that stays unreadable is no success")
+        self.assertIn("JOB-2", last()["error"])
+        self.assertIn("JOB-2", partial.stderr)
         (self.dir / "written").unlink()
         (self.dir / "facts").write_text("broken")
         self.jobs[0].update(labels=["Step 2: building"], priority="urgent")
@@ -130,6 +133,50 @@ class PlaneOrder(unittest.TestCase):
         self.assertEqual(self.order()[0], "mcp:a", "the order goes on")
         self.assertFalse((self.dir / "written").exists(), "the steps stay as they are")
         self.assertEqual((last()["outcome"], last()["failed"]), ("written", ["progress"]))
+
+    def test_single_job_progress_failure_sends_routine_notice_not_urgent_alarm(self):
+        self.run_it()
+        notice = self.dir / ".local/share/agent-harness/workflow_clients/notice_delivery.py"
+        notice.parent.mkdir(parents=True)
+        notice.write_text("import sys\nopen(%r, 'a').write(' '.join(sys.argv[1:]) + '|' + sys.stdin.read() + '\\n')\n" % str(self.dir / "warned"))
+        (self.dir / "facts").write_text(json.dumps([dict(key="JOB-1", requested=True), dict(key="JOB-3")]))
+        res = self.run_it()
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("JOB-2", res.stderr)
+        self.assertFalse((self.dir / "warned").exists())
+        state = self.dir / "state/plane-order/state.json"
+        saved = json.loads(state.read_text())
+        self.assertEqual(saved["failing_since_ms"], 0, "whole-board failure clock stays clear")
+        self.assertGreater(saved["progress_failing_since_ms"], 0)
+        saved["progress_failing_since_ms"] -= 1_800_000
+        state.write_text(json.dumps(saved))
+        for _ in range(2):
+            self.assertEqual(self.run_it().returncode, 1)
+        warned = (self.dir / "warned").read_text()
+        self.assertEqual(warned.count("coordinator routine|"), 1)
+        self.assertNotIn("coordinator now|", warned)
+        self.assertNotIn("URGENT:", warned)
+        self.assertIn("JOB-2", warned)
+        # A later whole-board failure still gets its own 30-minute urgent alarm.
+        (self.dir / "warned").unlink()
+        (self.dir / "facts").write_text("broken")
+        self.assertEqual(self.run_it().returncode, 1)
+        self.assertFalse((self.dir / "warned").exists(), "whole-board clock starts fresh")
+        saved = json.loads(state.read_text())
+        saved["failing_since_ms"] -= 1_800_000
+        state.write_text(json.dumps(saved))
+        self.assertEqual(self.run_it().returncode, 1)
+        urgent = (self.dir / "warned").read_text()
+        self.assertIn("coordinator now|", urgent)
+        self.assertIn("URGENT:", urgent)
+
+    def test_unknown_chat_is_dropped_from_saved_order_and_show(self):
+        self.ranks.parent.mkdir(parents=True)
+        self.ranks.write_text(json.dumps({"entries": [dict(thread="the", rank=50, top=False, since="t0"), dict(thread="mcp:b", rank=20, top=False, since="t0")]}))
+        self.unknown_chats = ["the"]
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertNotIn("the", self.order())
+        self.assertNotIn(" the", self.run_it("show").stdout)
 
     def test_a_large_label_change_is_written_in_parts_after_the_order(self):
         self.jobs = [dict(key=f"JOB-{n}", group="started", priority="low", labels=[], lead=f"mcp:{n}", working=n == 150) for n in range(1, 151)]

@@ -219,3 +219,30 @@ test "a job keeps its step when its records cannot be read, and only a started j
     lead.group = "backlog"
     assert activity([lead], [], known, [Facts { key: "A-1" }])[0].labels == ["Not started"]
 }
+
+test "a partial progress failure names the affected jobs and is not urgent" {
+    let one = progress_failure_detail(["A-1"], false, 5)
+    assert !one.urgent && one.detail == "the order and other jobs are current, but the progress of A-1 could not be read"
+    let few = progress_failure_detail(["A-1", "A-2"], false, 5)
+    assert !few.urgent && few.detail.contains("A-1, A-2")
+    let many = progress_failure_detail(["A-1", "A-2", "A-3", "A-4", "A-5", "A-6", "A-7"], false, 10)
+    assert !many.urgent && many.detail.contains("A-5 and 2 more")
+    let all = progress_failure_detail(["A-1", "A-2"], false, 2)
+    assert all.urgent && all.detail == "the order is current, but the progress of the jobs could not be read"
+    let whole = progress_failure_detail([], true, 5)
+    assert whole.urgent
+    let single_started = progress_failure_detail(["A-1"], false, 1)
+    assert !single_started.urgent && single_started.detail.contains("A-1")
+    let s = State { progress_failing_since_ms: 1_000 }
+    assert !should_tell_progress_stale(s, 1_800_999) && should_tell_progress_stale(s, 1_801_000)
+    s.told_progress = true
+    assert !should_tell_progress_stale(s, 9_000_000)
+}
+
+test "unknown non-existent chats are dropped from the saved order and missing reports" {
+    let old = [RankEntry { thread: "the", rank: 50, since: "t0" }, RankEntry { thread: "mcp:real", rank: 20, since: "t0" }]
+    let out = order([job("A-1", "high", "mcp:real")], [], old, "t1", ["the"])
+    assert out.len() == 1 && out[0].thread == "mcp:real"
+    let kept = still_unassigned(["the", "mcp:quiet"], [job("A-1", "high", "mcp:real")], ["the"])
+    assert kept.len() == 1 && kept[0] == "mcp:quiet"
+}
