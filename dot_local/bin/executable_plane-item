@@ -1546,8 +1546,12 @@ def kept_pull(repo, number, expected_head="", event_ts=0.0, gf=None):
         saved = json.loads(path.read_text())
         mtime = path.stat().st_mtime
         lasts = float("inf") if saved.get("state") == "MERGED" else 600
-        same_head = (not expected_head
-                     or (saved.get("headRefOid") == expected_head if saved.get("headRefOid") else mtime >= event_ts))
+        if not expected_head:
+            same_head = True
+        elif saved.get("headRefOid") or saved.get("checked_head"):
+            same_head = expected_head in (saved.get("headRefOid"), saved.get("checked_head"))
+        else:
+            same_head = mtime >= event_ts
         if time.time() - mtime < lasts and same_head:
             return saved
     explicit_gitea, slug, host = repo_spec(repo, gf)
@@ -1570,6 +1574,8 @@ def kept_pull(repo, number, expected_head="", event_ts=0.0, gf=None):
         else:
             found = gh_pull
     stored = {k: v for k, v in found.items() if k != "_mirror"}
+    if expected_head:
+        stored["checked_head"] = expected_head
     keep(path, stored)
     return stored
 

@@ -560,11 +560,13 @@ class PlaneItemTests(unittest.TestCase):
 
         gh_answers = {
             ("cartwmic/migrated", "1"): dict(state="MERGED", mergeCommit=dict(oid="old-gh-merge"), headRefOid="old-gh-sha", files=[]),
+            ("cartwmic/dotfiles", "88"): dict(state="OPEN", mergeCommit=None, headRefOid="newer-gh-sha", files=[]),
         }
         (tools / "gh_answers.json").write_text(json.dumps({f"{r}#{n}": v for (r, n), v in gh_answers.items()}))
         gh = tools / "gh"
         gh.write_text("#!%s\nimport json,sys\nfrom pathlib import Path\nhere=Path(__file__).parent\n"
                       "repo=sys.argv[sys.argv.index('-R')+1]\nnum=sys.argv[3]\n"
+                      "(here/'gh_hits').open('a').write(f'{repo}#{num}\\n')\n"
                       "data=json.loads((here/'gh_answers.json').read_text())\n"
                       "key=f'{repo}#{num}'\nif key not in data: sys.exit(1)\nprint(json.dumps(data[key]))\n" % sys.executable)
         gh.chmod(0o755)
@@ -579,6 +581,7 @@ class PlaneItemTests(unittest.TestCase):
             dict(ts="2027-01-01T16:50:00Z", action="review", stage="evidence", intent="b", repo="cartwmic/migrated", pr=1, head="new-gt-sha"),
             dict(ts="2027-01-01T16:55:00Z", action="land", stage="merge", outcome="sending", repo="gitea.internal.cartwmic.com/cartwmic/dotfiles",
                  pins=[dict(pr=77, head="head-dot-77", plane="AGENT-3", left="")]),
+            dict(ts="2027-01-01T16:56:00Z", action="review", stage="evidence", intent="c", repo="cartwmic/dotfiles", pr=88, head="reviewed-gh-sha"),
         ]
         (records / "actions.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
         env = self.env(XDG_STATE_HOME=str(root), PATH="%s:%s" % (tools, os.environ["PATH"]),
@@ -589,13 +592,15 @@ class PlaneItemTests(unittest.TestCase):
         by_key = {f["key"]: tuple(f[k] for k in ("requested", "open", "merged", "live")) for f in json.loads(done.stdout)}
         self.assertEqual(by_key["AGENT-1"], (True, 1, 1, 0), "merged PR #2 + open PR #3 on Gitea, closed unmerged #4 ignored")
         self.assertEqual(by_key["AGENT-2"], (True, 1, 0, 0), "migrated repo picks Gitea open PR #1 matching head, not stale GitHub merged PR #1")
-        self.assertEqual(by_key["AGENT-3"], (True, 0, 1, 1), "explicit Gitea host for dotfiles checks installed files")
+        self.assertEqual(by_key["AGENT-3"], (True, 1, 1, 1), "explicit Gitea host for dotfiles checks installed files and open GitHub PR pushed after review stays open")
         self.assertIn("/api/v1/repos/cartwmic/dotfiles/pulls/77/files", gitea_hits)
-        # Merged Gitea PR #2 is cached permanently and not fetched again on a second read.
+        # Merged Gitea PR #2 and open GitHub PR #88 (pushed after review) both hit cache on a second read.
         hits_before = gitea_hits.count("/api/v1/repos/cartwmic/home-app/pulls/2")
-        done2 = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:00:00Z", env=env)
+        gh_hits_before = (tools / "gh_hits").read_text().count("cartwmic/dotfiles#88")
+        done2 = inproc.run(SCRIPT, "progress", "AGENT", "AGENT-1=2027-01-01T17:00:00Z", "AGENT-3=2027-01-01T17:00:00Z", env=env)
         self.assertEqual(done2.returncode, 0, done2.stderr)
         self.assertEqual(gitea_hits.count("/api/v1/repos/cartwmic/home-app/pulls/2"), hits_before)
+        self.assertEqual((tools / "gh_hits").read_text().count("cartwmic/dotfiles#88"), gh_hits_before)
 
     def test_a_job_works_while_any_of_its_chats_runs_a_turn_a_review_or_a_test(self):
         self.state.update(identifier="AGENT", items=items(2, "s-prog"))
