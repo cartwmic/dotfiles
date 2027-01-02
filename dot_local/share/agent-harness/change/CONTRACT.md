@@ -356,6 +356,14 @@ its request has one, the same holds.
    dropped, and the log and the notice say so. The end notice says how many
    findings are left to mark, and how many need no mark.
 
+   Outer workflows that poll `review` or `land` can set `CHANGE_SILENT_NOTICE=1`
+   when invoking `change review` or `land` (passing `silentNotice: true` in the
+   workflow payload). That skips routine end-notice and merge-receipt chat
+   messages while keeping early review warnings (serious findings and circles),
+   non-routine merge messages (open findings, overrides, left-out PRs, failed
+   source closure, unfinished/unknown merges, catch-up digests), action and
+   workflow logs, and owner decision cards unchanged.
+
 One run at a time has a PR. `review` and `land` each take it with an entry in
 the same folder, and `land` takes every PR of its batch before it reads their
 reviews. The run has the PR until T3 says that it ended, so nothing has to give
