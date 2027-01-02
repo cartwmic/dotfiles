@@ -1556,6 +1556,8 @@ try {
   assert.equal(earlySerious.sends.length, 1);
   assert.equal(earlySerious.sends[0].thread, 'lead-thread');
   assert.match(earlySerious.sends[0].body, /found 1 serious so far/);
+  assert.match(earlySerious.sends[0].body, /Mark nothing until the review run finishes; silent mode sends no end notice\./);
+  assert.doesNotMatch(earlySerious.sends[0].body, /until the notice that the review ended/);
   assert.doesNotMatch(earlySerious.sends[0].body, /ended: reviewed/);
 
   const seriousId = earlySerious.record.findings.find(f => f.reviewer === first.name && f.serious).id;
@@ -1570,6 +1572,8 @@ try {
   assert.equal(earlyCircles.sends.length, 1);
   assert.equal(earlyCircles.sends[0].thread, 'lead-thread');
   assert.match(earlyCircles.sends[0].body, /going in circles/);
+  assert.match(earlyCircles.sends[0].body, /Mark nothing until the review run finishes; silent mode sends no end notice\./);
+  assert.doesNotMatch(earlyCircles.sends[0].body, /until the notice that the review ended/);
   assert.doesNotMatch(earlyCircles.sends[0].body, /ended: reviewed/);
 } finally {
   process.env.SEAT_MODELS_PATH = savedSeats;
@@ -1812,6 +1816,11 @@ console.log(JSON.stringify({ ok: true }));
         self.assertTrue(run_harness(self._testMethodName, r"""
 const assert = require('node:assert/strict');
 const { shouldSuppressNonMergeNotice, shouldSkipMergeReceipt, tellStepOutcome } = loadScenarioTs(path.join(wfDir, 'land.ts'));
+const { earlyWaitNote } = loadScenarioTs(path.join(wfDir, 'review.ts'));
+
+assert.equal(earlyWaitNote(true), 'Mark nothing until the review run finishes; silent mode sends no end notice.');
+assert.equal(earlyWaitNote(false), 'Mark nothing until the notice that the review ended.');
+assert.equal(earlyWaitNote(undefined), 'Mark nothing until the notice that the review ended.');
 
 same([
   shouldSuppressNonMergeNotice(true, 'unmerged'),

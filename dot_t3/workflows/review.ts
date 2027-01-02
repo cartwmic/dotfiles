@@ -117,6 +117,12 @@ export function brief(p: Payload, item: Loaded & { evidence?: string }, job: Job
 
 const keyOf = (item: Loaded) => item.intent.plane.slice("Plane: ".length);
 
+export function earlyWaitNote(silentNotice?: boolean): string {
+  return silentNotice
+    ? "Mark nothing until the review run finishes; silent mode sends no end notice."
+    : "Mark nothing until the notice that the review ended.";
+}
+
 async function notify(p: Payload, runId: string | undefined, outcome: string, summary: string, job?: string) {
   const { threadId, source } = readThreadId(p.notifyThreadId);
   if (p.silentNotice) {
@@ -384,7 +390,7 @@ workflow("review", {
     const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
       " found " + count + " serious so far." + linkNote + " Read it with change settle " + p.pr + " and start the repair. " +
       (reading.size > 1 ? "The other reviewers still read " : "The first check continues on ") + item.head.slice(0, 9) +
-      ". Mark nothing until the notice that the review ended.", keyOf(item));
+      ". " + earlyWaitNote(p.silentNotice), keyOf(item));
     if (!sent.ok) throw Error("The notice was not sent: " + sent.detail);
     return true;
   });
@@ -393,7 +399,7 @@ workflow("review", {
     if (!threadId) return false;
     const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
       " says a repair failed: " + linkReason + ". This looks like it is going in circles: " + linkReason + ". Read it with change settle " + p.pr +
-      " and start the repair. The other reviewers still read " + item.head.slice(0, 9) + ". Mark nothing until the notice that the review ended.", keyOf(item));
+      " and start the repair. The other reviewers still read " + item.head.slice(0, 9) + ". " + earlyWaitNote(p.silentNotice), keyOf(item));
     if (!sent.ok) throw Error("The notice was not sent: " + sent.detail);
     return true;
   });
