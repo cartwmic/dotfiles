@@ -234,12 +234,8 @@ priv fn unwrap_t3_user_request(prompt: str) -> str {
 }
 
 pub fn release_after_context(prompt: str, recorded: str) -> str {
-    let body = unwrap_t3_user_request(prompt)
-    let tool_rel = "${t3_tool_prefix()}\n\n[pace-check-release:"
-    if body != prompt.trim() && body.starts_with(tool_rel) {
-        return strip_t3_wrapper(body)
-    }
     if !recorded.starts_with("[pace-check-release:") { return prompt.clone() }
+    let body = unwrap_t3_user_request(prompt)
     let rec = recorded.trim()
     if body == "${t3_tool_prefix()}\n\n$rec" || body.ends_with("\n\nUser message:\n${t3_tool_prefix()}\n\n$rec") {
         return recorded.clone()

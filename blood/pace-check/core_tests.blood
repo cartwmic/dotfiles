@@ -644,7 +644,6 @@ test "only the complete recorded release after inline context is unwrapped" {
     assert release_after_context(wrapped_with_quote, body_with_quote) == body_with_quote
     let bare_wrapped = "<user_request>\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$body$suffix"
     assert release_after_context(bare_wrapped, body) == body
-    assert release_after_context(bare_wrapped, "earlier running turn order") == body
     let quoted_text = "Explain this quote:\n\nUser message:\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$body"
     let wrapped_quote = "<user_request>\nContext handoff (full_thread_summary):\nsummary\n\nUser message:\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n$quoted_text$suffix"
     assert release_after_context(wrapped_quote, quoted_text) == wrapped_quote
