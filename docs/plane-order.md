@@ -20,7 +20,7 @@ A manual hold belongs to one chat. Whoever placed it can run `pace-check release
 
 ## Whose priority counts
 
-Agents use their own account. When an agent changes a priority the owner set, the reader uses the owner's choice and attempts to restore it in Plane. On success it leaves a comment and tells the chat that made the change when the call can be identified. If the write fails, the reader retries. The read warning does not cover a refused write. If the board still shows the wrong priority, check the logs below for a failed correction and tell the Coordinator which ticket needs attention. History before the separate agent account on 30 December 2026 at 17:48 UTC is excluded.
+Agents use their own account. When an agent changes a priority the owner set, the reader uses the owner's choice and attempts to restore it in Plane. On success it leaves a comment and tells the chat that made the change when the call can be identified. If the write fails, the reader retries every minute on its own per-ticket 30-minute timer (independent of board-read outages, label writes and progress failures), and each ticket that stays unrestored for 30 minutes triggers an urgent warning to the Coordinator naming it. History before the separate agent account on 30 December 2026 at 17:48 UTC is excluded.
 
 For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD/MESSAGE`. Check that the owner named this ticket and priority before you cite the message. The command records the reference without verifying the words. A cleared priority counts as the owner's choice too: the job stays last until the owner chooses again. Ask the Coordinator before changing it. A ticket that never had a priority holds no choice. To put a job below Medium, choose Low.
 
@@ -28,7 +28,7 @@ For a request in chat, use `plane-item priority ITEM --set high --said t3:THREAD
 
 Each minute the reader labels the open tickets. Agents and people do not set these by hand, because the next read puts them right.
 
-- **Working now**: one of its chats has a turn, a `kgate` test run or an installation running, or its change is in review or landing. Reminders and waiting loops do not count. A review counts for the ticket of its change, also when the chat has moved on.
+- **Working now**: one of its chats has a turn, a `kgate` test run or an installation running, or its change is in review or landing. Waiting loops do not count; a scheduled turn in an assigned job's chat does (real work can start from a scheduled wake), while a scheduled reminder in an unassigned chat does not trigger a missing-assignment alert. A review counts for the ticket of its change, also when the chat has moved on.
 - **Paused**: nothing runs, and its lead is held by the pace, by hand or by a stopped plan. Without a lead, its other chats count. The ticket names each hold. Plain **Paused** stands in for a hold whose label does not exist in Plane yet:
   - **Paused until there is room**: the pace holds it until its plan has room.
   - **Paused by hand**: somebody held this chat.
