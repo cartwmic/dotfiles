@@ -537,7 +537,6 @@ def reader_text(payload: dict) -> str:
             options[0][1] = f"{options[0][1]} Steps: {q_steps}"
 
     advice = sentence(payload.get("recommendation"), "recommendation and reason")
-    choice_sents = [s for _, d, _ in options for s in _split_sentences(d)] + _split_sentences(advice)
 
     bg_sents: list[str] = []
     story = extract_story(payload)
@@ -555,8 +554,6 @@ def reader_text(payload: dict) -> str:
             if not s_clean:
                 continue
             if _is_duplicate_sentence(s_clean, bg_sents, threshold=0.58, union_threshold=0.78):
-                continue
-            if _is_duplicate_sentence(s_clean, choice_sents, threshold=0.72, union_threshold=0.80):
                 continue
             bg_sents.append(s_clean)
             target.append(s_clean)

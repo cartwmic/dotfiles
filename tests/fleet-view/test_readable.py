@@ -77,6 +77,17 @@ class Readable(unittest.TestCase):
         self.assertIn("what you see", out)
         self.assertNotIn("I advise this.", out)
 
+    def test_context_reason_is_kept_when_choice_uses_similar_words(self):
+        payload = dict(
+            decision="Leave this risk for a follow-up?",
+            story=dict(what="Order search keeps spaces across both files."),
+            digest=dict(context="Three searches were delayed. Fix it next week."),
+            recommendation="Approve only if you accept this risk.",
+            choices=[dict(value="approve", description="Merge now and fix next week"), dict(value="reject", description="Hold until fixed")],
+        )
+        out = card_story.reader_text(payload)
+        self.assertIn("Fix it next week.", out.split("\n\n")[0])
+
     def test_shared_release_title_is_not_a_request_for_every_release(self):
         other = BODY.replace(CONTEXT, "Another release is paused.").replace(RECORD, RECORD + "2")
         self.assertEqual(guard.find_missing_cards(BODY, {209: BODY, 211: other})[:2], ([209], []))
