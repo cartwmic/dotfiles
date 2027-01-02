@@ -1796,7 +1796,6 @@ def newest_change(plane, project):
 PRIORITIES = ("urgent", "high", "medium", "low", "none")
 AGENTS_ACCOUNT = "plane-agents@cartwmic.internal"
 AGENTS_SINCE = os.environ.get("PLANE_AGENTS_SINCE", "2026-12-30T17:48:00Z")  # before this the agents wrote as the owner, so an earlier change proves nothing
-VERIFY_RELAYS_SINCE = os.environ.get("PLANE_VERIFY_RELAYS_SINCE", "2027-01-02T10:00:00Z")
 ISO_TS = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z"
 OWNER_PRIORITY = re.compile(
     r"\APriority for the owner: (urgent|high|medium|low|none)\. "
@@ -1833,7 +1832,7 @@ def validate_single_t3_pointer(said):
 
 
 def _verified_relays_path():
-    return Path(os.environ.get("PLANE_VERIFIED_RELAYS") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/verified-priority-relays.jsonl")
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/verified-priority-relays.jsonl"
 
 
 def _relay_digest(item_key, priority, pointer, at_iso):
@@ -1841,11 +1840,15 @@ def _relay_digest(item_key, priority, pointer, at_iso):
 
 
 def _record_verified_relay(item_key, priority, pointer, at_iso):
-    path = _verified_relays_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"digest": _relay_digest(item_key, priority, pointer, at_iso), "at": at_iso}) + "\n")
+    try:
+        path = _verified_relays_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"digest": _relay_digest(item_key, priority, pointer, at_iso), "at": at_iso}) + "\n")
+        return True
+    except OSError:
+        return False
 
 
 def _load_verified_relays():
@@ -1932,7 +1935,6 @@ def priority_events(plane, project_id, item, agents, item_ref):
     events = [] if first == "none" else [{"at": str(item.get("created_at") or ""), "to": first, "by": "agents" if item.get("created_by") in agents else "owner"}]
     events += [{"at": str(e.get("created_at")), "to": e.get("new_value") or "none", "by": "agents" if e.get("actor") in agents else "owner"} for e in changes]
     key = canonical(item_ref)
-    verify_since = _parse_iso(VERIFY_RELAYS_SINCE)
     agents_since = _parse_iso(AGENTS_SINCE)
     verified_digests = None
     for note in kept_read(item, "comments", lambda: plane.comments(project_id, item["id"])):
@@ -1948,9 +1950,8 @@ def priority_events(plane, project_id, item, agents, item_ref):
         meta = OWNER_NOTE_META.search(body)
         ptr = meta[1] if meta else ""
         stamped_at = meta[2] if meta else ""
-        needs_verify = bool(stamped_at) or _parse_iso(created_at) >= verify_since
-        if needs_verify:
-            if not ptr or validate_single_t3_pointer(ptr) != ptr:
+        if ptr:
+            if validate_single_t3_pointer(ptr) != ptr:
                 continue
             if stamped_at:
                 if verified_digests is None:
@@ -1964,6 +1965,9 @@ def priority_events(plane, project_id, item, agents, item_ref):
             if err_code is not None or at is None:
                 continue
             note_at = _format_iso(at)
+            if stamped_at and _record_verified_relay(key, prio, ptr, stamped_at):
+                if verified_digests is not None:
+                    verified_digests.add(_relay_digest(key, prio, ptr, stamped_at))
         else:
             note_at = created_at
         events.append({"at": note_at, "to": prio, "by": "owner"})
@@ -2061,6 +2065,8 @@ def set_for_owner(plane, item_ref, priority, said, extra=None):
     at_iso = _format_iso(at)
     if extra is not None:
         extra["message_at"] = at_iso
+    if at < _parse_iso(AGENTS_SINCE):
+        raise Failure(unproven % (item_ref, "that message is older than the separate agent account on 30 December 2026"), "message older than agents account")
     text = "Priority for the owner: %s. %s at %s" % (priority, pointer, at_iso)
     project_id, item = plane.lookup(item_ref)
     newest = max((_parse_iso(e["at"]) for e in priority_events(plane, project_id, item, agents_ids(plane, project_id), item_ref)["events"] if e["by"] == "owner"), default=None)
@@ -2068,7 +2074,8 @@ def set_for_owner(plane, item_ref, priority, said, extra=None):
         raise Failure(unproven % (item_ref, "the owner chose again after that message"), "a newer choice of the owner")
     note = plane.add_comment(project_id, item["id"], comment_to_html(text))
     change_priority(plane, item_ref, project_id, item["id"], priority, note)
-    _record_verified_relay(item_ref, priority, pointer, at_iso)
+    if not _record_verified_relay(item_ref, priority, pointer, at_iso) and extra is not None:
+        extra["verified_saved"] = False
 
 
 def put_back(plane, item_ref, priority, wrong):

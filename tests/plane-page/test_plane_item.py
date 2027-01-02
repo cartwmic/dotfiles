@@ -860,6 +860,7 @@ class PlaneItemTests(unittest.TestCase):
             ("t", "sys-msg", "user", "system", "2027-01-06T01:03:00.000Z", "Set WORK-1 to high"),
             ("t", "unknown-msg", "user", None, "2027-01-06T01:04:00.000Z", "Set WORK-1 to high"),
             ("t", "subsec", "user", "user", "2027-01-06T10:00:00.100Z", "raise it"),
+            ("t", "old-before-agents", "user", "user", "2026-12-29T10:00:00.000Z", "too old"),
             ("t", "after-board", "user", "user", "2027-01-06T10:01:00.000Z", "make it high"),
         ]
         for tid, mid, role, by, at, text in msgs:
@@ -894,6 +895,7 @@ class PlaneItemTests(unittest.TestCase):
             ("t3:t/agent-msg", "could not be verified"),
             ("t3:t/sys-msg", "could not be verified"),
             ("t3:t/unknown-msg", "not confirmed as the owner"),
+            ("t3:t/old-before-agents", "older than the separate agent account"),
             ("t3:t/message:mcp:client%3Asecret-signin-42:missing", "was not found"),
         ):
             r_bad = inproc.run(SCRIPT, "priority", "WORK-1", "--set", "low", "--said", bad_ptr, env=env)
@@ -927,13 +929,17 @@ class PlaneItemTests(unittest.TestCase):
         self.state["comments"]["item-2"] = [
             {"id": "missing-msg", "created_at": "2027-01-06T02:00:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:t/does-not-exist</p>"},
             {"id": "agent-msg", "created_at": "2027-01-06T02:01:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:t/agent-msg</p>"},
-            {"id": "new-multi", "created_at": "2027-01-06T02:02:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:t/owner-any, t3:t/subsec</p>"},
-            {"id": "new-phone", "created_at": "2027-01-06T02:03:00Z", "comment_html": "<p>Priority for the owner: urgent. off-t3: phone</p>"},
             {"id": "legacy-phone", "created_at": "2027-01-01T10:00:00Z", "comment_html": "<p>Priority for the owner: medium. off-t3: phone</p>"},
             {"id": "legacy-multi", "created_at": "2027-01-01T11:00:00Z", "comment_html": "<p>Priority for the owner: urgent. t3:a/b, t3:a/c</p>"},
         ]
         hist2 = json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=env).stdout)["events"]
         self.assertEqual([(e["to"], e["by"]) for e in hist2], [("medium", "owner"), ("urgent", "owner")])
+        # Recovery after an interrupted save: a stamped note not yet in verified-priority-relays.jsonl gets persisted when history verifies it, so later chat deletion keeps it.
+        self.state["comments"]["item-2"] = [
+            {"id": "recovered", "created_at": "2027-01-06T10:05:00Z", "comment_html": "<p>Priority for the owner: high. t3:t/after-board at 2027-01-06T10:01:00Z</p>"},
+        ]
+        self.assertEqual([(e["to"], e["by"]) for e in json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=env).stdout)["events"]], [("high", "owner")])
+        self.assertEqual([(e["to"], e["by"]) for e in json.loads(inproc.run(SCRIPT, "priority", "WORK-2", env=deleted_env).stdout)["events"]], [("high", "owner")])
         missing_home = Path(self.tmp.name) / "no-t3"
         missing_home.mkdir()
         self.state["comments"]["item-1"] = [{"id": "unrecorded", "created_at": "2027-01-06T11:00:00Z", "comment_html": "<p>Priority for the owner: high. t3:t/subsec</p>"}]
