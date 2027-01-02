@@ -1408,6 +1408,10 @@ class PlaneItemTests(unittest.TestCase):
                 self.assertIsNone(self.asked())
                 self.assertEqual(len(self.rows()), before_rows + 1)
                 self.assertEqual(self.rows()[-1]["handoff_reason"], "finishing_with_miss_or_wait")
+                self.assertEqual(
+                    self.rows()[-1]["error"],
+                    "Keep the goal open. Report a miss or wait with plane-item comment instead of Done. " + handoff_help,
+                )
 
         self.assertEqual(len(self.state["items"]), initial_items)
         self.assertFalse(self.state["comments"])
@@ -1441,7 +1445,9 @@ class PlaneItemTests(unittest.TestCase):
         self.assertNotIn("my wife should be able to use it too", log_text)
         self.assertNotIn("his wife", log_text)
 
-        # Starting the dependency restores the normal first quote hold on the same text.
+        # Widening the finish line and starting the dependency still triggers the first quote hold
+        # (proving the earlier rejected wait did not record a prior quote hold).
+        self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone and shares access</p>"
         self.state["items"][2]["state"] = "s-prog"
         r2 = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
         self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
