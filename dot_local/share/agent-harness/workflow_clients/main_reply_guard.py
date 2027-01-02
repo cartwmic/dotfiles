@@ -125,10 +125,18 @@ def _subject_words(text: str) -> list[str]:
     return [w for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in _STOPWORDS]
 
 
+def _question_line(body: str) -> str:
+    for line in (body or "").splitlines():
+        s = line.strip()
+        if s.startswith("**") and s.endswith("**") and len(s) > 4:
+            return s
+    return (body or "").partition("\n")[0]
+
+
 def _names_card(subject: str, rendered: str) -> bool:
     if _EXPLICIT_CARD_LABEL_RE.match(subject):
         return True
-    title = owner_facing_card_text(rendered).partition("\n")[0]
+    title = _question_line(owner_facing_card_text(rendered))
     title_words = _subject_words(title)
     if set(pairwise(title_words)).intersection(pairwise(_subject_words(subject))):
         return True
@@ -313,7 +321,7 @@ def find_missing_cards(
     named = {}
     for number, rendered in rendered_cards.items():
         body = owner_facing_card_text(rendered)
-        title = body.partition("\n")[0]
+        title = _question_line(body)
         if title.startswith("**") and "- **Advice:**" in body and title in reply_text:
             named[number] = title
     wrong = _misnumbered_cards(reply_text, rendered_cards)

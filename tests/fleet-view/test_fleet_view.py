@@ -148,7 +148,8 @@ class Text(unittest.TestCase):
         need = fleet_view.need_of(fleet_view.undelivered_row(item))
         self.assertTrue(need["urgent"])
         for visible in [fleet_view.chat_decision_item(item), need["readerText"]]:
-            self.assertIn("Correction. Original: Wait", visible)
+            self.assertIn("Correction (previous wording is in the Full record).", visible)
+            self.assertNotIn("Correction. Original: Wait", visible)
             self.assertIn("Missing: Cost", visible)
 
     def test_saved_question_keeps_urgency_answers_and_chat_text(self):

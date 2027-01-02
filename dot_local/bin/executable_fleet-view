@@ -409,8 +409,8 @@ def chat_question(asked):
     if not body:
         return None
     if asked.get("correction"):
-        original = (asked.get("original") or "").strip()
-        body += "\n\n" + ("Correction. Original: " + original if original else "Correction (original not given).")
+        note = card_story.CORRECTION_NOTE if card_story is not None else "Correction (previous wording is in the Full record)."
+        body += "\n\n" + note
     if asked.get("missing"):
         body += " Missing: " + flat(asked["missing"])
     return body

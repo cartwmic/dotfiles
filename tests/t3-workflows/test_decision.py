@@ -1058,7 +1058,7 @@ if ('missing' in q2.request.data) fail('clean card must not carry missing');
 if (q2.request.title.includes('Missing:')) fail(`clean title had Missing: ${q2.request.title}`);
 if (newCards('coord-thread')[0].stdin.includes('Missing:')) fail(`clean newCardText had Missing: ${newCards('coord-thread')[0].stdin}`);
 fresh();
-const readerText = "**Install the switch?**\n\nThe loop ran twice.\n\n- **Yes:** Install it.\n- **No:** Wait.\n- **Advice:** Wait.\n\n[Full record](https://example.org/view/a)";
+const readerText = "The loop ran twice.\n\n**Install the switch?**\n\n- **Yes:** Install it.\n- **No:** Wait.\n- **Advice:** Wait.\n\n[Full record](https://example.org/view/a)";
 await sim.start('formatted', base({key:'formatted', decision:'full terms', readerText}));
 const formatted = sim.questions('decision')[0].request;
 same(formatted.title, 'Install the switch?', 'plain question heading');
@@ -1072,7 +1072,7 @@ const corrected = sim.questions('decision')[0].request;
 same(corrected.title, formatted.title, 'correction keeps plain question');
 same(corrected.links, formatted.links, 'correction has the record');
 for (const field of [corrected.data.body, corrected.data.readerText]) {
-  if (!field.includes('Correction. Original: Wait until Monday.') || !field.includes('Missing: One cost.')) fail('lost warning or original');
+  if (!field.includes('Correction (previous wording is in the Full record).') || field.includes('Wait until Monday.') || !field.includes('Missing: One cost.')) fail('bad correction note or lost warning: ' + field);
 }
 // structured intent card keeps readable plain title and carries intent in request.data
 fresh();
