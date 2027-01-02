@@ -438,7 +438,7 @@ exceptions, receipts and rollback.
 each other one. It asks the owner nothing. `land --look` only prints. A PR that
 should wait stays a draft. `land 42`, one PR alone, is for an exception.
 
-`change review` shows the owner's unread comments when it starts.
+`change review` shows the owner's unread comments when it starts. Set `CHANGE_SILENT_NOTICE=1` when starting `change review` or `land` from a polling workflow to pass `silentNotice: true` and skip routine end-notice and merge-receipt chat messages while keeping warnings, logs and owner decision cards.
 {{ end }}`land` checks for unread comments at load and immediately before merge.
 Run `comment-sync check --pr OWNER/REPO#N`, read and answer the comments,
 then run `comment-sync ack --pr OWNER/REPO#N` and retry. Other tools no longer

@@ -1492,7 +1492,34 @@ const silentEnv = { ...process.env, T3CODE_THREAD_ID: 'lead-thread', CHANGE_SILE
 const defaultEnv = { ...process.env, T3CODE_THREAD_ID: 'lead-thread' };
 delete defaultEnv.CHANGE_SILENT_NOTICE;
 
-// 1. Default review (CHANGE_SILENT_NOTICE unset) omits silentNotice and sends end-notice to notifyThreadId.
+const helpText = execFileSync(path.join(bin, 'change'), ['--help'], { cwd: projectPath, env: defaultEnv, encoding: 'utf8' });
+assert.match(helpText, /CHANGE_SILENT_NOTICE=1/);
+
+const wfLogPath = path.join(tmpState, 'agent-ops', 'workflows.jsonl');
+const wfRows = () => fs.existsSync(wfLogPath)
+  ? fs.readFileSync(wfLogPath, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
+  : [];
+const reviewPayload = registered.find(w => w.name === 'review').opts.payload;
+const landPayload = registered.find(w => w.name === 'land').opts.payload;
+const { mergeStatusFromLines } = loadScenarioTs(path.join(wfDir, 'land.ts'));
+
+async function launchLand(env, args = ['7'], { change = r => r, fault = '' } = {}) {
+  data.fault = fault;
+  flush();
+  fs.writeFileSync(file('calls'), '');
+  fs.rmSync(t3SendLog, { force: true });
+  fs.rmSync(file('plane'), { force: true });
+  fs.rmSync(file('launch'), { force: true });
+  if (change) reviewed(7, change);
+  execFileSync(path.join(bin, 'land'), args, { cwd: projectPath, env });
+  const payload = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
+  for (const field of Object.keys(payload)) assert(field in landPayload, field + ' is missing from the land workflow input');
+  const id = 'launched-land-' + (++seq);
+  const out = await going('land', payload, id);
+  const trace = log().filter(r => r.change_id === payload.change_id);
+  return { ...out.result, id, payload, trace, sends: threadSends() };
+}
+
 const defaultReview = await review(7, defaultEnv);
 const defaultReviewLaunch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
 assert.equal('silentNotice' in defaultReviewLaunch, false);
@@ -1501,65 +1528,142 @@ assert.equal(defaultReview.sends.length, 1);
 assert.equal(defaultReview.sends[0].thread, 'lead-thread');
 assert(defaultReview.trace.some(r => r.action === 'review' && r.stage === 'result' && r.outcome === 'reviewed'));
 
-// 2. Silent review (CHANGE_SILENT_NOTICE=1) sets silentNotice: true, logs result, and sends zero chat notices.
 const silentReview = await review(7, silentEnv);
 const silentReviewLaunch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
 assert.equal(silentReviewLaunch.silentNotice, true);
-const reviewPayload = registered.find(w => w.name === 'review').opts.payload;
 for (const field of Object.keys(silentReviewLaunch)) assert(field in reviewPayload, field + ' is missing from the review workflow input');
 assert.equal(silentReview.outcome, 'reviewed');
 assert.deepEqual(silentReview.sends, []);
 assert(silentReview.trace.some(r => r.action === 'review' && r.stage === 'result' && r.outcome === 'reviewed'));
+assert(silentReview.trace.some(r => r.action === 'end-notice' && r.outcome === 'skipped' && r.detail === 'silentNotice'));
+assert(wfRows().some(r => r.workflow === 'review' && r.run === silentReviewLaunch.change_id && r.stage === 'end-notice' && r.outcome === 'notify-suppressed' && r.reason === 'silentNotice'));
 
-// Cancelled silent review still logs its result row without sending a chat notice.
 fs.rmSync(t3SendLog, { force: true });
 await endOfRun('review', { project: 'p', projectPath, repo, pr: 7, change_id: 'silent-rev-cancel', notifyThreadId: 'lead-thread', silentNotice: true }, 'cancelled', 'silent-rev-cancel-run');
 assert.deepEqual(threadSends(), []);
 assert(log().some(r => r.change_id === 'silent-rev-cancel' && r.action === 'review' && r.stage === 'result' && r.outcome === 'cancelled'));
+assert(log().some(r => r.change_id === 'silent-rev-cancel' && r.action === 'end-notice' && r.outcome === 'skipped' && r.detail === 'silentNotice'));
+assert(wfRows().some(r => r.workflow === 'review' && r.run === 'silent-rev-cancel' && r.stage === 'end-notice' && r.outcome === 'notify-suppressed' && r.reason === 'silentNotice'));
 
-// 3. Default land (CHANGE_SILENT_NOTICE unset) omits silentNotice and sends both merge receipt and non-merge end-notice.
-flush();
-execFileSync(path.join(bin, 'land'), ['7'], { cwd: projectPath, env: defaultEnv });
-const defaultLandLaunch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
-assert.equal('silentNotice' in defaultLandLaunch, false);
-const defaultRefused = await reject('', /./, [7], '', { notifyThreadId: 'lead-thread', change: withFinding({ serious: true }) });
+// Early serious and circles warnings still fire in silent review while the routine end-notice stays suppressed.
+const savedSeats = process.env.SEAT_MODELS_PATH;
+process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers = [first, second]);
+try {
+  const earlyCommit = commit('silent-early', head, { 'price.py': "print('a  b')\n" });
+  data[7] = pin(earlyCommit);
+  says = name => ({ findings: name === first.name ? [note({ serious: true }), note({ key: 'line-1', breaks: 'Misses line 1 detail.', serious: false })] : [] });
+  const earlySerious = await review(7, silentEnv);
+  assert.equal(earlySerious.outcome, 'reviewed');
+  assert.equal(earlySerious.sends.length, 1);
+  assert.equal(earlySerious.sends[0].thread, 'lead-thread');
+  assert.match(earlySerious.sends[0].body, /found 1 serious so far/);
+  assert.doesNotMatch(earlySerious.sends[0].body, /ended: reviewed/);
+
+  const seriousId = earlySerious.record.findings.find(f => f.reviewer === first.name && f.serious).id;
+  const minorId = earlySerious.record.findings.find(f => f.reviewer === first.name && !f.serious).id;
+  cli('settle', '7', seriousId, 'declined', 'price.py:1 is intentional.');
+  cli('settle', '7', minorId, 'fixed', 'Repaired.');
+  const secondCommit = commit('silent-circles', earlyCommit, { 'price.py': "print('a   b')\n" });
+  data[7] = pin(secondCommit);
+  says = name => ({ findings: name === first.name ? [note({ key: minorId, breaks: 'Still misses line 1 detail.', serious: false })] : [] });
+  const earlyCircles = await review(7, silentEnv);
+  assert.equal(earlyCircles.outcome, 'reviewed');
+  assert.equal(earlyCircles.sends.length, 1);
+  assert.equal(earlyCircles.sends[0].thread, 'lead-thread');
+  assert.match(earlyCircles.sends[0].body, /going in circles/);
+  assert.doesNotMatch(earlyCircles.sends[0].body, /ended: reviewed/);
+} finally {
+  process.env.SEAT_MODELS_PATH = savedSeats;
+  data[7] = pin(head);
+  says = () => ({});
+}
+
+const defaultRefused = await launchLand(defaultEnv, ['7'], { change: withFinding({ serious: true }) });
+assert.equal('silentNotice' in defaultRefused.payload, false);
+assert.equal(defaultRefused.outcome, 'refused');
 assert.equal(defaultRefused.sends.length, 1);
 assert.equal(defaultRefused.sends[0].thread, 'lead-thread');
 assert(defaultRefused.trace.some(r => r.action === 'end-notice' && r.outcome === 'sent'));
+
 const explicitFalseRefused = await reject('', /./, [7], '', { notifyThreadId: 'lead-thread', silentNotice: false, change: withFinding({ serious: true }) });
 assert.equal(explicitFalseRefused.sends.length, 1);
 assert.equal(explicitFalseRefused.sends[0].thread, 'lead-thread');
 assert(explicitFalseRefused.trace.some(r => r.action === 'end-notice' && r.outcome === 'sent'));
-const defaultMerged = await land('', [7], '', { notifyThreadId: 'lead-thread' });
+
+const defaultMerged = await launchLand(defaultEnv, ['7']);
+assert.equal('silentNotice' in defaultMerged.payload, false);
 assert.equal(defaultMerged.outcome, 'merged');
 assert.equal(defaultMerged.sends.length, 1);
 assert.equal(defaultMerged.sends[0].thread, 'coord-thread');
 
-// 4. Silent land (CHANGE_SILENT_NOTICE=1) sets silentNotice: true, suppresses routine end-notices and merge receipts, keeps action logs and owner decision cards.
-flush();
-execFileSync(path.join(bin, 'land'), ['7'], { cwd: projectPath, env: silentEnv });
-const silentLandLaunch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
-assert.equal(silentLandLaunch.silentNotice, true);
-const landPayload = registered.find(w => w.name === 'land').opts.payload;
-for (const field of Object.keys(silentLandLaunch)) assert(field in landPayload, field + ' is missing from the land workflow input');
-
-const silentRefused = await reject('', /./, [7], '', { notifyThreadId: 'lead-thread', silentNotice: true, change: withFinding({ serious: true }) });
+const silentRefused = await launchLand(silentEnv, ['7'], { change: withFinding({ serious: true }) });
+assert.equal(silentRefused.payload.silentNotice, true);
+assert.equal(silentRefused.payload.notifyThreadId, 'lead-thread');
+assert.equal(silentRefused.outcome, 'refused');
 assert.deepEqual(silentRefused.sends, []);
 assert(silentRefused.trace.some(r => r.action === 'land' && r.stage === 'result' && r.outcome === 'refused'));
 assert(silentRefused.trace.some(r => r.action === 'end-notice' && r.outcome === 'skipped' && r.detail === 'silentNotice'));
+assert(wfRows().some(r => r.workflow === 'land' && r.run === silentRefused.payload.change_id && r.stage === 'end-notice' && r.outcome === 'notify-suppressed' && r.reason === 'silentNotice'));
 
 fs.rmSync(t3SendLog, { force: true });
 await endOfRun('land', { project: 'p', projectPath, repo, prs: [7], heads: [head], override: '', change_id: 'silent-land-cancel', notifyThreadId: 'lead-thread', silentNotice: true }, 'cancelled', 'silent-land-cancel-run');
 assert.deepEqual(threadSends(), []);
 assert(log().some(r => r.change_id === 'silent-land-cancel' && r.action === 'end-notice' && r.outcome === 'skipped' && r.detail === 'silentNotice'));
+assert(wfRows().some(r => r.workflow === 'land' && r.run === 'silent-land-cancel' && r.stage === 'end-notice' && r.outcome === 'notify-suppressed' && r.reason === 'silentNotice'));
 
-const silentMerged = await land('', [7], '', { notifyThreadId: 'lead-thread', silentNotice: true });
+// Non-routine notifyNonMerge (merged with unfinished steps, or unknown merge status) still warns in silent mode.
+fs.rmSync(t3SendLog, { force: true });
+appendRow({ ts: new Date().toISOString(), change_id: 'silent-land-partial', action: 'land', stage: 'merge', outcome: 'ok', duration_ms: 1, run: 'silent-land-partial-run', repo, prs: [7], step: 'merge' });
+await endOfRun('land', { project: 'p', projectPath, repo, prs: [7], heads: [head], override: '', change_id: 'silent-land-partial', notifyThreadId: 'lead-thread', silentNotice: true }, 'failed', 'silent-land-partial-run');
+assert.equal(threadSends().length, 1);
+assert.equal(threadSends()[0].thread, 'lead-thread');
+assert.match(threadSends()[0].body, /Merged, but the last steps did not all run/);
+
+fs.rmSync(t3SendLog, { force: true });
+appendRow({ ts: new Date().toISOString(), change_id: 'silent-land-unknown', action: 'land', stage: 'merge', outcome: 'sending', duration_ms: 1, run: 'silent-land-unknown-run', repo, prs: [7] });
+await endOfRun('land', { project: 'p', projectPath, repo, prs: [7], heads: [head], override: '', change_id: 'silent-land-unknown', notifyThreadId: 'lead-thread', silentNotice: true }, 'failed', 'silent-land-unknown-run');
+assert.equal(threadSends().length, 1);
+assert.equal(threadSends()[0].thread, 'lead-thread');
+assert.match(threadSends()[0].body, /merge status unknown/);
+
+const silentMerged = await launchLand(silentEnv, ['7']);
+assert.equal(silentMerged.payload.silentNotice, true);
 assert.equal(silentMerged.outcome, 'merged');
 assert.deepEqual(silentMerged.sends, []);
 assert(silentMerged.trace.some(r => r.action === 'land' && r.stage === 'result' && r.outcome === 'merged'));
-assert(silentMerged.trace.some(r => r.action === 'land' && r.stage === 'after-merge' && r.step === 'tell-coordinator' && r.outcome === 'ok'));
+assert(silentMerged.trace.some(r => r.action === 'land' && r.stage === 'after-merge' && r.step === 'tell-coordinator' && r.outcome === 'skipped' && r.detail === 'silentNotice'));
+assert(!silentMerged.trace.some(r => r.step === 'tell-coordinator' && r.outcome === 'ok'));
+assert(wfRows().some(r => r.workflow === 'land' && r.run === silentMerged.id && r.action === 'merge-receipt' && r.outcome === 'skipped' && r.reason === 'silentNotice'));
+const rawLines = fs.readFileSync(path.join(dir, 'actions.jsonl'), 'utf8').trim().split('\n');
+assert.equal(mergeStatusFromLines(rawLines, silentMerged.id).told, false);
 
-// Owner decision cards still open when silentNotice is true.
+// Non-routine Coordinator merge messages (follow-ups, pre-existing serious faults, catch-up digests) are preserved in silent mode.
+const silentWithFollowUp = await launchLand(silentEnv, ['7'], { change: marked('follow-up', { reason: 'Track later.' }) });
+assert.equal(silentWithFollowUp.outcome, 'merged');
+assert.equal(silentWithFollowUp.sends.length, 1);
+assert.equal(silentWithFollowUp.sends[0].thread, 'coord-thread');
+assert.match(silentWithFollowUp.sends[0].body, /Findings for a follow-up/);
+assert(silentWithFollowUp.trace.some(r => r.step === 'tell-coordinator' && r.outcome === 'ok'));
+
+const silentWithOldFault = await launchLand(silentEnv, ['7'], { change: withFinding({ serious: true, already: true }) });
+assert.equal(silentWithOldFault.outcome, 'merged');
+assert.equal(silentWithOldFault.sends.length, 1);
+assert.match(silentWithOldFault.sends[0].body, /Faults from before this change/);
+
+const opsDir = path.join(tmpState, 'agent-ops');
+fs.mkdirSync(opsDir, { recursive: true });
+fs.writeFileSync(path.join(opsDir, 'notice-minutes'), 'catch-up');
+try {
+  const silentCatchUp = await launchLand(silentEnv, ['7']);
+  assert.equal(silentCatchUp.outcome, 'merged');
+  assert.deepEqual(silentCatchUp.sends, []);
+  const savedCoord = JSON.parse(fs.readFileSync(path.join(opsDir, 'waiting-coordinator.json'), 'utf8'));
+  assert(savedCoord.some(entry => /Merged Price/.test(entry.text)), JSON.stringify(savedCoord));
+} finally {
+  fs.rmSync(path.join(opsDir, 'notice-minutes'), { force: true });
+  fs.rmSync(path.join(opsDir, 'waiting-coordinator.json'), { force: true });
+}
+
 fs.rmSync(file('decision'), { force: true });
 const reserved = { ...record, lines: ['1. Buy a disk for $12.', '2. Include the second file.'], approve: 'Order the disk today.', exceptions: ['spend'], card: 'spend' };
 reserved.sha256 = hashIntent(reserved);
@@ -1567,8 +1671,12 @@ decision('spend', question(reserved), 'approve', 'approve');
 fs.writeFileSync(path.join(dir, 'intents', reserved.sha256 + '.json'), JSON.stringify(reserved));
 const origBody = data[7].body;
 data[7].body = origBody.replace(record.sha256, reserved.sha256);
-const silentCard = await reject('', /Await owner decision/, [7], '', { notifyThreadId: 'lead-thread', silentNotice: true });
+const silentCard = await launchLand(silentEnv, ['7']);
 data[7].body = origBody;
+assert.equal(silentCard.payload.silentNotice, true);
+assert.equal(silentCard.payload.notifyThreadId, 'lead-thread');
+assert.equal(silentCard.outcome, 'refused');
+assert.match(silentCard.summary, /Await owner decision/);
 assert.deepEqual(silentCard.sends, []);
 const openedCard = JSON.parse(fs.readFileSync(file('decision'), 'utf8'));
 assert.equal(openedCard.decision, 'Allow spend for this change?');

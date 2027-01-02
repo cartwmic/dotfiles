@@ -118,8 +118,43 @@ export function brief(p: Payload, item: Loaded & { evidence?: string }, job: Job
 const keyOf = (item: Loaded) => item.intent.plane.slice("Plane: ".length);
 
 async function notify(p: Payload, runId: string | undefined, outcome: string, summary: string, job?: string) {
-  if (p.silentNotice) return;
   const { threadId, source } = readThreadId(p.notifyThreadId);
+  if (p.silentNotice) {
+    safeWorkflowRow({
+      workflow: "review",
+      run: p.change_id,
+      stage: "end-notice",
+      outcome: "notify-suppressed",
+      reason: "silentNotice",
+      run_id: runId ?? null,
+      thread_id: threadId,
+      thread_source: source,
+      run_outcome: outcome,
+    });
+    const noticeRow = {
+      ts: new Date().toISOString(),
+      change_id: p.change_id,
+      action: "end-notice",
+      stage: "notify",
+      outcome: "skipped",
+      duration_ms: 0,
+      run: runId || "unknown",
+      repo: p.repo,
+      pr: p.pr,
+      run_outcome: outcome,
+      summary: p.repo + "#" + p.pr + ": " + summary,
+      thread_id: threadId,
+      thread_source: source,
+      detail: "silentNotice",
+    };
+    try {
+      appendAction(noticeRow);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code || "unknown";
+      safeWorkflowRow({ workflow: "review", ...noticeRow, action_log_error: code });
+    }
+    return;
+  }
   await endNoticeOnce((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), "review", runId,
     { run: p.change_id, threadId, threadSource: source, job: job ?? jobAt(threadId, askedAt(p.change_id)) }, { outcome, summary: p.repo + "#" + p.pr + ": " + summary });
 }
@@ -343,7 +378,6 @@ workflow("review", {
   let earlyCircles = "";
   const reading = new Set(jobs.map(job => job.seat.name));
   const tellFirst = (seat: Reviewer, count: number, linkReason: string) => attempt("first-serious" + s, "notice", async () => {
-    if (p.silentNotice) return false;
     const { threadId } = readThreadId(p.notifyThreadId);
     if (!threadId) return false;
     const linkNote = linkReason ? " This looks like it is going in circles: " + linkReason + "." : "";
@@ -355,7 +389,6 @@ workflow("review", {
     return true;
   });
   const tellCircles = (seat: Reviewer, linkReason: string) => attempt("first-circles" + s, "notice", async () => {
-    if (p.silentNotice) return false;
     const { threadId } = readThreadId(p.notifyThreadId);
     if (!threadId) return false;
     const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +

@@ -286,7 +286,8 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     ...(merged ? [] : [detail || (mergeState.status === "unknown" ? "merge status unknown (" + mergeState.detail + ")" : "run did not complete before merge")]),
     nextLine,
   ].join(" | ");
-  const res = p.silentNotice
+  const suppress = Boolean(p.silentNotice && mergeState.status === "unmerged");
+  const res = suppress
     ? { ok: false, detail: "silentNotice" }
     : await endNoticeOnce(ownerRun, "land", runId, {
         run: p.change_id,
@@ -294,12 +295,25 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
         threadSource: notify.source,
         job: jobAt(notify.threadId, askedAt(p.change_id)),
       }, { outcome, summary });
+  if (suppress) {
+    safeWorkflowRow({
+      workflow: "land",
+      run: p.change_id,
+      stage: "end-notice",
+      outcome: "notify-suppressed",
+      reason: "silentNotice",
+      run_id: runId ?? null,
+      thread_id: notify.threadId,
+      thread_source: notify.source,
+      run_outcome: outcome,
+    });
+  }
   const noticeRow = {
     ts: new Date().toISOString(),
     change_id: p.change_id,
     action: "end-notice",
     stage: "notify",
-    outcome: p.silentNotice ? "skipped" : (res.ok ? "sent" : (notify.threadId ? "failed" : "skipped")),
+    outcome: suppress ? "skipped" : (res.ok ? "sent" : (notify.threadId ? "failed" : "skipped")),
     duration_ms: Math.max(0, Date.now() - noticeStart),
     run: runId || "unknown",
     repo: p.repo,
@@ -543,82 +557,119 @@ workflow("land", {
         if (!noted || !moved.ok) throw Error("Plane " + key + ": comment " + (noted ? "added" : "failed") + ", state " + (moved.ok ? "moved" : moved.detail));
       });
     }
-    const tell = (name: string, thread: () => Promise<string>, toOwner: boolean) => once(name, async () => {
-      if (mergeStatusForRun(run.id).told) return;
-      if (p.silentNotice && !toOwner) return;
-      // An override needs no review, but the message still says what a review found.
-      const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
-      const catchUp = noticeSetting() === "catch-up";
-      if (toOwner && !catchUp && !leftOpen(records, true).length && !pins.some(item => item.repaired)) return;
-      const usual = catchUp && toOwner ? "main" : await thread();
-      const main = !toOwner ? await io.evidence("main").catch(() => "") : "";
-      const groups = new Map<string, ReturnType<typeof noteOf>[]>();
-      const add = (target: string, item: ReturnType<typeof noteOf>) => {
-        if (!groups.has(target)) groups.set(target, []);
-        groups.get(target)!.push(item);
-      };
-      const warnings = new Set<number>();
-      const routeReceipts = !toOwner && !override && !left.length && collectNotices();
-      const isOther = (id: string) => {
-        const bare = bareId(id);
-        return !!bare && bare !== bareId(usual) && bare !== bareId(main);
-      };
-      const openLead = async (review?: string) => {
-        const fromReview = review ? await io.evidence("review-lead", review).catch(() => "") : "";
-        return isOther(fromReview) ? fromReview : "";
-      };
-      for (const item of pins) {
-        const record = records.find(r => r.pr === item.pr);
-        const review = record?.rounds.at(-1)?.run;
-        const unmarked = !toOwner && !override && !left.length && !!record && withMark(record).length > 0;
-        const routine = routeReceipts && record && review && !withMark(record).length &&
-          !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious);
-        const lead = unmarked || routine ? await openLead(review) : "";
-        if (lead) {
-          add(lead, item);
-          continue;
-        }
-        if (catchUp && !toOwner && record && record.rounds.at(-1)?.head === item.head &&
-            withMark(record).some(f => f.serious && f.round === record.rounds.length)) {
-          warnings.add(item.pr);
-        }
-        add(usual, item);
-      }
-      const failures: string[] = [];
-      for (const [target, items] of groups) {
-        const included = records.filter(r => items.some(item => item.pr === r.pr));
-        const job = [...new Set(items.map(item => item.plane))].join(", ");
-        const repairs = toOwner ? items.filter(item => item.repaired).map(item => "Small repair: " + item.repaired) : [];
-        const open = leftOpen(included, toOwner);
-        const message = toOwner && !catchUp && !open.length ? repairs.join("\n") : [
-          "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
-          ...(left.length && !toOwner ? [said(left)] : []),
-          ...(closeNote && !toOwner ? [closeNote] : []),
-          ...repairs,
-          ...open,
-        ].join("\n");
-        const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
-        if (catchUp && (toOwner || routineCoordinator)) {
-          const chat = toOwner ? "main" : "coordinator";
-          if (!await collectUpdate(ownerRun, chat, message, undefined, job)) {
-            failures.push("Could not save the merge for " + chat);
-            if (repairs.length) {
-              const { ok, detail } = await sendToThread(ownerRun, await thread(), repairs.join("\n"), job);
-              if (!ok) failures.push(detail);
-            }
+    const tell = (name: string, thread: () => Promise<string>, toOwner: boolean) => Effect.gen(function* () {
+      const json = yield* step(name, { returns: Schema.String }, Effect.gen(function* () {
+        return yield* Effect.promise(async () => {
+          const start = Date.now();
+          if (rows().some(row => row.step === name && (row.outcome === "ok" || row.outcome === "skipped"))) {
+            return JSON.stringify({ value: undefined });
           }
-          continue;
-        }
-        let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
-          ? { ok: false, detail: "lead chat closed before send" }
-          : await sendToThread(ownerRun, target, message, job);
-        if (target !== usual) {
-          safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
-          if (!sent.ok) sent = await sendToThread(ownerRun, usual, message, job);
-        }
-        if (!sent.ok) failures.push(sent.detail);
-      }
-      if (failures.length) throw Error("The message was not sent: " + failures.join(", "));
+          try {
+            if (mergeStatusForRun(run.id).told) {
+              log("after-merge", "ok", start, { step: name });
+              return JSON.stringify({ value: undefined });
+            }
+            // An override needs no review, but the message still says what a review found.
+            const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
+            const catchUp = noticeSetting() === "catch-up";
+            if (toOwner && !catchUp && !leftOpen(records, true).length && !pins.some(item => item.repaired)) {
+              log("after-merge", "ok", start, { step: name });
+              return JSON.stringify({ value: undefined });
+            }
+            const usual = catchUp && toOwner ? "main" : await thread();
+            const main = !toOwner ? await io.evidence("main").catch(() => "") : "";
+            const groups = new Map<string, ReturnType<typeof noteOf>[]>();
+            const add = (target: string, item: ReturnType<typeof noteOf>) => {
+              if (!groups.has(target)) groups.set(target, []);
+              groups.get(target)!.push(item);
+            };
+            const warnings = new Set<number>();
+            const routeReceipts = !toOwner && !override && !left.length && collectNotices();
+            const isOther = (id: string) => {
+              const bare = bareId(id);
+              return !!bare && bare !== bareId(usual) && bare !== bareId(main);
+            };
+            const openLead = async (review?: string) => {
+              const fromReview = review ? await io.evidence("review-lead", review).catch(() => "") : "";
+              return isOther(fromReview) ? fromReview : "";
+            };
+            for (const item of pins) {
+              const record = records.find(r => r.pr === item.pr);
+              const review = record?.rounds.at(-1)?.run;
+              const unmarked = !toOwner && !override && !left.length && !!record && withMark(record).length > 0;
+              const routine = routeReceipts && record && review && !withMark(record).length &&
+                !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious);
+              const lead = unmarked || routine ? await openLead(review) : "";
+              if (lead) {
+                add(lead, item);
+                continue;
+              }
+              if (catchUp && !toOwner && record && record.rounds.at(-1)?.head === item.head &&
+                  withMark(record).some(f => f.serious && f.round === record.rounds.length)) {
+                warnings.add(item.pr);
+              }
+              add(usual, item);
+            }
+            const failures: string[] = [];
+            let delivered = false;
+            let skippedSilent = false;
+            for (const [target, items] of groups) {
+              const included = records.filter(r => items.some(item => item.pr === r.pr));
+              const job = [...new Set(items.map(item => item.plane))].join(", ");
+              const repairs = toOwner ? items.filter(item => item.repaired).map(item => "Small repair: " + item.repaired) : [];
+              const open = leftOpen(included, toOwner);
+              const message = toOwner && !catchUp && !open.length ? repairs.join("\n") : [
+                "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
+                ...(left.length && !toOwner ? [said(left)] : []),
+                ...(closeNote && !toOwner ? [closeNote] : []),
+                ...repairs,
+                ...open,
+              ].join("\n");
+              const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
+              if (catchUp && (toOwner || routineCoordinator)) {
+                const chat = toOwner ? "main" : "coordinator";
+                if (!await collectUpdate(ownerRun, chat, message, undefined, job)) {
+                  failures.push("Could not save the merge for " + chat);
+                  if (repairs.length) {
+                    const { ok, detail } = await sendToThread(ownerRun, await thread(), repairs.join("\n"), job);
+                    if (!ok) failures.push(detail);
+                  }
+                } else {
+                  delivered = true;
+                }
+                continue;
+              }
+              const isRoutineReceipt = !toOwner && !override && !left.length && !closeNote && !open.length;
+              if (p.silentNotice && isRoutineReceipt) {
+                safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: "skipped", reason: "silentNotice", thread_id: target, prs: items.map(item => item.pr) });
+                skippedSilent = true;
+                continue;
+              }
+              let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
+                ? { ok: false, detail: "lead chat closed before send" }
+                : await sendToThread(ownerRun, target, message, job);
+              if (target !== usual) {
+                safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
+                if (!sent.ok) sent = await sendToThread(ownerRun, usual, message, job);
+              }
+              if (!sent.ok) failures.push(sent.detail);
+              else delivered = true;
+            }
+            if (failures.length) throw Error("The message was not sent: " + failures.join(", "));
+            if (skippedSilent && !delivered) {
+              log("after-merge", "skipped", start, { step: name, detail: "silentNotice" });
+            } else {
+              log("after-merge", "ok", start, { step: name });
+            }
+            return JSON.stringify({ value: undefined });
+          } catch (error) {
+            const reason = error instanceof SyntaxError ? "Invalid JSON" : String((error as Error).message);
+            log("after-merge", "refused", start, { step: name, reason });
+            return JSON.stringify({ reason });
+          }
+        });
+      }));
+      return JSON.parse(json) as { value?: unknown; reason?: string };
     });
     // Without the payload's thread: that can be the lead's own.
     yield* tell("tell-coordinator", async () => readThreadId().threadId, false);
