@@ -7861,9 +7861,8 @@ esac
                         raise
             waiting = "pod waiting for room"
             sample_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="restore", controller=True)
-            sample_cj = {"metadata": {"namespace": "rustic", "name": "rustic-sample-restore", "uid": "restore"},
-                         "status": {"active": [{"name": "rustic-sample-restore-29980080"}]}}
             sample_job = self.manual_sample_job("rustic-sample-restore-29980080", owners=[sample_owner])
+            sample_cj = self.sample_cronjob("rustic-sample-restore", "restore", active=["rustic-sample-restore-29980080"])
             manual_sample = self.manual_sample_job(manual)
             slow_db = "database 5m p99 65.0 ms over 50 ms on node"
             for schedule, jobs, stop in ((ordinary, [finished], waiting), (ordinary, [], waiting),
@@ -8160,15 +8159,18 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.assertEqual(records["Node still waiting"], "running load the profile")
 
     @staticmethod
-    def manual_sample_job(name="rustic-omarchy-sample-manual-20270101", command=None, secret="rustic-sampler", stoppable="true", owners=None, init_containers=None, volumes=None, mounts=None, host_network=False, pvc_vol_ro=True, pvc_mount_ro=True, container_extra=None, extra_containers=None):
+    def manual_sample_job(name="rustic-omarchy-sample-manual-20270101", command=None, secret="rustic-sampler", stoppable="true", owners=None, init_containers=None, volumes=None, mounts=None, host_network=False, pvc_vol_ro=True, pvc_mount_ro=True, container_extra=None, extra_containers=None, config_items=None, init_args=None, image="docker.io/amazon/aws-cli:2.37.9@sha256:0000", env=None):
         meta = {"name": name, "labels": {"backup.cartwmic.com/stoppable": stoppable}}
         if owners is not None:
             meta["ownerReferences"] = owners
+        cm = {"name": "rustic-config-sample"}
+        if config_items is not None:
+            cm["items"] = config_items
         default_vols = [
             {"name": "tools", "emptyDir": {}},
             {"name": "cache", "emptyDir": {}},
             {"name": "restore", "emptyDir": {"sizeLimit": "2Gi"}},
-            {"name": "config", "configMap": {"name": "rustic-config-sample"}},
+            {"name": "config", "configMap": cm},
             {"name": "data-omarchy-backup", "persistentVolumeClaim": {"claimName": "rustic-nfs", "readOnly": pvc_vol_ro}},
         ]
         default_mounts = [
@@ -8178,10 +8180,18 @@ for case in ('test_failure', 'test_a', 'test_b'):
             {"name": "data-omarchy-backup", "mountPath": "/data-omarchy-backup", "readOnly": pvc_mount_ro},
             {"name": "restore", "mountPath": "/restore"},
         ]
-        default_inits = [{"name": "fetch-rustic", "volumeMounts": [{"name": "tools", "mountPath": "/tools"}]}]
+        default_inits = [{
+            "name": "fetch-rustic",
+            "image": "docker.io/library/alpine:3.22@sha256:1111",
+            "command": ["sh", "-c"],
+            "args": ["install -m 0755 /tmp/rustic /tools/rustic"] if init_args is None else init_args,
+            "volumeMounts": [{"name": "tools", "mountPath": "/tools"}],
+        }]
         main_container = {
             "name": "rustic",
+            "image": image,
             "command": ["sh", "/config/sample-restore.sh"] if command is None else command,
+            "env": [{"name": "PATH", "value": "/tools:/config:/usr/local/bin:/usr/bin:/bin"}] if env is None else env,
             "envFrom": [{"secretRef": {"name": secret}}] if secret else [],
             "volumeMounts": default_mounts if mounts is None else mounts,
             **(container_extra or {}),
@@ -8194,6 +8204,15 @@ for case in ('test_failure', 'test_a', 'test_b'):
         if host_network:
             pod_spec["hostNetwork"] = True
         return {"metadata": meta, "spec": {"template": {"spec": pod_spec}}, "status": {"active": 1}}
+
+    @classmethod
+    def sample_cronjob(cls, name, uid, active=()):
+        template = cls.manual_sample_job(name + "-tmpl")["spec"]
+        return {
+            "metadata": {"namespace": "rustic", "name": name, "uid": uid},
+            "spec": {"jobTemplate": {"spec": template}},
+            "status": {"active": [{"name": job} for job in active]},
+        }
 
     @staticmethod
     def healthy_metrics(node="here", leader=None, up=None, has=None, wal1_target="15", wal5_target="14", wal2m_target="12", wal2m_n_target="9",
@@ -8295,10 +8314,8 @@ for case in ('test_failure', 'test_a', 'test_b'):
     def test_known_sample_restores_are_exempt_while_forged_and_unknown_jobs_block(self):
         monitor = {"metadata": {"namespace": "rustic", "name": "rustic-stop-guard", "uid": "mon-uid"},
                    "status": {"active": [{"name": "probe"}]}}
-        quarterly = {"metadata": {"namespace": "rustic", "name": "rustic-sample-restore", "uid": "q-uid"},
-                     "status": {"active": [{"name": "rustic-sample-restore-29980080"}]}}
-        weekly = {"metadata": {"namespace": "rustic", "name": "rustic-omarchy-sample", "uid": "w-uid"},
-                  "status": {"active": [{"name": "rustic-omarchy-sample-29990000"}]}}
+        quarterly = self.sample_cronjob("rustic-sample-restore", "q-uid", active=["rustic-sample-restore-29980080"])
+        weekly = self.sample_cronjob("rustic-omarchy-sample", "w-uid", active=["rustic-omarchy-sample-29990000"])
         q_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="q-uid", controller=True)
         w_owner = dict(kind="CronJob", name="rustic-omarchy-sample", uid="w-uid", controller=True)
         jobs = [
@@ -8313,10 +8330,10 @@ for case in ('test_failure', 'test_a', 'test_b'):
         self.assertIsNone(K.idle_maintenance(read))
         # Latched stop on any rustic CronJob still blocks even while sample restores run
         for cj in (quarterly, weekly):
-            cj["spec"] = {"suspend": True}
+            cj["spec"]["suspend"] = True
             cj["metadata"]["annotations"] = {"backup.cartwmic.com/stop-latched": "true"}
             self.assertIn(f"backup stop latched: rustic/{cj['metadata']['name']} on cluster", K.idle_maintenance(read))
-            cj.pop("spec")
+            cj["spec"].pop("suspend")
             cj["metadata"].pop("annotations")
         # Forged, modified (even with matching controller UID), or unknown jobs must block
         for bad in (
@@ -8334,14 +8351,22 @@ for case in ('test_failure', 'test_a', 'test_b'):
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", pvc_vol_ro=False, pvc_mount_ro=False),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", mounts=[{"name": "tools", "mountPath": "/tools"}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config", "subPath": "run-backup.sh"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config"}, {"name": "tools", "mountPath": "/config/sample-restore.sh"}]),
+            # ConfigMap items remapping, modified fetch-rustic init args, swapped image, and unexpected env vars all block
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", config_items=[{"key": "run-backup.sh", "path": "sample-restore.sh"}]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", init_args=["cp /tmp/a /tools/rustic"]),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", image="docker.io/library/busybox:latest"),
+            self.manual_sample_job("rustic-omarchy-sample-manual-bad", env=[{"name": "LD_PRELOAD", "value": "/tools/evil.so"}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", volumes=[{"name": "tools", "hostPath": {"path": "/tmp"}}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", volumes=[{"name": "tools", "emptyDir": {}}, {"name": "config", "configMap": {"name": "custom-copy-script"}}], mounts=[{"name": "tools", "mountPath": "/tools"}, {"name": "config", "mountPath": "/config"}]),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", host_network=True),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "cp /data-omarchy-backup/x /restore/x"]}}}}),
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", container_extra={"livenessProbe": {"exec": {"command": ["sh", "-c", "cp /data-omarchy-backup/x /restore/x"]}}}),
-            # Owned jobs with matching live CronJob UID still fail if workload was modified or lacks a valid pod spec
+            # Owned jobs with matching live CronJob UID still fail if workload differs from live CronJob template
             self.manual_sample_job("rustic-sample-restore-owned-bad-cmd", owners=[q_owner], command=["sh", "/config/run-backup.sh"]),
             self.manual_sample_job("rustic-sample-restore-owned-copy", owners=[q_owner], extra_containers=[{"name": "copy", "command": ["sh", "-c", "cp /data /tmp"]}]),
+            self.manual_sample_job("rustic-sample-restore-owned-items", owners=[q_owner], config_items=[{"key": "run-backup.sh", "path": "sample-restore.sh"}]),
+            self.manual_sample_job("rustic-sample-restore-owned-init", owners=[q_owner], init_args=["echo copy > /tools/rustic"]),
             self.manual_sample_job("rustic-omarchy-sample-owned-hook", owners=[w_owner], container_extra={"lifecycle": {"postStart": {"exec": {"command": ["sh", "-c", "true"]}}}}),
             {"metadata": {"name": "rustic-sample-restore-owned-bare", "ownerReferences": [q_owner]}, "status": {"active": 1}},
             self.manual_sample_job("rustic-omarchy-sample-manual-bad", owners=[dict(kind="CronJob", name="rustic-omarchy-sample", uid="wrong-uid", controller=True)]),
@@ -8433,8 +8458,7 @@ for case in ('test_failure', 'test_a', 'test_b'):
             (root / "health-ok").write_text(json.dumps(self.healthy_metrics("node")))
             (root / "health-slow").write_text(json.dumps(self.healthy_metrics("node", wal5_target="65")))
             sample_owner = dict(kind="CronJob", name="rustic-sample-restore", uid="restore", controller=True)
-            sample_cj = {"metadata": {"namespace": "rustic", "name": "rustic-sample-restore", "uid": "restore"},
-                         "status": {"active": [{"name": "rustic-sample-restore-29980080"}]}}
+            sample_cj = self.sample_cronjob("rustic-sample-restore", "restore", active=["rustic-sample-restore-29980080"])
             sample_job = self.manual_sample_job("rustic-sample-restore-29980080", owners=[sample_owner])
             manual_sample = self.manual_sample_job("rustic-omarchy-sample-manual-20270101")
             (root / "schedules").write_text(json.dumps({"items": [self.failover, sample_cj]}))

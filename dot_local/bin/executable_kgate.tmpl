@@ -5713,13 +5713,66 @@ def idle_room(cluster, sensor, node, starting=True, health_state=None):
 
 SAMPLE_RESTORE_CRONJOBS = ("rustic-sample-restore", "rustic-omarchy-sample")
 ALLOWED_RUSTIC_CRONJOBS = ("rustic-stop-guard",) + SAMPLE_RESTORE_CRONJOBS
-MANUAL_SAMPLE_PREFIXES = ("rustic-sample-restore-", "rustic-omarchy-sample-")
+MANUAL_SAMPLE_PREFIXES = tuple(name + "-" for name in SAMPLE_RESTORE_CRONJOBS)
+SAMPLE_ENV_NAMES = frozenset(("PATH", "HOME", "RUSTIC_CACHE_DIR", "AWS_REGION", "AWS_DEFAULT_REGION", "WARMUP_DAYS", "WARMUP_TIER"))
+SAMPLE_PATH = "/tools:/config:/usr/local/bin:/usr/bin:/bin"
 PROMETHEUS_QUERY_URL = "/api/v1/namespaces/kube-prometheus-stack/services/kube-prometheus-stack-prometheus:9090/proxy/api/v1/query?query="
 
 
-def is_sample_restore_workload(job):
+def _norm_container(container):
+    return {
+        "name": container.get("name") or "",
+        "image": container.get("image") or "",
+        "command": list(container.get("command") or []),
+        "args": list(container.get("args") or []),
+        "workingDir": container.get("workingDir") or "",
+        "env": sorted(
+            ((e.get("name") or "", e.get("value") or "", e.get("valueFrom")) for e in (container.get("env") or [])),
+            key=lambda x: x[0],
+        ),
+        "envFrom": list(container.get("envFrom") or []),
+        "volumeMounts": sorted(
+            ((m.get("name") or "", m.get("mountPath") or "", bool(m.get("readOnly")),
+              m.get("subPath") or "", m.get("subPathExpr") or "")
+             for m in (container.get("volumeMounts") or [])),
+            key=lambda x: (x[1], x[0]),
+        ),
+        "lifecycle": container.get("lifecycle") or None,
+        "livenessProbe": container.get("livenessProbe") or None,
+        "readinessProbe": container.get("readinessProbe") or None,
+        "startupProbe": container.get("startupProbe") or None,
+    }
+
+
+def _norm_pod_workload(pod_spec):
+    vols = []
+    for vol in pod_spec.get("volumes") or []:
+        kinds = [k for k in vol if k != "name"]
+        if len(kinds) != 1:
+            return None
+        kind = kinds[0]
+        val = vol.get(kind) or {}
+        if kind == "emptyDir":
+            vols.append((vol.get("name") or "", "emptyDir", "", False))
+        elif kind == "configMap":
+            vols.append((vol.get("name") or "", "configMap", val.get("name") or "", bool(val.get("items"))))
+        elif kind == "persistentVolumeClaim":
+            vols.append((vol.get("name") or "", "persistentVolumeClaim", val.get("claimName") or "", bool(val.get("readOnly"))))
+        else:
+            return None
+    return {
+        "host": any(pod_spec.get(k) for k in ("hostNetwork", "hostPID", "hostIPC", "hostUsers", "shareProcessNamespace", "ephemeralContainers")),
+        "volumes": sorted(vols),
+        "initContainers": [_norm_container(c) for c in (pod_spec.get("initContainers") or [])],
+        "containers": [_norm_container(c) for c in (pod_spec.get("containers") or [])],
+    }
+
+
+def is_sample_restore_workload(job, live_specs):
+    if not live_specs:
+        return False
     pod_spec = (job.get("spec") or {}).get("template", {}).get("spec") or {}
-    if pod_spec.get("hostNetwork") or pod_spec.get("hostPID") or pod_spec.get("hostIPC"):
+    if any(pod_spec.get(k) for k in ("hostNetwork", "hostPID", "hostIPC", "hostUsers", "shareProcessNamespace", "ephemeralContainers")):
         return False
     volumes = {}
     for vol in pod_spec.get("volumes") or []:
@@ -5729,47 +5782,65 @@ def is_sample_restore_workload(job):
         kinds = [k for k in vol if k != "name"]
         if len(kinds) != 1 or kinds[0] not in ("emptyDir", "configMap", "persistentVolumeClaim"):
             return False
-        if kinds[0] == "configMap" and not (vol["configMap"] or {}).get("name", "").startswith("rustic-config-"):
-            return False
+        if kinds[0] == "configMap":
+            cm = vol["configMap"] or {}
+            if not (cm.get("name") or "").startswith("rustic-config-") or cm.get("items"):
+                return False
         if kinds[0] == "persistentVolumeClaim" and not (vol["persistentVolumeClaim"] or {}).get("readOnly"):
             return False
         volumes[name] = kinds[0]
     inits = pod_spec.get("initContainers") or []
-    if len(inits) > 1:
+    allowed_inits = [[_norm_container(c) for c in (s.get("initContainers") or [])] for s in live_specs]
+    if [_norm_container(c) for c in inits] not in allowed_inits:
         return False
-    if len(inits) == 1:
-        init = inits[0]
+    for init in inits:
         mounts = init.get("volumeMounts") or []
         if (init.get("name") != "fetch-rustic" or init.get("env") or init.get("envFrom")
                 or any(init.get(k) for k in ("lifecycle", "livenessProbe", "readinessProbe", "startupProbe"))
                 or len(mounts) != 1 or mounts[0].get("mountPath") != "/tools"
+                or mounts[0].get("subPath") or mounts[0].get("subPathExpr")
                 or volumes.get(mounts[0].get("name")) != "emptyDir"):
             return False
     containers = pod_spec.get("containers") or []
-    if len(containers) != 1 or containers[0].get("command") != ["sh", "/config/sample-restore.sh"] or containers[0].get("args"):
+    if len(containers) != 1:
         return False
-    if any(containers[0].get(k) for k in ("lifecycle", "livenessProbe", "readinessProbe", "startupProbe")):
+    main = containers[0]
+    allowed_images = {(s.get("containers") or [{}])[0].get("image") for s in live_specs if (s.get("containers") or [{}])[0].get("image")}
+    if main.get("image") not in allowed_images:
         return False
-    if any((e.get("valueFrom") or {}).get("secretKeyRef") for e in (containers[0].get("env") or [])):
+    if main.get("command") != ["sh", "/config/sample-restore.sh"] or main.get("args") or main.get("workingDir"):
         return False
-    has_config = False
-    for mount in containers[0].get("volumeMounts") or []:
+    if any(main.get(k) for k in ("lifecycle", "livenessProbe", "readinessProbe", "startupProbe")):
+        return False
+    for entry in main.get("env") or []:
+        ename = entry.get("name") or ""
+        if entry.get("valueFrom") or not (ename in SAMPLE_ENV_NAMES or ename.startswith("SAMPLE_")):
+            return False
+        if ename == "PATH" and entry.get("value") != SAMPLE_PATH:
+            return False
+    config_mounts = 0
+    for mount in main.get("volumeMounts") or []:
         kind = volumes.get(mount.get("name"))
-        if kind is None or (kind == "persistentVolumeClaim" and not mount.get("readOnly")):
+        mpath = os.path.normpath(mount.get("mountPath") or "")
+        if kind is None or mount.get("subPath") or mount.get("subPathExpr"):
             return False
-        if kind == "configMap" and (mount.get("subPath") or mount.get("subPathExpr")):
+        if kind == "persistentVolumeClaim" and not mount.get("readOnly"):
             return False
-        if mount.get("mountPath") == "/config" and kind == "configMap":
-            has_config = True
-    if not has_config:
+        if mpath == "/config":
+            if kind != "configMap":
+                return False
+            config_mounts += 1
+        elif mpath.startswith("/config/"):
+            return False
+    if config_mounts != 1:
         return False
-    env_from = containers[0].get("envFrom") or []
+    env_from = main.get("envFrom") or []
     return (len(env_from) == 1
             and (env_from[0].get("secretRef") or {}).get("name") == "rustic-sampler"
             and not env_from[0].get("configMapRef"))
 
 
-def is_manual_sample_restore(job):
+def is_manual_sample_restore(job, live_specs):
     meta = job.get("metadata") or {}
     if meta.get("ownerReferences"):
         return False
@@ -5777,7 +5848,7 @@ def is_manual_sample_restore(job):
         return False
     if (meta.get("labels") or {}).get("backup.cartwmic.com/stoppable") != "true":
         return False
-    return is_sample_restore_workload(job)
+    return is_sample_restore_workload(job, live_specs)
 
 
 def idle_maintenance(read):
@@ -5791,12 +5862,17 @@ def idle_maintenance(read):
 
     schedules = read(["cronjobs", "-A", "-o", "json"])["items"]
     allowed_uids = {}
+    sample_specs = {}
     for item in schedules:
         meta = item["metadata"]
         ns, name = meta["namespace"], meta["name"]
         if ns == "rustic":
             if name in ALLOWED_RUSTIC_CRONJOBS and meta.get("uid"):
                 allowed_uids[name] = meta["uid"]
+                if name in SAMPLE_RESTORE_CRONJOBS:
+                    tmpl = (item.get("spec") or {}).get("jobTemplate", {}).get("spec", {}).get("template", {}).get("spec")
+                    if tmpl:
+                        sample_specs[name] = tmpl
             if item.get("spec", {}).get("suspend") and meta.get("annotations", {}).get("backup.cartwmic.com/stop-latched") == "true":
                 return f"backup stop latched: {ns}/{name} on cluster"
     for item in schedules:
@@ -5808,6 +5884,7 @@ def idle_maintenance(read):
                     return blocked(ns, job["name"])
     if not any(item["metadata"]["name"] == "failover-check" for item in schedules):
         return "maintenance status missing"
+    live_specs = list(sample_specs.values())
     for job in read(["jobs", "-n", "rustic", "-o", "json"])["items"]:
         if not job.get("status", {}).get("active"):
             continue
@@ -5818,12 +5895,19 @@ def idle_maintenance(read):
             and ref.get("name") == "rustic-stop-guard" and ref.get("uid") == allowed_uids.get("rustic-stop-guard")
             for ref in refs
         )
-        owned_sample = any(
-            ref.get("controller") and ref.get("kind") == "CronJob"
-            and ref.get("name") in SAMPLE_RESTORE_CRONJOBS and ref.get("uid") == allowed_uids.get(ref["name"])
-            for ref in refs
-        ) and is_sample_restore_workload(job)
-        if not (owned_monitor or owned_sample or is_manual_sample_restore(job)):
+        job_spec = (job.get("spec") or {}).get("template", {}).get("spec") or {}
+        job_norm = _norm_pod_workload(job_spec)
+        owned_sample = (
+            job_norm is not None
+            and any(
+                ref.get("controller") and ref.get("kind") == "CronJob"
+                and ref.get("name") in sample_specs and ref.get("uid") == allowed_uids.get(ref["name"])
+                and job_norm == _norm_pod_workload(sample_specs[ref["name"]])
+                for ref in refs
+            )
+            and is_sample_restore_workload(job, live_specs)
+        )
+        if not (owned_monitor or owned_sample or is_manual_sample_restore(job, live_specs)):
             return blocked("rustic", meta["name"])
     return None
 
