@@ -1236,7 +1236,7 @@ function nonLeadThreads() {
 const sameWatch = (event: string) => ["number","repository","host","watch.startedAt","watch.headSha"]
   .map(field => `json_extract(${event}.payload_json,'$.${field}') = json_extract(pr.value,'$.${field}')`).join(" AND ");
 
-const finishedRepeatSql = (nowIso: string) => `SELECT group_concat(json_extract(pr.value,'$.number') || ':' || e.sequence)
+const finishedRepeatSql = (nowIso: string) => `SELECT group_concat(json_extract(pr.value,'$.number') || ':' || e.sequence ORDER BY e.sequence)
   FROM json_each(t.payload_json,'$.pullRequests') pr CROSS JOIN orchestration_events e ON e.stream_id = t.thread_id
   WHERE COALESCE(json_extract(t.payload_json,'$.snoozedUntil') > ${sqlQuote(nowIso)}, 0) = 0
     AND json_extract(pr.value,'$.snapshot.state') = 'open'

@@ -472,9 +472,16 @@ const turn = (thread,time,status) => ({...event(thread,time,status?{status}:{}),
 const watching = (...links) => lead({payload:{pullRequests:links}});
 chats = {early:watching(link('passing')), failed:watching(link('failing')), native:watching(link('passing')),
          push:watching(link('passing')), gap:watching(link('passing')), split:watching(link('passing')),
-         midturn:watching(link('passing')), twice:watching(link('passing'),link('passing',18))};
+         midturn:watching(link('passing')), twice:watching(link('passing'),link('passing',18)),
+         reverse:watching(link('passing',17),link('passing',18))};
 more = {workflowRuns:Object.keys(chats).map(replyThreadId=>({input:{replyThreadId}})),watchEvents:[]};
 for (const [id,chat] of Object.entries(chats)) {
+  if (id==='reverse') {
+    const [pr17, pr18] = chat.payload.pullRequests;
+    more.watchEvents.push(event(id,-2,link('pending',17,['build'])), event(id,-2,link('pending',18,['build'])));
+    more.watchEvents.push(event(id,2,pr18), event(id,4,pr17));
+    continue;
+  }
   for (const pr of chat.payload.pullRequests) {
     if (id==='midturn') more.watchEvents.push(turn(id,-3,'running'));
     more.watchEvents.push(event(id,-2,link('pending',pr.number,id==='push'?[]:['build'])));
@@ -487,8 +494,9 @@ for (const [id,chat] of Object.entries(chats)) {
   }
 }
 const got = await look(10);
-same(got.map(([id])=>id).sort(),['early','failed','gap','midturn','split','twice'],'finished after stop or mid-turn without native wake, across empty or split observations');
-same(got.find(([id])=>id==='twice')[1].includes('#18'),true,'both repeats in one notice');
+same(got.map(([id])=>id).sort(),['early','failed','gap','midturn','reverse','split','twice'],'finished after stop or mid-turn without native wake, across empty or split observations');
+same(got.find(([id])=>id==='twice')[1].includes('#17, #18'),true,'both repeats in completion sequence order');
+same(got.find(([id])=>id==='reverse')[1].includes('#18, #17'),true,'opposite completion order follows event sequence, not pullRequests array order');
 same(await who(11),[],'no duplicate');
 more.watchEvents.push(turn('twice',12),event('twice',13,link('pending')),event('twice',17,link('passing')));
 same(await who(20),['twice'],'new attempt with the same stop');
@@ -631,44 +639,65 @@ makeT3Db(t3DbFile, {
   runs: inertThreads.map((t, i) => ({id: 'r-' + i, thread: t.id, ordinal: 1, status: 'completed', completedAt: at(-10)})),
   messages: inertThreads.map((t, i) => ({id: 'm-' + i, thread: t.id, run: 'r-' + i, role: 'user', at: T0 - 20 * MIN, text: LEAD})),
 });
-// Plant malformed JSON in both run.updated and link-updated events for every inert thread:
-// any visit to orchestration_events (either the e join or the run.updated scalar subquery) throws malformed JSON.
-const plant = inertThreads.flatMap((t) => [
-  `INSERT INTO orchestration_events VALUES (NULL, '${t.id}', 2, 'thread', 'run.updated', '${at(-15)}', '{malformed');`,
-  `INSERT INTO orchestration_events VALUES (NULL, '${t.id}', 2, 'thread', 'thread.pull-request-link-updated', '${at(-12)}', '{malformed');`,
-]).join('\n');
-execFileSync('sqlite3', ['-bail', t3DbFile], {input: plant});
-const inertRows = JSON.parse(execFileSync('sqlite3', ['-readonly', '-json', t3DbFile, sql], {encoding: 'utf8'}));
-same(Object.fromEntries(inertRows.map((r) => [r.thread_id, r.repeat])),
-  {'no-pr': null, 'empty-pr': null, 'pending-state': null, 'pending-flag': null, 'merged-pr': null},
-  'absent and pending watches visit zero orchestration_events rows');
-
-// Positive control 1: a matching finished-watch PR triggers the run.updated lookup on orchestration_events.
-const runExpectMalformed = (label, extraSql) => {
-  execFileSync('sqlite3', ['-bail', t3DbFile], {input: extraSql});
-  let err = '';
-  try {
-    execFileSync('sqlite3', ['-readonly', '-json', t3DbFile, sql], {encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe']});
-  } catch (e) {
-    err = String(e.stderr || e.message || e);
-  }
-  same(err.includes('malformed JSON'), true, label + ' must visit orchestration_events (got: ' + err + ')');
+const runWithVmSteps = (query) => {
+  const out = execFileSync('sqlite3', ['-readonly', '-cmd', '.stats vmstep', '-json', t3DbFile, query], {encoding: 'utf8'});
+  const match = out.match(/(?:^|\n)VM-steps:\s*(\d+)\s*$/);
+  if (!match) fail('missing VM-steps in sqlite3 output:\n' + out);
+  const body = out.slice(0, match.index).trim();
+  return {rows: body ? JSON.parse(body) : [], vmSteps: Number(match[1])};
 };
+execFileSync('sqlite3', ['-bail', t3DbFile], {
+  input: `INSERT INTO orchestration_events VALUES (NULL, 'unrelated-thread', 2, 'thread', 'thread.other', '${at(-18)}', '{}');`,
+});
+const inertBaseline = runWithVmSteps(sql);
+const expectedInert = {'no-pr': null, 'empty-pr': null, 'pending-state': null, 'pending-flag': null, 'merged-pr': null};
+same(Object.fromEntries(inertBaseline.rows.map((r) => [r.thread_id, r.repeat])), expectedInert, 'inert threads return null repeat at baseline');
+
+const insertEvents = (threadIds, countPerType) => {
+  const stmts = ['BEGIN;'];
+  for (const tid of threadIds) {
+    for (let i = 0; i < countPerType; i += 1) {
+      stmts.push(`INSERT INTO orchestration_events VALUES (NULL, '${tid}', 2, 'thread', 'thread.other', '${at(-18)}', '{}');`);
+      stmts.push(`INSERT INTO orchestration_events VALUES (NULL, '${tid}', 2, 'thread', 'run.updated', '${at(-15)}', '{"status":"completed"}');`);
+      stmts.push(`INSERT INTO orchestration_events VALUES (NULL, '${tid}', 2, 'thread', 'thread.pull-request-link-updated', '${at(-12)}', '{}');`);
+    }
+  }
+  stmts.push('COMMIT;');
+  execFileSync('sqlite3', ['-bail', t3DbFile], {input: stmts.join('\n')});
+};
+insertEvents(inertThreads.map((t) => t.id), 40);
+const inertLoaded = runWithVmSteps(sql);
+same(Object.fromEntries(inertLoaded.rows.map((r) => [r.thread_id, r.repeat])), expectedInert, 'inert threads return null repeat with 600 events');
+same(inertLoaded.vmSteps, inertBaseline.vmSteps, 'adding 600 orchestration_events rows adds zero VM steps for inert threads');
+
 makeT3Db(t3DbFile, {
   threads: [{id: 'finished-pr', title: 'Finished PR', payload: pr('open', 'passing', 0)}],
   runs: [{id: 'rf1', thread: 'finished-pr', ordinal: 1, status: 'completed', completedAt: at(-10)}],
   messages: [{id: 'mf1', thread: 'finished-pr', run: 'rf1', role: 'user', at: T0 - 20 * MIN, text: LEAD}],
 });
-const validLinkPayload = JSON.stringify({number: 1, repository: 'cartwmic/dotfiles', host: 'github.com', snapshot: {state: 'open', checksState: 'passing'}, watch: {checksPending: 0, startedAt: at(-20), headSha: 'abc'}});
-runExpectMalformed('positive control (run.updated)',
-  `INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'run.updated', '${at(-15)}', '{malformed');
-   INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'thread.pull-request-link-updated', '${at(-12)}', ${sqlq(validLinkPayload)});`);
+execFileSync('sqlite3', ['-bail', t3DbFile], {
+  input: `INSERT INTO orchestration_events VALUES (NULL, 'unrelated-thread', 2, 'thread', 'thread.other', '${at(-18)}', '{}');`,
+});
+const finishedBaseline = runWithVmSteps(sql);
+const runUpdatedOnly = ['BEGIN;'];
+for (let i = 0; i < 200; i += 1) {
+  runUpdatedOnly.push(`INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'run.updated', '${at(-15)}', '{"status":"completed"}');`);
+}
+runUpdatedOnly.push('COMMIT;');
+execFileSync('sqlite3', ['-bail', t3DbFile], {input: runUpdatedOnly.join('\n')});
+const finishedAfterRunUpdated = runWithVmSteps(sql);
+same(finishedAfterRunUpdated.vmSteps > finishedBaseline.vmSteps + 200, true,
+  `positive control (run.updated) must increase VM steps: baseline=${finishedBaseline.vmSteps}, loaded=${finishedAfterRunUpdated.vmSteps}`);
 
-// Positive control 2: with valid run.updated, a matching finished-watch PR visits e (link-updated).
-execFileSync('sqlite3', ['-bail', t3DbFile], {input: `DELETE FROM orchestration_events WHERE stream_id = 'finished-pr';`});
-runExpectMalformed('positive control (link-updated)',
-  `INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'run.updated', '${at(-15)}', '{"status":"completed"}');
-   INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'thread.pull-request-link-updated', '${at(-12)}', '{malformed');`);
+const otherEvents = ['BEGIN;'];
+for (let i = 0; i < 200; i += 1) {
+  otherEvents.push(`INSERT INTO orchestration_events VALUES (NULL, 'finished-pr', 2, 'thread', 'thread.other', '${at(-12)}', '{}');`);
+}
+otherEvents.push('COMMIT;');
+execFileSync('sqlite3', ['-bail', t3DbFile], {input: otherEvents.join('\n')});
+const finishedAfterOther = runWithVmSteps(sql);
+same(finishedAfterOther.vmSteps > finishedAfterRunUpdated.vmSteps + 200, true,
+  `positive control (event-type filtered e scan) must increase VM steps: before=${finishedAfterRunUpdated.vmSteps}, after=${finishedAfterOther.vmSteps}`);
 """)
 
 
