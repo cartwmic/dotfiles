@@ -601,9 +601,12 @@ def unittest_patch_env(env):
 def base_environ():
     """A copy of os.environ as the test process has it. A client on a thread lays its own environment over os.environ while it loads (and empties and
     refills it to put it back), all under _START: a read that does not wait for that sees a half-made environment (no PATH at all, or another client's
-    variables). The test thread that builds the next client's environment reads it here."""
+    variables). The test thread that builds the next client's environment reads it here.
+    KGATE_PACKAGE_DIR is cleared to "" so an exported override in the caller's shell does not leak into tests (including in-process unittest_patch_env)."""
     with _START:
-        return dict(os.environ)
+        env = dict(os.environ)
+    env["KGATE_PACKAGE_DIR"] = ""
+    return env
 
 
 class Out:
