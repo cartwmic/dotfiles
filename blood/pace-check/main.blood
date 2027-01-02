@@ -361,7 +361,7 @@ priv fn queue_fault(paths: Paths, utc: str, harness: str, id: str, coord: str, e
         }
     }
     append_log(paths, row)
-    let _ = try { std.sys.Stdio.write_out(refuse(paths, utc, id, harness, body, wake, timer))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Stdio.write_out(refuse(paths, utc, id, harness, body, false, timer))?; true } catch { std.sys.IoError { .. } => false }
     0
 }
 
@@ -1510,7 +1510,7 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
                 row.thread = .Some(thread_id.clone())
                 row.detail = .Some("Ignored previous input on internal Gemini wake, step=$last_step id=$step_id")
                 if !noted { row.error = .Some("failed to save the note to resume") }
-                let output = refuse(paths, utc, thread_id, harness, "Held. Ignored internal background wake. No new order saved.", true, timer)
+                let output = refuse(paths, utc, thread_id, harness, "Held. Ignored internal background wake. No new order saved.", noted, timer)
                 append_log(paths, row)
                 let _ = try { std.sys.Stdio.write_out(output)?; true } catch { std.sys.IoError { .. } => false }
                 return 0

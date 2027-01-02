@@ -1374,12 +1374,20 @@ print(json.dumps({'structuredContent': out}))
         turn("wake", "Background task completed.", 30)
         steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting for its result."))
         self.assertEqual(hook(release), ({}, "pass-reactive-wakeup"))
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "run-wake",
+                        status="completed", completed_at="2026-12-28T06:00:35Z")
 
         turn("next", "next order", 40)
         steps(("USER_INPUT", recorded(wrapper + "next order")))
         self.assertEqual(hook(wrapper + "next order"), ({}, "pass"))
+        t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", "run-next",
+                        status="completed", completed_at="2026-12-28T06:00:41Z")
 
         free = queue.read_text()
+        queue.write_text("{broken")
+        steps(("USER_INPUT", recorded(release)), ("PLANNER_RESPONSE", "Waiting for its result."))
+        self.assertEqual(hook(release)[0]["terminationBehavior"], "terminate")
+        queue.write_text(free)
         for number, (name, held, resume) in enumerate((
                 ("plan stop", {"stopped_plans": stop["stopped_plans"]}, ("release-next", "gemini")),
                 ("hold by hand", {"held_threads": [tid]}, ("release", tid)))):
@@ -1408,7 +1416,7 @@ print(json.dumps({'structuredContent': out}))
                 self.assertEqual(self.run_cli(*resume).returncode, 0)
                 body = json.loads(self.sends_log.read_text().splitlines()[-1])["body"]
                 self.assertEqual([body.count(part) for part in ("other order", "do every message that you answered only with \"held\"", release)], [1, 1, 0])
-                turn(f"resume-{number}", body, 41 + number)
+                turn(f"resume-{number}", body, 42 + number)
                 steps(("USER_INPUT", recorded(wrapper + body)))
                 self.assertEqual(hook(wrapper + body), ({}, "pass-release"))
                 t3_store.update(self.t3_home, "orchestration_v2_projection_runs", "run_id", f"run-resume-{number}",
