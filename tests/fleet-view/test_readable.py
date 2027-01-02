@@ -192,16 +192,16 @@ class Readable(unittest.TestCase):
         out_288 = card_story.reader_text(card_288)
         self.assertIn("Reading everything every hour is not possible.", out_288)
 
-        # Repeated sentence inside writer's own context and case-sensitive names stay intact.
+        # Repeated sentence inside writer's own context, case-sensitive names, and leading dots stay intact.
         repeated_cost = dict(
             decision="Pick option A or B?",
-            story=dict(what="Keep Work."),
-            digest=dict(context="Keep work. Option A runs nightly. It costs $5. Option B runs hourly. It costs $5."),
+            story=dict(what="Keep .env."),
+            digest=dict(context="Keep env. Keep Work. Keep work. Option A runs nightly. It costs $5. Option B runs hourly. It costs $5."),
             recommendation="Pick Option A.",
             choices=[dict(value="a", description="Nightly."), dict(value="b", description="Hourly.")],
         )
         out_cost = card_story.reader_text(repeated_cost)
-        self.assertIn("Keep Work. Keep work.", out_cost)
+        self.assertIn("Keep .env. Keep env. Keep Work. Keep work.", out_cost)
         self.assertEqual(out_cost.count("It costs $5."), 2)
 
     def test_require_reason_omits_redundant_prompt_when_note_already_named(self):

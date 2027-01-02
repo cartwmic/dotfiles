@@ -879,10 +879,13 @@ fs.writeFileSync(""" + json.dumps(str(capture)) + """,JSON.stringify({...request
 """)
         request = json.loads(capture.read_text())
         link = request["links"][0]
-        background, bullets = request["data"]["body"].split("\n\n- **", 1)
-        visible = f'{background}\n\n**{request["title"]}**\n\n- **{bullets}\n\n[{link["label"]}]({link["url"]})'
-        self.assertEqual(visible, sent["readerText"])
-        self.assertEqual(request["data"]["readerText"], sent["readerText"])
+        body_sent = sent["readerText"]
+        self.assertEqual(request["title"], "Pause the copy?")
+        self.assertEqual(request["data"]["readerText"], body_sent)
+        self.assertEqual(link["label"], "Full record")
+        self.assertLess(body_sent.index("The last copy stopped early."), body_sent.index("**Pause the copy?**"))
+        self.assertLess(body_sent.index("**Pause the copy?**"), body_sent.index("- **Yes:**"))
+        self.assertEqual(request["data"]["body"], body_sent.replace("\n\n**Pause the copy?**", "", 1).removesuffix(f'\n\n[{link["label"]}]({link["url"]})'))
         self.assertEqual([c["value"] for c in request["choiceDetails"]], ["yes", "no", "dismissed", "other"])
         entry = runpy.run_path(str(REPO / "dot_local/bin/executable_open-items"))["entry"]
         card = entry(dict(name="decision", kind="decision", runId="copy", askedAt="2027-01-01T12:00:00Z", request=request), None)

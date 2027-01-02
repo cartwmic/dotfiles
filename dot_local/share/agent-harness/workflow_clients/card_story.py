@@ -394,15 +394,7 @@ def _first_what_sentence(text: str) -> str:
 
 
 def _sentence_key(text: str) -> str:
-    cleaned = re.sub(
-        r"(?:[\s;:!?\"'“”‘’…()\[\]{}—–]|(?<!\d),|,(?!\d)|\.(?!\d)|(?<=[^\s\d])\.|(?<!\S)-(?!\d)|-(?=\s|$))+",
-        " ",
-        text,
-    ).strip()
-    words = cleaned.split()
-    if words and words[0][0].isupper() and (len(words[0]) == 1 or words[0][1:].islower()):
-        words[0] = words[0].lower()
-    return " ".join(words)
+    return " ".join(str(text or "").split())
 
 
 def _format_paragraphs(groups: list[list[str]]) -> str:
