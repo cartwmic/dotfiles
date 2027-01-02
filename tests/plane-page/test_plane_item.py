@@ -1365,7 +1365,7 @@ class PlaneItemTests(unittest.TestCase):
         initial_items = len(self.state["items"])
         for text, expected_msg, expected_reason in cases:
             with self.subTest(reason=expected_reason, text=text):
-                before_rows = len(self.rows())
+                before_rows = len(self.rows()) if self.log.exists() else 0
                 result = self.run_script("comment", "WORK-1", "--text", text, **self.reader("unused"))
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(result.stderr.count("plane-item:"), 1, result.stderr)
@@ -1378,7 +1378,7 @@ class PlaneItemTests(unittest.TestCase):
                 self.assertEqual(row["error"], "missing next try or outside wait")
                 self.assertEqual(row["handoff_reason"], expected_reason)
 
-        before_rows = len(self.rows())
+        before_rows = len(self.rows()) if self.log.exists() else 0
         bad_given_comment = self.run_script("comment", "WORK-1", "--text", "Given to: bad-lead", **self.reader("unused"))
         self.assertEqual(bad_given_comment.returncode, 1, bad_given_comment.stdout + bad_given_comment.stderr)
         self.assertIn("Bad 'Given to:' line (Given to: bad-lead): use a full chat id", bad_given_comment.stderr)
@@ -1388,7 +1388,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.rows()[-1]["handoff_reason"], "invalid_lead_chat_id")
         self.assertEqual(self.rows()[-1]["error"], "invalid lead chat id")
 
-        before_rows = len(self.rows())
+        before_rows = len(self.rows()) if self.log.exists() else 0
         bad_given_add = self.new("--said", "off-t3: meeting", "--words", "Check", finish="Done\nGiven to: bad-lead", **self.reader("unused"))
         self.assertEqual(bad_given_add.returncode, 1, bad_given_add.stdout + bad_given_add.stderr)
         self.assertIn("Bad 'Given to:' line (Given to: bad-lead): use a full chat id", bad_given_add.stderr)
@@ -1401,7 +1401,7 @@ class PlaneItemTests(unittest.TestCase):
 
         for closing_report in ("Missed: two of five", "Waits for: delivery: drive, until 2027-01-02"):
             with self.subTest(closing_report=closing_report):
-                before_rows = len(self.rows())
+                before_rows = len(self.rows()) if self.log.exists() else 0
                 res = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", closing_report, **self.reader("unused"))
                 self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
                 self.assertIn("Keep the goal open. Report a miss or wait with plane-item comment instead of Done. " + handoff_help, res.stderr)
