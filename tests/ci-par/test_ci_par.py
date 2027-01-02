@@ -1438,6 +1438,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         ext_dir.mkdir()
         symlink_tmp = self.root / "link-into-repo"
         symlink_tmp.symlink_to(REPO / "tests")
+        before = self._checkout_bytecode(REPO / "tests" / "ci-par")   # the full check prepared the helpers of this folder
         for bad_tmp in (REPO / "tests", symlink_tmp):
             with self.subTest(bad_tmp=str(bad_tmp)):
                 env = {
@@ -1454,7 +1455,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                 r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("must be outside checkout", r.stderr)
-                self.assertEqual(self._checkout_bytecode(REPO / "tests" / "ci-par"), [])
+                self.assertEqual(self._checkout_bytecode(REPO / "tests" / "ci-par"), before)
 
     def test_non_hosted_cleanup_trap_preserves_exact_exit_codes_and_signal_status(self):
         for code in (0, 42):
@@ -1618,9 +1619,6 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertNotIn("went on", done.stdout)
         self.assertIn("could not list", done.stderr)
-
-        script = (REPO / "scripts/ci-linux.sh").read_text(encoding="utf-8")
-        self.assertLess(script.index("\nci_linux_compile_checkout\n"), script.index('\nci_linux_start_tools "$ci_pool_shard"\n'))
 
     def test_stdlib_pycache_prep_failures_and_cleanup_on_success_failure_and_signals(self):
         checkout = self.root / "prep_fail_checkout"
@@ -1987,6 +1985,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                         env["CI_POOL_SHARD"] = pool_val
                     r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(r.stdout.count("modules of the checkout"), int(target_mode.startswith("direct-")), "the real script prepares the modules once")
                 self.assertIn("[ci-linux] ERROR:", r.stderr)
                 self.assertFalse(any(p.name.startswith("ci-linux-") for p in ext_tmp.iterdir()))
 
@@ -2015,6 +2014,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                             env["CI_POOL_SHARD"] = pool_val
                         r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
                     self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(r.stdout.count("modules of the checkout"), int(target_mode.startswith("direct-")), "the real script prepares the modules once")
                     self.assertGreaterEqual(srv.hits - before, 1)
                     self.assertIn("[ci-linux] ERROR: pwsh", r.stderr)
                     self.assertFalse(any(p.name.startswith("ci-linux-") for p in ext_tmp.iterdir()))
@@ -2051,6 +2051,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                         env["CI_POOL_SHARD"] = pool_val
                         r = subprocess.run([SH, str(CI_LINUX)], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
                     self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(r.stdout.count("modules of the checkout"), int(target_mode.startswith("direct-")), "the real script prepares the modules once")
                     self.assertIn(want_err, r.stderr)
                     self.assertFalse(any(p.name.startswith("ci-linux-") for p in ext_tmp.iterdir()))
 
